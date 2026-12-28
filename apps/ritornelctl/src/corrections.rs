@@ -408,7 +408,7 @@ struct Both {
 }
 
 impl Both {
-    fn of(ids: &[String]) -> Result<Self, Error> {
+    fn of(ids: &[&str]) -> Result<Self, Error> {
         let (artists, releases) = (
             ids.iter().filter_map(|text| text.parse().ok()).collect(),
             ids.iter().filter_map(|text| text.parse().ok()).collect(),
@@ -438,7 +438,8 @@ pub(crate) fn apart(
     env: local::Env<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let both = Both::of(&args.ids)?;
+    let ids: Vec<&str> = args.ids.iter().map(String::as_str).collect();
+    let both = Both::of(&ids)?;
     let said = format!("keep these two {} apart", both.are());
     let apply = |command_id| {
         CurationApplyParams::KeepApart(KeepApartParams {
@@ -450,13 +451,13 @@ pub(crate) fn apart(
     answer_about(&args.server, apply, &said, env, out)
 }
 
-/// Makes two artists, or two releases, one.
+/// Merges two artists or two releases.
 pub(crate) fn merge(
     args: &MergeArgs,
     env: local::Env<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let both = Both::of(&args.ids)?;
+    let both = Both::of(&[&args.from, &args.into])?;
     if args.dry_run {
         let shown = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
             client
@@ -469,7 +470,7 @@ pub(crate) fn merge(
         })?;
         return server::print(&args.server, out, &shown, render_preview);
     }
-    let said = format!("these two {} are one", both.are());
+    let said = format!("merge these two {}", both.are());
     let apply = |command_id| {
         CurationApplyParams::Merge(MergeParams {
             command_id,
@@ -480,7 +481,7 @@ pub(crate) fn merge(
     answer_about(&args.server, apply, &said, env, out)
 }
 
-/// Splits a release that was put together of several folders.
+/// Splits a joined multi-disc release.
 pub(crate) fn split(
     args: &SplitArgs,
     env: local::Env<'_>,
@@ -714,7 +715,7 @@ fn answer_line(answer: &Answer) -> String {
             server::safe_or(answer.title.as_deref(), "two albums")
         ),
         AnswerVerb::Merge => format!(
-            "yes: one of {}",
+            "yes: merge {}",
             server::safe_or(answer.title.as_deref(), "two")
         ),
         AnswerVerb::Undo => format!(
@@ -1067,15 +1068,30 @@ mod tests {
     }
 
     #[test]
+    fn merge_is_told_in_the_ledger() {
+        let answer: Answer = serde_json::from_value(serde_json::json!({
+            "decisionId": DecisionId::from(Id::from_bytes([3; 16])), "verb": "merge",
+            "title": "Iris Vane / Moss Trio", "files": 0, "answeredAtMs": 1,
+        }))
+        .unwrap();
+        let line = answer_line(&answer);
+        assert!(
+            line.ends_with("  yes: merge Iris Vane / Moss Trio\n"),
+            "{line}"
+        );
+    }
+
+    #[test]
     fn two_ids_of_one_kind_are_named() {
         let artist = |byte| ArtistId::from(Id::from_bytes([byte; 16])).to_string();
         let release = |byte| ReleaseId::from(Id::from_bytes([byte; 16])).to_string();
-        let artists = Both::of(&[artist(1), artist(2)]).unwrap();
+        let artists = Both::of(&[&artist(1), &artist(2)]).unwrap();
         assert_eq!((artists.artists.len(), artists.are()), (2, "artists"));
-        let releases = Both::of(&[release(1), release(2)]).unwrap();
+        let releases = Both::of(&[&release(1), &release(2)]).unwrap();
         assert_eq!((releases.releases.len(), releases.are()), (2, "albums"));
         for mixed in [[artist(1), release(2)], [release(1), "b".to_owned()]] {
-            assert!(Both::of(&mixed).is_err(), "{mixed:?}");
+            let ids = mixed.each_ref().map(String::as_str);
+            assert!(Both::of(&ids).is_err(), "{mixed:?}");
         }
     }
 

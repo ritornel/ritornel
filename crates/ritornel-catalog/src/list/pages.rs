@@ -14,7 +14,7 @@ use super::{discography, for_each_in, rows};
 use crate::Error;
 use crate::artwork_store::OWN;
 use crate::curation_store::files_of;
-use crate::reconciliation::set_of;
+use crate::reconciliation::set_in_force;
 
 fn revisions(connection: &Connection) -> Result<(u64, u64), Error> {
     ritornel_store::list_catalog_revisions(connection)
@@ -64,10 +64,10 @@ fn aliases(connection: &Connection, artist: i64) -> Result<Vec<ArtistAlias>, Err
     Ok(found.collect::<Result<_, _>>()?)
 }
 
-/// The discs of a release that was put together of several folders.
+/// The discs of a joined multi-disc release, while a disc set is why it is one.
 fn discs(connection: &Connection, release: i64) -> Result<Vec<AlbumDisc>, Error> {
     let files = files_of(connection, release)?.into_iter().collect();
-    let set = set_of(connection, &files)?;
+    let set = set_in_force(connection, &files)?;
     let discs = set.into_iter().flat_map(|set| set.discs);
     Ok(discs
         .filter(|disc| disc.items.iter().any(|item| files.contains(item)))

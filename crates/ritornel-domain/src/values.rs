@@ -303,27 +303,26 @@ fn artist_shapes(resolution: &Resolution, wanted: &BTreeSet<ArtistIdKey>) -> Vec
         .map(|of| (of.entity, of.successor))
         .collect();
     let survivor = |of: Ref<EntityKey>| leads.get(&of).copied().unwrap_or(of);
-    let entity = |of: Ref<ArtistIdKey>| match of {
-        Ref::Row(row) => Ref::Row(EntityKey::from(row)),
-        Ref::New(at) => Ref::New(at),
-    };
     let wanted: BTreeSet<Ref<EntityKey>> = wanted
         .iter()
-        .map(|row| survivor(entity(Ref::Row(*row))))
+        .map(|row| survivor(Ref::Row(EntityKey::from(*row))))
         .collect();
     let is_by = |credit: Option<usize>, who: Ref<EntityKey>| {
         let credit = credit.and_then(|at| resolution.credits.get(at));
         let mut names = credit.into_iter().flat_map(|credit| &credit.names);
         names.any(|(at, ..)| {
             let artist = resolution.artists.get(*at);
-            artist.is_some_and(|artist| survivor(entity(artist.r)) == who)
+            artist.is_some_and(|artist| survivor(artist.r.map(EntityKey::from)) == who)
         })
     };
     let count = |of: usize| u32::try_from(of).unwrap_or(u32::MAX);
     let mut shapes: Vec<ArtistShape> = wanted
         .into_iter()
         .filter_map(|who| {
-            let artist = resolution.artists.iter().find(|of| entity(of.r) == who)?;
+            let artist = resolution
+                .artists
+                .iter()
+                .find(|of| of.r.map(EntityKey::from) == who)?;
             let releases = resolution
                 .releases
                 .iter()

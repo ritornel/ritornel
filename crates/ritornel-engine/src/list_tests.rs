@@ -3168,7 +3168,8 @@ fn filtered_discography_guest_does_not_leak_sibling_edition() {
         let mut tags = Tag::new(TagType::VorbisComments);
         for (key, value) in [
             (ItemKey::TrackTitle, edition),
-            (ItemKey::AlbumTitle, edition),
+            // Two editions of one title, with a song each.
+            (ItemKey::AlbumTitle, &format!("Tin Weather ({edition})")),
             (ItemKey::TrackArtist, artist),
             (ItemKey::AlbumArtist, "Main Act"),
             (ItemKey::MusicBrainzReleaseId, release),

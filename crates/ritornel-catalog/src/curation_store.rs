@@ -35,13 +35,12 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::library_store::Write;
-use crate::reconciliation::{StoredSet, set_of};
+use crate::reconciliation::StoredSet;
 use crate::resolver_task::{
     EvidenceCache, Plan, ProjectedWrite, ResidentCatalog, Shown, StoredValue, disagree,
     evidence_key, file_value, load_in, method, paths_of, preview_shown, reset_answers_for_undo,
-    revision, rows, unsigned, watermarks,
+    revision, rows, unsigned, watermarks, without_sets_of,
 };
-use crate::walk::folder_of;
 use crate::{Catalog, Error, WriteRequest, Written};
 
 const ANSWERS_PAGE: u32 = 50;
@@ -197,64 +196,43 @@ pub(crate) fn insert_decision<T: Serialize>(
     record: &T,
     withdraws_id: Option<i64>,
 ) -> Result<(i64, Id), Error> {
-    insert_decision_with_id(write, None, kind, request, record, withdraws_id)
+    insert_row(write, None, kind, Some(request), record, withdraws_id)
 }
 
-fn insert_decision_with_id<T: Serialize>(
+/// The same, with a row that may be known before. A rule's has no request, as no person
+/// asked for it.
+pub(crate) fn insert_row<T: Serialize>(
     write: &Write<'_>,
     explicit_id: Option<i64>,
     kind: DecisionKind,
-    request: &WriteRequest,
+    request: Option<&WriteRequest>,
     record: &T,
     withdraws_id: Option<i64>,
 ) -> Result<(i64, Id), Error> {
     let connection = write.connection();
     let id = write.new_id()?;
-    let (actor_kind, actor_session) = request.actor();
+    let origin = if request.is_some() { "actor" } else { "rule" };
+    let (actor_kind, actor_session) = request.map(WriteRequest::actor).unzip();
     connection
         .prepare_cached(
             "INSERT INTO curation_decision
                (id, public_uuid, kind, decision_origin, actor_kind, actor_session_uuid,
                 record, withdraws_id, decided_at_ms, rev)
-             VALUES (?1, ?2, ?3, 'actor', ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?
         .execute(rusqlite::params![
             explicit_id,
             id.as_bytes(),
             kind.as_str(),
+            origin,
             actor_kind,
-            actor_session,
+            actor_session.flatten(),
             serde_json::to_string(record)?,
             withdraws_id,
             write.now_ms(),
             write.rev(),
         ])?;
     Ok((connection.last_insert_rowid(), id))
-}
-
-/// Appends one immutable row that no person asked for.
-pub(crate) fn insert_rule<T: Serialize>(
-    write: &Write<'_>,
-    kind: DecisionKind,
-    record: &T,
-    withdraws_id: Option<i64>,
-) -> Result<(), Error> {
-    write
-        .connection()
-        .prepare_cached(
-            "INSERT INTO curation_decision
-               (public_uuid, kind, decision_origin, record, withdraws_id, decided_at_ms, rev)
-             VALUES (?1, ?2, 'rule', ?3, ?4, ?5, ?6)",
-        )?
-        .execute(rusqlite::params![
-            write.new_id()?.as_bytes(),
-            kind.as_str(),
-            serde_json::to_string(record)?,
-            withdraws_id,
-            write.now_ms(),
-            write.rev(),
-        ])?;
-    Ok(())
 }
 
 /// Applies pre-fetched active `(id, kind, record)` rows from `curation_decision`
@@ -422,14 +400,12 @@ pub(crate) fn apply_active_decision_rows(
         });
     }
 
-    // What a person said of any of the files goes before a disc set.
-    let said: HashSet<i64> = confirm_values.iter().map(|(_, value)| value.item).collect();
-    let by_person = |set: &DiscSet| {
-        let mut files = set.discs.iter().flat_map(|(_, files)| files);
-        files.any(|file| said.contains(&file.raw()))
-    };
+    let answered = confirm_values.iter().map(|(_, value)| value.item);
+    library
+        .answered
+        .extend(answered.map(SourceItemKey::from_raw));
     let sets = raw_sets.iter().filter_map(|set| set.in_force(library));
-    let sets: Vec<DiscSet> = sets.filter(|set| !by_person(set)).collect();
+    let sets: Vec<DiscSet> = sets.collect();
     if !(confirm_values.is_empty() && sets.is_empty()) {
         // The newest answer to give a field is in force for it, and for
         // every field of an album credit when it gives one of them.
@@ -697,7 +673,11 @@ pub(crate) fn undo_preview_items(
             let both = [merge.from_entity_id, merge.to_entity_id];
             match Kind::parse_entity_kind(&merge.entity_kind) {
                 Some(Kind::Artist) => artists.extend(both),
-                Some(Kind::Release) => touched.extend(files_of(connection, merge.to_entity_id)?),
+                // The second may have been merged into another since.
+                Some(Kind::Release) => {
+                    let to = successor_of(connection, merge.to_entity_id)?;
+                    touched.extend(files_of(connection, to)?);
+                }
                 _ => {}
             }
         }
@@ -979,6 +959,13 @@ fn entity_id_by_public(connection: &Connection, kind: Kind, entity: Id) -> Resul
         .ok_or(Error::NotFound("no such entity"))
 }
 
+/// The row that this one leads to, or itself.
+fn successor_of(connection: &Connection, row: i64) -> Result<i64, Error> {
+    let sql = "SELECT successor_id FROM entity_successor WHERE entity_id = ?1";
+    let successor = connection.query_row(sql, [row], |found| found.get(0));
+    Ok(successor.optional()?.unwrap_or(row))
+}
+
 fn two<const N: usize>(ids: &[Id], why: &'static str) -> Result<[Id; N], Error> {
     ids.try_into().map_err(|_| Error::Invalid(why))
 }
@@ -1011,11 +998,9 @@ fn merge_record(
     kind: Kind,
     entities: [Id; 2],
 ) -> Result<EntityMergeRecord, Error> {
-    let canonical = |entity| -> Result<i64, Error> {
+    let canonical = |entity| {
         let row = entity_id_by_public(connection, kind, entity)?;
-        let sql = "SELECT successor_id FROM entity_successor WHERE entity_id = ?1";
-        let successor = connection.query_row(sql, [row], |found| found.get(0));
-        Ok(successor.optional()?.unwrap_or(row))
+        successor_of(connection, row)
     };
     let [from, to] = entities.map(canonical);
     let (from_entity_id, to_entity_id) = (from?, to?);
@@ -1036,7 +1021,6 @@ struct Simulated<'a> {
     resident: &'a ResidentCatalog,
     library: Library,
     resolved: Resolution,
-    merged: Option<(i64, i64)>,
 }
 
 impl<'a> Simulated<'a> {
@@ -1050,12 +1034,8 @@ impl<'a> Simulated<'a> {
         let (cat_rev, proj_rev) = (shown.catalog_revision, shown.projected_catalog_revision);
         Catalog::check_watermarks(cat_rev, proj_rev, snap)?;
         let mut library = resident.library.clone();
-        let record = serde_json::to_string(record)?;
-        let merge: Option<EntityMergeRecord> = match kind {
-            DecisionKind::EntityMerge => Some(serde_json::from_str(&record)?),
-            _ => None,
-        };
         let mut decisions = resident.raw_curation.clone();
+        let record = serde_json::to_string(record)?;
         decisions.push((i64::MAX, kind.as_str().to_owned(), record));
         reset_answers_for_undo(
             &mut library,
@@ -1068,16 +1048,7 @@ impl<'a> Simulated<'a> {
             resident,
             library,
             resolved,
-            merged: merge.map(|of| (of.from_entity_id, of.to_entity_id)),
         })
-    }
-
-    fn new(
-        resident: &'a ResidentCatalog,
-        snap: crate::resolver_task::Watermarks,
-        merge: &EntityMergeRecord,
-    ) -> Result<Self, Error> {
-        Self::of(resident, snap, DecisionKind::EntityMerge, merge)
     }
 
     /// Whether anything shown changes.
@@ -1087,12 +1058,15 @@ impl<'a> Simulated<'a> {
         Plan::new(self.resolved, &self.library, shown, version).changes_shown()
     }
 
-    /// Whether the two of a merge are one by it.
-    fn are_one(&self, kind: Kind) -> Result<(), Error> {
-        let Some((from, to)) = self.merged else {
-            return Ok(());
-        };
-        if kind == Kind::Release {
+    /// Whether the two of this merge are one by it, whatever is undone later.
+    fn are_one(&self, merge: &EntityMergeRecord) -> Result<(), Error> {
+        let (from, to) = (merge.from_entity_id, merge.to_entity_id);
+        if self.leads_back(merge)? {
+            return Err(Error::Invalid(
+                "an earlier merge leads the other way and has no effect now: undo it first",
+            ));
+        }
+        if merge.entity_kind == Kind::Release.entity_kind() {
             let on = |release: i64| {
                 let items = self.resident.library.items.iter();
                 let on = items
@@ -1116,6 +1090,31 @@ impl<'a> Simulated<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the merges that stand lead from the second to the first, those that have
+    /// no effect now among them: undoing what holds one back would make a cycle.
+    fn leads_back(&self, merge: &EntityMergeRecord) -> Result<bool, Error> {
+        let mut merges: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (_, kind, record) in &self.resident.raw_curation {
+            if kind == DecisionKind::EntityMerge.as_str() {
+                let of: EntityMergeRecord = serde_json::from_str(record)?;
+                if of.entity_kind == merge.entity_kind {
+                    let to = merges.entry(of.from_entity_id).or_default();
+                    to.push(of.to_entity_id);
+                }
+            }
+        }
+        let (mut next, mut seen) = (vec![merge.to_entity_id], HashSet::new());
+        while let Some(row) = next.pop() {
+            if row == merge.from_entity_id {
+                return Ok(true);
+            }
+            if seen.insert(row) {
+                next.extend(merges.get(&row).into_iter().flatten());
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -1284,6 +1283,8 @@ impl Catalog {
                     .filter_map(|it| Some((it.id.raw(), res.canonical_release_of(it)?)))
                     .collect();
                 let mut sim_lib = res.library.clone();
+                let answered: HashSet<_> = said.iter().map(|value| value.item).collect();
+                without_sets_of(&mut sim_lib, &res.base_facts, &answered);
                 let album_keys = if with_edition {
                     let mut alone = sim_lib.clone();
                     values::apply(&mut alone, &albums_said);
@@ -1414,14 +1415,8 @@ impl Catalog {
                     evidence: Some(one.evidence.clone()),
                     ..Default::default()
                 };
-                let (_, id) = insert_decision_with_id(
-                    write,
-                    Some(row_id),
-                    DecisionKind::Confirm,
-                    &request,
-                    &record,
-                    None,
-                )?;
+                let kind = DecisionKind::Confirm;
+                let (_, id) = insert_row(write, Some(row_id), kind, Some(&request), &record, None)?;
                 written.push((id, proposal_id));
             }
             write.advance_catalog_revision();
@@ -1678,7 +1673,7 @@ impl Catalog {
         F: FnOnce(i64, Id, bool) -> String + Send + 'static,
     {
         let [one, other] = two(&releases, "name two releases to keep apart")?;
-        let read = move |connection: &Connection| {
+        let read = move |connection: &Connection, _: &ResidentCatalog| {
             let chosen_groups = release_group_choices(connection)?;
             let files_of = |release: &Id| -> Result<(Vec<i64>, Option<i64>), Error> {
                 let row = release_row(connection, *release)?;
@@ -1709,7 +1704,13 @@ impl Catalog {
                 ..AnswerRecord::of_now()
             })
         };
-        self.answer_with(request, DecisionKind::KeepApart, read, |_| Ok(()), finish)
+        self.answer_with(
+            request,
+            DecisionKind::KeepApart,
+            read,
+            |_, _| Ok(()),
+            finish,
+        )
     }
 
     /// A keep-apart of two artists: neither ever leads to the other, whatever the files,
@@ -1724,7 +1725,7 @@ impl Catalog {
         F: FnOnce(i64, Id, bool) -> String + Send + 'static,
     {
         let both = two(&artists, "name two artists to keep apart")?;
-        let read = move |connection: &Connection| {
+        let read = move |connection: &Connection, _: &ResidentCatalog| {
             let [one, other] = both.map(|id| entity_id_by_public(connection, Kind::Artist, id));
             let artists = vec![one?, other?];
             if artists.first() == artists.last() {
@@ -1738,10 +1739,16 @@ impl Catalog {
                 ..AnswerRecord::of_now()
             })
         };
-        self.answer_with(request, DecisionKind::KeepApart, read, |_| Ok(()), finish)
+        self.answer_with(
+            request,
+            DecisionKind::KeepApart,
+            read,
+            |_, _| Ok(()),
+            finish,
+        )
     }
 
-    /// A split of a release that was put together of several folders: the files of each
+    /// A split of a joined multi-disc release: the files of each
     /// disc are never on one release or in one release group with another's.
     pub fn split_release<F>(
         &self,
@@ -1752,28 +1759,16 @@ impl Catalog {
     where
         F: FnOnce(i64, Id, bool) -> String + Send + 'static,
     {
-        let read = move |connection: &Connection| {
+        let read = move |connection: &Connection, resident: &ResidentCatalog| {
             let row = release_row(connection, release)?;
-            let on: BTreeSet<i64> = files_of(connection, row)?.into_iter().collect();
-            let set = set_of(connection, &on)?.ok_or(Error::Invalid(
-                "that release was not put together of several folders",
-            ))?;
-            let said: BTreeSet<i64> = set.discs.iter().flat_map(|of| of.items.clone()).collect();
-            // A file that came to a disc since goes with the others of its folder.
-            let mut folders = BTreeMap::new();
-            for (at, disc) in set.discs.iter().enumerate() {
-                for path in paths_of(connection, disc.items.iter().copied())?.into_values() {
-                    folders.entry(folder_of(&path.1).to_owned()).or_insert(at);
-                }
-            }
-            let mut parts: Vec<Vec<i64>> = set.discs.into_iter().map(|of| of.items).collect();
-            let new: Vec<i64> = on.difference(&said).copied().collect();
-            for (item, path) in paths_of(connection, new)? {
-                let at = folders.get(folder_of(&path.1)).copied();
-                if let Some(part) = at.and_then(|at| parts.get_mut(at)) {
-                    part.push(item);
-                }
-            }
+            let on = files_of(connection, row)?;
+            let has = |file: &SourceItemKey| on.contains(&file.raw());
+            let mut sets = resident.library.disc_sets.iter();
+            let set = sets.find(|set| set.discs.iter().any(|(_, files)| files.iter().any(has)));
+            let set = set.ok_or(Error::Invalid("that release has no discs to split"))?;
+            let discs = set.discs.iter();
+            let parts = discs.map(|(_, files)| files.iter().map(|file| file.raw()).collect());
+            let parts = parts.collect();
             Ok(AnswerRecord {
                 about: Some("album".to_owned()),
                 parts,
@@ -1783,7 +1778,13 @@ impl Catalog {
                 ..AnswerRecord::of_now()
             })
         };
-        self.answer_with(request, DecisionKind::KeepApart, read, |_| Ok(()), finish)
+        self.answer_with(
+            request,
+            DecisionKind::KeepApart,
+            read,
+            |_, _| Ok(()),
+            finish,
+        )
     }
 
     /// Joins the first of two artists, or of two releases, to the second. It never makes
@@ -1801,8 +1802,10 @@ impl Catalog {
         F: FnOnce(i64, Id, bool) -> String + Send + 'static,
     {
         let both = two(&entities, "name the two to merge")?;
-        let read = move |connection: &Connection| merge_record(connection, kind, both);
-        let check = move |sim: &Simulated<'_>| sim.are_one(kind);
+        let read = move |connection: &Connection, _: &ResidentCatalog| {
+            merge_record(connection, kind, both)
+        };
+        let check = |sim: &Simulated<'_>, merge: &EntityMergeRecord| sim.are_one(merge);
         self.answer_with(request, DecisionKind::EntityMerge, read, check, finish)
     }
 
@@ -1824,8 +1827,8 @@ impl Catalog {
             Ok((snap, record, files))
         })?;
         self.resolver.with_resident(|res| {
-            let sim = Simulated::new(res, snap, &record)?;
-            sim.are_one(kind)?;
+            let sim = Simulated::of(res, snap, DecisionKind::EntityMerge, &record)?;
+            sim.are_one(&record)?;
             let touched = touched.into_iter().map(SourceItemKey::from_raw).collect();
             let rows = [record.from_entity_id, record.to_entity_id];
             let artists = rows.map(ArtistIdKey::from_raw).into_iter();
@@ -1843,8 +1846,8 @@ impl Catalog {
         &self,
         request: WriteRequest,
         kind: DecisionKind,
-        read: impl FnOnce(&Connection) -> Result<R, Error> + Send + 'static,
-        check: impl FnOnce(&Simulated<'_>) -> Result<(), Error>,
+        read: impl FnOnce(&Connection, &ResidentCatalog) -> Result<R, Error>,
+        check: impl FnOnce(&Simulated<'_>, &R) -> Result<(), Error>,
         finish: F,
     ) -> Result<ProjectedWrite, Error>
     where
@@ -1855,14 +1858,14 @@ impl Catalog {
             return Ok(replayed);
         }
         let settled = self.settle_caught_up()?;
-        let (snap, record) = self.read_snapshot(move |connection| {
-            let snap = Self::caught_up_watermarks(connection)?;
-            Ok((snap, read(connection)?))
-        })?;
-        let moves = self.resolver.with_resident(|res| {
+        let (snap, record, moves) = self.resolver.with_resident(|res| {
+            let (snap, record) = self.read_snapshot(|connection| {
+                let snap = Self::caught_up_watermarks(connection)?;
+                Ok((snap, read(connection, res)?))
+            })?;
             let sim = Simulated::of(res, snap, kind, &record)?;
-            check(&sim)?;
-            Ok(sim.moves())
+            check(&sim, &record)?;
+            Ok((snap, record, sim.moves()))
         })?;
         let shown = moves || settled;
         let scoped = request

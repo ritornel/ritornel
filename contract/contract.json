@@ -211,7 +211,7 @@
           "type": "object"
         },
         "AlbumDisc": {
-          "description": "One disc of a release that was put together of several folders.",
+          "description": "One disc of a joined multi-disc release.",
           "properties": {
             "disc": {
               "description": "Its number, as its tracks have it.",
@@ -246,7 +246,7 @@
               "description": "Where its cover comes from, when an online service has it. Omitted for one of its own files, and when it has none. Since contract 23."
             },
             "discs": {
-              "description": "The discs of a release that the hub put together of several folders, in order. Its files are as they were, and `curation.apply` splits it. Left out for any other release. Since contract 25.",
+              "description": "The discs of a release that the hub put together of discs filed apart, in order. Its files are as they were, and `curation.apply` splits it. Left out for any other release. Since contract 25.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/AlbumDisc"
               },

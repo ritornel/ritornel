@@ -8,12 +8,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::catalog::{apart_sides, kept_apart};
 use crate::identify::is_placeholder_artist;
 use crate::key::{ArtistIdKey, SourceItemKey};
-use crate::library::{CreditedArtist, DiscSet, Item, Library, follow_merge};
+use crate::library::{CreditedArtist, DiscSet, Item, Library, Ref, follow_merge};
 use crate::normalize::{fold_accents, normalize};
 
 /// The folders of `discs` as the discs of one release, unless a person keeps any
-/// two of them apart or fewer than two are left. A file that was added to the
-/// folder of one of them since, with that disc's title, is on it too.
+/// two of them apart or has answered about a file of them, or fewer than two are
+/// left. A file that was added to the folder of one of them since, with that disc's
+/// title, is on it too.
 pub fn disc_set(
     library: &Library,
     release: &str,
@@ -58,7 +59,9 @@ pub fn disc_set(
                 .clone()
                 .any(|other| files.iter().any(|file| kept_apart(&sides, *file, *other)))
     });
-    (discs.len() > 1 && !is_apart).then(|| DiscSet {
+    let mut files = discs.iter().flat_map(|(_, files)| files);
+    let is_answered = files.any(|file| library.answered.contains(file));
+    (discs.len() > 1 && !is_apart && !is_answered).then(|| DiscSet {
         release: release.to_owned(),
         discs,
     })
@@ -140,20 +143,37 @@ pub(crate) fn are_copies(one: &[CopiedTrack], other: &[CopiedTrack]) -> bool {
     shared > 0 && shared * 2 >= short.len()
 }
 
-/// Which artist rows are one, and which may not be. A person's word that two
+/// Whether two releases have no track in common by its title. Nothing says so where
+/// either has a track without one.
+pub(crate) fn are_disjoint(one: &[CopiedTrack], other: &[CopiedTrack]) -> bool {
+    let titles = |of: &[CopiedTrack]| -> Option<HashSet<String>> {
+        let titles = of.iter().map(|(title, _)| title.clone());
+        let titles = titles.map(|title| (!title.is_empty()).then_some(title));
+        titles
+            .collect::<Option<_>>()
+            .filter(|of: &HashSet<_>| !of.is_empty())
+    };
+    let both = titles(one).zip(titles(other));
+    both.is_some_and(|(one, other)| one.is_disjoint(&other))
+}
+
+/// An artist that may have a row already.
+pub(crate) type ArtistRef = Ref<ArtistIdKey>;
+
+/// Which artists are one, and which may not be. A person's word that two
 /// are apart goes before all else.
 #[derive(Debug, Default)]
 pub(crate) struct ArtistRows<'a> {
     apart: &'a [(ArtistIdKey, ArtistIdKey)],
-    into: HashMap<ArtistIdKey, ArtistIdKey>,
-    tagged: HashMap<ArtistIdKey, BTreeSet<&'a str>>,
+    into: HashMap<ArtistRef, ArtistRef>,
+    tagged: HashMap<ArtistRef, BTreeSet<&'a str>>,
 }
 
 impl<'a> ArtistRows<'a> {
     /// The rows by themselves, each with the IDs that files give it.
     pub(crate) fn new(
         apart: &'a [(ArtistIdKey, ArtistIdKey)],
-        tagged: HashMap<ArtistIdKey, BTreeSet<&'a str>>,
+        tagged: HashMap<ArtistRef, BTreeSet<&'a str>>,
     ) -> Self {
         Self {
             apart,
@@ -162,15 +182,19 @@ impl<'a> ArtistRows<'a> {
         }
     }
 
-    fn root(&self, row: ArtistIdKey) -> ArtistIdKey {
-        follow_merge(&self.into, row)
+    fn root(&self, of: ArtistRef) -> ArtistRef {
+        follow_merge(&self.into, of)
     }
 
-    /// Joins the artists of two rows, unless a person said that they are two.
-    pub(crate) fn join(&mut self, from: ArtistIdKey, to: ArtistIdKey) -> bool {
+    /// Joins two artists, unless a person said that they, or two that were joined to
+    /// them, are apart.
+    pub(crate) fn join(&mut self, from: ArtistRef, to: ArtistRef) -> bool {
         let (from, to) = (self.root(from), self.root(to));
         let mut apart = self.apart.iter();
-        if apart.any(|(a, b)| [(from, to), (to, from)].contains(&(self.root(*a), self.root(*b)))) {
+        if apart.any(|(a, b)| {
+            let pair = (self.root(Ref::Row(*a)), self.root(Ref::Row(*b)));
+            [(from, to), (to, from)].contains(&pair)
+        }) {
             return false;
         }
         if from != to {
@@ -189,11 +213,14 @@ impl<'a> ArtistRows<'a> {
     ) -> HashMap<ArtistIdKey, ArtistIdKey> {
         let mut merges: Vec<_> = merges.iter().map(|(from, to)| (*from, *to)).collect();
         merges.sort_unstable();
-        merges.retain(|&(from, to)| !self.are_two(from, to) && self.join(from, to));
+        merges.retain(|&(from, to)| {
+            let (from, to) = (Ref::Row(from), Ref::Row(to));
+            !self.are_two(from, to) && self.join(from, to)
+        });
         merges.into_iter().collect()
     }
 
-    fn are_two(&self, one: ArtistIdKey, other: ArtistIdKey) -> bool {
+    fn are_two(&self, one: ArtistRef, other: ArtistRef) -> bool {
         let ids = |row| {
             self.tagged
                 .get(&self.root(row))
@@ -218,6 +245,11 @@ impl<'a> NameIds<'a> {
             Some((_, seen)) => *seen = first.min(*seen),
             None => ids.push((id, first)),
         }
+    }
+
+    /// Every artist that a name is on some release.
+    pub(crate) fn all(&self, name: &str) -> impl Iterator<Item = &'a str> {
+        self.ids.get(name).into_iter().flatten().map(|(id, _)| *id)
     }
 
     /// The one artist that a name is on every release that says.

@@ -2125,7 +2125,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         .unwrap();
     assert_eq!(dry, 0);
 
-    // 2. Release regrouping: give L2 the same release_group_mbid as L1 so L2
+    // 2. Release regrouping: give L2 the title and release_group_mbid of L1 so L2
     //    regroups automatically into edited G1. G1 survives with its edit, and
     //    rec2's rating and play stay intact.
     rig.library
@@ -2160,6 +2160,11 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
                     .map(|cl| cl.value)
                     .unwrap();
                 let mut claims = crate::resolver_task::claims_for_revision(c, second_rev)?;
+                // It is an edition of the first by its title and album artist, too.
+                let is_named = |name: &str| ["album", "album_artist"].contains(&name);
+                claims.retain(|cl| !is_named(&cl.name));
+                let first = crate::resolver_task::claims_for_revision(c, first_rev)?;
+                claims.extend(first.into_iter().filter(|cl| is_named(&cl.name)));
                 claims.push(ritornel_domain::extract::Claim {
                     identifier: true,
                     scope: ritornel_domain::extract::Scope::ReleaseGroup,

@@ -900,8 +900,8 @@ methods! {
     PreviewParams => PreviewShown, on_satellite: Forward;
 
     /// Answers curation proposals: confirms or declines. It also keeps two
-    /// releases or two artists apart, merges two, splits a release that was put
-    /// together of several folders, and undoes earlier answers.
+    /// releases or two artists apart, merges two, splits a joined multi-disc
+    /// release, and undoes earlier answers.
     CurationApply: "curation.apply", Command, needs: [LibraryWrite],
     CurationApplyParams => Answered, on_satellite: Forward;
 

@@ -5,22 +5,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{App, ElementId, SharedString, div};
+use gpui::{App, ElementId, Global, div, px};
+use ritornel_client::Error;
 use ritornel_contract::methods::CurationApply;
 use ritornel_contract::{
-    Answered, ArtistId, CommandId, CurationApplyParams, DecisionId, KeepApartParams, ReleaseId,
-    SplitParams, UndoParams,
+    Answered, ArtistId, CommandId, CurationApplyParams, DecisionId, ErrorCode, KeepApartParams,
+    ReleaseId, SplitParams, UndoParams,
 };
-use ritornel_ui::InteractiveExt as _;
+use ritornel_ui::button::{Button, Role};
 
 use crate::net::Net;
 use crate::theme;
 
-pub(crate) const KEEP_SEPARATE: &str = "Keep separate";
-pub(crate) const SPLIT: &str = "Split";
-
 /// What is taken apart.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Joined {
     Artists([ArtistId; 2]),
     Copies([ReleaseId; 2]),
@@ -46,6 +44,13 @@ impl Joined {
         })
     }
 
+    fn label(self) -> &'static str {
+        match self {
+            Self::Artists(_) | Self::Copies(_) => "Keep separate",
+            Self::Discs(_) => "Split",
+        }
+    }
+
     fn done(self) -> &'static str {
         match self {
             Self::Artists(_) => "Artists kept separate",
@@ -55,40 +60,56 @@ impl Joined {
     }
 }
 
+/// What was pressed last: it is on its way, or it is done and the page may not show that
+/// yet.
+#[derive(Default)]
+struct Pressed(Option<(Joined, bool)>);
+
+impl Global for Pressed {}
+
 /// The control that takes them apart, for whoever may change the library.
 pub(crate) fn button(
-    id: ElementId,
-    label: &'static str,
+    id: impl Into<ElementId>,
     about: &str,
     joined: Joined,
     net: &Arc<Net>,
-) -> Option<impl IntoElement + use<>> {
+    cx: &App,
+) -> Option<gpui::Div> {
     let net = Arc::clone(net);
+    let label = joined.label();
+    let pressed = cx.try_global::<Pressed>().and_then(|pressed| pressed.0);
     net.changes_library.then(|| {
-        ritornel_ui::reveal_focus(
-            div()
-                .id(id)
-                .debug_selector(move || label.to_owned())
-                .rounded(gpui::px(4.))
-                .keyboard_button(format!("{label}: {about}"), theme::focus_ring())
-                .text_color(theme::dim())
-                .hover(|style| style.underline())
-                .active(theme::pressed)
-                .on_click(move |_, _, cx| {
-                    let params = |id| joined.params(id);
-                    apply(&net, params, Some(joined.done()), cx);
-                })
-                .child(label),
-        )
+        let button = Button::new(id, label, Role::Quiet)
+            .name(format!("{label}: {about}"))
+            .compact()
+            .busy(pressed == Some((joined, false)))
+            .on_click(move |_, _, cx| press(&net, joined, cx));
+        // Its ground under the pointer keeps clear of the words beside it.
+        div().mx(px(theme::space::SM)).child(button)
     })
 }
 
-/// Gives an answer, and says `done` with an undo of it. The page reads itself again when
-/// the hub tells that the library changed.
+/// Takes them apart, unless another press is on its way or this one is just done: the hub
+/// would refuse it, and that would be said in place of the undo.
+fn press(net: &Arc<Net>, joined: Joined, cx: &mut App) {
+    let has_undo = crate::menu::notices(cx).is_some_and(|notices| {
+        let shown = notices.read(cx).shown();
+        shown.is_some_and(|notice| notice.undo.is_some())
+    });
+    match cx.default_global::<Pressed>().0 {
+        Some((_, false)) => return,
+        Some((last, true)) if last == joined && has_undo => return,
+        _ => {}
+    }
+    apply(net, |id| joined.params(id), Some(joined), cx);
+}
+
+/// Gives an answer, and says what it did to `joined` with an undo of it. The page reads
+/// itself again when the hub tells that the library changed.
 fn apply(
     net: &Arc<Net>,
     params: impl FnOnce(CommandId) -> CurationApplyParams,
-    done: Option<&'static str>,
+    joined: Option<Joined>,
     cx: &mut App,
 ) {
     let Ok(key) = ritornel_client::idempotency_key() else {
@@ -98,26 +119,44 @@ fn apply(
     let told = net
         .rt()
         .spawn(async move { client.call::<CurationApply>(&params).await });
+    cx.set_global(Pressed(joined.map(|joined| (joined, false))));
+    cx.refresh_windows();
     let net = Arc::clone(net);
     cx.spawn(async move |cx| {
         let answer = told.await;
         cx.update(|cx| {
+            let done = joined.filter(|_| matches!(answer, Ok(Ok(_))));
+            cx.set_global(Pressed(done.map(|joined| (joined, true))));
+            cx.refresh_windows();
             let Some(notices) = crate::menu::notices(cx) else {
                 return;
             };
-            match (answer, done) {
-                (Ok(Ok(answered)), Some(done)) => {
-                    let undo = undo(&net, &answered);
-                    notices.update(cx, |notices, cx| notices.with_undo(done.into(), undo, cx));
+            notices.update(cx, |notices, cx| match (answer, joined) {
+                (Ok(Ok(answered)), Some(joined)) => {
+                    notices.with_undo(joined.done().into(), undo(&net, &answered), cx);
                 }
-                (Ok(Ok(_)), None) => notices.update(cx, |notices, cx| notices.clear_undo(cx)),
-                _ => notices.update(cx, |notices, cx| {
-                    notices.say(SharedString::from("Couldn’t change the library"), cx);
-                }),
-            }
+                (Ok(Ok(_)), None) => notices.clear_undo(cx),
+                (Ok(Err(error)), _) if is_stale(&error) => {
+                    notices.say("Library changed elsewhere", cx);
+                }
+                _ => notices.say("Couldn’t change the library", cx),
+            });
         });
     })
     .detach();
+}
+
+/// Whether the hub refused as the library is no longer what the page shows.
+fn is_stale(error: &Error) -> bool {
+    let Error::Call(call) = error else {
+        return false;
+    };
+    let stale = [
+        ErrorCode::Invalid,
+        ErrorCode::NotFound,
+        ErrorCode::PlanStale,
+    ];
+    stale.contains(&call.known_kind())
 }
 
 fn undo(net: &Arc<Net>, answered: &Answered) -> crate::notices::Undo {
@@ -137,32 +176,32 @@ fn undo(net: &Arc<Net>, answered: &Answered) -> crate::notices::Undo {
 
 #[cfg(test)]
 mod tests {
-    use gpui::px;
-    use ritornel_contract::Id;
+    use ritornel_contract::{Id, RpcError};
     use serde_json::json;
 
     use super::*;
-    use crate::places::tests::{Answers, hub};
+    use crate::notices::{Notice, Notices};
+    use crate::places::tests::{Answers, Asked, hub};
     use crate::shell::{AppState, MainWindow};
     use crate::wall::Wall;
 
-    #[gpui::test]
-    fn answer_is_said_with_its_undo(cx: &mut gpui::TestAppContext) {
+    /// A window whose notices can be read, and a hub that gives these answers.
+    fn window(
+        answers: Vec<Result<serde_json::Value, RpcError>>,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<Notices>,
+        Arc<Net>,
+        Asked,
+        &mut gpui::VisualTestContext,
+    ) {
         cx.executor().allow_parking();
-        let id = |byte: u8| Id::from_bytes([byte; 16]);
-        let decision = DecisionId::from(id(5));
-        let answers = Answers::default();
-        let answered = json!({
-            "commandId": CommandId::from(id(4)), "status": "done",
-            "answers": [{"decisionId": decision}], "moved": true,
-        });
-        let mut planned = answers
+        let planned = Answers::default();
+        planned
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        planned.push_back(("curation.apply".into(), Ok(answered.clone())));
-        planned.push_back(("curation.apply".into(), Ok(answered)));
-        drop(planned);
-        let (net, asked) = hub(Vec::new(), answers);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(answers.into_iter().map(|of| ("curation.apply".into(), of)));
+        let (net, asked) = hub(Vec::new(), planned);
         let (root, cx) = cx.add_window_view(|window, cx| {
             let state = AppState::new(crate::link::unlinked(cx), cx);
             let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
@@ -170,40 +209,86 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(1100.), px(850.)));
         let notices = root.read_with(cx, |root, cx| root.shell.read(cx).notices.clone());
-        let net = Arc::new(net);
-        let joined = Joined::Discs(id(7).into());
-        cx.update(|_, cx| apply(&net, |id| joined.params(id), Some(joined.done()), cx));
-        let shown = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            notices.read_with(cx, |notices, _| notices.shown().cloned())
-        };
+        (notices, Arc::new(net), asked, cx)
+    }
+
+    fn id(byte: u8) -> Id {
+        Id::from_bytes([byte; 16])
+    }
+
+    fn answered() -> serde_json::Value {
+        json!({
+            "commandId": CommandId::from(id(4)), "status": "done",
+            "answers": [{"decisionId": DecisionId::from(id(5))}], "moved": true,
+        })
+    }
+
+    /// Waits until the window says something that `is` this.
+    fn until(
+        notices: &gpui::Entity<Notices>,
+        cx: &mut gpui::VisualTestContext,
+        is: impl Fn(Option<&Notice>) -> bool,
+    ) -> Option<Notice> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        let notice = loop {
-            if let Some(notice) = shown(cx).filter(|notice| notice.undo.is_some()) {
-                break notice;
+        loop {
+            cx.run_until_parked();
+            let shown = notices.read_with(cx, |notices, _| notices.shown().cloned());
+            if is(shown.as_ref()) {
+                return shown;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the split was never said"
-            );
-            std::thread::yield_now();
-        };
-        assert_eq!(notice.text.as_ref(), "Discs split");
-        cx.update(|_, cx| notice.undo.iter().for_each(|undo| undo(cx)));
-        while shown(cx).is_some() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the undo was never done"
-            );
+            assert!(std::time::Instant::now() < deadline, "it was never said");
             std::thread::yield_now();
         }
+    }
+
+    #[gpui::test]
+    fn answer_is_said_with_its_undo(cx: &mut gpui::TestAppContext) {
+        let (notices, net, asked, cx) = window(vec![Ok(answered()), Ok(answered())], cx);
+        cx.update(|_, cx| press(&net, Joined::Discs(id(7).into()), cx));
+        let has_undo = |notice: Option<&Notice>| notice.is_some_and(|of| of.undo.is_some());
+        let notice = until(&notices, cx, has_undo);
+        assert_eq!(
+            notice.as_ref().map(|of| of.text.as_ref()),
+            Some("Discs split")
+        );
+        let undo = notice.and_then(|of| of.undo);
+        cx.update(|_, cx| undo.iter().for_each(|undo| undo(cx)));
+        until(&notices, cx, |notice| notice.is_none());
         let sent = asked.of("curation.apply");
-        let types: Vec<_> = sent
-            .iter()
-            .filter_map(|params| params.get("type"))
-            .collect();
+        let types: Vec<_> = sent.iter().filter_map(|of| of.get("type")).collect();
         assert_eq!(types, [&json!("split"), &json!("undo")]);
         let undone = sent.last().and_then(|params| params.get("decisionIds"));
-        assert_eq!(undone, Some(&json!([decision])));
+        assert_eq!(undone, Some(&json!([DecisionId::from(id(5))])));
+    }
+
+    /// Neither while the first is on its way, nor before the page shows what it did.
+    #[gpui::test]
+    fn second_press_sends_nothing_and_leaves_the_undo(cx: &mut gpui::TestAppContext) {
+        let gone = RpcError::new(ErrorCode::Invalid, "that release has no discs to split");
+        let (notices, net, asked, cx) = window(vec![Ok(answered()), Err(gone)], cx);
+        let joined = Joined::Discs(id(7).into());
+        cx.update(|_, cx| {
+            press(&net, joined, cx);
+            press(&net, joined, cx);
+        });
+        let has_undo = |notice: Option<&Notice>| notice.is_some_and(|of| of.undo.is_some());
+        until(&notices, cx, has_undo);
+        cx.update(|_, cx| press(&net, joined, cx));
+        cx.run_until_parked();
+        assert_eq!(asked.of("curation.apply").len(), 1);
+        assert!(has_undo(until(&notices, cx, |of| of.is_some()).as_ref()));
+    }
+
+    #[gpui::test]
+    fn library_that_changed_elsewhere_is_told_from_a_failure(cx: &mut gpui::TestAppContext) {
+        let gone = RpcError::new(ErrorCode::Invalid, "that release has no discs to split");
+        let failed = RpcError::new(ErrorCode::Internal, "the disk is full");
+        let (notices, net, _, cx) = window(vec![Err(gone), Err(failed)], cx);
+        for text in ["Library changed elsewhere", "Couldn’t change the library"] {
+            cx.update(|_, cx| press(&net, Joined::Discs(id(7).into()), cx));
+            until(&notices, cx, |of| {
+                of.is_some_and(|of| of.text.as_ref() == text)
+            });
+        }
     }
 }

@@ -40,7 +40,9 @@ pub(crate) use evidence::{
 pub(crate) use plan::Plan;
 #[cfg(feature = "test-helpers")]
 pub use plan::StagedPlan;
-pub(crate) use resident::{ResidentCatalog, Shown, load_files, load_in, reset_answers_for_undo};
+pub(crate) use resident::{
+    ResidentCatalog, Shown, load_files, load_in, reset_answers_for_undo, without_sets_of,
+};
 pub use resident::{claims_for_revision, facts_upsert};
 pub(crate) use worker::ResolverHandle;
 use worker::{ExplicitMode, INTERACTIVE_WAIT_TIMEOUT};

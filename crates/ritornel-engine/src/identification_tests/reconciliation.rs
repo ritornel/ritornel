@@ -152,6 +152,17 @@ fn undo(rig: &Rig, answer: &str) {
     assert!(undone.unwrap().projected);
 }
 
+/// Has the listener choose this edition for the release of this title.
+fn choose(rig: &Rig, number: u8, title: &str, edition: &str) {
+    let release = super::by_hand::open(rig)[title];
+    super::by_hand::choose(&rig.library, number, release, edition).unwrap();
+}
+
+/// How many disc sets were ever stored.
+fn sets_stored(rig: &Rig) -> String {
+    rig.one("SELECT count(*) FROM curation_decision WHERE kind = 'disc_set'")
+}
+
 mod disc_sets {
     use super::*;
 
@@ -428,6 +439,290 @@ mod disc_sets {
         assert_eq!(titles(&rig), ["Tin Weather"]);
         let discs = &albums(&rig)["Tin Weather"].discs;
         assert!(discs.iter().all(|disc| disc.title.is_none()), "{discs:?}");
+    }
+
+    /// The precondition that was wrong is put right on the disk, and a scan is enough.
+    #[tokio::test]
+    async fn set_is_made_once_a_scan_finds_its_folders_together() {
+        let mut rig = Rig::new();
+        rip(
+            &mut rig,
+            "Moss Arcade/Tin Weather",
+            "Tin Weather",
+            &FIRST,
+            10,
+        );
+        rip(&mut rig, "Other/Night Side", "Night Side", &SECOND, 20);
+        rig.scan();
+        match_both(&rig, "Night Side").await;
+        assert!(!join(&rig));
+        let (from, to) = (rig.root().join("Other"), rig.root().join("Moss Arcade"));
+        std::fs::rename(from.join("Night Side"), to.join("Night Side")).unwrap();
+        rig.scan();
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    #[tokio::test]
+    async fn set_is_made_once_no_other_album_is_beside_it() {
+        let mut rig = Rig::new();
+        rip(
+            &mut rig,
+            "Moss Arcade/Tin Weather",
+            "Tin Weather",
+            &FIRST,
+            10,
+        );
+        rip(
+            &mut rig,
+            "Moss Arcade/Night Side",
+            "Night Side",
+            &SECOND,
+            20,
+        );
+        files(
+            &mut rig,
+            "Moss Arcade/Copper",
+            &FIRST[..1],
+            30,
+            &[("TALB", "Copper")],
+        );
+        rig.scan();
+        match_both(&rig, "Night Side").await;
+        assert!(!join(&rig));
+        std::fs::rename(
+            rig.root().join("Moss Arcade/Copper"),
+            rig.root().join("Copper"),
+        )
+        .unwrap();
+        rig.scan();
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Copper", "Tin Weather"]);
+    }
+
+    #[tokio::test]
+    async fn set_is_made_once_a_missing_log_is_scanned() {
+        let mut rig = Rig::new();
+        rip(&mut rig, MAIN, "Tin Weather", &FIRST, 10);
+        let tags = [("TALB", "Night Side"), ("TPE2", "Moss Arcade")];
+        files(&mut rig, BONUS, &SECOND, 20, &tags);
+        rig.scan();
+        attach(&rig, "Tin Weather", &FIRST, on_discs("set", "g", &BOTH, 0)).await;
+        choose(&rig, 1, "Night Side", "set");
+        describe(&rig, "set", moss_arcade(), &BOTH, true);
+        assert!(!join(&rig));
+        write(
+            &mut rig,
+            &format!("{BONUS}/rip.log"),
+            log(&SECOND, 0).as_bytes(),
+        );
+        rig.scan();
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    /// Adds a file to the second disc of a set that is there, splits it, and gives how
+    /// many tracks each album has.
+    fn split_with_an_added_file(rig: &Rig) -> Vec<(String, usize)> {
+        let release = releases(rig)[0];
+        assert_eq!(albums(rig)["Tin Weather"].tracks.len(), 7);
+        let split = rig.library.split_release(request(), release, answered);
+        assert!(split.unwrap().projected);
+        let all = albums(rig).into_iter();
+        all.map(|(title, page)| (title, page.tracks.len()))
+            .collect()
+    }
+
+    fn parted(bonus: &str) -> Vec<(String, usize)> {
+        vec![("Tin Weather".to_owned(), 3), (bonus.to_owned(), 4)]
+    }
+
+    const EXTRA: [Song; 1] = [("Copper Wire", 77)];
+
+    /// Without logs, so that both discs may be in one folder.
+    fn choose_both(rig: &Rig, bonus: &str) {
+        choose(rig, 1, "Tin Weather", "set");
+        choose(rig, 2, bonus, "set");
+        describe(rig, "set", moss_arcade(), &BOTH, false);
+    }
+
+    #[test]
+    fn file_added_to_a_disc_goes_with_it_when_both_share_a_folder() {
+        let bonus = "Tin Weather (Bonus Disc)";
+        let mut rig = Rig::new();
+        let tags = |album| [("TALB", album), ("TPE2", "Moss Arcade")];
+        files(&mut rig, FOLDER, &FIRST, 10, &tags("Tin Weather"));
+        files(&mut rig, FOLDER, &SECOND, 20, &tags(bonus));
+        rig.scan();
+        choose_both(&rig, bonus);
+        assert!(join(&rig));
+        let more = [("TALB", bonus), ("TPE2", "Moss Arcade"), ("TRCK", "4")];
+        files(&mut rig, FOLDER, &EXTRA, 40, &more);
+        rig.scan();
+        assert_eq!(split_with_an_added_file(&rig), parted(bonus));
+    }
+
+    #[test]
+    fn file_added_to_a_disc_goes_with_it_when_two_roots_have_the_folder() {
+        let mut rig = Rig::new();
+        let other = rig.add_root("other");
+        let to = rig.scratch.path().join("other").join(FOLDER);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        // Both are called alike, in the one folder of either root.
+        let bonus = "Tin Weather [Bonus Disc]";
+        let tags = |album| [("TALB", album), ("TPE2", "Moss Arcade")];
+        files(&mut rig, FOLDER, &SECOND, 20, &tags(bonus));
+        std::fs::rename(rig.root().join(FOLDER), &to).unwrap();
+        files(&mut rig, FOLDER, &FIRST, 10, &tags("Tin Weather"));
+        rig.scan();
+        rig.try_scan(&other, crate::ScanSettings::default())
+            .unwrap();
+        choose_both(&rig, bonus);
+        assert!(join(&rig));
+        let more = [("TALB", bonus), ("TPE2", "Moss Arcade"), ("TRCK", "4")];
+        files(&mut rig, "New", &EXTRA, 40, &more);
+        std::fs::rename(
+            rig.root().join("New/01 Copper Wire.aiff"),
+            to.join("04.aiff"),
+        )
+        .unwrap();
+        rig.try_scan(&other, crate::ScanSettings::default())
+            .unwrap();
+        assert_eq!(split_with_an_added_file(&rig), parted(bonus));
+    }
+
+    /// The album whose bonus disc is proposed as its second, with both matched too.
+    fn proposed() -> (Rig, Vec<ritornel_contract::Confirmation>) {
+        let rig = crate::proposal_tests::album();
+        choose(&rig, 1, "Tin Weather", "set");
+        choose(&rig, 2, "Tin Weather (Bonus Disc)", "set");
+        let main: [Song; 3] = [("Paper Kites", 75), ("Low Tide", 120), ("Salt Roads", 90)];
+        let bonus: [Song; 2] = [("Glass Harbour", 200), ("Far Lights", 300)];
+        describe(&rig, "set", moss_arcade(), &[&main, &bonus], false);
+        let answers = answers(&rig);
+        (rig, answers)
+    }
+
+    /// A yes to each of the two discs' albums, the first disc's first.
+    fn answers(rig: &Rig) -> Vec<ritornel_contract::Confirmation> {
+        let list = rig.library.curation_list(true).unwrap().proposals;
+        let mut albums: Vec<_> = list.into_iter().filter(|of| of.kind == "album").collect();
+        albums.sort_by_key(|of| of.folder.clone());
+        let yes = albums
+            .into_iter()
+            .map(|of| ritornel_contract::Confirmation {
+                proposal_id: of.proposal_id,
+                mb_release_group_id: crate::proposal_tests::GROUP.to_owned(),
+                mb_release_id: None,
+                fingerprint: of.fingerprint,
+            });
+        yes.collect()
+    }
+
+    fn confirm(rig: &Rig, answers: Vec<ritornel_contract::Confirmation>) {
+        let done = rig
+            .library
+            .confirm(request(), answers, |_, _, _| String::new());
+        assert!(done.unwrap().projected);
+    }
+
+    #[test]
+    fn preview_of_a_yes_about_a_set_is_what_the_yes_does() {
+        for both in [false, true] {
+            let (rig, _) = proposed();
+            assert!(join(&rig));
+            let mut answers = answers(&rig);
+            answers.truncate(if both { 2 } else { 1 });
+            let choices: Vec<_> = answers
+                .iter()
+                .map(|of| ritornel_contract::Choice {
+                    proposal_id: of.proposal_id,
+                    mb_release_group_id: Some(of.mb_release_group_id.clone()),
+                    mb_release_id: None,
+                })
+                .collect();
+            let shown = rig.library.preview(&choices).unwrap();
+            confirm(&rig, answers);
+            let mut now: Vec<(Option<String>, u32)> = albums(&rig)
+                .into_values()
+                .map(|page| (page.tile.title, page.tracks.len() as u32))
+                .collect();
+            now.sort();
+            let after = shown.after.into_iter().map(|of| (of.title, of.tracks));
+            let mut after: Vec<_> = after.collect();
+            after.sort();
+            assert_eq!(after, now, "both: {both}");
+        }
+    }
+
+    #[test]
+    fn set_that_a_person_answered_about_is_none_to_split() {
+        let (rig, _) = proposed();
+        assert!(join(&rig));
+        assert_eq!(albums(&rig)["Tin Weather"].discs.len(), 2);
+        confirm(&rig, answers(&rig));
+        let page = &albums(&rig)["Tin Weather"];
+        // One album by the person's word now, and not by the set.
+        assert_eq!((page.tracks.len(), page.discs.len()), (5, 0));
+        let split = rig
+            .library
+            .split_release(request(), page.release_id.into(), answered);
+        assert!(split.is_err());
+    }
+
+    #[test]
+    fn set_with_no_effect_is_not_stored() {
+        let (rig, answers) = proposed();
+        confirm(&rig, answers[..1].to_vec());
+        let revision = rig.revision();
+        assert!(!join(&rig));
+        assert_eq!(
+            (sets_stored(&rig), rig.revision()),
+            ("0".to_owned(), revision)
+        );
+
+        let (rig, _) = proposed();
+        let apart = albums(&rig).into_values();
+        let apart = apart.map(|page| page.release_id.into()).collect();
+        rig.library.keep_apart(request(), apart, answered).unwrap();
+        let revision = rig.revision();
+        assert!(!join(&rig));
+        assert_eq!(
+            (sets_stored(&rig), rig.revision()),
+            ("0".to_owned(), revision)
+        );
+    }
+
+    /// The bonus disc has a title of its own, and is among the artist's other albums.
+    #[tokio::test]
+    async fn folders_of_one_name_side_by_side_were_kept_as_one() {
+        for (folder, is_one) in [
+            ("Moss Arcade/Tin Weather [Deluxe Edition Bonus Disc]", true),
+            ("Moss Arcade/Tin Weather Bonus Disc", true),
+            ("Moss Arcade/Night Side", false),
+            // Not beside each other.
+            ("Other/Tin Weather [Bonus Disc]", false),
+        ] {
+            let mut rig = Rig::new();
+            rip(
+                &mut rig,
+                "Moss Arcade/Tin Weather",
+                "Tin Weather",
+                &FIRST,
+                10,
+            );
+            rip(&mut rig, folder, "Night Side", &SECOND, 20);
+            files(
+                &mut rig,
+                "Moss Arcade/Copper",
+                &FIRST[..1],
+                30,
+                &[("TALB", "Copper")],
+            );
+            rig.scan();
+            match_both(&rig, "Night Side").await;
+            assert_eq!(join(&rig), is_one, "{folder}");
+        }
     }
 }
 
@@ -710,6 +1005,49 @@ mod merges {
             ledger.last().unwrap().title.as_deref(),
             Some("Iris Vane / Moss Trio")
         );
+    }
+
+    /// A merge that a keep-apart holds back is still there once that is undone.
+    #[test]
+    fn merge_that_would_close_a_cycle_later_is_refused() {
+        let rig = three([None; 3]);
+        let [iris, trio, orla] = ["Iris Vane", "Moss Trio", "Orla Finch"].map(|of| id(&rig, of));
+        let merge = |from, to| {
+            let both = vec![from, to];
+            rig.library.merge(request(), Kind::Artist, both, answered)
+        };
+        merge(iris, orla).unwrap();
+        merge(orla, trio).unwrap();
+        let apart = rig
+            .library
+            .keep_artists_apart(request(), vec![iris, orla], answered);
+        assert!(merge(trio, iris).is_err());
+        let both = [trio, iris];
+        assert!(rig.library.preview_merge(Kind::Artist, &both).is_err());
+        undo(&rig, &apart.unwrap().written.result_json);
+        assert_eq!(wall(&rig), [("Moss Trio".to_owned(), 3)]);
+    }
+
+    #[test]
+    fn undo_of_one_merge_of_a_chain_is_previewed() {
+        let rig = three([None; 3]);
+        let release = |title: &str| albums(&rig)[title].release_id.into();
+        let [one, two, three]: [Id; 3] = ["Iris Vane", "Moss Trio", "Orla Finch"].map(release);
+        let merge = |from, to| {
+            let done = rig
+                .library
+                .merge(request(), Kind::Release, vec![from, to], answered);
+            done.unwrap().written.result_json
+        };
+        let first = merge(one, two);
+        merge(two, three);
+        let shown = rig.library.preview_undo(&[first.parse().unwrap()]).unwrap();
+        let tracks = |of: &[ritornel_contract::AlbumShape]| {
+            of.iter().map(|of| of.tracks).collect::<Vec<_>>()
+        };
+        assert_eq!(tracks(&shown.now), [3]);
+        assert_eq!(tracks(&shown.after).iter().sum::<u32>(), 3);
+        assert_eq!(shown.after.len(), 2);
     }
 
     #[test]

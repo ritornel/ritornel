@@ -846,19 +846,18 @@ impl Album {
         (images, animating)
     }
 
-    /// The other versions: one quiet line under the tracks, each a page of its own.
-    /// What a release that was put together of several folders says of that.
-    fn set(&self, page: &AlbumPage) -> Option<gpui::Div> {
+    /// What a release says that was put together of discs filed apart.
+    fn set(&self, page: &AlbumPage, cx: &gpui::App) -> Option<gpui::Div> {
         let title = page.tile.title.as_deref().unwrap_or_default();
         let joined = Joined::Discs(page.release_id);
-        let split = separate::button("split".into(), separate::SPLIT, title, joined, &self.net);
         (!page.discs.is_empty()).then(|| {
             quiet_line()
-                .child(format!("Discs from {} folders", page.discs.len()))
-                .children(split.map(|split| div().flex().child(dot()).child(split)))
+                .child(words::joined_from(page.discs.len()))
+                .children(separate::button("split", title, joined, &self.net, cx))
         })
     }
 
+    /// The other versions: one quiet line under the tracks, each a page of its own.
     fn versions(&self, page: &AlbumPage, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let versions: Vec<&AlbumVersion> = page
             .versions
@@ -883,9 +882,6 @@ impl Album {
             }
         ));
         for (at, version) in versions.iter().enumerate() {
-            if at > 0 {
-                line = line.child(dot());
-            }
             let joined = Joined::Copies([page.release_id, version.release_id]);
             let name = version_name(version, &title, differ);
             let tile = AlbumTile {
@@ -904,7 +900,7 @@ impl Album {
                 quality: version.quality.clone(),
             };
             let row = Arc::new(TileRow::of_album(tile));
-            line = line.child(ritornel_ui::reveal_focus(
+            let link = ritornel_ui::reveal_focus(
                 div()
                     .id(("version", at))
                     .rounded(px(4.))
@@ -917,16 +913,13 @@ impl Album {
                         cx.emit(AlbumEvent::Open(Arc::clone(&row), None));
                     }))
                     .child(name.clone()),
-            ));
-            let apart = separate::button(
-                ("keep-separate", at).into(),
-                separate::KEEP_SEPARATE,
-                &name,
-                joined,
-                &self.net,
             );
-            line =
-                line.children(apart.map(|apart| div().flex().child("\u{a0}\u{a0}").child(apart)));
+            let id = ("keep-separate", at);
+            let apart = separate::button(id, &name, joined, &self.net, cx);
+            // They wrap together, so the button stays beside its version.
+            let version = div().flex().items_center();
+            let version = version.children((at > 0).then(dot)).child(link);
+            line = line.child(version.children(apart));
         }
         Some(line)
     }
@@ -1038,6 +1031,7 @@ fn quiet_line() -> gpui::Div {
         .pl(px(14.))
         .flex()
         .flex_wrap()
+        .items_center()
         .text_size(px(13.))
         .line_height(gpui::relative(1.6))
         .text_color(theme::dim())
@@ -1443,7 +1437,7 @@ impl Render for Album {
             });
             let tracks = self.tracks.clone();
             let versions = self.versions(page, cx);
-            let set = self.set(page);
+            let set = self.set(page, cx);
             self.more_pictures(more_columns(content), window.scale_factor(), cx);
             let more = self.more(page, content, window, cx);
             let credits = self.credits_section(page, content, window.scale_factor(), cx);
@@ -1931,7 +1925,7 @@ mod tests {
         album["versions"] = serde_json::json!([{
             "releaseId": ids[1], "title": "Blue Canvas", "trackCount": 3, "shown": false,
         }]);
-        let sent = pressed(album, separate::KEEP_SEPARATE, cx);
+        let sent = pressed(album, "keep-separate-0", cx);
         assert_eq!(sent["type"], "keep_apart");
         assert_eq!(sent["releaseIds"], serde_json::json!(ids));
         assert!(sent.get("artistIds").is_none());
@@ -1943,7 +1937,7 @@ mod tests {
         album["tracks"][1]["disc"] = 2.into();
         album["discs"] = serde_json::json!([{"disc": 1}, {"disc": 2, "title": "Night Side"}]);
         let release = album["releaseId"].clone();
-        let sent = pressed(album, separate::SPLIT, cx);
+        let sent = pressed(album, "split", cx);
         assert_eq!(
             (&sent["type"], &sent["releaseId"]),
             (&"split".into(), &release)

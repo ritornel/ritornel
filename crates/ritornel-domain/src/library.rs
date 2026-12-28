@@ -19,13 +19,13 @@ use crate::key::{
 };
 
 /// Follows a standing owner merge map to its acyclic terminal key.
-pub fn follow_merge<K: Copy + Eq + Hash>(merges: &HashMap<K, K>, mut key: K) -> K {
+pub fn follow_merge<K: Clone + Eq + Hash>(merges: &HashMap<K, K>, mut key: K) -> K {
     let mut seen = HashSet::new();
-    while let Some(&next) = merges.get(&key) {
-        if next == key || !seen.insert(key) {
+    while let Some(next) = merges.get(&key) {
+        if *next == key || !seen.insert(key.clone()) {
             break;
         }
-        key = next;
+        key = next.clone();
     }
     key
 }
@@ -88,6 +88,17 @@ impl<T: Copy> Ref<T> {
         match self {
             Self::Row(key) => Some(key),
             Self::New(_) => None,
+        }
+    }
+}
+
+impl<T> Ref<T> {
+    /// The same reference with another key for a stored row.
+    #[must_use]
+    pub fn map<U>(self, key: impl FnOnce(T) -> U) -> Ref<U> {
+        match self {
+            Self::Row(row) => Ref::Row(key(row)),
+            Self::New(at) => Ref::New(at),
         }
     }
 }
@@ -405,6 +416,8 @@ pub struct Library {
     pub matched: HashMap<ReleaseKey, Matched>,
     /// The artists of the MusicBrainz releases in `matched` and `disc_sets`.
     pub credited: HashMap<String, Vec<CreditedArtist>>,
+    /// The files that a standing yes put values on, which no disc set has then.
+    pub answered: HashSet<SourceItemKey>,
     /// The disc sets in force. Their files hold the release and the disc.
     pub disc_sets: Vec<DiscSet>,
 }

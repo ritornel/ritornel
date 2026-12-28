@@ -842,12 +842,39 @@ fn clear_answer_ledger(library: &mut Library, base_facts: &HashMap<SourceItemKey
         }
     }
     library.answer_joins.clear();
+    library.answered.clear();
     library.disc_sets.clear();
     library.noes = Default::default();
     library.artist_merges.clear();
     library.recording_merges.clear();
     library.release_merges.clear();
     library.track_merges.clear();
+}
+
+/// Takes away the disc sets that have any of these files, with what they say of theirs,
+/// as an answer about the files does.
+pub(crate) fn without_sets_of(
+    library: &mut Library,
+    base_facts: &HashMap<SourceItemKey, Facts>,
+    answered: &HashSet<SourceItemKey>,
+) {
+    let mut gone = HashSet::new();
+    library.disc_sets.retain(|set| {
+        let files = || set.discs.iter().flat_map(|(_, files)| files);
+        let is_answered = files().any(|file| answered.contains(file));
+        if is_answered {
+            gone.extend(files().copied());
+        }
+        !is_answered
+    });
+    for item in &mut library.items {
+        if gone.contains(&item.id) {
+            if let Some(base) = base_facts.get(&item.id) {
+                item.facts = base.clone();
+            }
+            item.held.clear();
+        }
+    }
 }
 
 /// Resets answer-ledger curation (`confirm`, `decline`, `stop_asking`,

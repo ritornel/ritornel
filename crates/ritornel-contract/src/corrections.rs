@@ -660,7 +660,7 @@ pub struct MergeParams {
 }
 
 /// The params of a `curation.apply` that splits a release that the hub put together
-/// of several folders: each of its [discs](crate::AlbumPage::discs) is an album
+/// of discs filed apart: each of its [discs](crate::AlbumPage::discs) is an album
 /// again, until this is undone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]

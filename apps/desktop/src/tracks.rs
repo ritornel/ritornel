@@ -603,10 +603,8 @@ impl Render for Tracks {
             let several = discs.len() > 1;
             for (index, disc) in discs.iter().enumerate() {
                 if several {
-                    let heading = match self.disc_titles.get(disc) {
-                        Some(title) => format!("Disc {disc} · {title}"),
-                        None => format!("Disc {disc}"),
-                    };
+                    let title = self.disc_titles.get(disc).map(String::as_str);
+                    let heading = crate::words::disc_heading(*disc, title);
                     list = list.child(
                         div()
                             .mt(px(if index == 0 { 14. } else { 30. }))

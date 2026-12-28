@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use super::plan::year;
-use super::resident::{claims_for_revision, reset_answers_for_undo};
+use super::resident::{claims_for_revision, reset_answers_for_undo, without_sets_of};
 use super::worker::{ResolverHandle, SnapState};
 use super::{Which, rows, unsigned, watermarks};
 use crate::curation_store::UndoPreview;
@@ -1185,6 +1185,8 @@ impl Catalog {
             |(library_revision, cache, chosen, joining), res| {
                 let touched_set: BTreeSet<SourceItemKey> = chosen.iter().map(|v| v.item).collect();
                 let mut after = res.library.clone();
+                let answered = touched_set.iter().copied().collect();
+                without_sets_of(&mut after, &res.base_facts, &answered);
                 values::apply(&mut after, &chosen);
                 let joins: Vec<_> = joining
                     .iter()

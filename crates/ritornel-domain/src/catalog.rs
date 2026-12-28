@@ -11,7 +11,7 @@ use std::hash::Hash;
 
 /// The version of how claims become releases, discs and credits, beside
 /// the policy's. A library last resolved by another is resolved again.
-pub const CATALOG_VERSION: i64 = 11;
+pub const CATALOG_VERSION: i64 = 12;
 
 use crate::extract::{Facts, parse_date};
 use crate::identify::names;
@@ -25,7 +25,7 @@ use crate::library::{
     follow_merge,
 };
 use crate::normalize::{NORMALIZER_VERSION, core, normalize, normalize_by};
-use crate::reconcile::{self, ArtistRows, CopiedTrack, NameIds};
+use crate::reconcile::{self, ArtistRef, ArtistRows, CopiedTrack, NameIds};
 use crate::resolve::{Policy, RecKey, fold};
 
 /// The name of the album artist of an album whose tracks have different
@@ -575,10 +575,7 @@ fn push_successors<K: Into<EntityKey>>(
     out.extend(map.into_iter().map(|(entity, successor)| Successor {
         kind,
         entity: Ref::Row(entity.into()),
-        successor: match successor {
-            Ref::Row(key) => Ref::Row(key.into()),
-            Ref::New(index) => Ref::New(index),
-        },
+        successor: successor.map(Into::into),
     }));
 }
 
@@ -1702,10 +1699,10 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
     }
     // What a person merged, but for what they or the files keep apart.
-    let mut tagged_rows: HashMap<ArtistIdKey, BTreeSet<&str>> = HashMap::new();
+    let mut tagged_rows: HashMap<ArtistRef, BTreeSet<&str>> = HashMap::new();
     for entry in &library.artist_keys {
         if entry.kind == ArtistKeyKind::Mbid && tagged_ids.contains(&entry.value) {
-            let ids = tagged_rows.entry(entry.artist).or_default();
+            let ids = tagged_rows.entry(Ref::Row(entry.artist)).or_default();
             ids.insert(entry.value.as_str());
         }
     }
@@ -1883,15 +1880,26 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             _ => None,
         }
     };
-    // `X, The` is `The X` where the library has both.
+    // `X, The` is `The X` where the library has both, by whichever ID files give the
+    // latter. All that the tags and the matches say of either has to be one ID.
     let by_article = |key: &ArtistKey, entry: &Seen| -> Option<ArtistKey> {
-        let target = ArtistKey::Name(reconcile::article_first(&entry.names)?);
-        let (ArtistKey::Name(own), ArtistKey::Name(other)) = (key, &target) else {
+        let ArtistKey::Name(own) = key else {
             return None;
         };
-        let both = name_ids.only(own).zip(name_ids.only(other));
-        let agrees = both.is_none_or(|(one, other)| one == other);
-        (agrees && seen.contains_key(&target)).then_some(target)
+        let other = reconcile::article_first(&entry.names)?;
+        let ids: HashSet<&str> = [own, &other]
+            .into_iter()
+            .flat_map(|name| {
+                let tagged = tagged_names.get(name).into_iter().flatten();
+                tagged.map(String::as_str).chain(name_ids.all(name))
+            })
+            .collect();
+        let target = ArtistKey::Name(other);
+        match ids.len() {
+            0 | 1 if seen.contains_key(&target) => Some(target),
+            1 => credited_under(&target),
+            _ => None,
+        }
     };
     // Compilations of `Various` or `VA` are by the artist that all others are by.
     let on_albums: HashMap<&ArtistKey, bool> = {
@@ -1969,15 +1977,20 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             }
         }
     }
-    // Whom each name stands for, and whether its own spellings say what they are called.
-    // One that a person keeps apart from that artist stands for itself. A name that is
-    // only written otherwise comes last, as it goes where the other name does.
-    let mut standing: HashMap<&ArtistKey, (ArtistKey, bool)> = HashMap::new();
+    // Whom each name stands for, by the ID or the sort name in the files, or else by a
+    // rule. One that a person keeps apart from that artist stands for itself. A name that
+    // is only written otherwise comes last, as it goes where the other name does.
+    let mut standing: HashMap<ArtistKey, ArtistKey> = HashMap::new();
+    // Those whose own spellings are not what the artist is called.
+    let mut unlike: HashSet<&ArtistKey> = HashSet::new();
     let mut by_rule: HashSet<&ArtistKey> = HashSet::new();
-    let told = |key: &ArtistKey| {
-        let by_id = credited_under(key).map(|to| (to, true));
-        by_id.or_else(|| Some((by_sort(key)?, false)))
+    let mut unlisted: HashMap<ArtistKey, usize> = HashMap::new();
+    let mut artist_ref = |key: &ArtistKey| {
+        let next = unlisted.len();
+        let new = || Ref::New(*unlisted.entry(key.clone()).or_insert(next));
+        row_of(key).map_or_else(new, Ref::Row)
     };
+    let told = |key: &ArtistKey| credited_under(key).or_else(|| by_sort(key));
     let written = |key: &ArtistKey, entry: &Seen| {
         let to = by_article(key, entry).or_else(|| by_various(key));
         to.filter(|_| told(key).is_none())
@@ -1986,43 +1999,29 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         .iter()
         .partition(|(key, entry)| written(key, entry).is_some());
     for (key, entry) in first.into_iter().chain(last) {
-        let is_told = told(key).is_some();
-        let to = told(key).or_else(|| {
+        let ruled = || {
             let to = written(key, entry).or_else(|| by_match.get(key).cloned())?;
-            may_stand_for(key, &to).then_some((to, false))
-        });
-        let Some((mut to, names_it)) = to else {
+            may_stand_for(key, &to).then_some(to)
+        };
+        let told = told(key);
+        let is_ruled = told.is_none();
+        let Some(to) = told.or_else(ruled) else {
             continue;
         };
-        // None on the way leads back, as each is checked before it is added.
-        while let Some((next, _)) = standing.get(&to) {
-            to = next.clone();
-        }
-        if to == *key {
+        // One that leads back here is no other artist.
+        let end = follow_merge(&standing, to.clone());
+        if end == *key || !artist_rows.join(artist_ref(key), artist_ref(&end)) {
             continue;
         }
-        if let Some((from, to)) = row_of(key).zip(row_of(&to))
-            && !artist_rows.join(from, to)
-        {
-            continue;
-        }
-        if !is_told {
+        if is_ruled {
             by_rule.insert(key);
         }
-        standing.insert(key, (to, names_it));
+        if credited_under(key).is_none() {
+            unlike.insert(key);
+        }
+        standing.insert(key.clone(), to);
     }
-    // One that was added before the name it leads to leads on with that.
-    let ends: HashMap<&ArtistKey, ArtistKey> = standing
-        .iter()
-        .map(|(key, (to, _))| {
-            let mut to = to;
-            while let Some((next, _)) = standing.get(to) {
-                to = next;
-            }
-            (*key, to.clone())
-        })
-        .collect();
-    let stands_for = |key: &ArtistKey| -> ArtistKey { ends.get(key).unwrap_or(key).clone() };
+    let stands_for = |key: &ArtistKey| follow_merge(&standing, key.clone());
     let mut merged_artists: HashMap<ArtistKey, Seen> = HashMap::new();
     for &(key, entry) in &ordered {
         let merged = merged_artists
@@ -2033,10 +2032,9 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 first: entry.first,
             });
         merged.first = merged.first.min(entry.first);
-        let names_it = standing.get(key).is_none_or(|(_, names_it)| *names_it);
         if matches!(key, ArtistKey::Mbid(_)) {
             merged.names.splice(0..0, entry.names.iter().cloned());
-        } else if names_it {
+        } else if !unlike.contains(key) {
             merged.names.extend(entry.names.iter().cloned());
         }
         merged.sorts.extend(entry.sorts.iter().cloned());
@@ -2056,7 +2054,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     // After the artists, the rows of names that stand for one of them. A name that a
     // rule leads there has one from the start, for a person to keep it apart by.
     let redirected = ordered.iter().copied().filter(|(key, _)| {
-        standing.contains_key(key) && (row_of(key).is_some() || by_rule.contains(key))
+        standing.contains_key(*key) && (row_of(key).is_some() || by_rule.contains(key))
     });
     for (key, entry) in artist_keys.into_iter().chain(redirected) {
         let Some(name) = pick(entry.names.iter().cloned()) else {
@@ -2125,7 +2123,8 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         .collect();
     let artist_of = |key: &ArtistKey| Some(artists.get(*artist_index.get(key)?)?.r);
     for (key, _) in &ordered {
-        if let Some(to) = ends.get(key).and_then(&artist_of)
+        if standing.contains_key(*key)
+            && let Some(to) = artist_of(&stands_for(key))
             && let Some(from) = row_of(key).map(Ref::Row).or_else(|| artist_of(key))
             && to != from
         {
@@ -2544,11 +2543,27 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
         safe_union(parents, comp_owner, a, b);
     };
+    // Files may give one album's ID to releases of other titles and with no track in
+    // common, which are albums of their own unless a person said what they are.
+    let is_said = |of: &Formed<'_>| {
+        let mut items = of.members.iter().map(|active| active.item);
+        items.any(|item| item.held.contains(&"mb_release_group"))
+    };
+    let are_one_album = |a: usize, b: usize| {
+        formed.get(a).zip(formed.get(b)).is_some_and(|(a, b)| {
+            a.family == b.family
+                || is_said(a)
+                || is_said(b)
+                || !reconcile::are_disjoint(&a.songs, &b.songs)
+        })
+    };
     for members in by_mbid.values() {
         for same_owner in [true, false] {
             for (at, &a) in members.iter().enumerate() {
                 for &b in members.iter().skip(at + 1) {
-                    union_pair(&mut parents, &mut comp_owner_group, a, b, same_owner);
+                    if are_one_album(a, b) {
+                        union_pair(&mut parents, &mut comp_owner_group, a, b, same_owner);
+                    }
                 }
             }
         }
@@ -2827,16 +2842,12 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
     }
 
-    let entity = |of: Ref<ArtistIdKey>| match of {
-        Ref::Row(row) => Ref::Row(EntityKey::from(row)),
-        Ref::New(at) => Ref::New(at),
-    };
     let mut successors: Vec<Successor> = new
         .into_iter()
         .map(|(from, to)| Successor {
             kind: Kind::Artist,
-            entity: entity(from),
-            successor: entity(to),
+            entity: from.map(EntityKey::from),
+            successor: to.map(EntityKey::from),
         })
         .collect();
     push_successors(&mut successors, Kind::Artist, artist_successors);

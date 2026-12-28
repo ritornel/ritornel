@@ -971,11 +971,9 @@ enum CurationCommand {
     StopAsking(ProposalArgs),
     /// Keep two releases, or two artists, apart.
     KeepApart(ApartArgs),
-    /// Make two artists, or two releases, one.
-    ///
-    /// No file changes. `curation undo` takes it back.
+    /// Merge two artists or two releases.
     Merge(MergeArgs),
-    /// Split a release that was put together of several folders.
+    /// Split a joined multi-disc release.
     Split(SplitArgs),
     /// List previous answers, newest first.
     Answers(AnswersArgs),
@@ -1297,9 +1295,12 @@ pub(crate) struct ApartArgs {
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct MergeArgs {
-    /// The artist or release to merge, and the one it becomes, by their IDs.
-    #[arg(required = true, num_args = 2, value_name = "id")]
-    pub(crate) ids: Vec<String>,
+    /// The artist or release to merge, by its ID.
+    #[arg(value_name = "from")]
+    pub(crate) from: String,
+    /// The one it becomes.
+    #[arg(value_name = "into")]
+    pub(crate) into: String,
     /// Say what would change, and change nothing.
     #[arg(long)]
     pub(crate) dry_run: bool,
@@ -1599,10 +1600,10 @@ fn try_run(
         Command::Album(command) => crate::album::album(&command, env, out),
         Command::Artist(ArtistCommand::Show(args)) => artists::show(&args, env, out),
         Command::Artist(ArtistCommand::Portrait(command)) => {
-            crate::pictures::portrait(&command, env, out)
+            crate::pictures::artist(crate::pictures::Picture::Portrait, &command, env, out)
         }
         Command::Artist(ArtistCommand::Header(command)) => {
-            crate::pictures::header(&command, env, out)
+            crate::pictures::artist(crate::pictures::Picture::Header, &command, env, out)
         }
         Command::Identification(command) => {
             crate::identification::identification(&command, env, out)
@@ -1958,7 +1959,8 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Curation(CurationCommand::Merge(MergeArgs {
-                ids: vec!["a".to_owned(), "b".to_owned()],
+                from: "a".to_owned(),
+                into: "b".to_owned(),
                 dry_run: true,
                 server: ServerArgs::default(),
             }))

@@ -2047,7 +2047,7 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
     // Group 1: 1 release (L1), carries an owner edit.
     world.add(
         file("A/1.flac", 1)
-            .song("Paper Kites", "Moss Arcade", 200)
+            .song("Salt Road", "Moss Arcade", 260)
             .on("Tin Weather", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| facts.release_mbid = Some("rel-1".to_owned())),
@@ -2065,7 +2065,7 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
     );
     world.add(
         file("C/1.flac", 3)
-            .song("Low Field", "Moss Arcade", 200)
+            .song("Salt Road", "Moss Arcade", 230)
             .on("Other Title Deluxe", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| {
@@ -2102,7 +2102,7 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
     let mut world2 = World::default();
     world2.add(
         file("A/1.flac", 1)
-            .song("Paper Kites", "Moss Arcade", 200)
+            .song("Salt Road", "Moss Arcade", 260)
             .on("Tin Weather", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| facts.release_mbid = Some("rel-a".to_owned())),
@@ -2236,7 +2236,7 @@ fn two_owner_edited_releases_and_two_same_group_releases_with_shared_mbid_stay_i
     );
     world2.add(
         file("B1/1.flac", 2)
-            .song("Two", "Moss Arcade", 200)
+            .song("One", "Moss Arcade", 230)
             .on("Beta First", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| {
@@ -2246,7 +2246,7 @@ fn two_owner_edited_releases_and_two_same_group_releases_with_shared_mbid_stay_i
     );
     world2.add(
         file("B2/1.flac", 3)
-            .song("Three", "Moss Arcade", 200)
+            .song("One", "Moss Arcade", 260)
             .on("Gamma Second", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| {
@@ -2309,7 +2309,7 @@ fn preferred_release_breaks_ties_on_group_split_without_overriding_majority() {
     {
         world.add(
             file(dir, idx as i64 + 1)
-                .song(&format!("Song {idx}"), "Moss Arcade", 200)
+                .song("Salt Road", "Moss Arcade", 200 + 30 * idx as i64)
                 .on(&format!("Album {idx}"), Some(1), 1)
                 .by("Moss Arcade")
                 .with(move |facts| {

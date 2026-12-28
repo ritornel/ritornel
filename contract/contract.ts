@@ -590,7 +590,7 @@ export type AlbumCredits = {
 };
 
 /**
- * One disc of a release that was put together of several folders.
+ * One disc of a joined multi-disc release.
  */
 export type AlbumDisc = {
   /**
@@ -654,7 +654,7 @@ export type AlbumPage = {
    */
   tracks: Array<TrackRow>,
   /**
-   * The discs of a release that the hub put together of several folders, in order.
+   * The discs of a release that the hub put together of discs filed apart, in order.
    * Its files are as they were, and `curation.apply` splits it. Left out for any
    * other release. Since contract 25.
    */
@@ -13917,7 +13917,7 @@ export type SpanTopParams = {
 
 /**
  * The params of a `curation.apply` that splits a release that the hub put together
- * of several folders: each of its [discs](crate::AlbumPage::discs) is an album
+ * of discs filed apart: each of its [discs](crate::AlbumPage::discs) is an album
  * again, until this is undone.
  */
 export type SplitParams = {

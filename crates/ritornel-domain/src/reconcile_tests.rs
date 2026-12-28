@@ -190,6 +190,53 @@ mod names {
         assert_eq!(redirects(&settled(&mut world)), []);
     }
 
+    /// The name with the article first is of two artists, or of another than this one.
+    #[test]
+    fn article_leads_to_nobody_that_the_ids_do_not_agree_on() {
+        let mut world = World::default();
+        let titles = ["Low Field", "Tin Weather", "Salt Road"];
+        let names = ["The Moss Trio", "The Moss Trio", "Moss Trio, The"];
+        let files = [0, 1, 2].map(|at| world.add(album(at as i64 + 1, titles[at], names[at])));
+        world.settle();
+        let third = "00000000-0000-4000-8000-0000000000a3";
+        for (at, id) in [TRIO, OTHER, third].into_iter().enumerate() {
+            matched(
+                &mut world,
+                files[at],
+                &format!("r{at}"),
+                ("The Moss Trio", id),
+            );
+        }
+        assert_eq!(redirects(&settled(&mut world)), []);
+        // Nor when nothing says which of the two it is.
+        let release = release_of(&world, files[2]);
+        world.library.matched.remove(&release);
+        assert_eq!(redirects(&settled(&mut world)), []);
+
+        let mut world = World::default();
+        world.add(tagged(album(1, "Low Field", "The Moss Trio"), TRIO));
+        world.add(album(2, "Tin Weather", "The Moss Trio"));
+        let comma = world.add(album(3, "Salt Road", "Moss Trio, The"));
+        world.settle();
+        matched(&mut world, comma, "r3", ("The Moss Trio", OTHER));
+        let resolution = settled(&mut world);
+        let from = row(&world, "moss trio the");
+        assert!(redirects(&resolution).iter().all(|(led, _)| *led != from));
+    }
+
+    #[test]
+    fn article_leads_to_a_name_that_files_only_give_with_an_id() {
+        let mut world = World::default();
+        world.add(tagged(album(1, "Low Field", "The Moss Trio"), TRIO));
+        world.add(album(2, "Tin Weather", "Moss Trio, The"));
+        let resolution = settled(&mut world);
+        let both = [
+            ("Low Field", "The Moss Trio a1"),
+            ("Tin Weather", "The Moss Trio a1"),
+        ];
+        assert_eq!(by(&resolution), pairs(&both));
+    }
+
     /// A compilation of two artists by this one.
     fn compilation(world: &mut World, title: &'static str, by: &str) {
         for (number, artist) in [(1, "Iris Vane"), (2, "Orla Finch")] {
@@ -361,6 +408,24 @@ mod precedence {
         assert_eq!(redirects(&settled(&mut world)), [(short, Ref::Row(long))]);
     }
 
+    /// The ID is new, so the artist whom both would lead to has no row yet.
+    #[test]
+    fn kept_apart_holds_when_files_first_give_both_one_id() {
+        let mut world = World::default();
+        world.add(album(1, "Low Field", "Moss Trio"));
+        world.add(album(2, "Tin Weather", "Iris Vane"));
+        world.settle();
+        let (trio, iris) = (row(&world, "moss trio"), row(&world, "iris vane"));
+        world.library.noes.artists_apart = vec![(trio, iris)];
+        world.add(tagged(album(3, "Salt Road", "Moss Trio"), TRIO));
+        world.add(tagged(album(4, "Copper", "Iris Vane"), TRIO));
+        let first = world.settle();
+        assert_eq!(redirects(&first).len(), 1, "{:?}", redirects(&first));
+        // One resolve is enough.
+        world.assert_settled();
+        assert_eq!(redirects(&world.settle()).len(), 1);
+    }
+
     #[test]
     fn kept_apart_holds_through_a_third_name() {
         let (mut world, _) = two_spellings();
@@ -487,6 +552,52 @@ mod albums {
         world.settle();
         same_album(&mut world, &[one, other]);
         assert_eq!(settled(&mut world).groups.len(), 2);
+        // Also where the files say that they are one album.
+        for item in &mut world.library.items {
+            item.facts.release_group_mbid = Some("one album".to_owned());
+        }
+        assert_eq!(settled(&mut world).groups.len(), 2);
+        // But not where a person says so.
+        for item in &mut world.library.items {
+            item.held = vec!["mb_release_group"];
+        }
+        assert_eq!(settled(&mut world).groups.len(), 1);
+    }
+
+    /// As parts of two editions are.
+    #[test]
+    fn one_title_and_album_id_are_one_album_with_no_track_in_common() {
+        let mut world = World::default();
+        copy(&mut world, ("A", "Tin Weather"), &[1, 2], 10);
+        copy(
+            &mut world,
+            ("B", "Tin Weather (Deluxe Edition)"),
+            &[4, 5],
+            20,
+        );
+        for (at, item) in world.library.items.iter_mut().enumerate() {
+            item.facts.release_group_mbid = Some("one album".to_owned());
+            item.facts.release_mbid = Some(format!("edition {}", at / 2));
+        }
+        let resolution = settled(&mut world);
+        assert_eq!((resolution.groups.len(), resolution.releases.len()), (1, 2));
+    }
+
+    #[test]
+    fn editions_whose_files_name_one_album_need_only_one_track_in_common() {
+        let mut world = World::default();
+        copy(&mut world, ("A", "Tin Weather"), &[1, 2, 3], 10);
+        copy(&mut world, ("B", "Tin Weather Reissue"), &[3, 4, 5], 20);
+        for item in &mut world.library.items {
+            item.facts.release_group_mbid = Some("one album".to_owned());
+        }
+        assert_eq!(settled(&mut world).groups.len(), 1);
+        // Without titles nothing says that they are two.
+        for item in &mut world.library.items {
+            item.facts.title = None;
+            item.facts.title_inferred = None;
+        }
+        assert_eq!(settled(&mut world).groups.len(), 1);
     }
 
     #[test]

@@ -15,21 +15,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::artist_ids::{ArtistReader, RELEASE};
 use crate::credit_store::{Document, Said, Subject, document, matches, unpacked};
-use crate::curation_store::{DecisionKind, insert_rule};
+use crate::curation_store::{DecisionKind, insert_row};
 use crate::identification::{Evidence, Releases, public_id};
 use crate::identification_store::decision_about;
 use crate::library_store::Write;
 use crate::match_decisions::by_hand;
-use crate::resolver_task::{Plan, ResidentCatalog, watermarks};
+use crate::resolver_task::{Plan, ResidentCatalog, load_files};
 use crate::{Catalog, Error, WriteRequest};
 
 /// The scheme of an album at MusicBrainz.
 const RELEASE_GROUP: &str = "musicbrainz:release-group";
 
 /// How far everything that is read here had come: another count or revision of
-/// any of it is another mark.
+/// any of it is another mark. The files are among it, as where they are, what they are
+/// called and the logs beside them say which are the discs of one release.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct EvidenceMark([i64; 5]);
+pub(crate) struct EvidenceMark([i64; 7]);
 
 pub(crate) fn evidence_mark(connection: &Connection) -> Result<EvidenceMark, Error> {
     let mark = connection
@@ -39,7 +40,9 @@ pub(crate) fn evidence_mark(connection: &Connection) -> Result<EvidenceMark, Err
                     (SELECT count(*) FROM credit_document WHERE source = 'musicbrainz'),
                     (SELECT coalesce(max(rev), 0) FROM credit_document
                      WHERE source = 'musicbrainz'),
-                    (SELECT coalesce(max(id), 0) FROM curation_decision)",
+                    (SELECT coalesce(max(id), 0) FROM curation_decision),
+                    (SELECT coalesce(max(rev), 0) FROM sidecar),
+                    (SELECT projected_catalog_revision FROM library_meta WHERE id = 1)",
         )?
         .query_row([], |row| {
             Ok([
@@ -48,6 +51,8 @@ pub(crate) fn evidence_mark(connection: &Connection) -> Result<EvidenceMark, Err
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
             ])
         })?;
     Ok(EvidenceMark(mark))
@@ -134,7 +139,8 @@ pub struct StoredSet {
 }
 
 impl StoredSet {
-    /// The set as the library has it now, unless a person keeps its discs apart.
+    /// The set as the library has it now, unless a person keeps its discs apart or
+    /// answered about its files.
     pub(crate) fn in_force(&self, library: &Library) -> Option<DiscSet> {
         let discs = self.discs.iter().map(|disc| {
             let files = disc.items.iter().copied().map(SourceItemKey::from_raw);
@@ -158,25 +164,28 @@ pub(crate) fn stored_sets(connection: &Connection) -> Result<Vec<(i64, StoredSet
         .collect()
 }
 
-/// The discs of a release that is put together of several, with the title of each,
-/// and the set's files by disc. There are none of any other release.
-pub(crate) fn set_of(
+/// The set in force that these files of one release are the discs of.
+pub(crate) fn set_in_force(
     connection: &Connection,
     files: &BTreeSet<i64>,
 ) -> Result<Option<StoredSet>, Error> {
     let sets = stored_sets(connection)?.into_iter().map(|(_, set)| set);
-    Ok(sets.rev().find(|set| {
+    let set = sets.rev().find(|set| {
         let on = |disc: &&SetDisc| disc.items.iter().any(|item| files.contains(item));
         set.discs.iter().filter(on).count() > 1
-    }))
+    });
+    let Some(set) = set else { return Ok(None) };
+    let all = files.iter().copied().chain(set.files()).collect();
+    let in_force = load_files(connection, &all)?.disc_sets;
+    let is_it = in_force.iter().any(|of| of.release == set.release);
+    Ok(is_it.then_some(set))
 }
 
 /// What the audio of files is, as far as it says that they came from one source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSource {
-    /// Whether it is lossless. A lossy one is told by its codec, too.
-    lossless: bool,
-    codec: Option<String>,
+    /// What it is encoded by. It is empty for every lossless codec, as they hold the same.
+    lossy_codec: String,
     sample_rate_hz: i64,
     bit_depth: Option<i64>,
     /// Whether a rip log or a CUE sheet is beside every file.
@@ -219,26 +228,22 @@ fn audio_source(
     is_rip: bool,
 ) -> Result<Option<AudioSource>, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT DISTINCT aa.lossless, aa.codec, aa.sample_rate_hz, aa.bit_depth
+        "SELECT DISTINCT CASE WHEN aa.lossless THEN '' ELSE aa.codec END AS lossy_codec,
+                aa.sample_rate_hz, aa.bit_depth
          FROM source_item si
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
          JOIN audio_asset aa ON aa.id = sr.audio_asset_id
          WHERE si.id IN (SELECT value FROM json_each(?1))",
     )?;
     let found = statement.query_map([serde_json::to_string(files)?], |row| {
-        let lossless: bool = row.get("lossless")?;
-        let codec: String = row.get("codec")?;
         Ok(AudioSource {
-            lossless,
-            // Any lossless codec holds the same audio.
-            codec: (!lossless).then_some(codec),
+            lossy_codec: row.get("lossy_codec")?,
             sample_rate_hz: row.get("sample_rate_hz")?,
             bit_depth: row.get("bit_depth")?,
             is_rip,
         })
     })?;
     let mut found: Vec<AudioSource> = found.collect::<Result<_, _>>()?;
-    found.dedup();
     let one = found.pop();
     Ok(one.filter(|_| found.is_empty()))
 }
@@ -340,6 +345,12 @@ impl Catalog {
     pub fn reconcile(&self, found: Vec<StoredSet>) -> Result<bool, Error> {
         let _ = self.catch_up_catalog()?;
         let mark = self.read(evidence_mark)?;
+        // One that a person's word leaves without effect is not kept.
+        let found: Vec<StoredSet> = self.resolver.with_resident(|resident| {
+            let mut found = found;
+            found.retain(|set| set.in_force(&resident.library).is_some());
+            Ok(found)
+        })?;
         let (sets, gone) = self.read_snapshot(move |connection| {
             let stored = stored_sets(connection)?;
             let gone = sets_refused(connection, &stored)?;
@@ -367,39 +378,32 @@ impl Catalog {
                 Ok(!plan.changes_shown())
             })?
         };
-        if !is_shown {
-            let request = WriteRequest {
-                method: "library.reconcile",
-                command: None,
-                client: None,
-            };
-            let scoped = request
-                .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
-                .search_when_marked();
-            let written = self.write(scoped, move |write: &Write<'_>| {
-                for row in &gone {
-                    let nothing = serde_json::Map::new();
-                    insert_rule(write, DecisionKind::Withdraw, &nothing, Some(*row))?;
-                }
-                for set in &sets {
-                    insert_rule(write, DecisionKind::DiscSet, set, None)?;
-                }
-                write.advance_catalog_revision();
-                Ok(String::new())
-            })?;
-            self.wait_for_projection(written.catalog_revision);
-        }
-        // What was stored meanwhile is looked at the next time.
-        let after = self.read(watermarks)?;
-        if after.projected_catalog_rev == after.catalog_rev {
-            let mark = if is_shown {
-                mark
-            } else {
-                self.read(evidence_mark)?
-            };
+        if is_shown {
             self.resolver.set_reconciled(mark)?;
+            return Ok(false);
         }
-        Ok(!is_shown)
+        let request = WriteRequest {
+            method: "library.reconcile",
+            command: None,
+            client: None,
+        };
+        let scoped = request
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
+            .search_when_marked();
+        let written = self.write(scoped, move |write: &Write<'_>| {
+            for row in &gone {
+                let (kind, nothing) = (DecisionKind::Withdraw, serde_json::Map::new());
+                insert_row(write, None, kind, None, &nothing, Some(*row))?;
+            }
+            for set in &sets {
+                insert_row(write, None, DecisionKind::DiscSet, None, set, None)?;
+            }
+            write.advance_catalog_revision();
+            Ok(String::new())
+        })?;
+        // What came of it is looked at the next time.
+        self.wait_for_projection(written.catalog_revision);
+        Ok(true)
     }
 }
 

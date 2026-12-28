@@ -40,7 +40,9 @@ fn packages(album: &SetParts) -> Vec<Vec<&SetPart>> {
             others.any(|other| {
                 part.source.is_some()
                     && part.source == other.source
-                    && (are_in_one_folder(part, other, &album.others) || have_one_stem(part, other))
+                    && (are_in_one_folder(part, other, &album.others)
+                        || have_one_title(part, other)
+                        || are_named_as_one(part, other))
             })
         };
         let (with, without): (Vec<_>, Vec<_>) = packages.into_iter().partition(is_with);
@@ -83,9 +85,8 @@ fn are_in_one_folder(one: &SetPart, other: &SetPart, others: &BTreeSet<String>) 
 }
 
 /// The title of an album without its notes, its disc or that it is a bonus.
-fn stem(part: &SetPart) -> Option<String> {
-    let name = part.evidence.album.names.first()?;
-    let name = disc_in_title(name).map_or_else(|| name.clone(), |(name, _)| name);
+fn stem(name: &str) -> Option<String> {
+    let name = disc_in_title(name).map_or_else(|| name.to_owned(), |(name, _)| name);
     let mut stem = core(&name);
     for note in [" bonus disc", " bonus cd", " bonus tracks", " bonus"] {
         if let Some(bare) = stem.strip_suffix(note) {
@@ -95,9 +96,27 @@ fn stem(part: &SetPart) -> Option<String> {
     Some(stem).filter(|stem| !stem.is_empty())
 }
 
-fn have_one_stem(one: &SetPart, other: &SetPart) -> bool {
-    let stems = stem(one).zip(stem(other));
+fn title_stem(part: &SetPart) -> Option<String> {
+    stem(part.evidence.album.names.first()?)
+}
+
+fn have_one_title(one: &SetPart, other: &SetPart) -> bool {
+    let stems = title_stem(one).zip(title_stem(other));
     stems.is_some_and(|(one, other)| one == other)
+}
+
+/// Whether two releases are each in a folder of one name, side by side. An artist's
+/// folder may have other albums beside them, and the root of a library does not count.
+fn are_named_as_one(one: &SetPart, other: &SetPart) -> bool {
+    let named = |part: &SetPart| {
+        let mut folders = part.folders.iter();
+        let folder = folders.next().filter(|_| folders.next().is_none())?;
+        let (above, name) = folder.rsplit_once('/')?;
+        let stem = stem(name)?;
+        above.contains('/').then(|| (above.to_owned(), stem))
+    };
+    let both = named(one).zip(named(other));
+    both.is_some_and(|(one, other)| one == other)
 }
 
 /// The files of one release on one disc, as it numbers them.
@@ -150,10 +169,10 @@ fn set_of(
         };
         let mut set: Vec<(usize, &DiscOf<'_>)> = media.into_iter().zip(&discs).collect();
         set.sort_by_key(|(medium, _)| *medium);
-        let first = set.first().and_then(|(_, disc)| stem(disc.part));
+        let first = set.first().and_then(|(_, disc)| title_stem(disc.part));
         let discs = set.into_iter().map(|(medium, disc)| {
             let own = disc.part.evidence.album.names.first();
-            let own = own.filter(|_| stem(disc.part) != first).cloned();
+            let own = own.filter(|_| title_stem(disc.part) != first).cloned();
             let mut items = disc.items.clone();
             items.sort_unstable();
             SetDisc {

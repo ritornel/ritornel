@@ -26,7 +26,7 @@ const UNREADABLE: Error =
 
 /// Which picture is meant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Picture {
+pub(crate) enum Picture {
     Cover,
     Portrait,
     Header,
@@ -101,23 +101,7 @@ pub(crate) fn cover(
     act.run(Picture::Cover, server, env, out)
 }
 
-pub(crate) fn portrait(
-    command: &ArtistPictureCommand,
-    env: local::Env<'_>,
-    out: &mut dyn Write,
-) -> Result<(), Error> {
-    artist(Picture::Portrait, command, env, out)
-}
-
-pub(crate) fn header(
-    command: &ArtistPictureCommand,
-    env: local::Env<'_>,
-    out: &mut dyn Write,
-) -> Result<(), Error> {
-    artist(Picture::Header, command, env, out)
-}
-
-fn artist(
+pub(crate) fn artist(
     picture: Picture,
     command: &ArtistPictureCommand,
     env: local::Env<'_>,

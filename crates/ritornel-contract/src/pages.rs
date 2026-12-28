@@ -181,7 +181,7 @@ pub struct CoverSource {
     pub credit_url: Option<String>,
 }
 
-/// One disc of a release that was put together of several folders.
+/// One disc of a joined multi-disc release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -218,7 +218,7 @@ pub struct AlbumPage {
     pub shelf: Shelf,
     /// Its tracks, in disc and track order.
     pub tracks: Vec<TrackRow>,
-    /// The discs of a release that the hub put together of several folders, in order.
+    /// The discs of a release that the hub put together of discs filed apart, in order.
     /// Its files are as they were, and `curation.apply` splits it. Left out for any
     /// other release. Since contract 25.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
