@@ -248,7 +248,9 @@
 # Joining artists, copies and disc sets, reversibly, adds 2,431 lines (#1092).
 # Looking up what to play from the IDs asked for, not by reading every file, adds 6
 # in playback.
-max_shipped_loc = 266638
+# Reading the library once for its overview, not for each count, adds 20 in the
+# catalog.
+max_shipped_loc = 266658
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -616,7 +618,9 @@ shipped = true
 # Keeping track credits, disc evidence and length waivers adds 61 (#1090).
 # Storing and reading rejected releases and tie track lists adds 65 lines (#1091).
 # Storing disc sets, reconciling, merges and splits add 984 lines (#1092).
-max_loc = 21967
+# Counting the library in one read of its files and one of what they are bound to, and
+# looking for a file to review before reading the library for it, adds 20.
+max_loc = 21987
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
