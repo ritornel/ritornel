@@ -162,6 +162,35 @@ impl Rig {
         self.resume(settings)
     }
 
+    /// Starts a scan of the main root for a test to carry on step by step,
+    /// and returns it with its job's row.
+    pub(crate) fn start(&mut self, settings: ScanSettings) -> (crate::ScanRun, i64) {
+        let new = NewJob {
+            kind: "scan",
+            dedupe_key: self.main.name.clone(),
+            target_kind: "source",
+            target: self.main.public_id,
+            params_json: "{}".to_owned(),
+            session: None,
+        };
+        let command = self.command();
+        self.server.start_job(command, "library.scan", new).unwrap();
+        self.boot += 1;
+        let job = self.server.claim_job(id(self.boot)).unwrap().unwrap();
+        let row = job.id;
+        let run = crate::ScanRun::open(job, &self.server, &self.library, settings).unwrap();
+        (run, row)
+    }
+
+    /// Asks for the newest job to be cancelled.
+    pub(crate) fn cancel(&mut self) {
+        let (command, job) = (self.command(), self.server.jobs(1).unwrap().remove(0));
+        let cancelled = self
+            .server
+            .cancel_job(command, "jobs.cancel", job.public_id);
+        assert!(cancelled.unwrap().is_some());
+    }
+
     /// Claims the queued job under a new run of the server and carries it
     /// on to its end.
     pub(crate) fn resume(&mut self, settings: ScanSettings) -> Result<ScanSummary, Error> {
@@ -2055,21 +2084,7 @@ fn a_scrobble_bound_to_a_scanned_song_leaves_every_later_scan_and_the_identity_r
 /// Starts a scan of the main root and carries it through its walk, as a
 /// worker would, and returns it with its job's row.
 fn walked(rig: &mut Rig) -> (crate::ScanRun, i64) {
-    let new = NewJob {
-        kind: "scan",
-        dedupe_key: rig.main.name.clone(),
-        target_kind: "source",
-        target: rig.main.public_id,
-        params_json: "{}".to_owned(),
-        session: None,
-    };
-    let command = rig.command();
-    rig.server.start_job(command, "library.scan", new).unwrap();
-    rig.boot += 1;
-    let job = rig.server.claim_job(id(rig.boot)).unwrap().unwrap();
-    let row = job.id;
-    let mut run =
-        crate::ScanRun::open(job, &rig.server, &rig.library, ScanSettings::default()).unwrap();
+    let (mut run, row) = rig.start(ScanSettings::default());
     let stop = std::sync::atomic::AtomicBool::new(false);
     assert!(run.prepare(&stop, &mut |_| {}).unwrap());
     assert_eq!(run.commit(&rig.library).unwrap(), None);

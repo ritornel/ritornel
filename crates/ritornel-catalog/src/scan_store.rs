@@ -491,6 +491,19 @@ impl Catalog {
         })
     }
 
+    /// How many files the library has, and the ID of its newest entity.
+    pub(crate) fn extent(&self) -> Result<(usize, i64), Error> {
+        self.read(|connection| {
+            Ok(connection.query_row(
+                "SELECT (SELECT count(*) FROM source_item
+                         WHERE item_kind = 'file' AND retired_at_ms IS NULL) AS files,
+                        (SELECT coalesce(max(id), 0) FROM entity) AS newest",
+                [],
+                |row| Ok((row.get("files")?, row.get("newest")?)),
+            )?)
+        })
+    }
+
     /// Every live item of a source, by its path.
     pub(crate) fn known_items(
         &self,

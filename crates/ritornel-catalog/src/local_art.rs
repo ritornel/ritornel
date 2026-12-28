@@ -43,6 +43,17 @@ pub(crate) fn read(root: &Path, rel: &str, name: &str, cap: u64) -> std::io::Res
     Ok(bytes)
 }
 
+/// The folder of the album an audio file is on: its own, or the one above
+/// where its own holds one disc.
+pub(crate) fn album_folder(audio: &str) -> &str {
+    let folder = folder_of(audio);
+    if disc_folder(file_name(folder)) {
+        folder_of(folder)
+    } else {
+        folder
+    }
+}
+
 fn disc_folder(name: &str) -> bool {
     let marker = name.split_once(" - ").map_or(name, |(disc, _)| disc);
     if disc_marker(marker).is_some() {

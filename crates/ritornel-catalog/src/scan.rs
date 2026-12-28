@@ -20,9 +20,13 @@
 //! committed, nothing is walked again, and once imported tracks are matched,
 //! the scan is finished.
 //!
-//! The resolver runs once, at the end, over the whole library, and only if
+//! The resolver runs at the end, over the whole library, and only if
 //! the scan changed something. So a rescan that finds nothing changed
-//! writes nothing at all, and takes no library revision.
+//! writes nothing at all, and takes no library revision. A scan that only
+//! adds files also runs it on the way, each time it has read as many files
+//! as the catalog shows ([`Adding`]), so that a new library fills from the
+//! start. That is no step: it takes no command ID, and a scan taken up again
+//! does not look for it.
 //!
 //! The sidecars found with the audio, such as rip logs and CUE sheets, are
 //! read after the audio and before the resolver, and recorded in steps of
@@ -43,10 +47,12 @@ use ritornel_store::ops::unsigned;
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::{Job, Progress, step_command};
+use crate::local_art::album_folder;
 use crate::media::{
     FolderImageRead, MAX_SCAN_COLOR_DECODES, ScanColors, UNAVAILABLE, read_file_with_colors,
     read_folder_image_with_color,
 };
+use crate::resolver_task::CATALOG_PROJECT_METHOD;
 use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarOp, Source};
 use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
 use crate::{Catalog, Command, Error, Fingerprint, Resolved, ServerStore, WriteRequest};
@@ -61,6 +67,9 @@ pub struct ScanSettings {
     pub batch_files: usize,
     /// Threads that read and hash files.
     pub threads: usize,
+    /// The fewest files, about, for whose albums a scan that only adds
+    /// files shows what it has read so far ([`Adding`]).
+    pub show_files: usize,
     /// The most that is held of what was read of files that may have moved,
     /// in bytes, about. One read past it is held by its path and audio hash
     /// alone, and read again when its step is recorded.
@@ -76,6 +85,7 @@ impl Default for ScanSettings {
         Self {
             batch_files: 500,
             threads: std::thread::available_parallelism().map_or(4, usize::from),
+            show_files: 50,
             staged_bytes: 64 << 20,
             fail_after_step: None,
         }
@@ -153,6 +163,8 @@ fn combine(a: ScanSummary, b: ScanSummary, op: fn(u64, u64) -> u64) -> ScanSumma
 enum Phase {
     Walk,
     Read,
+    /// The albums read so far are shown, and reading goes on.
+    Show,
     Covers,
     Moves,
     Missing,
@@ -281,6 +293,26 @@ impl Linked {
     }
 }
 
+/// A scan that only adds files: it reads no file at a known path, and finds
+/// none gone that a new one may be. Whatever it has recorded can be shown
+/// before it ends, as nothing it reads later takes any of it back.
+///
+/// It is shown when the scan has recorded as many files as the catalog
+/// showed, so the times it is grow with the logarithm of the library, and
+/// adding little to much never shows any of it early. It is shown between
+/// albums, as half of one would be another album: fewer tracks, and maybe
+/// another artist.
+#[derive(Debug)]
+struct Adding {
+    /// The newest entity before the scan. The files of this scan that join a
+    /// newer one found it, as they do when all are resolved at once.
+    newest_entity: i64,
+    /// The files the catalog showed when it was last resolved.
+    shown: usize,
+    /// The files recorded since.
+    waiting: usize,
+}
+
 /// About how much memory a payload holds.
 fn weight(payload: &Payload) -> usize {
     let text = |text: &str| size_of::<String>() + text.len();
@@ -323,6 +355,7 @@ pub struct ScanRun {
     queue: Vec<Seen>,
     cursor: usize,
     batch: Vec<Payload>,
+    adding: Option<Adding>,
     /// Unchanged audio files whose folder images differed from the walk and
     /// need a cover-only check (and revision update if any image changed).
     cover_queue: Vec<Seen>,
@@ -700,6 +733,7 @@ impl ScanRun {
             queue: Vec::new(),
             cursor: 0,
             batch: Vec::new(),
+            adding: None,
             cover_queue: Vec::new(),
             cover_cursor: 0,
             cover_batch: Vec::new(),
@@ -758,7 +792,7 @@ impl ScanRun {
                 self.walked = Some(walk(&self.root, stop)?);
             }
             Phase::Read => {
-                let end = (self.cursor + self.settings.batch_files.max(1)).min(self.queue.len());
+                let end = self.batch_end();
                 let folders = unseen_folders(
                     self.queue.get(self.cursor..end).unwrap_or(&[]),
                     &self.images,
@@ -983,6 +1017,59 @@ impl ScanRun {
         Ok(())
     }
 
+    /// Where the batch to read now ends in the queue. A scan that only adds
+    /// files ends it between two albums where it can, and no further than
+    /// where what it has read is next shown.
+    fn batch_end(&self) -> usize {
+        let most = self.settings.batch_files.max(1);
+        let Some(adding) = &self.adding else {
+            return (self.cursor + most).min(self.queue.len());
+        };
+        let due = adding.shown.saturating_sub(adding.waiting);
+        let most = most.min(due.max(self.settings.show_files).max(1));
+        let end = (self.cursor + most).min(self.queue.len());
+        (self.cursor + 1..=end)
+            .rev()
+            .find(|at| self.is_between_albums(*at))
+            .unwrap_or(end)
+    }
+
+    /// Whether the files of the queue before `at` and from it on are of
+    /// different albums.
+    fn is_between_albums(&self, at: usize) -> bool {
+        let album = |at: usize| self.queue.get(at).map(|file| album_folder(&file.path));
+        at.checked_sub(1).and_then(album) != album(at)
+    }
+
+    /// Shows the albums recorded so far. The scan goes on without it if it
+    /// fails, as its last resolve shows them too.
+    fn show(&mut self, library: &Catalog) -> Result<(), Error> {
+        self.phase = Phase::Read;
+        let Some(adding) = &mut self.adding else {
+            return Ok(());
+        };
+        adding.shown += std::mem::take(&mut adding.waiting);
+        let request = WriteRequest {
+            method: CATALOG_PROJECT_METHOD,
+            command: None,
+            client: None,
+        };
+        let newest = Some(adding.newest_entity);
+        match library.resolve_with(request, self.cancel.clone(), newest) {
+            Ok(resolved) => self.count(resolved.map(|(_, resolved)| resolved).unwrap_or_default()),
+            Err(stopped @ Error::JobStopped(_)) => return Err(stopped),
+            Err(error) => tracing::warn!(%error, "the albums read so far could not be shown yet"),
+        }
+        Ok(())
+    }
+
+    /// Adds what a resolve wrote to the summary.
+    fn count(&mut self, resolved: Resolved) {
+        self.summary.assignments += resolved.assignments;
+        self.summary.recordings += resolved.recordings;
+        self.summary.releases += resolved.releases;
+    }
+
     /// The request of the job's next library write: its next step.
     fn next_step(&mut self) -> WriteRequest {
         self.next_step_as("scan.step")
@@ -1023,6 +1110,7 @@ impl ScanRun {
         match self.phase {
             Phase::Walk => self.sort_walk(library)?,
             Phase::Read => self.record(library)?,
+            Phase::Show => self.show(library)?,
             Phase::Covers => self.record_covers(library)?,
             Phase::Moves => {
                 let mut ops = Vec::new();
@@ -1091,11 +1179,10 @@ impl ScanRun {
                 if self.dirty || library.needs_resolving()? {
                     self.label = Some("resolving".to_owned());
                     let request = self.next_step();
-                    match library.resolve_with(request, self.cancel.clone())? {
+                    let newest = self.adding.as_ref().map(|adding| adding.newest_entity);
+                    match library.resolve_with(request, self.cancel.clone(), newest)? {
                         Some((_, resolved)) => {
-                            self.summary.assignments += resolved.assignments;
-                            self.summary.recordings += resolved.recordings;
-                            self.summary.releases += resolved.releases;
+                            self.count(resolved);
                             self.dirty = false;
                             self.fail_point()?;
                             // What the library holds changed: the tracks other
@@ -1211,6 +1298,15 @@ impl ScanRun {
         let known = &self.known;
         self.queue
             .sort_by_key(|file| !known.contains_key(&file.path));
+        let reads_known = (self.queue.first()).is_some_and(|file| known.contains_key(&file.path));
+        if !reads_known && self.gone.is_empty() && self.gone_by_audio.is_empty() {
+            let (shown, newest_entity) = library.extent()?;
+            self.adding = Some(Adding {
+                newest_entity,
+                shown,
+                waiting: 0,
+            });
+        }
         for (path, why) in &walked.skipped {
             self.failed
                 .push((path.clone(), "skipped", format!("{{\"reason\":\"{why}\"}}")));
@@ -1233,6 +1329,7 @@ impl ScanRun {
 
     /// Records the batch that was read, in one library transaction.
     fn record(&mut self, library: &Catalog) -> Result<(), Error> {
+        let end = self.batch_end();
         let batch = std::mem::take(&mut self.batch);
         let mut ops = Vec::with_capacity(batch.len());
         let mut counted = self.summary;
@@ -1313,19 +1410,27 @@ impl ScanRun {
                 None => self.place(payload, &mut counted, &mut ops),
             }
         }
-        self.cursor = (self.cursor + self.settings.batch_files.max(1)).min(self.queue.len());
+        self.cursor = end;
         if self.cursor >= self.queue.len() {
             self.phase = if !self.cover_queue.is_empty() {
                 Phase::Covers
             } else {
                 Phase::Moves
             };
+        } else if self.is_between_albums(end)
+            && let Some(adding) = &self.adding
+            && adding.waiting + ops.len() >= adding.shown.max(1)
+        {
+            self.phase = Phase::Show;
         }
         // A batch with nothing to write still counts the files it found
         // unchanged.
         if ops.is_empty() {
             self.summary = counted;
             return Ok(());
+        }
+        if let Some(adding) = &mut self.adding {
+            adding.waiting += ops.len();
         }
         self.verify_root()?;
         let request = self.next_step();
