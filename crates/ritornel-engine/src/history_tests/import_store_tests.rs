@@ -2546,14 +2546,14 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
         cursor: r#"{"readBefore":1}"#.to_owned(),
     };
     let outcome = cancel_while_queued(&rig.library, &server, &sync_job, 32, || {
-        rig.library.history().ingest_guarded(
+        rig.library.history().ingest_with(
             Observations::Imports {
                 account: rig.account,
                 batch: &batch,
                 full: false,
             },
             None,
-            sync_cancel,
+            Some(sync_cancel),
         )
     });
     assert!(

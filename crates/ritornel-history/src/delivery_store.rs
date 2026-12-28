@@ -2726,3 +2726,35 @@ fn due_rows(connection: &Connection, rows: &[i64]) -> Result<Vec<Due>, Error> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_without_a_time_leaves_all_holds_without_one() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE library_setting (key TEXT, value_json TEXT);
+                 INSERT INTO library_setting VALUES
+                   ('{HELD_PREFIX}a', '{{\"takenAtMs\":20,\"sinceMs\":30}}'),
+                   ('{HELD_PREFIX}b', '{{\"takenAtMs\":10}}');"
+            ))
+            .unwrap();
+        let held = |since_ms| {
+            Some(Held {
+                taken_at_ms: 10,
+                since_ms,
+            })
+        };
+        assert_eq!(any_held(&connection).unwrap(), held(None));
+        connection
+            .execute(
+                "UPDATE library_setting SET value_json = ?1 WHERE value_json NOT LIKE '%since%'",
+                [r#"{"takenAtMs":10,"sinceMs":40}"#],
+            )
+            .unwrap();
+        assert_eq!(any_held(&connection).unwrap(), held(Some(30)));
+    }
+}

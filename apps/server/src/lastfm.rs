@@ -1240,14 +1240,14 @@ mod enabled {
             let (account, full, cancel) = (self.account, self.full, self.cancel.clone());
             let client = self.client;
             let outcome = self.library(|library| {
-                library.history().ingest_guarded(
+                library.history().ingest_with(
                     Observations::Imports {
                         account,
                         batch: &batch,
                         full,
                     },
                     client,
-                    cancel,
+                    Some(cancel),
                 )
             })?;
             let ritornel_engine::IngestOutcome::Imports(stored) = outcome else {

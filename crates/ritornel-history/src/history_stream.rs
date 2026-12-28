@@ -45,7 +45,7 @@ WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
 
 /// Canonical identity of one artist on the river.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum RiverArtistKey {
+enum RiverArtistKey {
     Library(i64),
     Named(i64),
     Fallback(String),
@@ -55,7 +55,7 @@ pub(crate) enum RiverArtistKey {
 /// Shared artist registration state built in deterministic `heard_artist.id`
 /// order, used by both `history.stream` and `history.span(layers: artist_first_played_year)`.
 pub(crate) struct RiverArtistRegistry {
-    pub(crate) index_by_key: FastHashMap<RiverArtistKey, u32>,
+    index_by_key: FastHashMap<RiverArtistKey, u32>,
     /// Each artist's name as it is shown.
     pub(crate) names: Vec<String>,
     pub(crate) first_month: Vec<i64>,
@@ -409,7 +409,9 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     let mut total = vec![0_u64; months];
     let mut layers: BTreeMap<i64, Layering> = BTreeMap::new();
     for (month, artist) in played {
-        let slot = usize::try_from(month - start).unwrap_or(months);
+        let Ok(slot) = usize::try_from(month - start) else {
+            continue;
+        };
         let Some(&found) = registry.first_month.get(artist as usize) else {
             continue;
         };

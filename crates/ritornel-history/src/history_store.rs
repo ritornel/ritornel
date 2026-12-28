@@ -2682,16 +2682,7 @@ impl crate::History<'_> {
 
     /// As [`ingest`](Self::ingest), for `client`, checking `cancel` inside
     /// `BEGIN IMMEDIATE` before any mutation.
-    pub fn ingest_guarded(
-        &self,
-        observations: Observations<'_>,
-        client: Option<Client>,
-        cancel: crate::JobCancel,
-    ) -> Result<IngestOutcome, Error> {
-        self.ingest_with(observations, client, Some(cancel))
-    }
-
-    fn ingest_with(
+    pub fn ingest_with(
         &self,
         observations: Observations<'_>,
         client: Option<Client>,
