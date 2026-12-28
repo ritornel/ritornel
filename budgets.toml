@@ -469,9 +469,9 @@ shipped = true
 # The calls of these, joining while idle and asking what a set has add 45 lines (#1092).
 # Running the slow reads of the library and the history beside a session's ordered calls,
 # one at a time and with a bound on how many wait, adds 55.
-# Checking after a scan what a start did not read, to repair it, adds 15 net of the
+# Checking after a scan what a start did not read, to repair it, adds 17 net of the
 # startup pass over unread gain that goes.
-max_loc = 50560
+max_loc = 50562
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
