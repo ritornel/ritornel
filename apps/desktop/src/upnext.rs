@@ -162,7 +162,6 @@ fn place_of(at: Target, entries: &[QueueEntry]) -> QueuePlace {
 #[derive(Default)]
 struct Drawn {
     now: Cell<Option<Bounds<Pixels>>>,
-    body: Cell<Option<Bounds<Pixels>>>,
     rows: RefCell<Vec<Bounds<Pixels>>>,
 }
 
@@ -368,7 +367,7 @@ impl UpNextCard {
                     after: false,
                 }
             })
-        } else if within(drawn.body.get()) {
+        } else if self.scroll.bounds().contains(&at) {
             let rows = drawn.rows.borrow();
             Some(
                 rows.iter()
@@ -794,7 +793,6 @@ impl Render for UpNextCard {
             }
         };
 
-        let drawn = Rc::clone(&self.drawn);
         let mut body = div()
             .id("card-body")
             .relative()
@@ -804,15 +802,7 @@ impl Render for UpNextCard {
             .track_scroll(&self.scroll)
             .pt(px(12.))
             .px(px(18.))
-            .pb(px(18.))
-            .child(
-                canvas(
-                    move |bounds, _, _| drawn.body.set(Some(bounds)),
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            );
+            .pb(px(18.));
         if now.is_none() {
             body = body.child(empty(
                 "Nothing is playing.",
@@ -1173,6 +1163,60 @@ mod tests {
         assert_eq!(place_of(Target::End, &entries), QueuePlace::End);
         // With nothing after the song on, the open space plays it next.
         assert_eq!(place_of(Target::End, &[]), QueuePlace::Next);
+    }
+
+    #[gpui::test]
+    fn scrolled_list_takes_a_drop_down_to_its_end(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, VisualContext as _};
+
+        let link = cx.update(crate::link::unlinked);
+        let player = cx.new(|cx| Player::unheard(&link, cx));
+        player.update(cx, |player, _| {
+            player.state = serde_json::from_value(serde_json::json!({
+                "revision": 1, "status": "paused", "positionMs": 0, "durationMs": 120_000,
+                "volume": 1.0, "muted": false, "shuffle": false, "repeat": "off",
+                "queueRevision": 1, "queueLength": 41,
+                "entryId": ritornel_contract::QueueEntryId::from(Id::from_bytes([100; 16])),
+                "track": entry(100).track,
+                "output": {"name": "null", "mode": "shared", "sampleRateHz": 44100, "channels": 2}
+            }))
+            .ok();
+            player.up_next = Some(crate::player::UpNext {
+                revision: 4,
+                ratings_revision: 1,
+                total: 40,
+                entries: (1..=40).map(entry).collect(),
+            });
+        });
+        let (card, cx) = cx.add_window_view(|_, cx| UpNextCard::new(link, player, cx));
+        cx.simulate_window_resize(cx.window_handle(), gpui::size(px(WIDTH), px(600.)));
+        cx.run_until_parked();
+        let scroll = card.read_with(cx, |card, _| card.scroll.clone());
+        scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
+        card.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        let shown = scroll.bounds();
+        let row = |cx: &gpui::VisualTestContext, index: usize| {
+            card.read_with(cx, |card, _| card.drawn.rows.borrow()[index])
+        };
+        let (from, over) = (row(cx, 33).center(), row(cx, 39));
+        assert!(shown.contains(&from) && shown.contains(&over.center()));
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        for at in [
+            from + gpui::point(px(0.), px(12.)),
+            over.center() + gpui::point(px(0.), px(8.)),
+        ] {
+            cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            card.read_with(cx, |card, _| card.target),
+            Some(Target::Row {
+                index: 39,
+                after: true
+            })
+        );
     }
 
     #[gpui::test]
