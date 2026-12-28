@@ -28,7 +28,7 @@ impl SearchTerms {
         let title = title.map(|name| tidy(name));
         Self {
             artist: match Said::new(album, limits.fit).artist {
-                Artist::Tagged { name, .. } | Artist::Shared(name) => name,
+                Artist::Tagged(name) | Artist::Shared(name) => name,
                 Artist::Various => "Various Artists".to_owned(),
                 Artist::Unknown => String::new(),
             },
@@ -39,7 +39,7 @@ impl SearchTerms {
 
 /// The album credit used both to search and to compare releases.
 pub(super) enum Artist {
-    Tagged { name: String, allow_various: bool },
+    Tagged(String),
     Shared(String),
     Various,
     Unknown,
@@ -52,23 +52,13 @@ impl Artist {
         if tags.iter().any(|(_, form)| is_various(form)) {
             return Self::Various;
         }
-        // When track credits vary enough to suggest a compilation, conflicting
-        // album tags alone cannot establish a shared artist.
+        // A compilation may name a label, a DJ or just one track artist.
+        // Trust the tag only if most files credit that artist first.
         let mut named = tags.into_iter().filter(|(_, form)| !is_placeholder(form));
         if let Some((first, form)) = named.next()
-            && (!many || named.all(|(_, other)| other == form))
+            && (!many || named.all(|(_, other)| other == form) && leads_most(&form, &album.files))
         {
-            // A compilation can name a label or DJ in the album tag. Use it
-            // for search, but only rule out a compilation if every lead agrees.
-            let allow_various = many
-                && album
-                    .files
-                    .iter()
-                    .any(|file| key(&artist_spelling(&file.artist)) != form);
-            return Self::Tagged {
-                name: first.to_owned(),
-                allow_various,
-            };
+            return Self::Tagged(first.to_owned());
         }
         match one_artist(&album.files) {
             Some(name) => Self::Shared(name),
@@ -76,14 +66,19 @@ impl Artist {
             None => Self::Unknown,
         }
     }
+}
 
-    pub(super) fn allows_various(&self) -> bool {
-        match self {
-            Self::Tagged { allow_various, .. } => *allow_various,
-            Self::Various => true,
-            Self::Shared(_) | Self::Unknown => false,
-        }
-    }
+/// Check whole names before the separators that join multiple artist tags.
+/// The album artist's own name may also contain an ampersand.
+fn leads_most(form: &str, files: &[File]) -> bool {
+    let credits = files.iter().map(|file| artist_spelling(&file.artist));
+    let leads = credits.filter(|credit| {
+        key(credit) == form
+            || credit
+                .match_indices(" & ")
+                .any(|(at, _)| key(credit.split_at(at).0) == form)
+    });
+    leads.count() > files.len() / 2
 }
 
 /// Keep a shared credit intact. If credits differ, try again without guests.

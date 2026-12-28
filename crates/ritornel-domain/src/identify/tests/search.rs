@@ -95,7 +95,7 @@ fn album_artist_takes_priority_over_track_credits() {
 }
 
 #[test]
-fn compilation_tags_guide_search_without_disqualifying_various_artists() {
+fn unsupported_album_tags_keep_the_compilation_search_and_fit() {
     let policy = policy("");
     let tracks = ["Fern Depot", "Copper Quay", "Glass Vale"];
     let mut mix = release(3);
@@ -113,7 +113,7 @@ fn compilation_tags_guide_search_without_disqualifying_various_artists() {
         "Fern Depot",
     ] {
         let album = credited_to(&[tag], &tracks);
-        assert_eq!(terms(&album).0, tag);
+        assert_eq!(terms(&album).0, "Various Artists", "{tag}");
         for step in policy.steps() {
             assert_eq!(
                 fit(&album, &mix, step.limits()),
@@ -134,10 +134,39 @@ fn compilation_tags_guide_search_without_disqualifying_various_artists() {
 }
 
 #[test]
-fn unrelated_tag_does_not_override_the_compilation_fit() {
+fn unrelated_tag_falls_back_to_the_shared_lead() {
     let album = credited_to(&["Fern Depot"], &GUESTS);
-    assert_eq!(terms(&album).0, "Fern Depot");
-    assert!(found(&album, &[hit("mix", "Various Artists", WEATHER, 3)])[0].1);
+    assert_eq!(terms(&album).0, MOSS);
+    assert_eq!(judged(&album, &release(3)), Ok(()));
+    assert!(!found(&album, &[hit("mix", "Various Artists", WEATHER, 3)])[0].1);
+}
+
+#[test]
+fn tagged_artist_must_lead_more_than_half_the_files() {
+    let tracks = [
+        "Fen & Glass Vale",
+        "Fen feat. Copper Quay",
+        "Fern Depot & Fen",
+        "Fender Hill",
+    ];
+    let majority = credited_to(&["Fen"], &tracks[..3]);
+    let half = credited_to(&["Fen"], &tracks);
+    let mix = [hit("mix", "Various Artists", WEATHER, 3)];
+    assert_eq!(terms(&majority).0, "Fen");
+    assert!(!found(&majority, &mix)[0].1);
+    assert_eq!(terms(&half).0, "Various Artists");
+    assert!(found(&half, &mix)[0].1);
+}
+
+#[test]
+fn joint_album_credit_can_lead_a_longer_list() {
+    let duo = "Fen & Glass Vale";
+    let tracks = [
+        "Fen & Glass Vale & Fern Depot",
+        "Fen & Glass Vale ft. Copper",
+        "Moss Arcade",
+    ];
+    assert_eq!(terms(&credited_to(&[duo], &tracks)).0, duo);
 }
 
 #[test]
