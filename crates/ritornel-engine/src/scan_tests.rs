@@ -154,6 +154,19 @@ impl Rig {
         source: &Source,
         settings: ScanSettings,
     ) -> Result<ScanSummary, Error> {
+        self.queue(source);
+        self.resume(settings)
+    }
+
+    /// Starts a scan of the main root for a test to carry on step by step,
+    /// and returns it with its job's row.
+    pub(crate) fn start(&mut self, settings: ScanSettings) -> (crate::ScanRun, i64) {
+        let row = self.queue(&self.main.clone());
+        (self.claim(settings), row)
+    }
+
+    /// Asks for a scan of a source, and returns its job's row.
+    pub(crate) fn queue(&mut self, source: &Source) -> i64 {
         let new = NewJob {
             kind: "scan",
             dedupe_key: source.name.clone(),
@@ -163,28 +176,15 @@ impl Rig {
             session: None,
         };
         let command = self.command();
-        self.server.start_job(command, "library.scan", new).unwrap();
-        self.resume(settings)
+        let queued = self.server.start_job(command, "library.scan", new);
+        queued.unwrap().0.id
     }
 
-    /// Starts a scan of the main root for a test to carry on step by step,
-    /// and returns it with its job's row.
-    pub(crate) fn start(&mut self, settings: ScanSettings) -> (crate::ScanRun, i64) {
-        let new = NewJob {
-            kind: "scan",
-            dedupe_key: self.main.name.clone(),
-            target_kind: "source",
-            target: self.main.public_id,
-            params_json: "{}".to_owned(),
-            session: None,
-        };
-        let command = self.command();
-        self.server.start_job(command, "library.scan", new).unwrap();
+    /// Takes up the scan that is next.
+    pub(crate) fn claim(&mut self, settings: ScanSettings) -> crate::ScanRun {
         self.boot += 1;
         let job = self.server.claim_job(id(self.boot)).unwrap().unwrap();
-        let row = job.id;
-        let run = crate::ScanRun::open(job, &self.server, &self.library, settings).unwrap();
-        (run, row)
+        crate::ScanRun::open(job, &self.server, &self.library, settings).unwrap()
     }
 
     /// Asks for the newest job to be cancelled.

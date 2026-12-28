@@ -223,17 +223,16 @@ impl Catalog {
     }
 
     pub fn resolve(&self, request: WriteRequest) -> Result<Option<(Written, Resolved)>, Error> {
-        self.resolve_with(request, None, None)
+        self.resolve_with(request, None)
     }
 
     pub(crate) fn resolve_with(
         &self,
         request: WriteRequest,
         cancel: Option<crate::JobCancel>,
-        founding_after: Option<i64>,
     ) -> Result<Option<(Written, Resolved)>, Error> {
         self.resolver
-            .run_explicit(request, cancel, ExplicitMode::Resolve { founding_after })
+            .run_explicit(request, cancel, ExplicitMode::Resolve)
     }
 
     pub fn rebuild_display(&self, request: WriteRequest) -> Result<(Written, Resolved), Error> {

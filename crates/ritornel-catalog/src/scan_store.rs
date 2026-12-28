@@ -12,7 +12,7 @@ use rusqlite::OptionalExtension;
 
 use crate::covers::{NewImage, image_row, pack_color};
 use crate::library_store::Write;
-use crate::scan::BatchPictures;
+use crate::scan::{BatchPictures, FirstScan};
 use crate::{Catalog, Error, Id, InvalidationSet, WriteRequest, Written};
 
 /// The write that records a scan's sidecars. It changes nothing shown.
@@ -491,16 +491,28 @@ impl Catalog {
         })
     }
 
-    /// How many files the library has, and the ID of its newest entity.
-    pub(crate) fn extent(&self) -> Result<(usize, i64), Error> {
+    /// The files with audio that have a recording, and those that wait for one:
+    /// what a first scan goes by. `None` once a person has chosen anything by the
+    /// ID of an artist, album or song.
+    pub(crate) fn first_files(&self) -> Result<Option<FirstScan>, Error> {
         let count = |files: i64| usize::try_from(files).unwrap_or(usize::MAX);
         self.read(|connection| {
             Ok(connection.query_row(
-                "SELECT (SELECT count(*) FROM source_item
-                         WHERE item_kind = 'file' AND retired_at_ms IS NULL) AS files,
-                        (SELECT coalesce(max(id), 0) FROM entity) AS newest",
+                "SELECT count(si.current_recording_id) AS shown,
+                        count(*) - count(si.current_recording_id) AS waiting,
+                        EXISTS (SELECT 1 FROM curation_decision WHERE kind <> 'disc_set')
+                          OR EXISTS (SELECT 1 FROM listener_rating WHERE recording_id IS NOT NULL)
+                          OR EXISTS (SELECT 1 FROM sync_rule) AS has_choices
+                 FROM source_item si
+                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                 WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL
+                   AND sr.audio_asset_id IS NOT NULL",
                 [],
-                |row| Ok((count(row.get("files")?), row.get("newest")?)),
+                |row| {
+                    let (shown, waiting) = (count(row.get("shown")?), count(row.get("waiting")?));
+                    let has_choices: bool = row.get("has_choices")?;
+                    Ok((!has_choices).then_some(FirstScan { shown, waiting }))
+                },
             )?)
         })
     }

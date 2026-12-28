@@ -156,8 +156,6 @@ pub(crate) struct Plan {
     versions: bool,
     meta_stale: bool,
     resolver: i64,
-    /// See [`ExplicitMode::Resolve`](super::worker::ExplicitMode::Resolve).
-    pub(super) founding_after: Option<i64>,
 }
 
 #[cfg(feature = "test-helpers")]
@@ -593,7 +591,6 @@ impl Plan {
             versions: false,
             meta_stale: false,
             resolver,
-            founding_after: None,
         };
         let stale = shown
             .versions
@@ -1350,21 +1347,6 @@ impl Plan {
         for &(kind, entity) in &created_entities {
             for &item in after_live.get(&(kind, entity)).into_iter().flatten() {
                 origin_memory_inserts.push((kind.entity_kind(), entity.raw(), item.raw()));
-            }
-        }
-        if let Some(newest) = self.founding_after {
-            let before = self.before_live.iter();
-            let placed: HashSet<SourceItemKey> = before
-                .filter(|((kind, _), _)| *kind == Kind::Recording)
-                .flat_map(|(_, items)| items.iter().copied())
-                .collect();
-            let grown = after_live
-                .iter()
-                .filter(|(key, _)| key.1.raw() > newest && self.before_live.contains_key(*key));
-            for (&(kind, entity), items) in grown {
-                for item in items.iter().filter(|item| !placed.contains(*item)) {
-                    origin_memory_inserts.push((kind.entity_kind(), entity.raw(), item.raw()));
-                }
             }
         }
         let mut emptied_memory_deletes: Vec<(&'static str, i64)> = self

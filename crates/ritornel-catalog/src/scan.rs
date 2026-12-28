@@ -22,11 +22,11 @@
 //!
 //! The resolver runs at the end, over the whole library, and only if
 //! the scan changed something. So a rescan that finds nothing changed
-//! writes nothing at all, and takes no library revision. A scan that only
-//! adds files also runs it on the way, each time it has read as many files
-//! as the catalog shows ([`Adding`]), so that a new library fills from the
-//! start. That is no step: it takes no command ID, and a scan taken up again
-//! does not look for it.
+//! writes nothing at all, and takes no library revision. A library's first
+//! scan also runs it on the way, each time it has read as many files as the
+//! catalog shows ([`FirstScan`]), so that the library fills from the start.
+//! That is no step: it takes no command ID, and a scan taken up again does not
+//! look for it.
 //!
 //! The sidecars found with the audio, such as rip logs and CUE sheets, are
 //! read after the audio and before the resolver, and recorded in steps of
@@ -52,7 +52,6 @@ use crate::media::{
     FolderImageRead, MAX_SCAN_COLOR_DECODES, ScanColors, UNAVAILABLE, read_file_with_colors,
     read_folder_image_with_color,
 };
-use crate::resolver_task::CATALOG_PROJECT_METHOD;
 use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarOp, Source};
 use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
 use crate::{Catalog, Command, Error, Fingerprint, Resolved, ServerStore, WriteRequest};
@@ -67,8 +66,8 @@ pub struct ScanSettings {
     pub batch_files: usize,
     /// Threads that read and hash files.
     pub threads: usize,
-    /// The fewest files a scan that only adds files records before it shows
-    /// their albums ([`Adding`]).
+    /// The fewest files that a library's first scan reads before it shows
+    /// their albums ([`FirstScan`]).
     pub show_files: usize,
     /// The most that is held of what was read of files that may have moved,
     /// in bytes, about. One read past it is held by its path and audio hash
@@ -163,8 +162,6 @@ fn combine(a: ScanSummary, b: ScanSummary, op: fn(u64, u64) -> u64) -> ScanSumma
 enum Phase {
     Walk,
     Read,
-    /// The albums read so far are shown, and reading goes on.
-    Show,
     Covers,
     Moves,
     Missing,
@@ -293,23 +290,16 @@ impl Linked {
     }
 }
 
-/// A scan that only adds files: it reads no file at a known path, and finds
-/// none gone that a new one may be. Whatever it has recorded can be shown
-/// before it ends, as nothing it reads later takes any of it back.
-///
-/// It is shown when the scan has recorded as many files as the catalog
-/// showed, so each time at least doubles them, and as many are still to be
-/// read. Adding little to much never shows any of it early. It is shown between albums, as half of one
-/// would be another album: fewer tracks, and maybe another artist.
+/// How much a library's first scan shows on the way. A later scan shows what it
+/// reads at its end: an early resolve may give one album the ID of another, and
+/// with it what a person chose by that ID. So a first scan stops showing
+/// anything early once a person has chosen something, too.
 #[derive(Debug)]
-struct Adding {
-    /// The newest entity before the scan. The files of this scan that join a
-    /// newer one found it, as they do when all are resolved at once.
-    newest_entity: i64,
-    /// The files the catalog showed when it was last resolved.
-    shown: usize,
-    /// The files recorded since.
-    waiting: usize,
+pub(crate) struct FirstScan {
+    /// The files with audio that the catalog shows.
+    pub shown: usize,
+    /// Those that were recorded since.
+    pub waiting: usize,
 }
 
 /// About how much memory a payload holds.
@@ -354,7 +344,7 @@ pub struct ScanRun {
     queue: Vec<Seen>,
     cursor: usize,
     batch: Vec<Payload>,
-    adding: Option<Adding>,
+    first: Option<FirstScan>,
     /// Unchanged audio files whose folder images differed from the walk and
     /// need a cover-only check (and revision update if any image changed).
     cover_queue: Vec<Seen>,
@@ -708,6 +698,10 @@ impl ScanRun {
         if resolved {
             dirty = false;
         }
+        let first = server.is_first_scan(job.id)?.then_some(FirstScan {
+            shown: 0,
+            waiting: 0,
+        });
         Ok(Self {
             job,
             source,
@@ -732,7 +726,7 @@ impl ScanRun {
             queue: Vec::new(),
             cursor: 0,
             batch: Vec::new(),
-            adding: None,
+            first,
             cover_queue: Vec::new(),
             cover_cursor: 0,
             cover_batch: Vec::new(),
@@ -791,7 +785,7 @@ impl ScanRun {
                 self.walked = Some(walk(&self.root, stop)?);
             }
             Phase::Read => {
-                let (end, _) = self.batch_end();
+                let end = self.batch_end();
                 let folders = unseen_folders(
                     self.queue.get(self.cursor..end).unwrap_or(&[]),
                     &self.images,
@@ -1016,21 +1010,17 @@ impl ScanRun {
         Ok(())
     }
 
-    /// Where the batch to read now ends in the queue, and whether what has
-    /// been read is shown after it: once enough of it waits, the batch ends
-    /// at the next place between two albums, if one is near.
-    fn batch_end(&self) -> (usize, bool) {
+    /// Where the batch to read now ends in the queue: in a first scan, between
+    /// two albums once what was read is to be shown.
+    fn batch_end(&self) -> usize {
         let end = (self.cursor + self.settings.batch_files.max(1)).min(self.queue.len());
-        let shown_at = self.adding.as_ref().and_then(|adding| {
-            let enough = adding.shown.max(self.settings.show_files);
-            let due = enough.saturating_sub(adding.waiting).max(1);
-            let mut near = self.cursor.saturating_add(due)..=end;
-            let at = near.find(|at| self.is_between_albums(*at))?;
-            // The end shows it all again, so near the end it can wait.
-            let shows = adding.shown + adding.waiting + (at - self.cursor);
-            (self.queue.len() - at >= shows).then_some(at)
+        let due = self.first.as_ref().map_or(usize::MAX, |first| {
+            let due = first.shown.saturating_sub(first.waiting);
+            due.max(self.settings.show_files)
         });
-        (shown_at.unwrap_or(end), shown_at.is_some())
+        (self.cursor.saturating_add(due)..=end)
+            .find(|at| self.is_between_albums(*at))
+            .unwrap_or(end)
     }
 
     /// Whether the files of the queue before `at` and from it on are of
@@ -1040,25 +1030,26 @@ impl ScanRun {
         at.checked_sub(1).and_then(album) != album(at)
     }
 
-    /// Shows the albums recorded so far. The scan goes on without it if it
-    /// fails, as its last resolve shows them too.
+    /// Shows the albums that a first scan has recorded, once they have as many
+    /// files as those shown. The end shows it all again, so nothing more is
+    /// shown early when less than that is still to be read, or if it fails.
     fn show(&mut self, library: &Catalog) -> Result<(), Error> {
-        self.phase = Phase::Read;
-        let Some(adding) = &mut self.adding else {
+        let left = self.queue.len() - self.cursor;
+        let first = self.first.take();
+        let Some(mut first) = first.filter(|first| left >= first.shown + first.waiting) else {
             return Ok(());
         };
-        adding.shown += std::mem::take(&mut adding.waiting);
-        let request = WriteRequest {
-            method: CATALOG_PROJECT_METHOD,
-            command: None,
-            client: None,
-        };
-        let newest = Some(adding.newest_entity);
-        match library.resolve_with(request, self.cancel.clone(), newest) {
-            Ok(resolved) => self.count(resolved.map(|(_, resolved)| resolved).unwrap_or_default()),
-            Err(stopped @ Error::JobStopped(_)) => return Err(stopped),
-            Err(error) => tracing::warn!(%error, "the albums read so far could not be shown yet"),
+        if first.waiting >= first.shown.max(1) && self.is_between_albums(self.cursor) {
+            if library.first_files()?.is_none() {
+                return Ok(());
+            }
+            let Ok(done) = library.catch_up_catalog_unbounded() else {
+                return Ok(());
+            };
+            self.count(done.resolved);
+            first.shown += std::mem::take(&mut first.waiting);
         }
+        self.first = Some(first);
         Ok(())
     }
 
@@ -1108,8 +1099,10 @@ impl ScanRun {
         let before = self.summary;
         match self.phase {
             Phase::Walk => self.sort_walk(library)?,
-            Phase::Read => self.record(library)?,
-            Phase::Show => self.show(library)?,
+            Phase::Read => {
+                self.record(library)?;
+                self.show(library)?;
+            }
             Phase::Covers => self.record_covers(library)?,
             Phase::Moves => {
                 let mut ops = Vec::new();
@@ -1178,8 +1171,7 @@ impl ScanRun {
                 if self.dirty || library.needs_resolving()? {
                     self.label = Some("resolving".to_owned());
                     let request = self.next_step();
-                    let newest = self.adding.as_ref().map(|adding| adding.newest_entity);
-                    match library.resolve_with(request, self.cancel.clone(), newest)? {
+                    match library.resolve_with(request, self.cancel.clone())? {
                         Some((_, resolved)) => {
                             self.count(resolved);
                             self.dirty = false;
@@ -1297,14 +1289,8 @@ impl ScanRun {
         let known = &self.known;
         self.queue
             .sort_by_key(|file| !known.contains_key(&file.path));
-        let reads_known = (self.queue.first()).is_some_and(|file| known.contains_key(&file.path));
-        if !reads_known && self.gone.is_empty() && self.gone_by_audio.is_empty() {
-            let (shown, newest_entity) = library.extent()?;
-            self.adding = Some(Adding {
-                newest_entity,
-                shown,
-                waiting: 0,
-            });
+        if self.first.is_some() {
+            self.first = library.first_files()?;
         }
         for (path, why) in &walked.skipped {
             self.failed
@@ -1328,7 +1314,7 @@ impl ScanRun {
 
     /// Records the batch that was read, in one library transaction.
     fn record(&mut self, library: &Catalog) -> Result<(), Error> {
-        let (end, is_shown_next) = self.batch_end();
+        let end = self.batch_end();
         let batch = std::mem::take(&mut self.batch);
         let mut ops = Vec::with_capacity(batch.len());
         let mut counted = self.summary;
@@ -1416,8 +1402,6 @@ impl ScanRun {
             } else {
                 Phase::Moves
             };
-        } else if is_shown_next {
-            self.phase = Phase::Show;
         }
         // A batch with nothing to write still counts the files it found
         // unchanged.
@@ -1425,8 +1409,10 @@ impl ScanRun {
             self.summary = counted;
             return Ok(());
         }
-        if let Some(adding) = &mut self.adding {
-            adding.waiting += ops.len();
+        if let Some(first) = &mut self.first {
+            let has_audio =
+                |op: &&RecordOp| matches!(op, RecordOp::New(file) if file.audio.is_some());
+            first.waiting += ops.iter().filter(has_audio).count();
         }
         self.verify_root()?;
         let request = self.next_step();

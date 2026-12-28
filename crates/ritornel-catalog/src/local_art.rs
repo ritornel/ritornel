@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ritornel_domain::disc_marker;
 use ritornel_domain::normalize::normalize;
 use ritornel_domain::payload::FolderImage;
+use ritornel_domain::{disc_marker, disc_of_folder};
 
 use crate::walk::{Seen, file_name, folder_of};
 
@@ -47,7 +47,8 @@ pub(crate) fn read(root: &Path, rel: &str, name: &str, cap: u64) -> std::io::Res
 /// where its own holds one disc.
 pub(crate) fn album_folder(audio: &str) -> &str {
     let folder = folder_of(audio);
-    if disc_folder(file_name(folder)) {
+    let name = file_name(folder);
+    if disc_folder(name) || disc_of_folder(name).is_some() {
         folder_of(folder)
     } else {
         folder
@@ -327,6 +328,19 @@ mod tests {
             assert_eq!(classify(&format!("{word}_cover"), ""), None, "{word}");
             assert_eq!(classify(&format!("front-{word}"), ""), None, "{word}");
         }
+    }
+
+    #[test]
+    fn album_folder_is_above_its_discs() {
+        for disc in [
+            "CD1",
+            "Disc 1 [FLAC]",
+            "Night Drives (Disc 2)",
+            "CD1 - Live",
+        ] {
+            assert_eq!(album_folder(&format!("A/{disc}/1.flac")), "A", "{disc}");
+        }
+        assert_eq!(album_folder("A/Night Drives/1.flac"), "A/Night Drives");
     }
 
     #[test]

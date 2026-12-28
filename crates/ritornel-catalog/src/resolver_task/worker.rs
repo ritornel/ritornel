@@ -42,11 +42,7 @@ fn revs_catalog_consistent(store: &ritornel_store::LibraryStore, rev_a: i64, rev
 }
 
 pub(super) enum ExplicitMode {
-    /// A file bound for the first time also founds the entity it joins when
-    /// that is newer than `founding_after`: one scan made both.
-    Resolve {
-        founding_after: Option<i64>,
-    },
+    Resolve,
     RebuildDisplay,
 }
 
@@ -480,7 +476,6 @@ struct CycleJob {
     request: WriteRequest,
     cancel: Option<crate::JobCancel>,
     wipe_display: bool,
-    founding_after: Option<i64>,
     explicit: bool,
 }
 
@@ -555,10 +550,6 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                     request: job.request,
                     cancel: job.cancel,
                     wipe_display: matches!(job.mode, ExplicitMode::RebuildDisplay),
-                    founding_after: match job.mode {
-                        ExplicitMode::Resolve { founding_after } => founding_after,
-                        ExplicitMode::RebuildDisplay => None,
-                    },
                     explicit: true,
                 },
             ),
@@ -572,7 +563,6 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                     },
                     cancel: None,
                     wipe_display: false,
-                    founding_after: None,
                     explicit: false,
                 },
             ),
@@ -697,7 +687,7 @@ fn run_projection_cycle(
         }
 
         let resolution = ritornel_domain::resolve(&state.library, policy);
-        let mut plan = Plan::build(
+        let plan = Plan::build(
             resolution,
             &state.library,
             &state.shown,
@@ -705,7 +695,6 @@ fn run_projection_cycle(
             state.pending_facts.clone(),
             wipe_display,
         );
-        plan.founding_after = job.founding_after;
         if plan.is_empty() && !behind && !wipe_display {
             return Ok(None);
         }
@@ -808,13 +797,7 @@ mod tests {
             client: None,
         };
         resolver
-            .run_explicit(
-                request,
-                None,
-                ExplicitMode::Resolve {
-                    founding_after: None,
-                },
-            )
+            .run_explicit(request, None, ExplicitMode::Resolve)
             .unwrap();
         poison_resident(&resolver);
         let projected = resolver
@@ -837,13 +820,7 @@ mod tests {
                 command: None,
                 client: None,
             };
-            resolver.run_explicit(
-                request,
-                None,
-                ExplicitMode::Resolve {
-                    founding_after: None,
-                },
-            )
+            resolver.run_explicit(request, None, ExplicitMode::Resolve)
         };
         std::thread::scope(|scope| {
             let active = scope.spawn(resolve);

@@ -1,14 +1,20 @@
-//! Showing albums while a scan that only adds files still reads: what is
-//! shown on the way, and that the library ends as if it had been shown once.
-//! See "Recording resolution" in docs/internals/identity.md.
+//! A library's first scan shows albums while it still reads: what it shows on
+//! the way, that the library ends as if they had been shown once, and that no
+//! later scan does so. See "Scanning and audio hashing" in
+//! docs/internals/identity.md.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use ritornel_domain::library::Kind;
+
 use crate::proposal_tests::id3;
 use crate::scan_tests::Rig;
-use crate::{CATALOG_PROJECT_METHOD, Error, JobState, JobStop, OsEntropy, ScanSettings};
+use crate::{
+    CATALOG_PROJECT_METHOD, Clock, Error, Id, JobState, JobStop, OsEntropy, ScanRun, ScanSettings,
+    WriteRequest,
+};
 
 /// Shown once, at the end.
 const AT_ONCE: ScanSettings = ScanSettings {
@@ -60,8 +66,9 @@ impl Dice {
 type Tree = BTreeMap<String, Vec<u8>>;
 
 /// Albums of every layout, in a tree the dice choose: by artists whose ID only
-/// some files give, in one folder, on discs in folders of their own, of various artists, as a second edition or
-/// a copy elsewhere, with a file that is not audio, and files on none.
+/// some files give, in one folder, on discs in folders of their own, of various
+/// artists, as a second edition or a copy elsewhere, with a file that is not
+/// audio, and files on none.
 fn tree(dice: &mut Dice) -> Tree {
     let mut tree = Tree::new();
     let mut audio = 0_u16;
@@ -163,9 +170,27 @@ fn write(rig: &mut Rig, tree: &Tree) {
     }
 }
 
+/// Scans the main root, each step a second after the one before.
 fn scan(rig: &mut Rig, settings: ScanSettings) {
-    let source = rig.main.clone();
-    rig.try_scan(&source, settings).unwrap();
+    let (run, row) = rig.start(settings);
+    carry_on(rig, run, row, |_| {});
+}
+
+/// Carries a scan on to its end, and calls `after` after each of its steps.
+fn carry_on(rig: &mut Rig, mut run: ScanRun, row: i64, mut after: impl FnMut(&Rig)) {
+    let stop = AtomicBool::new(false);
+    loop {
+        rig.clock.set(rig.clock.now_ms() + 1000);
+        run.prepare(&stop, &mut |_| {}).unwrap();
+        let done = run.commit(&rig.library).unwrap();
+        run.save_progress(&rig.server).unwrap();
+        after(rig);
+        if done.is_some() {
+            break;
+        }
+    }
+    let ended = rig.server.finish_job(row, JobState::Succeeded, None);
+    ended.unwrap();
 }
 
 /// How often what was read was shown before the scan's end.
@@ -175,64 +200,80 @@ fn shown_early(rig: &Rig) -> usize {
     rig.one(&sql).parse().unwrap()
 }
 
-/// The catalog without its keys: which files share each entity, every value
-/// it shows, and the files that founded it.
+/// The catalog without its own IDs and times: every column of every row, by the
+/// first of the files that are on it. An ID of another row is what that row is:
+/// the first file on it, who a credit names, or what a picture holds.
 fn catalog(rig: &Rig) -> Vec<String> {
-    let first = |column: &str| {
+    let first_file = |of: &str, id: &str| {
         format!(
-            "(SELECT min(o.provider_key)
-              FROM placement s JOIN source_item o ON o.id = s.source_item_id
-              WHERE s.{column} = p.{column})"
+            "(SELECT min(o.provider_key) FROM placement s
+              JOIN source_item o ON o.id = s.source_item_id WHERE s.{of}_id = {id})"
         )
     };
-    let mut all = rig.rows(&format!(
-        "SELECT 'placement', si.provider_key, {}, {}, {}, {},
-                p.method, p.needs_review, p.across_albums
-         FROM source_item si LEFT JOIN placement p ON p.source_item_id = si.id
-         ORDER BY si.provider_key",
-        first("recording_id"),
-        first("track_id"),
-        first("release_id"),
-        first("release_group_id"),
-    ));
-    all.extend(rig.rows(
-        "SELECT 'credit', si.provider_key, n.position, a.display_name, k.key_kind, k.key_value
-         FROM placement p JOIN source_item si ON si.id = p.source_item_id
-         JOIN track t ON t.id = p.track_id
-         JOIN artist_credit_name n ON n.artist_credit_id = t.display_artist_credit_id
-         LEFT JOIN entity_successor s ON s.entity_id = n.artist_id
-         JOIN artist a ON a.id = coalesce(s.successor_id, n.artist_id)
-         LEFT JOIN artist_key k ON k.artist_id = a.id
-         ORDER BY si.provider_key, n.position, k.key_kind, k.key_value",
-    ));
-    for table in ["artist", "recording", "release_group", "release", "track"] {
+    let named = |of: &str, id: &str| match of {
+        "recording" | "track" | "release" | "release_group" => first_file(of, id),
+        "source_item" => format!("(SELECT provider_key FROM source_item WHERE id = {id})"),
+        "artist" => format!("(SELECT display_name FROM artist WHERE id = {id})"),
+        "image" => format!("(SELECT hex(content_hash) FROM image WHERE id = {id})"),
+        "artist_credit" => format!(
+            "(SELECT group_concat(who, '') FROM (
+                SELECT n.position || a.display_name || a.display_sort_name || n.credited_name
+                       || n.join_phrase AS who
+                FROM artist_credit_name n
+                LEFT JOIN entity_successor s ON s.entity_id = n.artist_id
+                JOIN artist a ON a.id = coalesce(s.successor_id, n.artist_id)
+                WHERE n.artist_credit_id = {id} ORDER BY n.position))"
+        ),
+        other => panic!("a reference to {other}"),
+    };
+    let mut all = Vec::new();
+    for table in [
+        "placement",
+        "recording",
+        "release_group",
+        "release",
+        "track",
+    ] {
         let columns = rig.rows(&format!(
-            "SELECT name FROM pragma_table_info('{table}')
-             WHERE name NOT IN ('id', 'rev', 'public_uuid', 'tile_key')
-               AND name NOT LIKE '%\\_id' ESCAPE '\\'"
+            "SELECT c.name, coalesce(f.\"table\", '') FROM pragma_table_info('{table}') c
+             LEFT JOIN pragma_foreign_key_list('{table}') f ON f.\"from\" = c.name AND f.seq = 0
+             WHERE c.name NOT IN ('id', 'rev', 'public_uuid', 'tile_key')
+               AND c.name NOT LIKE '%\\_at\\_ms' ESCAPE '\\'
+             GROUP BY c.name ORDER BY c.cid"
         ));
-        let live = match table {
-            "artist" => "id NOT IN (SELECT entity_id FROM entity_successor)".to_owned(),
-            _ => format!("id IN (SELECT {table}_id FROM placement)"),
+        let columns = columns.iter().map(|column| {
+            let (name, of) = column.split_once('|').unwrap();
+            match of {
+                "" => name.to_owned(),
+                "entity" => named(name.strip_suffix("_id").unwrap(), name),
+                _ => named(of, name),
+            }
+        });
+        let columns: Vec<String> = columns.collect();
+        let (whose, live) = match table {
+            "placement" => (named("source_item", "source_item_id"), "1".to_owned()),
+            _ => {
+                let live = format!("id IN (SELECT {table}_id FROM placement)");
+                (first_file(table, &format!("{table}.id")), live)
+            }
         };
-        let columns = columns.join(", ");
         let mut rows = rig.rows(&format!(
-            "SELECT '{table}', {columns} FROM {table} WHERE {live}"
+            "SELECT '{table}', {whose}, {} FROM {table} WHERE {live}",
+            columns.join(", ")
         ));
         rows.sort();
         all.extend(rows);
     }
+    all.extend(rig.rows(
+        "SELECT 'artist', a.display_name, a.display_sort_name, a.match_name FROM artist a
+         WHERE a.id NOT IN (SELECT entity_id FROM entity_successor) ORDER BY 2, 3, 4",
+    ));
     all
 }
 
-/// Each entity's founding files, the entity named by the first of them.
-fn founders(rig: &Rig) -> BTreeSet<String> {
-    let rows = rig.rows(
-        "SELECT e.kind, min(si.provider_key) OVER (PARTITION BY e.id), si.provider_key
-         FROM entity_origin_memory m JOIN entity e ON e.id = m.entity_id
-         JOIN source_item si ON si.id = m.source_item_id",
-    );
-    rows.into_iter().collect()
+/// The files in the order they were added.
+fn order_added(rig: &Rig) -> Vec<String> {
+    rig.rows("SELECT provider_key FROM source_item ORDER BY first_seen_at_ms, id")
 }
 
 /// The entities that a later file joined to another, all of which lead to it.
@@ -260,70 +301,159 @@ fn differing(one: &[String], other: &[String]) -> Vec<String> {
 
 #[test]
 fn library_ends_as_if_shown_once() {
-    let (mut early, mut alike, mut wrong) = (0, 0, Vec::new());
+    let (mut early, mut wrong) = (0, Vec::new());
     for seed in 1..=24_u64 {
         let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let tree = tree(&mut dice);
+        let batch_files = 1 + dice.below(12) as usize;
         let mut whole = rig_of(&tree);
-        scan(&mut whole, AT_ONCE);
+        scan(
+            &mut whole,
+            ScanSettings {
+                show_files: usize::MAX,
+                ..settings(batch_files)
+            },
+        );
         assert_eq!(shown_early(&whole), 0);
         let mut parts = rig_of(&tree);
-        let batch_files = 1 + dice.below(12) as usize;
         scan(&mut parts, settings(batch_files));
         assert!(parts.library.plan().unwrap().is_none(), "seed {seed}");
         early += shown_early(&parts);
-        let (mut one, mut other) = (catalog(&parts), catalog(&whole));
-        if emptied(&parts) == 0 {
-            alike += 1;
-            one.extend(founders(&parts));
-            other.extend(founders(&whole));
-        }
+        emptied(&parts);
+        assert_eq!(order_added(&parts), order_added(&whole), "seed {seed}");
+        let (one, other) = (catalog(&parts), catalog(&whole));
         if one != other {
             wrong.push((seed, batch_files, differing(&one, &other)));
         }
     }
     assert!(wrong.is_empty(), "{} trees differ: {wrong:#?}", wrong.len());
-    assert!(early > 12, "albums were shown early: {early}");
-    assert!(alike > 12, "most trees join no two albums: {alike}");
+    assert!(early > 24, "albums were shown early: {early}");
 }
 
-/// Two editions of an album, the second read once the first is shown.
-fn editions() -> Tree {
-    let mut tree = Tree::new();
-    for (folder, album) in [("A", "Tin Weather"), ("Z", "Tin Weather (Deluxe)")] {
-        for track in 1..=3_u16 {
-            let (song, number) = (format!("Song {track}"), track.to_string());
-            let tags = [
-                ("TIT2", song.as_str()),
-                ("TPE1", "Moss Arcade"),
-                ("TALB", album),
-                ("TRCK", number.as_str()),
-            ];
-            tree.insert(format!("{folder}/{track}.wav"), wav(track, &tags));
-        }
+/// An album of these songs, each with its number, sound and title.
+fn album(tree: &mut Tree, folder: &str, title: &str, id: &str, songs: &[u16]) {
+    let id = format!("MusicBrainz Album Id\0{id}");
+    for (at, &sound) in songs.iter().enumerate() {
+        let (song, number) = (format!("Song {sound}"), (at + 1).to_string());
+        let tags = [
+            ("TIT2", song.as_str()),
+            ("TPE1", "Moss Arcade"),
+            ("TPE2", "Moss Arcade"),
+            ("TALB", title),
+            ("TRCK", number.as_str()),
+            ("TXXX", id.as_str()),
+        ];
+        tree.insert(format!("{folder}/{sound}.wav"), wav(sound, &tags));
     }
-    tree
+}
+
+/// An album of ten songs, and another by its name and artist: half of it shares
+/// three songs with the first, the other half none. Other albums lie between.
+fn alike() -> (Tree, Tree) {
+    let (old, new) = (
+        "9f1c2d4e-5a6b-4c7d-8e9f-000000000001",
+        "1f1c2d4e-5a6b-4c7d-8e9f-000000000001",
+    );
+    let (mut one, mut other) = (Tree::new(), Tree::new());
+    let title = "Greatest Hits";
+    album(&mut one, "A", title, old, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    let filler = |n: u16| format!("7f1c2d4e-5a6b-4c7d-8e9f-00000000000{n}");
+    album(
+        &mut other,
+        "B",
+        "Filler 1",
+        &filler(1),
+        &[21, 22, 23, 24, 25],
+    );
+    album(&mut other, "C", title, new, &[1, 2, 3, 31, 32]);
+    album(&mut other, "D", title, new, &[33, 34, 35, 36, 37]);
+    let rest: Vec<u16> = (41..=65).collect();
+    album(&mut other, "E", "Filler 2", &filler(2), &rest);
+    (one, other)
+}
+
+/// Gives the album that this file is on another original date.
+fn correct(rig: &Rig, file: &str) {
+    let id = rig.library.read(|connection| {
+        let sql = "SELECT e.public_uuid FROM placement p JOIN entity e ON e.id = p.release_group_id
+                   JOIN source_item si ON si.id = p.source_item_id WHERE si.provider_key = ?1";
+        Ok(connection.query_row(sql, [file], |row| row.get::<_, [u8; 16]>(0))?)
+    });
+    let request = WriteRequest {
+        method: "library.editMetadata",
+        command: None,
+        client: None,
+    };
+    let id = Id::from_bytes(id.unwrap());
+    let edit =
+        rig.library
+            .set_metadata_edit(request, Kind::ReleaseGroup, id, "original_date", "1971");
+    assert!(edit.unwrap().projected);
+}
+
+/// The files whose album has that date.
+fn corrected(rig: &Rig) -> Vec<String> {
+    rig.rows(
+        "SELECT si.provider_key FROM placement p
+         JOIN source_item si ON si.id = p.source_item_id
+         JOIN release_group g ON g.id = p.release_group_id
+         WHERE g.display_first_year = 1971 ORDER BY 1",
+    )
 }
 
 #[test]
-fn files_of_one_scan_found_what_they_share() {
-    let mut whole = rig_of(&editions());
-    scan(&mut whole, AT_ONCE);
-    let mut parts = rig_of(&editions());
-    scan(&mut parts, settings(3));
-    assert_eq!(shown_early(&parts), 1);
-    assert_eq!(founders(&parts), founders(&whole));
-    // Another scan's files join what this one made, and found none of it.
-    let founded = founders(&whole);
-    let more: Tree = editions()
-        .into_iter()
-        .filter(|(path, _)| path.starts_with('A'))
-        .map(|(path, bytes)| (format!("Later/{path}"), bytes))
-        .collect();
-    write(&mut whole, &more);
-    scan(&mut whole, settings(3));
-    let shared = |row: &&String| row.starts_with("recording") && row.contains("Later");
-    assert_eq!(founders(&whole).difference(&founded).find(shared), None);
+fn correction_stays_on_its_album_in_a_later_scan() {
+    let (one, other) = alike();
+    let mut rig = rig_of(&one);
+    scan(&mut rig, AT_ONCE);
+    correct(&rig, "A/1.wav");
+    let before = corrected(&rig);
+    assert_eq!(before.len(), 10);
+    write(&mut rig, &other);
+    scan(&mut rig, settings(5));
+    assert_eq!(shown_early(&rig), 1, "only what the correction showed");
+    assert_eq!(corrected(&rig), before);
+}
+
+#[test]
+fn correction_stays_on_its_album_in_the_first_scan() {
+    let (one, other) = alike();
+    let mut rig = rig_of(&one);
+    write(&mut rig, &other);
+    let (run, row) = rig.start(settings(5));
+    let mut before = Vec::new();
+    carry_on(&mut rig, run, row, |rig| {
+        if before.is_empty() && shown_early(rig) == 1 {
+            correct(rig, "A/1.wav");
+            before = corrected(rig);
+        }
+    });
+    assert_eq!(before.len(), 10);
+    assert_eq!(corrected(&rig), before);
+}
+
+#[test]
+fn folder_gone_after_the_walk_shows_nothing_again() {
+    let mut rig = rig_of(&five_albums());
+    let gone = rig.root().join("Gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    for n in 0..200 {
+        let folder = gone.join(format!("{n}"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("1.wav"), wav(1000 + n, &[("TALB", "Gone")])).unwrap();
+    }
+    std::fs::rename(rig.root().join("Moss Arcade"), rig.root().join("A")).unwrap();
+    let (run, row) = rig.start(settings(6));
+    let mut is_gone = false;
+    carry_on(&mut rig, run, row, |rig| {
+        if !is_gone && rig.root().join("Gone").exists() {
+            // The walk is done, and nothing has been read.
+            std::fs::remove_dir_all(rig.root().join("Gone")).unwrap();
+            is_gone = true;
+        }
+    });
+    // After four files, eight and sixteen: the last four never double them.
+    assert_eq!(shown_early(&rig), 3);
 }
 
 /// Every album shown, by its folder and the files it is shown with.
@@ -405,26 +535,60 @@ fn only_whole_albums_are_shown_and_keep_their_ids() {
 }
 
 #[test]
-fn little_added_to_much_is_shown_once() {
+fn later_scan_shows_nothing_early() {
     let mut rig = rig_of(&five_albums());
     scan(&mut rig, AT_ONCE);
-    let more: Tree = editions()
-        .into_iter()
-        .map(|(path, bytes)| (format!("More/{path}"), bytes))
-        .collect();
-    write(&mut rig, &more);
-    scan(&mut rig, settings(1));
+    let more = five_albums().into_iter();
+    let more = more
+        .flat_map(|(path, bytes)| (0..3).map(move |n| (format!("More {n}/{path}"), bytes.clone())));
+    write(&mut rig, &more.collect());
+    scan(&mut rig, settings(4));
     assert_eq!(shown_early(&rig), 0);
 }
 
+/// A scan that ended before it had read everything is not the first to finish,
+/// nor is one of an empty folder.
 #[test]
-fn scan_that_may_find_moves_shows_nothing_early() {
-    let mut rig = rig_of(&editions());
+fn first_scan_is_the_first_that_finishes() {
+    let mut rig = rig_of(&Tree::new());
     scan(&mut rig, AT_ONCE);
-    std::fs::rename(rig.root().join("A"), rig.root().join("Moved")).unwrap();
     write(&mut rig, &five_albums());
-    scan(&mut rig, settings(2));
-    assert_eq!(shown_early(&rig), 0);
+    let (mut run, row) = rig.start(settings(4));
+    let stop = AtomicBool::new(false);
+    for _ in 0..2 {
+        run.prepare(&stop, &mut |_| {}).unwrap();
+        run.commit(&rig.library).unwrap();
+        run.save_progress(&rig.server).unwrap();
+    }
+    assert_eq!(shown_early(&rig), 1);
+    let failure = Some("its folder is offline".to_owned());
+    rig.server
+        .finish_job(row, JobState::Failed, failure)
+        .unwrap();
+    scan(&mut rig, settings(4));
+    assert!(shown_early(&rig) > 1);
+}
+
+#[test]
+fn folders_added_together_are_both_shown_early() {
+    let mut small = Tree::new();
+    let id = "9f1c2d4e-5a6b-4c7d-8e9f-000000000001";
+    album(&mut small, "A", "Single", id, &[71]);
+    let mut rig = rig_of(&small);
+    let other = rig.add_root("other");
+    for (path, bytes) in five_albums() {
+        let to = rig.scratch.path().join("other").join(path);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, bytes).unwrap();
+    }
+    let (run, row) = rig.start(settings(4));
+    let queued = rig.queue(&other);
+    carry_on(&mut rig, run, row, |_| {});
+    let before = shown_early(&rig);
+    let run = rig.claim(settings(4));
+    assert_eq!(run.job().id, queued);
+    carry_on(&mut rig, run, queued, |_| {});
+    assert!(shown_early(&rig) > before);
 }
 
 #[test]
@@ -432,7 +596,6 @@ fn scan_cut_off_anywhere_ends_as_one_that_was_not() {
     let settings = settings(3);
     let mut whole = rig_of(&five_albums());
     scan(&mut whole, settings);
-    let founded = founders(&whole);
     let stop = AtomicBool::new(false);
     for cut in 1.. {
         let mut rig = rig_of(&five_albums());
@@ -459,17 +622,9 @@ fn scan_cut_off_anywhere_ends_as_one_that_was_not() {
         rig.resume(settings).unwrap();
         let live = |rig: &Rig| rig.rows("SELECT provider_key FROM source_item ORDER BY 1");
         assert_eq!(live(&rig), live(&whole), "{cut}");
-        assert_eq!(catalog_but_times(&rig), catalog_but_times(&whole), "{cut}");
+        assert_eq!(catalog(&rig), catalog(&whole), "{cut}");
         assert_eq!(emptied(&rig), 0, "{cut}");
-        assert!(founders(&rig).is_subset(&founded), "{cut}");
     }
-}
-
-/// [`catalog`] without its artists, recordings and albums, whose times are of
-/// the scan that made them.
-fn catalog_but_times(rig: &Rig) -> Vec<String> {
-    let rows = catalog(rig).into_iter();
-    rows.filter(|row| row.starts_with("placement")).collect()
 }
 
 #[test]
@@ -479,14 +634,11 @@ fn cancelled_scan_keeps_what_it_showed() {
     let cancel = rig.server.job_cancel(row, Arc::default()).unwrap();
     let mut run = run.with_cancel(cancel);
     let stop = AtomicBool::new(false);
-    // One album is shown, and the next is read.
     while shown_early(&rig) == 0 {
         run.prepare(&stop, &mut |_| {}).unwrap();
         run.commit(&rig.library).unwrap();
         run.save_progress(&rig.server).unwrap();
     }
-    run.prepare(&stop, &mut |_| {}).unwrap();
-    run.commit(&rig.library).unwrap();
     let before = tracks(&rig);
     assert_eq!(before.len(), 4);
     rig.cancel();
@@ -504,7 +656,7 @@ fn cancelled_scan_keeps_what_it_showed() {
     assert!(before.is_subset(&tracks(&rig)));
     let mut whole = rig_of(&five_albums());
     scan(&mut whole, AT_ONCE);
-    assert_eq!(catalog_but_times(&rig), catalog_but_times(&whole));
+    assert_eq!(catalog(&rig), catalog(&whole));
 }
 
 #[test]
