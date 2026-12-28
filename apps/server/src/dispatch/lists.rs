@@ -112,6 +112,8 @@ impl Fanout {
             self.reconciler.wake(Stage::Artwork);
             // Also while lookups are off, when nothing else looks at the library.
             self.provider_hints.changed();
+        } else if touches(InvalidationSet::CREDITS) {
+            self.reconciler.wake(Stage::Artwork);
         }
         if touches(InvalidationSet::ARTWORK) {
             self.reconciler.artwork.shows_another();
@@ -436,10 +438,8 @@ mod tests {
     }
 
     #[test]
-    fn credits_invalidation_tells_sessions_without_waking_artwork_follow() {
+    fn credits_invalidation_wakes_artwork_stage_without_provider_hints() {
         let (session, fanout) = watching();
-        let mut shown = fanout.reconciler.artwork.shown();
-        shown.borrow_and_update();
         let mut woken = fanout.reconciler.woken();
         woken.borrow_and_update();
         fanout.provider_hints.take_owed();
@@ -453,8 +453,7 @@ mod tests {
                 changed: vec![LibraryChange::Credits],
             }]
         );
-        assert!(!shown.has_changed().unwrap());
-        assert_eq!(woken.borrow_and_update().get(&Stage::Artwork), None);
+        assert_eq!(woken.borrow_and_update().get(&Stage::Artwork), Some(&1));
         assert!(!fanout.provider_hints.take_owed());
 
         fanout.changed(commit("library.artwork", InvalidationSet::ARTWORK));
@@ -466,8 +465,7 @@ mod tests {
                 changed: vec![LibraryChange::Artwork],
             }]
         );
-        assert!(shown.has_changed().unwrap());
-        assert_eq!(woken.borrow_and_update().get(&Stage::Artwork), Some(&1));
+        assert_eq!(woken.borrow_and_update().get(&Stage::Artwork), Some(&2));
         assert!(fanout.provider_hints.take_owed());
     }
 

@@ -28,14 +28,15 @@ impl InvalidationSet {
     /// What is found or decided about which album a release is changed. Nothing
     /// else shows it, so [`ALL_VISIBLE`](Self::ALL_VISIBLE) leaves it out.
     pub const IDENTIFICATION: Self = Self(1 << 5);
-    /// Which downloaded cover shows changed. It is no part of the catalog and of
-    /// nothing that a device is sent, so [`ALL_VISIBLE`](Self::ALL_VISIBLE)
-    /// leaves it out. What services offer marks nothing: the server tells of that
-    /// itself, while a listener looks at it.
+    /// Which downloaded album cover, artist portrait, or artist header shows changed.
+    /// It is no part of the catalog and of nothing that a device is sent, so
+    /// [`ALL_VISIBLE`](Self::ALL_VISIBLE) leaves it out. What services offer marks
+    /// nothing: the server tells of that itself, while a listener looks at it.
     pub const ARTWORK: Self = Self(1 << 6);
     /// Which downloaded portrait shows for somebody credited on an album changed.
     /// Only `albums.credits` shows it and no device is synced by it, so
-    /// [`ALL_VISIBLE`](Self::ALL_VISIBLE) leaves it out.
+    /// [`ALL_VISIBLE`](Self::ALL_VISIBLE) leaves it out. Fetched album credits
+    /// themselves are announced separately by the server.
     pub const CREDITS: Self = Self(1 << 7);
 
     /// Every user-visible library change (`MEMBERSHIP | METADATA | STATS | RATINGS`).

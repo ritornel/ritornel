@@ -995,11 +995,11 @@ pub(crate) fn show(write: &Write<'_>, offer: i64) -> Result<bool, Error> {
             |row| row.get("subject_kind"),
         )
         .optional()?;
-    if let Some(kind) = kind {
-        write.touch(display_invalidation(&kind));
-        return Ok(true);
-    }
-    Ok(false)
+    let Some(kind) = kind else {
+        return Ok(false);
+    };
+    write.touch(display_invalidation(&kind));
+    Ok(true)
 }
 
 /// Writes an answer in place of the one that this key had. An offer that is in both
@@ -1509,17 +1509,13 @@ impl Catalog {
                     ),
                     (image, PICKED),
                 )?;
-                {
-                    let mut hide = connection.prepare_cached(
-                        "DELETE FROM artwork_display
-                         WHERE image_id = ?1 AND override_own = 0
-                         RETURNING subject_kind",
-                    )?;
-                    let mut rows = hide.query([image])?;
-                    while let Some(row) = rows.next()? {
-                        let kind: String = row.get("subject_kind")?;
-                        write.touch(display_invalidation(&kind));
-                    }
+                let mut hide = connection.prepare_cached(
+                    "DELETE FROM artwork_display
+                     WHERE image_id = ?1 AND override_own = 0
+                     RETURNING subject_kind",
+                )?;
+                for kind in hide.query_map([image], |row| row.get::<_, String>("subject_kind"))? {
+                    write.touch(display_invalidation(&kind?));
                 }
                 connection.execute(
                     "UPDATE artwork_offer
