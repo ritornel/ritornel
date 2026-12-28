@@ -49,14 +49,14 @@ fn fetched(
     artist: i64,
 ) -> Result<Option<(Id, ArtworkSource)>, Error> {
     let fetched = connection
-        .prepare_cached(
+        .prepare_cached(concat!(
             "SELECT p.public_uuid, ad.source, ad.credit_line, ad.credit_url
              FROM artwork_display ad JOIN image p ON p.id = ad.image_id
              WHERE ad.subject_kind = ?1 AND ad.entity_id = ?2
-               AND (ad.override_own = 1 OR ?1 <> 'artist_portrait' OR NOT EXISTS (
-                 SELECT 1 FROM artist_image ap
-                 WHERE ap.artist_id = ad.entity_id AND ap.kind = 'portrait'))",
-        )?
+               AND (ad.override_own = 1 OR ?1 <> 'artist_portrait' OR ",
+            ritornel_store::folder_portrait!("?2"),
+            " IS NULL)"
+        ))?
         .query_row((role.name(), artist), |row| {
             let source = ArtworkSource {
                 source: row.get("source")?,

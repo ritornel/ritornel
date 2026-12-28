@@ -1089,12 +1089,17 @@ mod tests {
             "CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
                checksum BLOB NOT NULL, applied_at_ms INTEGER NOT NULL);
              INSERT INTO schema_migration VALUES (1, '0001_library', zeroblob(32), 0),
-               (2, '0002_listener_ratings', zeroblob(32), 0),
-               (3, '0003_invented', zeroblob(32), 0),
-               (4, '0004_invented', zeroblob(32), 0);
+               (2, '0002_listener_ratings', zeroblob(32), 0);
              CREATE TABLE library_meta (id INTEGER PRIMARY KEY, library_id BLOB NOT NULL);",
         )
         .unwrap();
+        for version in 3..=crate::LIBRARY_SCHEMA_VERSION + 1 {
+            db.execute(
+                "INSERT INTO schema_migration VALUES (?1, ?2, zeroblob(32), 0)",
+                (version, format!("{version:04}_invented")),
+            )
+            .unwrap();
+        }
         db.execute("INSERT INTO library_meta VALUES (1, ?1)", [[0x02_u8; 16]])
             .unwrap();
         drop(db);

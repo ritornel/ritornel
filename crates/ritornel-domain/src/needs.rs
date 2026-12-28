@@ -145,13 +145,11 @@ pub struct DecisionFacts {
     pub policy: String,
     /// The version of how replies were read for it.
     pub reader: String,
-    /// The step that decided it.
-    pub step: Option<String>,
     /// Whether an album was attached, or a tie found. Neither is looked for again
     /// under a policy that keeps it.
     pub is_settled: bool,
-    /// Whether it is a match that is left to the listener.
-    pub is_suggested: bool,
+    /// An automatic subset whose omitted media are audio or unknown.
+    pub missing_audio: bool,
     /// Whether it was made of the evidence there is now.
     pub is_of_evidence: bool,
     /// Whether the files name what is attached, so that another search would find
@@ -165,18 +163,27 @@ impl DecisionFacts {
     /// Whether this policy would have decided the same. What a policy shipped before
     /// it settled counts as its own. What a listener's own settings decided does not.
     pub fn is_in_force(&self, policy: &identify::Policy) -> bool {
-        self.policy == policy.recorded_version()
-            || self.is_settled && policy.keeps_matches_of(&self.policy)
-            || self.is_suggested
-                && self.step.as_deref() == Some("toc")
-                && policy.keeps_toc_suggestion_of(&self.policy)
+        !(self.is_settled && self.missing_audio)
+            && (self.policy == policy.recorded_version()
+                || self.is_settled && policy.keeps_matches_of(&self.policy))
     }
 
     /// Whether it needs no other. `reader` is how replies are read now, where anybody
     /// can be asked.
     pub fn is_answer(&self, policy: &identify::Policy, reader: Option<&str>) -> bool {
         let stands = self.is_of_evidence && self.is_in_force(policy) || self.is_named;
-        stands && reader.is_none_or(|reader| reader == self.reader && !self.is_partial)
+        // The second disc reader adds evidence for the new guards. Older
+        // settled matches need no new lookup for those additions alone.
+        let compatible = |reader: &str| {
+            policy.keeps_matches_of(&self.policy)
+                && self
+                    .reader
+                    .strip_suffix("musicbrainz discs 1")
+                    .is_some_and(|prefix| {
+                        reader.strip_suffix("musicbrainz discs 2") == Some(prefix)
+                    })
+        };
+        stands && reader.is_none_or(|r| !self.is_partial && (r == self.reader || compatible(r)))
     }
 }
 

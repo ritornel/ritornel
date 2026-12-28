@@ -1102,6 +1102,14 @@ pub(crate) struct AlbumCreditsArgs {
 pub(crate) enum IdentificationCommand {
     /// List what was found and decided, newest releases first.
     List(IdentificationListArgs),
+    /// Compare the files with saved candidates, without an online lookup.
+    Compare {
+        /// The release ID from `identification list`.
+        #[arg(value_name = "release")]
+        release: String,
+        #[command(flatten)]
+        server: ServerArgs,
+    },
     /// Accept the album that is listed for a release.
     Accept(MatchArgs),
     /// Refuse the album that is listed for a release.
