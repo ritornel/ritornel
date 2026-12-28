@@ -377,12 +377,18 @@ fn an_old_derived_zone_is_rebuilt_from_the_original_observation() {
 
 #[test]
 fn plays_of_two_rules_need_a_rebuild() {
-    let other = PlayRule {
-        version: PlayRule::CURRENT.version + 1,
+    let rule = |version| PlayRule {
+        version,
         ..PlayRule::CURRENT
     };
-    let (now, then) = (PlayRule::CURRENT, other);
-    for rules in [[then, now, now], [now, now, then]] {
+    let now = PlayRule::CURRENT;
+    let (older, newer) = (rule(now.version - 1), rule(now.version + 1));
+    for rules in [
+        [older, now, now],
+        [now, now, older],
+        [newer, now, now],
+        [now, now, newer],
+    ] {
         let at = library();
         for (n, rule) in (1_u8..).zip(rules) {
             let start = T0 + i64::from(n) * 5 * MINUTE;

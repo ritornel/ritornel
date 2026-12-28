@@ -433,6 +433,10 @@ fn scan_with(
             return finish(JobState::Canceled, None);
         }
         if finished.is_some() {
+            let plays = core.with_library(|_, library| crate::server::recheck_plays(library));
+            if let Some(Err(failed)) = plays {
+                error!(job_id = %job_id, error = %failed, "the plays could not be checked");
+            }
             return finish(JobState::Succeeded, None);
         }
     }

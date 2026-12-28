@@ -827,6 +827,20 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
         .map(|done| info!(%done, "history is derived again under the play rule in force"))
 }
 
+/// Looks at every play, as a start does not, and derives them again if any
+/// was judged by another rule. The worker calls it after each scan.
+pub(crate) fn recheck_plays(
+    library: &ritornel_engine::LibraryStore,
+) -> Result<(), ritornel_engine::Error> {
+    let history = library.history();
+    if library.is_rebuilding_history() || !history.any_play_needs_rebuild()? {
+        return Ok(());
+    }
+    warn!("plays that a start would have missed are derived again");
+    history.rebuild_history(HISTORY_REBUILD, false, |_| String::new())?;
+    Ok(())
+}
+
 /// Catches up any unprojected catalog writes (`projected_catalog_revision <
 /// catalog_revision`) before the server starts serving reads, without the
 /// interactive 30-second RPC deadline.
@@ -1054,6 +1068,28 @@ mod tests {
             .unwrap();
         start_and_stop(&data).await;
         assert_eq!((count(stale_play), count(stale_facts)), (1, 1));
+    }
+
+    /// Opening a library, which migrates it, and backing it up leave the
+    /// marks as another build made them, whatever the clock says.
+    #[test]
+    fn opened_and_restored_libraries_keep_marks_of_another_build() {
+        let scratch = Scratch::new();
+        let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
+        drop(left_by_another_build(&data, &root));
+        opened(&data).close().unwrap();
+        let path = data.join("library.db");
+        let copy = scratch.path().join("copy.db");
+        let copied = ritornel_engine::backup::copy_online_library(&path, &copy, 0).unwrap();
+        assert_ne!(
+            copied,
+            ritornel_engine::backup::OnlineLibraryBackup::Settling
+        );
+        std::fs::rename(&copy, &path).unwrap();
+        let library = opened(&data);
+        assert!(!library.catalog_is_current().unwrap());
+        assert!(library.history().history_needs_rebuild().unwrap());
+        library.close().unwrap();
     }
 
     /// A start cut off once the catalog has caught up, which derives plays

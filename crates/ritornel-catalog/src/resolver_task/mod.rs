@@ -227,7 +227,7 @@ impl Catalog {
                        JOIN source_item_revision sr ON sr.id = si.current_revision_id
                        LEFT JOIN source_item_facts f ON f.revision_id = sr.id
                        WHERE si.item_kind = 'file'
-                         AND (f.revision_id IS NULL OR f.extractor_version <> ?1)
+                         AND (f.revision_id IS NULL OR f.extractor_version <> ?1 OR NOT f.gain_read)
                      ) OR EXISTS (
                        SELECT 1 FROM source_item si
                        JOIN source_item_revision sr ON sr.id = si.current_revision_id

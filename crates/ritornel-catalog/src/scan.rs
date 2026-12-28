@@ -1088,7 +1088,11 @@ impl ScanRun {
                 }
             }
             Phase::Resolve => {
-                if self.dirty || library.needs_resolving()? {
+                let stale = !self.dirty && library.needs_resolving()?;
+                if stale && library.catalog_is_current()? {
+                    tracing::warn!("a scan found stale files that a start would have missed");
+                }
+                if self.dirty || stale {
                     self.label = Some("resolving".to_owned());
                     let request = self.next_step();
                     match library.resolve_with(request, self.cancel.clone())? {

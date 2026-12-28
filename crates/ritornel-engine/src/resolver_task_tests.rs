@@ -932,25 +932,38 @@ fn catch_up_with_equal_watermarks_runs_when_versions_are_stale() {
 
 #[test]
 fn catalog_is_current_only_as_this_build_left_it_projected() {
-    let (rig, _, _) = two_album_rig();
-    assert!(rig.library.catalog_is_current().unwrap());
-    for stale in [
-        "UPDATE library_meta SET catalog_revision = catalog_revision + 1",
-        "UPDATE library_meta SET derived_schema_version = derived_schema_version + 1",
-        "UPDATE library_meta SET normalizer_version = normalizer_version + 1",
-        "UPDATE library_setting SET value_json = json_set(value_json, '$.extractor', 1)
-         WHERE key = 'identity.versions'",
-        "DELETE FROM library_setting WHERE key = 'identity.versions'",
-    ] {
+    let current_after = |change: String| {
         let (rig, _, _) = two_album_rig();
         let scoped = req("test.stale").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
         rig.library
             .write(scoped, move |write| {
-                write.connection().execute(stale, [])?;
+                write.connection().execute_batch(&change)?;
                 Ok(String::new())
             })
             .unwrap();
-        assert!(!rig.library.catalog_is_current().unwrap(), "{stale}");
+        rig.library.catalog_is_current().unwrap()
+    };
+    assert!(current_after(String::new()));
+    // Another build's, whether older or newer.
+    for by in ["- 1", "+ 1"] {
+        for version in ["extractor", "resolver", "catalog"] {
+            let change = format!(
+                "UPDATE library_setting SET value_json = json_set(
+                   value_json, '$.{version}', value_json ->> '$.{version}' {by})
+                 WHERE key = 'identity.versions'"
+            );
+            assert!(!current_after(change), "{version} {by}");
+        }
+        let change =
+            format!("UPDATE library_meta SET normalizer_version = normalizer_version {by}");
+        assert!(!current_after(change), "normalizer {by}");
+    }
+    for change in [
+        "UPDATE library_meta SET derived_schema_version = derived_schema_version + 1",
+        "UPDATE library_meta SET catalog_revision = catalog_revision + 1",
+        "DELETE FROM library_setting WHERE key = 'identity.versions'",
+    ] {
+        assert!(!current_after(change.to_owned()), "{change}");
     }
 }
 

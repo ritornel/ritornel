@@ -448,7 +448,7 @@ pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static
         ),
         Code::ReplayGainUnread => (
             "Some of the library’s volume levels haven’t been read.",
-            "They’re part of every file’s tags, so nothing syncs until they are. A scan reads them only for files that have changed.",
+            "They’re part of every file’s tags, so nothing syncs until they are. The next scan reads them.",
         ),
         Code::SyncFailed => (
             "The last sync failed.",

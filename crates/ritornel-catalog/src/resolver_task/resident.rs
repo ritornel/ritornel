@@ -245,8 +245,10 @@ fn load_items(
     }
     drop(cover_stmt);
 
+    // Facts whose ReplayGain is unread are extracted again, which reads it.
     let mut facts_stmt = connection.prepare_cached(
-        "SELECT extractor_version, claims_json FROM source_item_facts WHERE revision_id = ?1",
+        "SELECT iif(gain_read, extractor_version, 0), claims_json
+         FROM source_item_facts WHERE revision_id = ?1",
     )?;
     let mut payload_stmt = connection.prepare_cached(
         "SELECT CAST(zstd_decompress(payload_zstd) AS TEXT)
@@ -276,13 +278,12 @@ fn load_items(
                             Some((_, saved)) => serde_json::from_str(saved)?,
                             None => Vec::new(),
                         };
-                        (claims, None)
+                        (claims, GainTags::default())
                     } else {
-                        let (claims, gain) = extract_from_payload(&json)?;
-                        (claims, Some(gain))
+                        extract_from_payload(&json)?
                     };
                     let mut upsert = facts_upsert(rev_id, &claims)?;
-                    upsert.gain = gain;
+                    upsert.gain = Some(gain);
                     pending_facts.push(upsert);
                     Facts::from_claims(&claims)
                 }
@@ -353,7 +354,8 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
 
     let cached_facts: HashMap<i64, (i64, String)> = rows(
         connection,
-        "SELECT revision_id, extractor_version, claims_json FROM source_item_facts",
+        "SELECT revision_id, iif(gain_read, extractor_version, 0), claims_json
+         FROM source_item_facts",
         |r| {
             Ok((
                 r.get::<_, i64>(0)?,
