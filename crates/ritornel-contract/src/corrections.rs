@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Receipt;
-use crate::{CommandId, DecisionId, ProposalId, ReleaseId, SourceItemId};
+use crate::{ArtistId, CommandId, DecisionId, ProposalId, ReleaseId, SourceItemId};
 
 /// What a MusicBrainz ID is: a UUID in lower case. A field that holds one is
 /// named `mb…Id`, and is a string with this pattern, not an entity ID.
@@ -362,8 +362,12 @@ pub enum CurationApplyParams {
     Confirm(ConfirmParams),
     /// Says no to one.
     Decline(DeclineParams),
-    /// Says releases are separate albums.
+    /// Says releases are separate albums, or artists are separate artists.
     KeepApart(KeepApartParams),
+    /// Says two artists, or two releases, are one.
+    Merge(MergeParams),
+    /// Takes apart the discs of a release that the hub put together.
+    Split(SplitParams),
     /// Takes earlier answers back.
     Undo(UndoParams),
 }
@@ -375,6 +379,8 @@ impl CurationApplyParams {
             Self::Confirm(params) => params.command_id,
             Self::Decline(params) => params.command_id,
             Self::KeepApart(params) => params.command_id,
+            Self::Merge(params) => params.command_id,
+            Self::Split(params) => params.command_id,
             Self::Undo(params) => params.command_id,
         }
     }
@@ -421,7 +427,7 @@ pub struct Choice {
 }
 
 /// The params of `curation.preview`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreviewParams {
@@ -437,6 +443,14 @@ pub struct PreviewParams {
     #[serde(default)]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<DecisionId>>"))]
     pub undo_decision_ids: Vec<DecisionId>,
+    /// Or two artists, to preview a merge of the first into the second.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtistId>>"))]
+    pub merge_artist_ids: Vec<ArtistId>,
+    /// Or two releases, in the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<ReleaseId>>"))]
+    pub merge_release_ids: Vec<ReleaseId>,
 }
 
 /// One album as a preview shows it.
@@ -465,6 +479,19 @@ pub struct AlbumShape {
     pub tracks: u32,
 }
 
+/// One artist as a preview shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistShape {
+    /// Their name.
+    pub name: String,
+    /// How many albums they are credited on.
+    pub albums: u32,
+    /// How many tracks they are credited on.
+    pub tracks: u32,
+}
+
 /// The result of `curation.preview`: the albums the files are on now,
 /// with everything else on them, and the albums they would be on. Nothing
 /// is written.
@@ -478,6 +505,14 @@ pub struct PreviewShown {
     pub now: Vec<AlbumShape>,
     /// The albums after.
     pub after: Vec<AlbumShape>,
+    /// For a merge of artists, or an undo that is about artists: those artists now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtistShape>>"))]
+    pub artists_now: Vec<ArtistShape>,
+    /// The same artists after.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtistShape>>"))]
+    pub artists_after: Vec<ArtistShape>,
     /// For an undo: every answer it would undo, those asked for and those
     /// resting on them, oldest first. Empty for choices.
     pub undoes_decision_ids: Vec<DecisionId>,
@@ -583,7 +618,8 @@ pub struct DeclineParams {
     pub stop_asking: bool,
 }
 
-/// The params of a `curation.apply` that keeps apart: two albums never to be one.
+/// The params of a `curation.apply` that keeps apart: two albums, or two artists,
+/// never to be one. It names two of either.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -592,7 +628,48 @@ pub struct KeepApartParams {
     pub command_id: CommandId,
     /// Two releases, by their IDs: the files on each now are never put on
     /// one release, or in one release group, with the other's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<ReleaseId>>"))]
     pub release_ids: Vec<ReleaseId>,
+    /// Or two artists, by their IDs. One may be a name that the other is
+    /// [also tagged as](crate::ArtistPage::also_tagged_as), which then has a page of
+    /// its own again. This goes before a merge of the two.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtistId>>"))]
+    pub artist_ids: Vec<ArtistId>,
+}
+
+/// The params of a `curation.apply` that merges: two artists, or two releases, that
+/// are one. It names two of either, and the first is joined to the second.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MergeParams {
+    /// The command's ID, made by the client.
+    pub command_id: CommandId,
+    /// The two artists. Two that the files give different MusicBrainz IDs, or
+    /// that are kept apart, are refused as `invalid`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtistId>>"))]
+    pub artist_ids: Vec<ArtistId>,
+    /// Or the two releases, whose files are then on one. Two that are kept apart
+    /// are refused as `invalid`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<ReleaseId>>"))]
+    pub release_ids: Vec<ReleaseId>,
+}
+
+/// The params of a `curation.apply` that splits a release that the hub put together
+/// of several folders: each of its [discs](crate::AlbumPage::discs) is an album
+/// again, until this is undone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SplitParams {
+    /// The command's ID, made by the client.
+    pub command_id: CommandId,
+    /// The release.
+    pub release_id: ReleaseId,
 }
 
 /// The params of a `curation.apply` that undoes.
@@ -615,8 +692,10 @@ open_enum! {
         Decline = "decline",
         /// Ask no more about a proposal's files.
         StopAsking = "stop_asking",
-        /// Never put two albums' files on one album.
+        /// Never put two albums' files on one album, or take two artists for one.
         KeepApart = "keep_apart",
+        /// Two artists, or two releases, are one.
+        Merge = "merge",
         /// The undo of an earlier answer.
         Undo = "undo",
     }
@@ -648,7 +727,7 @@ pub struct Answer {
     #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
     pub mb_release_id: Option<String>,
     /// For a yes or a no to a candidate: the album's title, as it was
-    /// shown.
+    /// shown. For a merge, a split or a keep-apart: what it was about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// For an undo: the answer it undid.

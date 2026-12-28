@@ -31,6 +31,7 @@ mod credits;
 mod layouts;
 mod list_size;
 mod one_release;
+mod reconciliation;
 mod refused_covers;
 mod search;
 mod state;

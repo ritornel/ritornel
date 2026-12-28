@@ -13,36 +13,41 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use ritornel_contract::{
     Answer, AnswerEvidence, AnswerGot, AnswerList, AnswerVerb, AnsweredCandidate, AnsweredLayout,
     AnsweredReply, AnswersParams, Confirmation, Count, DeclineParams, FileFacts, Id, LayoutMethod,
-    Nearest, Penalties as WirePenalties, Review, ReviewCause, ReviewList,
+    Nearest, Penalties as WirePenalties, PreviewShown, Review, ReviewCause, ReviewList,
 };
 use ritornel_domain::Policy;
 use ritornel_domain::key::{
-    DecisionKey, EntityKey, Key, KeyTag, RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey,
-    TrackKey,
+    ArtistIdKey, DecisionKey, EntityKey, Key, KeyTag, RecordingKey, ReleaseGroupKey, ReleaseKey,
+    SourceItemKey, TrackKey,
 };
 use ritornel_domain::layout::LAYOUT_VERSION;
 use ritornel_domain::library::{
-    Decision, Evidence, ExistingRelease, Item, Join, Kind, Library, MetadataEdit, Penalties, Ref,
-    Resolution, WithheldCause, follow_merge,
+    Decision, DiscSet, Evidence, ExistingRelease, Item, Join, Kind, Library, MetadataEdit,
+    Penalties, Ref, Resolution, WithheldCause, follow_merge,
 };
 use ritornel_domain::normalize::{NORMALIZER_VERSION, normalize};
 use ritornel_domain::propose::PROPOSER_VERSION;
 use ritornel_domain::reply::READER_VERSION;
-use ritornel_domain::values::{self, Value};
+use ritornel_domain::values::{self, Origin, Value};
 use ritornel_store::{ExcludeRecord, active_curation_rows};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::library_store::Write;
+use crate::reconciliation::{StoredSet, set_of};
 use crate::resolver_task::{
-    EvidenceCache, Plan, ProjectedWrite, Shown, StoredValue, disagree, evidence_key, file_value,
-    load_in, method, paths_of, reset_answers_for_undo, revision, rows, unsigned, watermarks,
+    EvidenceCache, Plan, ProjectedWrite, ResidentCatalog, Shown, StoredValue, disagree,
+    evidence_key, file_value, load_in, method, paths_of, preview_shown, reset_answers_for_undo,
+    revision, rows, unsigned, watermarks,
 };
+use crate::walk::folder_of;
 use crate::{Catalog, Error, WriteRequest, Written};
 
 const ANSWERS_PAGE: u32 = 50;
 const ANSWERS_PAGE_MAX: u32 = 500;
+/// What a keep-apart of two artists is about.
+const ARTIST: &str = "artist";
 const NO_ACTIVE_EDIT: &str = "no active metadata edit";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -80,6 +85,12 @@ struct AnswerRecord {
     left: Vec<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     right: Vec<i64>,
+    /// The discs of a release that was split: each apart from all the others.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<Vec<i64>>,
+    /// Two artists that are kept apart, by their rows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artists: Vec<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     layout_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,12 +123,15 @@ struct AliasRecord {
     normalizer_version: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EntityMergeRecord {
     entity_kind: String,
     from_entity_id: i64,
     to_entity_id: i64,
+    /// What the two were called, to show. Rows from before a call wrote them have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -139,6 +153,11 @@ pub(crate) enum DecisionKind {
     Decline,
     StopAsking,
     KeepApart,
+    /// Two artists, or two releases, are one.
+    EntityMerge,
+    /// These folders are the discs of one release. A rule says so and no person: see
+    /// `reconciliation.rs`.
+    DiscSet,
     MetadataEdit,
     /// This release is that album. See `match_decisions.rs`.
     MatchChoice,
@@ -158,6 +177,8 @@ impl DecisionKind {
             Self::Decline => "decline",
             Self::StopAsking => "stop_asking",
             Self::KeepApart => "keep_apart",
+            Self::EntityMerge => "entity_merge",
+            Self::DiscSet => "disc_set",
             Self::MetadataEdit => "metadata_edit",
             Self::MatchChoice => "match_choice",
             Self::MatchRefusal => "match_refusal",
@@ -211,6 +232,31 @@ fn insert_decision_with_id<T: Serialize>(
     Ok((connection.last_insert_rowid(), id))
 }
 
+/// Appends one immutable row that no person asked for.
+pub(crate) fn insert_rule<T: Serialize>(
+    write: &Write<'_>,
+    kind: DecisionKind,
+    record: &T,
+    withdraws_id: Option<i64>,
+) -> Result<(), Error> {
+    write
+        .connection()
+        .prepare_cached(
+            "INSERT INTO curation_decision
+               (public_uuid, kind, decision_origin, record, withdraws_id, decided_at_ms, rev)
+             VALUES (?1, ?2, 'rule', ?3, ?4, ?5, ?6)",
+        )?
+        .execute(rusqlite::params![
+            write.new_id()?.as_bytes(),
+            kind.as_str(),
+            serde_json::to_string(record)?,
+            withdraws_id,
+            write.now_ms(),
+            write.rev(),
+        ])?;
+    Ok(())
+}
+
 /// Applies pre-fetched active `(id, kind, record)` rows from `curation_decision`
 /// onto `library`, skipping any IDs in `undone`.
 pub(crate) fn apply_active_decision_rows(
@@ -221,7 +267,10 @@ pub(crate) fn apply_active_decision_rows(
 ) -> Result<(), Error> {
     let mut confirm_values: Vec<(i64, StoredValue)> = Vec::new();
     let mut raw_joins: Vec<StoredJoin> = Vec::new();
-    let item_keys = |ids: Vec<i64>| ids.into_iter().map(SourceItemKey::from_raw).collect();
+    let mut raw_sets: Vec<StoredSet> = Vec::new();
+    let item_keys = |ids: Vec<i64>| -> Vec<SourceItemKey> {
+        ids.into_iter().map(SourceItemKey::from_raw).collect()
+    };
     for (id, kind, record) in decisions {
         if undone.contains(&id) {
             continue;
@@ -250,6 +299,19 @@ pub(crate) fn apply_active_decision_rows(
                             .stop_asking
                             .push((rec.about, item_keys(rec.items)));
                     }
+                    "keep_apart" if rec.about.as_deref() == Some(ARTIST) => {
+                        if let [one, other] = rec.artists[..] {
+                            let pair = [one, other].map(ArtistIdKey::from_raw);
+                            library.noes.artists_apart.push(pair.into());
+                        }
+                    }
+                    "keep_apart" if !rec.parts.is_empty() => {
+                        let mut parts: Vec<_> = rec.parts.into_iter().map(item_keys).collect();
+                        while let Some(one) = parts.pop() {
+                            let others = parts.iter().map(|other| (other.clone(), one.clone()));
+                            library.noes.apart.extend(others);
+                        }
+                    }
                     "keep_apart" if rec.about.as_deref().is_none_or(|a| a == "album") => {
                         library
                             .noes
@@ -259,6 +321,7 @@ pub(crate) fn apply_active_decision_rows(
                     _ => {}
                 }
             }
+            "disc_set" => raw_sets.push(serde_json::from_str(&record)?),
             "metadata_edit" => {
                 let rec: MetadataEditRecord = serde_json::from_str(&record)?;
                 if let Some(entity_kind) = Kind::parse_entity_kind(&rec.entity_kind) {
@@ -359,7 +422,15 @@ pub(crate) fn apply_active_decision_rows(
         });
     }
 
-    if !confirm_values.is_empty() {
+    // What a person said of any of the files goes before a disc set.
+    let said: HashSet<i64> = confirm_values.iter().map(|(_, value)| value.item).collect();
+    let by_person = |set: &DiscSet| {
+        let mut files = set.discs.iter().flat_map(|(_, files)| files);
+        files.any(|file| said.contains(&file.raw()))
+    };
+    let sets = raw_sets.iter().filter_map(|set| set.in_force(library));
+    let sets: Vec<DiscSet> = sets.filter(|set| !by_person(set)).collect();
+    if !(confirm_values.is_empty() && sets.is_empty()) {
         // The newest answer to give a field is in force for it, and for
         // every field of an album credit when it gives one of them.
         let mut newest: HashMap<(i64, &str), i64> = HashMap::new();
@@ -375,6 +446,7 @@ pub(crate) fn apply_active_decision_rows(
                 newest.get(&(value.item, values::group_of(&value.field))) == Some(answer)
             })
             .filter_map(|(_, value)| value.value())
+            .chain(sets.iter().flat_map(set_values))
             .collect();
         if let Some(base_facts) = base_facts {
             let touched: HashSet<SourceItemKey> = in_force.iter().map(|v| v.item).collect();
@@ -387,8 +459,48 @@ pub(crate) fn apply_active_decision_rows(
             }
         }
         values::apply(library, &in_force);
+        library.disc_sets.extend(sets);
     }
     Ok(())
+}
+
+/// What a disc set says of its files: the release that has them, and which disc of
+/// it each is on.
+fn set_values(set: &DiscSet) -> impl Iterator<Item = Value> {
+    set.discs.iter().flat_map(move |(disc, files)| {
+        files.iter().flat_map(move |file| {
+            let of = [
+                ("mb_release", set.release.clone()),
+                ("disc_number", disc.to_string()),
+            ];
+            of.map(|(field, value)| Value {
+                item: *file,
+                field,
+                ordinal: 0,
+                value: Some(value),
+                origin: Origin::Catalog,
+            })
+        })
+    })
+}
+
+impl AnswerRecord {
+    /// One that says which versions it was given by.
+    fn of_now() -> Self {
+        Self {
+            layout_version: Some(LAYOUT_VERSION),
+            reader_version: Some(READER_VERSION),
+            proposer_version: Some(PROPOSER_VERSION),
+            ..Self::default()
+        }
+    }
+
+    /// Every file that it is about.
+    fn files(&self) -> impl Iterator<Item = i64> {
+        let parts = self.parts.iter().flatten();
+        let sides = self.left.iter().chain(&self.right);
+        self.items.iter().chain(sides).chain(parts).copied()
+    }
 }
 
 /// The row of a release, or of the one it was joined to.
@@ -537,7 +649,7 @@ pub(crate) fn asked_to_undo(connection: &Connection, answers: &[Id]) -> Result<V
                     "an undo is not undone; to say it again, answer again",
                 ));
             }
-            "confirm" | "decline" | "stop_asking" | "keep_apart" => {}
+            "confirm" | "decline" | "stop_asking" | "keep_apart" | "entity_merge" => {}
             _ => return Err(Error::NotFound("no such answer")),
         }
         if undone || found.contains(&row) {
@@ -550,7 +662,13 @@ pub(crate) fn asked_to_undo(connection: &Connection, answers: &[Id]) -> Result<V
 
 /// Values, touched file IDs, and public IDs for the decisions in `all` (used
 /// by `curation.preview` of an undo).
-pub(crate) type UndoPreview = (Vec<(i64, String, u32)>, BTreeSet<i64>, Vec<Id>);
+pub(crate) struct UndoPreview {
+    pub(crate) said: Vec<(i64, String, u32)>,
+    pub(crate) touched: BTreeSet<i64>,
+    /// The rows of the artists that an answer merged or kept apart.
+    pub(crate) artists: BTreeSet<i64>,
+    pub(crate) undoes: Vec<Id>,
+}
 
 pub(crate) fn undo_preview_items(
     connection: &Connection,
@@ -558,22 +676,38 @@ pub(crate) fn undo_preview_items(
 ) -> Result<UndoPreview, Error> {
     let mut said = Vec::new();
     let mut touched = BTreeSet::new();
+    let mut artists = BTreeSet::new();
     let mut undoes = Vec::new();
     for &id in all {
-        let (public, record): ([u8; 16], String) = connection.query_row(
-            "SELECT public_uuid, record FROM curation_decision WHERE id = ?1",
+        let (public, kind, record): ([u8; 16], String, String) = connection.query_row(
+            "SELECT public_uuid, kind, record FROM curation_decision WHERE id = ?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         undoes.push(Id::from_bytes(public));
         let rec: AnswerRecord = serde_json::from_str(&record)?;
-        for value in rec.values {
+        for value in &rec.values {
             touched.insert(value.item);
-            said.push((value.item, value.field, value.ordinal));
+            said.push((value.item, value.field.clone(), value.ordinal));
         }
-        touched.extend(rec.items.into_iter().chain(rec.left).chain(rec.right));
+        touched.extend(rec.files());
+        artists.extend(&rec.artists);
+        if kind == DecisionKind::EntityMerge.as_str() {
+            let merge: EntityMergeRecord = serde_json::from_str(&record)?;
+            let both = [merge.from_entity_id, merge.to_entity_id];
+            match Kind::parse_entity_kind(&merge.entity_kind) {
+                Some(Kind::Artist) => artists.extend(both),
+                Some(Kind::Release) => touched.extend(files_of(connection, merge.to_entity_id)?),
+                _ => {}
+            }
+        }
     }
-    Ok((said, touched, undoes))
+    Ok(UndoPreview {
+        said,
+        touched,
+        artists,
+        undoes,
+    })
 }
 
 fn resolved_releases_by_item(
@@ -727,11 +861,11 @@ fn kept_id<K: ritornel_contract::IdKind>(text: &str) -> Option<ritornel_contract
 /// Filter selecting ledger decisions surfaced by `curation.answers` and
 /// `curation.answer`.
 const ANSWER_LEDGER_PREDICATE: &str =
-    "(d.kind IN ('confirm', 'decline', 'stop_asking', 'keep_apart')
+    "(d.kind IN ('confirm', 'decline', 'stop_asking', 'keep_apart', 'entity_merge')
   OR (d.kind = 'withdraw' AND EXISTS (
     SELECT 1 FROM curation_decision t
     WHERE t.id = d.withdraws_id
-      AND t.kind IN ('confirm', 'decline', 'stop_asking', 'keep_apart')
+      AND t.kind IN ('confirm', 'decline', 'stop_asking', 'keep_apart', 'entity_merge')
   )))";
 
 const ANSWER_SELECT: &str = "SELECT d.id, d.public_uuid, d.kind, d.record,
@@ -758,10 +892,8 @@ fn decode_answer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Answer, serde
         ),
         "decline" => (AnswerVerb::Decline, unique_count(rec.items)),
         "stop_asking" => (AnswerVerb::StopAsking, unique_count(rec.items)),
-        "keep_apart" => (
-            AnswerVerb::KeepApart,
-            unique_count(rec.left.into_iter().chain(rec.right).collect()),
-        ),
+        "keep_apart" => (AnswerVerb::KeepApart, unique_count(rec.files().collect())),
+        "entity_merge" => (AnswerVerb::Merge, 0),
         _ => (AnswerVerb::Undo, 0),
     };
     let evidence = rec.evidence.unwrap_or_default();
@@ -778,7 +910,7 @@ fn decode_answer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Answer, serde
         mb_release_group_id: said("/candidate/mbReleaseGroupId").or(rec.candidate),
         kind: rec.proposal_kind,
         mb_release_id: said("/candidate/mbReleaseId"),
-        title: said("/candidate/title"),
+        title: said("/candidate/title").or_else(|| said("/title")),
         undoes_decision_id: undoes.map(Into::into),
         undone_by_decision_id: undone_by.map(Into::into),
         files: u32::try_from(files).unwrap_or(u32::MAX),
@@ -845,6 +977,146 @@ fn entity_id_by_public(connection: &Connection, kind: Kind, entity: Id) -> Resul
         )
         .optional()?
         .ok_or(Error::NotFound("no such entity"))
+}
+
+fn two<const N: usize>(ids: &[Id], why: &'static str) -> Result<[Id; N], Error> {
+    ids.try_into().map_err(|_| Error::Invalid(why))
+}
+
+/// What artists or releases are called, to tell an answer about them by.
+fn titles<const N: usize>(
+    connection: &Connection,
+    kind: &str,
+    entities: [Id; N],
+) -> Result<String, Error> {
+    let name = match kind {
+        "artist" => "display_name",
+        _ => "display_title",
+    };
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT coalesce({name}, '') FROM {kind} WHERE public_uuid = ?1"
+    ))?;
+    let mut all: Vec<String> = Vec::new();
+    for entity in entities {
+        let title = statement.query_row([entity.as_bytes()], |row| row.get(0));
+        all.extend(title.optional()?);
+    }
+    Ok(all.join(" / "))
+}
+
+/// The record of a merge of the first of these into the second, each taken for what it
+/// leads to by now.
+fn merge_record(
+    connection: &Connection,
+    kind: Kind,
+    entities: [Id; 2],
+) -> Result<EntityMergeRecord, Error> {
+    let canonical = |entity| -> Result<i64, Error> {
+        let row = entity_id_by_public(connection, kind, entity)?;
+        let sql = "SELECT successor_id FROM entity_successor WHERE entity_id = ?1";
+        let successor = connection.query_row(sql, [row], |found| found.get(0));
+        Ok(successor.optional()?.unwrap_or(row))
+    };
+    let [from, to] = entities.map(canonical);
+    let (from_entity_id, to_entity_id) = (from?, to?);
+    if from_entity_id == to_entity_id {
+        return Err(Error::Invalid("the two are one already"));
+    }
+    let title = titles(connection, kind.entity_kind(), entities)?;
+    Ok(EntityMergeRecord {
+        entity_kind: kind.entity_kind().to_owned(),
+        from_entity_id,
+        to_entity_id,
+        evidence: Some(serde_json::json!({ "title": title })),
+    })
+}
+
+/// The library as one more answer would leave it.
+struct Simulated<'a> {
+    resident: &'a ResidentCatalog,
+    library: Library,
+    resolved: Resolution,
+    merged: Option<(i64, i64)>,
+}
+
+impl<'a> Simulated<'a> {
+    fn of(
+        resident: &'a ResidentCatalog,
+        snap: crate::resolver_task::Watermarks,
+        kind: DecisionKind,
+        record: &impl Serialize,
+    ) -> Result<Self, Error> {
+        let shown = &resident.shown;
+        let (cat_rev, proj_rev) = (shown.catalog_revision, shown.projected_catalog_revision);
+        Catalog::check_watermarks(cat_rev, proj_rev, snap)?;
+        let mut library = resident.library.clone();
+        let record = serde_json::to_string(record)?;
+        let merge: Option<EntityMergeRecord> = match kind {
+            DecisionKind::EntityMerge => Some(serde_json::from_str(&record)?),
+            _ => None,
+        };
+        let mut decisions = resident.raw_curation.clone();
+        decisions.push((i64::MAX, kind.as_str().to_owned(), record));
+        reset_answers_for_undo(
+            &mut library,
+            &resident.base_facts,
+            &decisions,
+            &HashSet::new(),
+        )?;
+        let resolved = ritornel_domain::resolve(&library, &Policy::current());
+        Ok(Self {
+            resident,
+            library,
+            resolved,
+            merged: merge.map(|of| (of.from_entity_id, of.to_entity_id)),
+        })
+    }
+
+    fn new(
+        resident: &'a ResidentCatalog,
+        snap: crate::resolver_task::Watermarks,
+        merge: &EntityMergeRecord,
+    ) -> Result<Self, Error> {
+        Self::of(resident, snap, DecisionKind::EntityMerge, merge)
+    }
+
+    /// Whether anything shown changes.
+    fn moves(self) -> bool {
+        let version = Policy::current().version;
+        let shown = &self.resident.shown;
+        Plan::new(self.resolved, &self.library, shown, version).changes_shown()
+    }
+
+    /// Whether the two of a merge are one by it.
+    fn are_one(&self, kind: Kind) -> Result<(), Error> {
+        let Some((from, to)) = self.merged else {
+            return Ok(());
+        };
+        if kind == Kind::Release {
+            let on = |release: i64| {
+                let items = self.resident.library.items.iter();
+                let on = items
+                    .filter(move |item| self.resident.canonical_release_of(item) == Some(release));
+                on.map(|item| item.id).collect::<Vec<_>>()
+            };
+            if values::are_kept_apart(&self.library, &on(from), &on(to)) {
+                return Err(Error::Invalid("the two releases are kept apart"));
+            }
+            return Ok(());
+        }
+        let lead = |row: i64| {
+            let row = Ref::Row(EntityKey::from_raw(row));
+            let mut led = self.resolved.successors.iter();
+            led.find(|of| of.entity == row)
+                .map_or(row, |of| of.successor)
+        };
+        if lead(from) != lead(to) {
+            return Err(Error::Invalid(
+                "the two artists are kept apart, or the files give them different MusicBrainz IDs",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Catalog {
@@ -1219,13 +1491,10 @@ impl Catalog {
                     let (public, kind, raw): ([u8; 16], String, String) =
                         stmt.query_row([row], |f| Ok((f.get(0)?, f.get(1)?, f.get(2)?)))?;
                     let rec: AnswerRecord = serde_json::from_str(&raw)?;
-                    if !rec.values.is_empty()
-                        || !rec.items.is_empty()
-                        || !rec.left.is_empty()
-                        || !rec.right.is_empty()
-                    {
-                        has_touched = true;
-                    }
+                    has_touched |= kind == DecisionKind::EntityMerge.as_str()
+                        || !rec.values.is_empty()
+                        || !rec.artists.is_empty()
+                        || rec.files().next().is_some();
                     details.insert(row, (Id::from_bytes(public), kind, rec));
                 }
                 Ok((wm, asked, all, details, has_touched))
@@ -1397,8 +1666,8 @@ impl Catalog {
         Ok(written)
     }
 
-    /// A keep-apart: the files on two releases now are never on one
-    /// release or in one release group.
+    /// A keep-apart of two releases: the files on each now are never on one release or
+    /// in one release group with the other's.
     pub fn keep_apart<F>(
         &self,
         request: WriteRequest,
@@ -1408,16 +1677,8 @@ impl Catalog {
     where
         F: FnOnce(i64, Id, bool) -> String + Send + 'static,
     {
-        if let Some(replayed) = self.replayed_curation(&request)? {
-            return Ok(replayed);
-        }
-        let [one, other] = releases.as_slice() else {
-            return Err(Error::Invalid("name two releases to keep apart"));
-        };
-        let (one, other) = (*one, *other);
-        let settled = self.settle_caught_up()?;
-        let (snap_wm, left, right) = self.read_snapshot(move |connection| {
-            let wm = Self::caught_up_watermarks(connection)?;
+        let [one, other] = two(&releases, "name two releases to keep apart")?;
+        let read = move |connection: &Connection| {
             let chosen_groups = release_group_choices(connection)?;
             let files_of = |release: &Id| -> Result<(Vec<i64>, Option<i64>), Error> {
                 let row = release_row(connection, *release)?;
@@ -1435,46 +1696,182 @@ impl Catalog {
                     "the two releases are of a group chosen for both, so they stay together",
                 ));
             }
-            Ok((wm, left, right))
-        })?;
-        let left_keys: Vec<SourceItemKey> =
-            left.iter().copied().map(SourceItemKey::from_raw).collect();
-        let right_keys: Vec<SourceItemKey> =
-            right.iter().copied().map(SourceItemKey::from_raw).collect();
-        let policy = Policy::current();
-        let resolved_shown = self.resolver.with_resident(|res| {
-            Self::check_watermarks(
-                res.shown.catalog_revision,
-                res.shown.projected_catalog_revision,
-                snap_wm,
-            )?;
-            let mut sim_lib = res.library.clone();
-            sim_lib.noes.apart.push((left_keys, right_keys));
-            let sim_res = ritornel_domain::resolve(&sim_lib, &policy);
-            Ok(Plan::new(sim_res, &sim_lib, &res.shown, policy.version).changes_shown())
-        })?;
-        let shown = resolved_shown || settled;
-        let evidence = serde_json::json!({
-            "releases": [one.to_string(), other.to_string()],
-            "files": [left.len(), right.len()],
-        });
-        let record = AnswerRecord {
-            about: Some("album".to_owned()),
-            left,
-            right,
-            layout_version: Some(LAYOUT_VERSION),
-            reader_version: Some(READER_VERSION),
-            proposer_version: Some(PROPOSER_VERSION),
-            evidence: Some(evidence),
-            ..Default::default()
+            let evidence = serde_json::json!({
+                "title": titles(connection, "release", [one, other])?,
+                "releases": [one.to_string(), other.to_string()],
+                "files": [left.len(), right.len()],
+            });
+            Ok(AnswerRecord {
+                about: Some("album".to_owned()),
+                left,
+                right,
+                evidence: Some(evidence),
+                ..AnswerRecord::of_now()
+            })
         };
+        self.answer_with(request, DecisionKind::KeepApart, read, |_| Ok(()), finish)
+    }
+
+    /// A keep-apart of two artists: neither ever leads to the other, whatever the files,
+    /// a match or a merge say.
+    pub fn keep_artists_apart<F>(
+        &self,
+        request: WriteRequest,
+        artists: Vec<Id>,
+        finish: F,
+    ) -> Result<ProjectedWrite, Error>
+    where
+        F: FnOnce(i64, Id, bool) -> String + Send + 'static,
+    {
+        let both = two(&artists, "name two artists to keep apart")?;
+        let read = move |connection: &Connection| {
+            let [one, other] = both.map(|id| entity_id_by_public(connection, Kind::Artist, id));
+            let artists = vec![one?, other?];
+            if artists.first() == artists.last() {
+                return Err(Error::Invalid("that is one artist and not two"));
+            }
+            let title = titles(connection, "artist", both)?;
+            Ok(AnswerRecord {
+                about: Some(ARTIST.to_owned()),
+                artists,
+                evidence: Some(serde_json::json!({ "title": title })),
+                ..AnswerRecord::of_now()
+            })
+        };
+        self.answer_with(request, DecisionKind::KeepApart, read, |_| Ok(()), finish)
+    }
+
+    /// A split of a release that was put together of several folders: the files of each
+    /// disc are never on one release or in one release group with another's.
+    pub fn split_release<F>(
+        &self,
+        request: WriteRequest,
+        release: Id,
+        finish: F,
+    ) -> Result<ProjectedWrite, Error>
+    where
+        F: FnOnce(i64, Id, bool) -> String + Send + 'static,
+    {
+        let read = move |connection: &Connection| {
+            let row = release_row(connection, release)?;
+            let on: BTreeSet<i64> = files_of(connection, row)?.into_iter().collect();
+            let set = set_of(connection, &on)?.ok_or(Error::Invalid(
+                "that release was not put together of several folders",
+            ))?;
+            let said: BTreeSet<i64> = set.discs.iter().flat_map(|of| of.items.clone()).collect();
+            // A file that came to a disc since goes with the others of its folder.
+            let mut folders = BTreeMap::new();
+            for (at, disc) in set.discs.iter().enumerate() {
+                for path in paths_of(connection, disc.items.iter().copied())?.into_values() {
+                    folders.entry(folder_of(&path.1).to_owned()).or_insert(at);
+                }
+            }
+            let mut parts: Vec<Vec<i64>> = set.discs.into_iter().map(|of| of.items).collect();
+            let new: Vec<i64> = on.difference(&said).copied().collect();
+            for (item, path) in paths_of(connection, new)? {
+                let at = folders.get(folder_of(&path.1)).copied();
+                if let Some(part) = at.and_then(|at| parts.get_mut(at)) {
+                    part.push(item);
+                }
+            }
+            Ok(AnswerRecord {
+                about: Some("album".to_owned()),
+                parts,
+                evidence: Some(serde_json::json!({
+                    "title": titles(connection, "release", [release])?,
+                })),
+                ..AnswerRecord::of_now()
+            })
+        };
+        self.answer_with(request, DecisionKind::KeepApart, read, |_| Ok(()), finish)
+    }
+
+    /// Joins the first of two artists, or of two releases, to the second. It never makes
+    /// a cycle: each is taken for the one that it leads to by now, and two that lead to
+    /// one are refused. So are two that a person keeps apart, and two artists that files
+    /// give different IDs, as neither would become one.
+    pub fn merge<F>(
+        &self,
+        request: WriteRequest,
+        kind: Kind,
+        entities: Vec<Id>,
+        finish: F,
+    ) -> Result<ProjectedWrite, Error>
+    where
+        F: FnOnce(i64, Id, bool) -> String + Send + 'static,
+    {
+        let both = two(&entities, "name the two to merge")?;
+        let read = move |connection: &Connection| merge_record(connection, kind, both);
+        let check = move |sim: &Simulated<'_>| sim.are_one(kind);
+        self.answer_with(request, DecisionKind::EntityMerge, read, check, finish)
+    }
+
+    /// `curation.preview` of a merge: what it would change, with nothing written.
+    pub fn preview_merge(&self, kind: Kind, entities: &[Id]) -> Result<PreviewShown, Error> {
+        let both = two(entities, "name the two to merge")?;
+        let _ = self.catch_up_catalog()?;
+        let (snap, record, touched) = self.read_snapshot(move |connection| {
+            let snap = Self::caught_up_watermarks(connection)?;
+            let record = merge_record(connection, kind, both)?;
+            let files = match kind {
+                Kind::Release => [record.from_entity_id, record.to_entity_id]
+                    .into_iter()
+                    .map(|release| files_of(connection, release))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .concat(),
+                _ => Vec::new(),
+            };
+            Ok((snap, record, files))
+        })?;
+        self.resolver.with_resident(|res| {
+            let sim = Simulated::new(res, snap, &record)?;
+            sim.are_one(kind)?;
+            let touched = touched.into_iter().map(SourceItemKey::from_raw).collect();
+            let rows = [record.from_entity_id, record.to_entity_id];
+            let artists = rows.map(ArtistIdKey::from_raw).into_iter();
+            let artists = artists.filter(|_| kind == Kind::Artist).collect();
+            let policy = Policy::current();
+            let about = (&touched, &artists);
+            let shown = values::preview_between(&res.library, &sim.library, about, &policy);
+            Ok(preview_shown(unsigned(snap.rev), shown))
+        })
+    }
+
+    /// Writes one answer that works the catalog out again: `read` makes its record of the
+    /// library as it is, and `check` may refuse what would come of it.
+    fn answer_with<R, F>(
+        &self,
+        request: WriteRequest,
+        kind: DecisionKind,
+        read: impl FnOnce(&Connection) -> Result<R, Error> + Send + 'static,
+        check: impl FnOnce(&Simulated<'_>) -> Result<(), Error>,
+        finish: F,
+    ) -> Result<ProjectedWrite, Error>
+    where
+        R: Serialize + Send + 'static,
+        F: FnOnce(i64, Id, bool) -> String + Send + 'static,
+    {
+        if let Some(replayed) = self.replayed_curation(&request)? {
+            return Ok(replayed);
+        }
+        let settled = self.settle_caught_up()?;
+        let (snap, record) = self.read_snapshot(move |connection| {
+            let snap = Self::caught_up_watermarks(connection)?;
+            Ok((snap, read(connection)?))
+        })?;
+        let moves = self.resolver.with_resident(|res| {
+            let sim = Simulated::of(res, snap, kind, &record)?;
+            check(&sim)?;
+            Ok(sim.moves())
+        })?;
+        let shown = moves || settled;
         let scoped = request
             .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
             .search_when_marked();
         let written = self.write(scoped, move |write| {
             let cur = watermarks(write.connection())?;
-            Self::check_watermarks(cur.catalog_rev, cur.projected_catalog_rev, snap_wm)?;
-            let (_, id) = insert_decision(write, DecisionKind::KeepApart, &request, &record, None)?;
+            Self::check_watermarks(cur.catalog_rev, cur.projected_catalog_rev, snap)?;
+            let (_, id) = insert_decision(write, kind, &request, &record, None)?;
             write.advance_catalog_revision();
             Ok(finish(write.rev(), id, shown))
         })?;

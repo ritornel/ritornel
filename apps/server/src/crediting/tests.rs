@@ -26,6 +26,7 @@ use crate::providers::{Providers, services_over};
 use crate::session::Session;
 use crate::testing::Scratch;
 
+mod joined;
 mod read;
 mod state;
 mod status;
@@ -67,6 +68,8 @@ pub(crate) fn described(n: u32, links: &[String]) -> Value {
     let mut release = fitting_release(&release_id(n));
     release["title"] = json!(format!("Album {n}"));
     release["release-group"]["title"] = json!(format!("Album {n}"));
+    // Each is an album of its own, though their songs are alike.
+    release["release-group"]["id"] = json!(release_id(3 + 100 * (n - 1)));
     let links = links.iter().map(|to| {
         json!({"type": "discogs", "target-type": "url", "attributes": [],
             "url": {"id": release_id(900), "resource": format!("https://www.discogs.com/{to}")}})
@@ -153,6 +156,16 @@ impl Rig {
             let listed: Vec<(u64, u32)> = all.into_iter().zip(1987..).collect();
             discogs.versions(master(n.into()), 1, &versions(&listed));
         }
+        Self::over(musicbrainz, discogs, scratch, with)
+    }
+
+    /// The music in the scratch folder, scanned, with these services to ask.
+    fn over(
+        musicbrainz: FakeMusicBrainz,
+        discogs: FakeDiscogs,
+        scratch: Scratch,
+        with: With,
+    ) -> Self {
         let services = services(&musicbrainz, &discogs, with);
         let (core, scratch, session) = scanned_with(scratch, services, Arc::new(SystemClock));
         Self {

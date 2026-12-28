@@ -210,6 +210,24 @@
           ],
           "type": "object"
         },
+        "AlbumDisc": {
+          "description": "One disc of a release that was put together of several folders.",
+          "properties": {
+            "disc": {
+              "description": "Its number, as its tracks have it.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "title": {
+              "description": "What it is called, where it has a title of its own.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "disc"
+          ],
+          "type": "object"
+        },
         "AlbumPage": {
           "description": "The result of `albums.get`: one release, with what an album's page shows of it.",
           "properties": {
@@ -226,6 +244,13 @@
             "coverSource": {
               "$ref": "#/$defs/fromServer/$defs/CoverSource",
               "description": "Where its cover comes from, when an online service has it. Omitted for one of its own files, and when it has none. Since contract 23."
+            },
+            "discs": {
+              "description": "The discs of a release that the hub put together of several folders, in order. Its files are as they were, and `curation.apply` splits it. Left out for any other release. Since contract 25.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/AlbumDisc"
+              },
+              "type": "array"
             },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
@@ -583,7 +608,7 @@
               "x-ritornel-id-prefix": "proposal"
             },
             "title": {
-              "description": "For a yes or a no to a candidate: the album's title, as it was shown.",
+              "description": "For a yes or a no to a candidate: the album's title, as it was shown. For a merge, a split or a keep-apart: what it was about.",
               "type": "string"
             },
             "undoesDecisionId": {
@@ -740,7 +765,12 @@
                 },
                 {
                   "const": "keep_apart",
-                  "description": "Never put two albums' files on one album.",
+                  "description": "Never put two albums' files on one album, or take two artists for one.",
+                  "type": "string"
+                },
+                {
+                  "const": "merge",
+                  "description": "Two artists, or two releases, are one.",
                   "type": "string"
                 },
                 {
@@ -975,6 +1005,26 @@
           ],
           "type": "object"
         },
+        "ArtistAlias": {
+          "description": "A name that files give an artist, besides the one they are shown by.",
+          "properties": {
+            "artistId": {
+              "description": "The artist of that name, to keep apart from this one with `curation.apply`.",
+              "pattern": "^artist_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "artist"
+            },
+            "name": {
+              "description": "The name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "artistId",
+            "name"
+          ],
+          "type": "object"
+        },
         "ArtistPage": {
           "description": "The result of `artists.get`: one artist, as the Artists list has them, the colour of their picture, and the wide picture across their page.",
           "properties": {
@@ -983,6 +1033,13 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "alsoTaggedAs": {
+              "description": "The other names that files give them, each once. Left out when there are none. Since contract 25.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ArtistAlias"
+              },
+              "type": "array"
             },
             "artistId": {
               "description": "The artist.",
@@ -1112,6 +1169,33 @@
             "albumCount",
             "trackCount",
             "portrait"
+          ],
+          "type": "object"
+        },
+        "ArtistShape": {
+          "description": "One artist as a preview shows them.",
+          "properties": {
+            "albums": {
+              "description": "How many albums they are credited on.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "name": {
+              "description": "Their name.",
+              "type": "string"
+            },
+            "tracks": {
+              "description": "How many tracks they are credited on.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "albums",
+            "tracks"
           ],
           "type": "object"
         },
@@ -14377,6 +14461,20 @@
               },
               "type": "array"
             },
+            "artistsAfter": {
+              "description": "The same artists after.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ArtistShape"
+              },
+              "type": "array"
+            },
+            "artistsNow": {
+              "description": "For a merge of artists, or an undo that is about artists: those artists now.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ArtistShape"
+              },
+              "type": "array"
+            },
             "libraryRevision": {
               "description": "The library revision it read.",
               "format": "uint64",
@@ -20622,8 +20720,17 @@
             },
             {
               "additionalProperties": false,
-              "description": "Says releases are separate albums.",
+              "description": "Says releases are separate albums, or artists are separate artists.",
               "properties": {
+                "artistIds": {
+                  "description": "Or two artists, by their IDs. One may be a name that the other is [also tagged as](crate::ArtistPage::also_tagged_as), which then has a page of its own again. This goes before a merge of the two.",
+                  "items": {
+                    "pattern": "^artist_[0-9a-f]{32}$",
+                    "type": "string",
+                    "x-ritornel-id-prefix": "artist"
+                  },
+                  "type": "array"
+                },
                 "commandId": {
                   "description": "The command's ID, made by the client.",
                   "pattern": "^command_[0-9a-f]{32}$",
@@ -20646,8 +20753,74 @@
               },
               "required": [
                 "type",
+                "commandId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Says two artists, or two releases, are one.",
+              "properties": {
+                "artistIds": {
+                  "description": "The two artists. Two that the files give different MusicBrainz IDs, or that are kept apart, are refused as `invalid`.",
+                  "items": {
+                    "pattern": "^artist_[0-9a-f]{32}$",
+                    "type": "string",
+                    "x-ritornel-id-prefix": "artist"
+                  },
+                  "type": "array"
+                },
+                "commandId": {
+                  "description": "The command's ID, made by the client.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
+                "releaseIds": {
+                  "description": "Or the two releases, whose files are then on one. Two that are kept apart are refused as `invalid`.",
+                  "items": {
+                    "pattern": "^release_[0-9a-f]{32}$",
+                    "type": "string",
+                    "x-ritornel-id-prefix": "release"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "merge",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "commandId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Takes apart the discs of a release that the hub put together.",
+              "properties": {
+                "commandId": {
+                  "description": "The command's ID, made by the client.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
+                "releaseId": {
+                  "description": "The release.",
+                  "pattern": "^release_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "release"
+                },
+                "type": {
+                  "const": "split",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
                 "commandId",
-                "releaseIds"
+                "releaseId"
               ],
               "type": "object"
             },
@@ -25467,6 +25640,24 @@
               "description": "The proposals, each once with its candidate, previewed together as one. Choices whose values disagree for one field of one file are refused.",
               "items": {
                 "$ref": "#/$defs/toServer/$defs/Choice"
+              },
+              "type": "array"
+            },
+            "mergeArtistIds": {
+              "description": "Or two artists, to preview a merge of the first into the second.",
+              "items": {
+                "pattern": "^artist_[0-9a-f]{32}$",
+                "type": "string",
+                "x-ritornel-id-prefix": "artist"
+              },
+              "type": "array"
+            },
+            "mergeReleaseIds": {
+              "description": "Or two releases, in the same way.",
+              "items": {
+                "pattern": "^release_[0-9a-f]{32}$",
+                "type": "string",
+                "x-ritornel-id-prefix": "release"
               },
               "type": "array"
             },

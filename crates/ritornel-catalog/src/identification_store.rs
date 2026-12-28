@@ -1,6 +1,7 @@
 //! The decisions about which album each release is, in
 //! `release_identification`. They are no corrections of the library: nothing
-//! here changes a tag, the catalog or the ledger of a listener's answers. What
+//! here writes a tag, the catalog or the ledger of a listener's answers. The
+//! catalog joins artists and albums by them later (`reconciliation.rs`). What
 //! a listener decided is in `match_decisions.rs`, and stands above them. See
 //! "Stored decisions" in docs/internals/identification.md.
 

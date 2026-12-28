@@ -86,10 +86,26 @@ pub struct ArtistPage {
     /// Where their header comes from. Omitted when they have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_source: Option<ArtworkSource>,
+    /// The other names that files give them, each once. Left out when there are none.
+    /// Since contract 25.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtistAlias>>"))]
+    pub also_tagged_as: Vec<ArtistAlias>,
     /// The library revision this was read at.
     pub library_revision: u64,
     /// The projected catalog revision this was read at.
     pub catalog_revision: u64,
+}
+
+/// A name that files give an artist, besides the one they are shown by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistAlias {
+    /// The artist of that name, to keep apart from this one with `curation.apply`.
+    pub artist_id: ArtistId,
+    /// The name.
+    pub name: String,
 }
 
 /// The params of `albums.get`.
@@ -165,6 +181,19 @@ pub struct CoverSource {
     pub credit_url: Option<String>,
 }
 
+/// One disc of a release that was put together of several folders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct AlbumDisc {
+    /// Its number, as its tracks have it.
+    pub disc: i64,
+    /// What it is called, where it has a title of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 /// The result of `albums.get`: one release, with what an album's page
 /// shows of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +218,12 @@ pub struct AlbumPage {
     pub shelf: Shelf,
     /// Its tracks, in disc and track order.
     pub tracks: Vec<TrackRow>,
+    /// The discs of a release that the hub put together of several folders, in order.
+    /// Its files are as they were, and `curation.apply` splits it. Left out for any
+    /// other release. Since contract 25.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<AlbumDisc>>"))]
+    pub discs: Vec<AlbumDisc>,
     /// The other versions of the record: every other release of its group,
     /// oldest first.
     pub versions: Vec<AlbumVersion>,
@@ -258,6 +293,7 @@ mod tests {
             record_type: None,
             shelf: Shelf::Albums,
             tracks: Vec::new(),
+            discs: Vec::new(),
             versions: vec![AlbumVersion {
                 release_id: id(3).into(),
                 title: Some("Night (Remastered)".to_owned()),

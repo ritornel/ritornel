@@ -265,6 +265,9 @@ pub struct Details {
     /// told to be all of one kind when each of them is stated to be. A source
     /// may name several of a kind once.
     pub media: Vec<Option<String>>,
+    /// The title of each of those that has one, such as `Bonus Disc`. It is empty
+    /// where the source tells none.
+    pub media_titles: Vec<Option<String>>,
     /// Its pictures, in the source's order.
     pub pictures: Vec<Picture>,
     /// The labels it is on.

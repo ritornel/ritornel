@@ -161,6 +161,38 @@ pub struct Join {
     pub groups: Vec<ReleaseGroupKey>,
 }
 
+/// What a release of the library is matched to at MusicBrainz, by its IDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Matched {
+    /// The release.
+    pub release: Option<String>,
+    /// Its release group.
+    pub album: Option<String>,
+}
+
+/// An artist of a release as MusicBrainz credits them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreditedArtist {
+    /// The credited name.
+    pub name: String,
+    /// The artist's own name, where different.
+    pub own_name: Option<String>,
+    /// Whether the source or the ID marks this as a placeholder.
+    pub placeholder: bool,
+    /// Their MusicBrainz ID, if usable.
+    pub mbid: Option<String>,
+}
+
+/// Folders put together as the discs of one release: see "Disc sets" in
+/// docs/internals/identity.md.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscSet {
+    /// The MusicBrainz release that has them all.
+    pub release: String,
+    /// The files of each disc, by its number.
+    pub discs: Vec<(i64, Vec<SourceItemKey>)>,
+}
+
 /// What standing answers said no to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Noes {
@@ -172,6 +204,8 @@ pub struct Noes {
     pub stop_asking: Vec<(Option<String>, Vec<SourceItemKey>)>,
     /// Two sets of files never on one release or in one release group.
     pub apart: Vec<(Vec<SourceItemKey>, Vec<SourceItemKey>)>,
+    /// Two artists that are never one.
+    pub artists_apart: Vec<(ArtistIdKey, ArtistIdKey)>,
 }
 
 /// A release that exists.
@@ -312,8 +346,9 @@ pub struct MetadataEdit {
 pub struct Successor {
     /// Entity kind shared by `entity` and `successor`.
     pub kind: Kind,
-    /// Existing entity that is superseded or currently empty.
-    pub entity: EntityKey,
+    /// The entity that is superseded or currently empty. A new one is an artist
+    /// whose name leads to another from the start.
+    pub entity: Ref<EntityKey>,
     /// Live target entity: an existing row, or a new row at this index of
     /// the resolution's list for `kind`.
     pub successor: Ref<EntityKey>,
@@ -365,6 +400,13 @@ pub struct Library {
     pub noes: Noes,
     /// Active owner metadata edits, ordered chronologically by `decision_id`.
     pub edits: Vec<MetadataEdit>,
+    /// What each release is matched to. It is by the release's own row, and
+    /// never by one that a merge gave it.
+    pub matched: HashMap<ReleaseKey, Matched>,
+    /// The artists of the MusicBrainz releases in `matched` and `disc_sets`.
+    pub credited: HashMap<String, Vec<CreditedArtist>>,
+    /// The disc sets in force. Their files hold the release and the disc.
+    pub disc_sets: Vec<DiscSet>,
 }
 
 /// The penalties behind a tags-and-duration distance, each from 0 to 1.

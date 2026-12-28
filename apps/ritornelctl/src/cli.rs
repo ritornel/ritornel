@@ -969,8 +969,14 @@ enum CurationCommand {
     Decline(DeclineArgs),
     /// Suppress further proposals for these files.
     StopAsking(ProposalArgs),
-    /// Keep two releases apart.
+    /// Keep two releases, or two artists, apart.
     KeepApart(ApartArgs),
+    /// Make two artists, or two releases, one.
+    ///
+    /// No file changes. `curation undo` takes it back.
+    Merge(MergeArgs),
+    /// Split a release that was put together of several folders.
+    Split(SplitArgs),
     /// List previous answers, newest first.
     Answers(AnswersArgs),
     /// Show the evidence and changes for one answer.
@@ -1035,6 +1041,8 @@ pub(crate) struct CoverUndoArgs {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum ArtistCommand {
+    /// Show an artist, with the other names that files give them.
+    Show(ArtistPictureArgs),
     /// Show and choose the portrait of an artist.
     #[command(subcommand)]
     Portrait(ArtistPictureCommand),
@@ -1280,9 +1288,30 @@ pub(crate) struct DeclineArgs {
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ApartArgs {
-    /// Two releases, by their IDs.
-    #[arg(required = true, num_args = 2, value_name = "release")]
-    pub(crate) releases: Vec<String>,
+    /// Two releases, or two artists, by their IDs.
+    #[arg(required = true, num_args = 2, value_name = "id")]
+    pub(crate) ids: Vec<String>,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct MergeArgs {
+    /// The artist or release to merge, and the one it becomes, by their IDs.
+    #[arg(required = true, num_args = 2, value_name = "id")]
+    pub(crate) ids: Vec<String>,
+    /// Say what would change, and change nothing.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct SplitArgs {
+    /// The release, by its ID.
+    #[arg(value_name = "release")]
+    pub(crate) release: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
@@ -1568,7 +1597,13 @@ fn try_run(
         Command::Jobs(args) => jobs::jobs(&args, env, out),
         Command::Curation(command) => curation(command, env, out),
         Command::Album(command) => crate::album::album(&command, env, out),
-        Command::Artist(command) => crate::pictures::artist(&command, env, out),
+        Command::Artist(ArtistCommand::Show(args)) => artists::show(&args, env, out),
+        Command::Artist(ArtistCommand::Portrait(command)) => {
+            crate::pictures::portrait(&command, env, out)
+        }
+        Command::Artist(ArtistCommand::Header(command)) => {
+            crate::pictures::header(&command, env, out)
+        }
         Command::Identification(command) => {
             crate::identification::identification(&command, env, out)
         }
@@ -1599,6 +1634,8 @@ fn curation(command: CurationCommand, env: Env<'_>, out: &mut dyn Write) -> Resu
         CurationCommand::Decline(args) => corrections::decline(&args, env, out),
         CurationCommand::StopAsking(args) => corrections::stop(&args, env, out),
         CurationCommand::KeepApart(args) => corrections::apart(&args, env, out),
+        CurationCommand::Merge(args) => corrections::merge(&args, env, out),
+        CurationCommand::Split(args) => corrections::split(&args, env, out),
         CurationCommand::Answer(args) => corrections::answer(&args, env, out),
         CurationCommand::Answers(args) => corrections::answers(&args, env, out),
     }
@@ -1911,11 +1948,23 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Curation(CurationCommand::KeepApart(ApartArgs {
-                releases: vec!["a".to_owned(), "b".to_owned()],
+                ids: vec!["a".to_owned(), "b".to_owned()],
                 server: ServerArgs::default(),
             }))
         );
         assert!(parse(args(&["curation", "keep-apart", "a"])).is_err());
+        assert_eq!(
+            parse(args(&["curation", "merge", "a", "b", "--dry-run"]))
+                .unwrap()
+                .command,
+            Command::Curation(CurationCommand::Merge(MergeArgs {
+                ids: vec!["a".to_owned(), "b".to_owned()],
+                dry_run: true,
+                server: ServerArgs::default(),
+            }))
+        );
+        assert!(parse(args(&["curation", "merge", "a"])).is_err());
+        assert!(parse(args(&["curation", "split"])).is_err());
     }
 
     #[test]

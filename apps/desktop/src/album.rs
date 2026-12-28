@@ -43,6 +43,7 @@ use crate::net::{Net, NoArt};
 use crate::player::{Doing, Player};
 use crate::problem::Problem;
 use crate::record::{self, Words};
+use crate::separate::{self, Joined};
 use crate::theme;
 use crate::tracks::Tracks;
 use crate::wall::{PLAYER_BAR, TITLE_BAR, TileRow, viewport_of};
@@ -846,6 +847,18 @@ impl Album {
     }
 
     /// The other versions: one quiet line under the tracks, each a page of its own.
+    /// What a release that was put together of several folders says of that.
+    fn set(&self, page: &AlbumPage) -> Option<gpui::Div> {
+        let title = page.tile.title.as_deref().unwrap_or_default();
+        let joined = Joined::Discs(page.release_id);
+        let split = separate::button("split".into(), separate::SPLIT, title, joined, &self.net);
+        (!page.discs.is_empty()).then(|| {
+            quiet_line()
+                .child(format!("Discs from {} folders", page.discs.len()))
+                .children(split.map(|split| div().flex().child(dot()).child(split)))
+        })
+    }
+
     fn versions(&self, page: &AlbumPage, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let versions: Vec<&AlbumVersion> = page
             .versions
@@ -861,26 +874,19 @@ impl Album {
         let differ = versions
             .iter()
             .any(|version| format(version.quality.as_ref()) != own);
-        let mut line = div()
-            .mt(px(18.))
-            .pl(px(14.))
-            .flex()
-            .flex_wrap()
-            .text_size(px(13.))
-            .line_height(gpui::relative(1.6))
-            .text_color(theme::dim())
-            .child(format!(
-                "{} in your library:\u{a0}",
-                if versions.len() == 1 {
-                    "Another version"
-                } else {
-                    "Other versions"
-                }
-            ));
+        let mut line = quiet_line().child(format!(
+            "{} in your library:\u{a0}",
+            if versions.len() == 1 {
+                "Another version"
+            } else {
+                "Other versions"
+            }
+        ));
         for (at, version) in versions.iter().enumerate() {
             if at > 0 {
-                line = line.child(div().text_color(theme::faint()).child("\u{a0}·\u{a0}"));
+                line = line.child(dot());
             }
+            let joined = Joined::Copies([page.release_id, version.release_id]);
             let name = version_name(version, &title, differ);
             let tile = AlbumTile {
                 play_count: None,
@@ -910,8 +916,17 @@ impl Album {
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(AlbumEvent::Open(Arc::clone(&row), None));
                     }))
-                    .child(name),
+                    .child(name.clone()),
             ));
+            let apart = separate::button(
+                ("keep-separate", at).into(),
+                separate::KEEP_SEPARATE,
+                &name,
+                joined,
+                &self.net,
+            );
+            line =
+                line.children(apart.map(|apart| div().flex().child("\u{a0}\u{a0}").child(apart)));
         }
         Some(line)
     }
@@ -1014,6 +1029,22 @@ impl Album {
                 .child(row),
         )
     }
+}
+
+/// A line under the tracks, quieter than they are.
+fn quiet_line() -> gpui::Div {
+    div()
+        .mt(px(18.))
+        .pl(px(14.))
+        .flex()
+        .flex_wrap()
+        .text_size(px(13.))
+        .line_height(gpui::relative(1.6))
+        .text_color(theme::dim())
+}
+
+fn dot() -> gpui::Div {
+    div().text_color(theme::faint()).child("\u{a0}·\u{a0}")
 }
 
 /// Draws `child`, `width` across, where `at` says from the corner of what this
@@ -1404,9 +1435,15 @@ impl Render for Album {
                 tracks.width = tracks_width.min(900.);
                 tracks.columns = 1;
                 tracks.art = art;
+                tracks.disc_titles = page
+                    .discs
+                    .iter()
+                    .filter_map(|disc| Some((disc.disc, disc.title.clone()?)))
+                    .collect();
             });
             let tracks = self.tracks.clone();
             let versions = self.versions(page, cx);
+            let set = self.set(page);
             self.more_pictures(more_columns(content), window.scale_factor(), cx);
             let more = self.more(page, content, window, cx);
             let credits = self.credits_section(page, content, window.scale_factor(), cx);
@@ -1421,6 +1458,7 @@ impl Render for Album {
                         .child(tracks)
                         .child(ritornel_ui::capture_bounds(self.track_bounds.clone())),
                 )
+                .children(set)
                 .children(versions);
             if beside && follows {
                 part = part.min_h(px(layout.least(under))).child({
@@ -1862,6 +1900,54 @@ mod tests {
                             == Some("Local Change 11")
                 })
         });
+    }
+
+    /// What the page sends of `curation.apply` when its one control of this name is
+    /// pressed.
+    fn pressed(
+        album: serde_json::Value,
+        control: &'static str,
+        cx: &mut gpui::TestAppContext,
+    ) -> serde_json::Value {
+        let answers = Answers::default();
+        plan(&answers, "albums.get", album);
+        let (net, asked) = hub(Vec::new(), answers);
+        let (page, cx) = open(net, cx);
+        until(cx, "album loaded", |cx| {
+            page.read_with(cx, |page, _| page.ready())
+        });
+        cx.simulate_resize(size(px(1400.), px(850.)));
+        assert!(cx.refresh().is_ok());
+        let control = at(cx, control).center();
+        cx.simulate_click(control, gpui::Modifiers::none());
+        until(cx, "the answer", |_| !asked.of("curation.apply").is_empty());
+        asked.of("curation.apply").remove(0)
+    }
+
+    #[gpui::test]
+    fn version_is_kept_separate_by_one_press(cx: &mut gpui::TestAppContext) {
+        let ids = [7, 8].map(|id| ritornel_contract::ReleaseId::from(Id::from_bytes([id; 16])));
+        let mut album = album_json(1, "Blue Canvas");
+        album["versions"] = serde_json::json!([{
+            "releaseId": ids[1], "title": "Blue Canvas", "trackCount": 3, "shown": false,
+        }]);
+        let sent = pressed(album, separate::KEEP_SEPARATE, cx);
+        assert_eq!(sent["type"], "keep_apart");
+        assert_eq!(sent["releaseIds"], serde_json::json!(ids));
+        assert!(sent.get("artistIds").is_none());
+    }
+
+    #[gpui::test]
+    fn disc_set_is_split_by_one_press(cx: &mut gpui::TestAppContext) {
+        let (mut album, _) = album_of(1, 2);
+        album["tracks"][1]["disc"] = 2.into();
+        album["discs"] = serde_json::json!([{"disc": 1}, {"disc": 2, "title": "Night Side"}]);
+        let release = album["releaseId"].clone();
+        let sent = pressed(album, separate::SPLIT, cx);
+        assert_eq!(
+            (&sent["type"], &sent["releaseId"]),
+            (&"split".into(), &release)
+        );
     }
 
     #[gpui::test]

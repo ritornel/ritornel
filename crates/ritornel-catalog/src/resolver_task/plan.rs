@@ -75,7 +75,7 @@ fn credit_search_artists(resolution: &Resolution) -> Vec<String> {
                 Ref::Row(row) => *artist_by_row.get(&row.raw())?,
                 Ref::New(at) => at,
             };
-            Some((s.entity.raw(), target))
+            Some((s.entity.row()?.raw(), target))
         })
         .collect();
     let artist_names: Vec<String> = resolution
@@ -383,16 +383,21 @@ impl Plan {
 
         let old_successors = shown.successors.clone();
         let successors_changed = resolution.successors.len() != old_successors.len()
-            || resolution.successors.iter().any(|s| match s.successor {
-                Ref::Row(target) => old_successors.get(&s.entity) != Some(&target),
-                Ref::New(_) => true,
-            });
+            || resolution
+                .successors
+                .iter()
+                .any(|s| match (s.entity, s.successor) {
+                    (Ref::Row(entity), Ref::Row(target)) => {
+                        old_successors.get(&entity) != Some(&target)
+                    }
+                    _ => true,
+                });
 
         let artist_successors: HashMap<EntityKey, Ref<EntityKey>> = resolution
             .successors
             .iter()
             .filter(|s| s.kind == Kind::Artist)
-            .map(|s| (s.entity, s.successor))
+            .filter_map(|s| Some((s.entity.row()?, s.successor)))
             .collect();
         // Each artist has the redirect they had, or none and had none.
         let artist_successors_changed = successors_changed
@@ -1011,8 +1016,8 @@ impl Plan {
             successor,
         } in &res.successors
         {
-            let target = match *successor {
-                Ref::Row(r) => r.raw(),
+            let row_of = |of: Ref<EntityKey>| match of {
+                Ref::Row(r) => Ok(r.raw()),
                 Ref::New(idx) => {
                     let list = match kind {
                         Kind::Artist => &artist_rows,
@@ -1021,11 +1026,12 @@ impl Plan {
                         Kind::Release => &release_rows,
                         Kind::TrackAppearance => &appearance_rows,
                     };
-                    list.get(idx).copied().ok_or_else(missing)?
+                    list.get(idx).copied().ok_or_else(missing)
                 }
             };
-            if target != entity.raw() {
-                resolved_successors.insert(entity.raw(), (kind.entity_kind(), target));
+            let (entity, target) = (row_of(*entity)?, row_of(*successor)?);
+            if target != entity {
+                resolved_successors.insert(entity, (kind.entity_kind(), target));
             }
         }
         if self.successors_changed {

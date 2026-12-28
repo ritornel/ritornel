@@ -16,7 +16,7 @@ use ritornel_client::contract::{
 use ritornel_client::{self as client, Client, local};
 
 use crate::album::album_ref;
-use crate::cli::{AlbumCoverCommand, ArtistCommand, ArtistPictureCommand, Error, ServerArgs};
+use crate::cli::{AlbumCoverCommand, ArtistPictureCommand, Error, ServerArgs};
 use crate::identification::on_same;
 use crate::server::{self, safe_text};
 
@@ -101,15 +101,28 @@ pub(crate) fn cover(
     act.run(Picture::Cover, server, env, out)
 }
 
-pub(crate) fn artist(
-    command: &ArtistCommand,
+pub(crate) fn portrait(
+    command: &ArtistPictureCommand,
     env: local::Env<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let (picture, command) = match command {
-        ArtistCommand::Portrait(command) => (Picture::Portrait, command),
-        ArtistCommand::Header(command) => (Picture::Header, command),
-    };
+    artist(Picture::Portrait, command, env, out)
+}
+
+pub(crate) fn header(
+    command: &ArtistPictureCommand,
+    env: local::Env<'_>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    artist(Picture::Header, command, env, out)
+}
+
+fn artist(
+    picture: Picture,
+    command: &ArtistPictureCommand,
+    env: local::Env<'_>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
     let (act, server) = match command {
         ArtistPictureCommand::Offers(args) => (Act::Offers(&args.artist), &args.server),
         ArtistPictureCommand::Look(args) => (Act::Look(&args.artist), &args.server),

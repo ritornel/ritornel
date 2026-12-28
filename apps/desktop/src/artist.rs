@@ -45,6 +45,7 @@ use crate::net::{Net, NoArt};
 use crate::player::{Doing, Many, Player};
 use crate::problem::Problem;
 use crate::record::{self, Words};
+use crate::separate::{self, Joined};
 use crate::theme;
 use crate::tracks::Tracks;
 use crate::wall::{TileRow, viewport_of};
@@ -1277,6 +1278,37 @@ impl Artist {
     /// you played most, under it or, `across`, beside it. With no dated
     /// play there is no picture, but the records still rank, undated plays
     /// and all. `None` when there is neither.
+    /// The other names that files give them.
+    fn aliases(&self, page: &ArtistPage) -> Option<gpui::Div> {
+        let line = div()
+            .debug_selector(|| "also-tagged-as".into())
+            .mt(px(PART_GAP))
+            .flex()
+            .flex_wrap()
+            .text_size(px(13.))
+            .line_height(gpui::relative(1.6))
+            .text_color(theme::dim())
+            .child("Also tagged as\u{a0}");
+        let aliases = page.also_tagged_as.iter().enumerate().map(|(at, alias)| {
+            let joined = Joined::Artists([page.artist.artist_id, alias.artist_id]);
+            let apart = separate::button(
+                ("keep-separate", at).into(),
+                separate::KEEP_SEPARATE,
+                &alias.name,
+                joined,
+                &self.net,
+            );
+            let name = div().text_color(theme::ink()).child(alias.name.clone());
+            let dot = (at > 0).then(|| div().text_color(theme::faint()).child("\u{a0}·\u{a0}"));
+            div()
+                .flex()
+                .children(dot)
+                .child(name)
+                .children(apart.map(|apart| div().flex().child("\u{a0}\u{a0}").child(apart)))
+        });
+        (!page.also_tagged_as.is_empty()).then(|| line.children(aliases))
+    }
+
     fn history(
         &mut self,
         history: &HistoryOf,
@@ -1479,6 +1511,7 @@ impl Render for Artist {
                 cx.listener(|page, _, _, cx| page.read(false, cx)),
             )));
         } else if let Some(page) = &self.page {
+            let aliases = self.aliases(page);
             let credits =
                 credit::artist(page.portrait_source.as_ref(), page.header_source.as_ref());
             let counts: Vec<usize> = self
@@ -1576,7 +1609,7 @@ impl Render for Artist {
                     .children(history_part.map(|part| div().mt(px(PART_GAP)).child(part)))
                     .children(songs.map(|songs| songs.mt(px(PART_GAP))));
             }
-            body = body.children(credits);
+            body = body.children(aliases).children(credits);
         }
 
         let page_content = div()
@@ -2742,6 +2775,31 @@ pub(crate) mod tests {
                 cx,
             );
         });
+    }
+
+    #[gpui::test]
+    fn other_name_is_kept_separate_by_one_press(cx: &mut gpui::TestAppContext) {
+        let ids = [ARTIST, NONE].map(ArtistId::from);
+        let answers = artist_read_answers(1, "The Moss Trio");
+        for (method, answer) in lock(&answers).iter_mut() {
+            if let ("artists.get", Ok(page)) = (method.as_str(), answer) {
+                page["alsoTaggedAs"] = json!([{"artistId": ids[1], "name": "Moss Trio"}]);
+            }
+        }
+        let (net, asked) = crate::places::tests::hub(Vec::new(), answers);
+        let (page, _, cx) = open(net, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(850.)));
+        until(&page, cx, "read the artist", |page| page.page.is_some());
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("also-tagged-as").is_some());
+        let control = cx.debug_bounds(separate::KEEP_SEPARATE).unwrap_or_default();
+        cx.simulate_click(control.center(), gpui::Modifiers::none());
+        until(&page, cx, "sent the answer", |_| {
+            !asked.of("curation.apply").is_empty()
+        });
+        let sent = asked.of("curation.apply").remove(0);
+        assert_eq!(sent.get("type"), Some(&json!("keep_apart")));
+        assert_eq!(sent.get("artistIds"), Some(&json!(ids)));
     }
 
     #[gpui::test]

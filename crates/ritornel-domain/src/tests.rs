@@ -39,26 +39,26 @@ pub(crate) fn file(path: &'static str, audio: i64) -> File {
 }
 
 impl File {
-    fn song(mut self, title: &str, artist: &str, seconds: i64) -> Self {
+    pub(crate) fn song(mut self, title: &str, artist: &str, seconds: i64) -> Self {
         self.facts.title = Some(title.to_owned());
         self.facts.artist = vec![artist.to_owned()];
         self.facts.duration_ms = Some(seconds * 1000);
         self
     }
 
-    fn on(mut self, album: &str, disc: Option<i64>, track: i64) -> Self {
+    pub(crate) fn on(mut self, album: &str, disc: Option<i64>, track: i64) -> Self {
         self.facts.album = Some(album.to_owned());
         self.facts.disc = disc;
         self.facts.track = Some(track);
         self
     }
 
-    fn by(mut self, album_artist: &str) -> Self {
+    pub(crate) fn by(mut self, album_artist: &str) -> Self {
         self.facts.album_artist = vec![album_artist.to_owned()];
         self
     }
 
-    fn with(mut self, change: impl FnOnce(&mut Facts)) -> Self {
+    pub(crate) fn with(mut self, change: impl FnOnce(&mut Facts)) -> Self {
         change(&mut self.facts);
         self
     }
@@ -4563,7 +4563,9 @@ fn edited_winner_returns_to_its_native_members_on_undo_even_after_birth_churn() 
     assert_eq!(world.release(live_a), Some(rel_a));
     assert_eq!(world.release(side_b[0]), Some(rel_a));
     assert!(joined.successors.iter().any(|s| {
-        s.kind == Kind::Release && s.entity == rel_b.into() && s.successor == Ref::Row(rel_a.into())
+        s.kind == Kind::Release
+            && s.entity == Ref::Row(rel_b.into())
+            && s.successor == Ref::Row(rel_a.into())
     }));
 
     // Undo: `live_a` reverts to `rel-a`. Even though `side_b` has 3 live tracks
@@ -4584,7 +4586,7 @@ fn edited_winner_returns_to_its_native_members_on_undo_even_after_birth_churn() 
         !undone
             .successors
             .iter()
-            .any(|s| s.kind == Kind::Release && s.entity == rel_b.into())
+            .any(|s| s.kind == Kind::Release && s.entity == Ref::Row(rel_b.into()))
     );
     world.assert_settled();
 }
@@ -4609,15 +4611,19 @@ fn derived_successors_flatten_merge_chains_and_latest_edit_wins_across_predecess
     let res = world.settle();
     // Both `ra` and `rb` have 1-hop successors directly to `rc`.
     assert!(res.successors.iter().any(|s| {
-        s.kind == Kind::Recording && s.entity == ra.into() && s.successor == Ref::Row(rc.into())
+        s.kind == Kind::Recording
+            && s.entity == Ref::Row(ra.into())
+            && s.successor == Ref::Row(rc.into())
     }));
     assert!(res.successors.iter().any(|s| {
-        s.kind == Kind::Recording && s.entity == rb.into() && s.successor == Ref::Row(rc.into())
+        s.kind == Kind::Recording
+            && s.entity == Ref::Row(rb.into())
+            && s.successor == Ref::Row(rc.into())
     }));
     assert!(
         !res.successors
             .iter()
-            .any(|s| s.kind == Kind::Recording && s.entity == rc.into())
+            .any(|s| s.kind == Kind::Recording && s.entity == Ref::Row(rc.into()))
     );
     // Chronological latest edit wins on the surviving entity `rc`.
     let rc_out = res
@@ -4652,7 +4658,7 @@ fn track_appearance_reidentifies_from_member_memory_after_temporary_move() {
     assert_ne!(temp_app, original_app);
     assert!(moved.successors.iter().any(|s| {
         s.kind == Kind::TrackAppearance
-            && s.entity == original_app.into()
+            && s.entity == Ref::Row(original_app.into())
             && matches!(s.successor, Ref::New(_))
     }));
 
@@ -4668,7 +4674,7 @@ fn track_appearance_reidentifies_from_member_memory_after_temporary_move() {
         !back
             .successors
             .iter()
-            .any(|s| s.kind == Kind::TrackAppearance && s.entity == original_app.into())
+            .any(|s| s.kind == Kind::TrackAppearance && s.entity == Ref::Row(original_app.into()))
     );
     world.assert_settled();
 }
@@ -5309,7 +5315,7 @@ mod adopted_album_artist {
 }
 
 /// The artists' redirects, in row order.
-fn redirects(resolution: &Resolution) -> Vec<(ArtistIdKey, Ref<ArtistIdKey>)> {
+pub(crate) fn redirects(resolution: &Resolution) -> Vec<(ArtistIdKey, Ref<ArtistIdKey>)> {
     let row = |key: EntityKey| ArtistIdKey::from_raw(key.raw());
     resolution
         .successors
@@ -5320,7 +5326,7 @@ fn redirects(resolution: &Resolution) -> Vec<(ArtistIdKey, Ref<ArtistIdKey>)> {
                 Ref::Row(key) => Ref::Row(row(key)),
                 Ref::New(at) => Ref::New(at),
             };
-            (row(successor.entity), to)
+            (row(successor.entity.row().unwrap()), to)
         })
         .collect()
 }

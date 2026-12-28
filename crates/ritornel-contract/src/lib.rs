@@ -97,11 +97,11 @@ pub use command::{CommandResult, LibraryCreateParams, LibraryCreated, Receipt, R
 pub use corrections::{
     AlbumShape, Answer, AnswerEvidence, AnswerGot, AnswerList, AnswerParams, AnswerVerb,
     AnswerWritten, Answered, AnsweredCandidate, AnsweredLayout, AnsweredReply, AnswersParams,
-    CatalogAlbum, Choice, ConfirmParams, Confirmation, CurationApplyParams, CurationList,
-    CurationSummary, DeclineParams, Disc, DiscFile, DiscList, DiscLookup, DiscsParams, FileValue,
-    KeepApartParams, LayoutMethod, LookupDone, LookupOutcome, LookupParams, PreviewParams,
-    PreviewShown, Proposal, ProposalCandidate, ProposalChange, ProposalEvidence, ProposalGetParams,
-    ProposalGot, UndoParams,
+    ArtistShape, CatalogAlbum, Choice, ConfirmParams, Confirmation, CurationApplyParams,
+    CurationList, CurationSummary, DeclineParams, Disc, DiscFile, DiscList, DiscLookup,
+    DiscsParams, FileValue, KeepApartParams, LayoutMethod, LookupDone, LookupOutcome, LookupParams,
+    MergeParams, PreviewParams, PreviewShown, Proposal, ProposalCandidate, ProposalChange,
+    ProposalEvidence, ProposalGetParams, ProposalGot, SplitParams, UndoParams,
 };
 pub use coverage::{
     Coverage, CoverageCount, CoverageFailure, CoverageMeasure, CoverageOf, CoverageParams,
@@ -203,8 +203,8 @@ pub use methods::{
 };
 pub use open::{OpenEnum, OpenValue};
 pub use pages::{
-    AlbumGetParams, AlbumPage, AlbumVersion, ArtistGetParams, ArtistPage, ArtworkSource,
-    CoverSource, DominantColor, RecordType,
+    AlbumDisc, AlbumGetParams, AlbumPage, AlbumVersion, ArtistAlias, ArtistGetParams, ArtistPage,
+    ArtworkSource, CoverSource, DominantColor, RecordType,
 };
 pub use patch::Patch;
 pub use permissions::{Permission, PermissionSet, TokenRole};

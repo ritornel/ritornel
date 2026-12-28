@@ -276,6 +276,11 @@ impl Releases {
         is_whole.then(|| self.evidence_there(release)).flatten()
     }
 
+    /// The files of a release that are there, in playing order: each with its copies.
+    pub(crate) fn files_of(&self, release: Id) -> &[Vec<i64>] {
+        self.files.get(&release).map_or(&[], Vec::as_slice)
+    }
+
     /// What this file says, with its numbers.
     fn numbered(&self, id: i64) -> File {
         let numbers = self.numbers.get(&SourceItemKey::from_raw(id));

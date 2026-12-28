@@ -1,0 +1,430 @@
+//! What the resolver joins artists and albums by besides the files: what each
+//! release is matched to, who the matched releases credit, and the disc sets
+//! put together from them. See "Reconciliation" in docs/internals/identity.md.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use ritornel_contract::Id;
+use ritornel_domain::identify::{Candidate, Identifier};
+use ritornel_domain::key::{ReleaseKey, SourceItemKey};
+use ritornel_domain::library::{CreditedArtist, DiscSet, Library, Matched};
+use ritornel_domain::{Policy, reconcile};
+use ritornel_store::{InvalidationSet, WriteScope, active_curation_rows};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::artist_ids::{ArtistReader, RELEASE};
+use crate::credit_store::{Document, Said, Subject, document, matches, unpacked};
+use crate::curation_store::{DecisionKind, insert_rule};
+use crate::identification::{Evidence, Releases, public_id};
+use crate::identification_store::decision_about;
+use crate::library_store::Write;
+use crate::match_decisions::by_hand;
+use crate::resolver_task::{Plan, ResidentCatalog, watermarks};
+use crate::{Catalog, Error, WriteRequest};
+
+/// The scheme of an album at MusicBrainz.
+const RELEASE_GROUP: &str = "musicbrainz:release-group";
+
+/// How far everything that is read here had come: another count or revision of
+/// any of it is another mark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EvidenceMark([i64; 5]);
+
+pub(crate) fn evidence_mark(connection: &Connection) -> Result<EvidenceMark, Error> {
+    let mark = connection
+        .prepare_cached(
+            "SELECT (SELECT count(*) FROM release_identification),
+                    (SELECT coalesce(max(rev), 0) FROM release_identification),
+                    (SELECT count(*) FROM credit_document WHERE source = 'musicbrainz'),
+                    (SELECT coalesce(max(rev), 0) FROM credit_document
+                     WHERE source = 'musicbrainz'),
+                    (SELECT coalesce(max(id), 0) FROM curation_decision)",
+        )?
+        .query_row([], |row| {
+            Ok([
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ])
+        })?;
+    Ok(EvidenceMark(mark))
+}
+
+/// The artists that were read of each MusicBrainz release, with the revision
+/// of the document that they were read from.
+pub(crate) type CreditCache = HashMap<String, (i64, Vec<CreditedArtist>)>;
+
+/// Gives the library what its releases are matched to, and who those are by.
+/// Documents that were read before are not read again.
+pub(crate) fn load(
+    connection: &Connection,
+    reader: ArtistReader,
+    cache: &mut CreditCache,
+    library: &mut Library,
+) -> Result<(), Error> {
+    let of = |id: Option<Identifier>, scheme: &str| {
+        id.filter(|id| id.scheme == scheme).map(|id| id.value)
+    };
+    library.matched = matches(connection)?
+        .into_iter()
+        .map(|(release, ids)| {
+            let matched = Matched {
+                release: of(ids.edition, RELEASE),
+                album: of(ids.album, RELEASE_GROUP),
+            };
+            (ReleaseKey::from_raw(release), matched)
+        })
+        .collect();
+    let releases = library.matched.values();
+    let releases = releases.filter_map(|of| of.release.clone());
+    let sets = library.disc_sets.iter().map(|set| set.release.clone());
+    let wanted: BTreeSet<String> = releases.chain(sets).collect();
+    let mut statement = connection.prepare_cached(
+        "SELECT value, rev FROM credit_document
+         WHERE source = 'musicbrainz' AND scheme = ?1 AND outcome = 'found'",
+    )?;
+    let there = statement.query_map([RELEASE], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let there: HashMap<String, i64> = there.collect::<Result<_, _>>()?;
+    cache.retain(|id, (rev, _)| wanted.contains(id) && there.get(id) == Some(rev));
+    let mut body = connection.prepare_cached(
+        "SELECT document_zstd FROM credit_document
+         WHERE source = 'musicbrainz' AND scheme = ?1 AND value = ?2",
+    )?;
+    for id in wanted {
+        if let Some(&rev) = there.get(&id)
+            && !cache.contains_key(&id)
+        {
+            let packed = body.query_row((RELEASE, &id), |row| row.get(0))?;
+            cache.insert(id, (rev, (reader.read)(&unpacked(packed))));
+        }
+    }
+    library.credited = cache
+        .iter()
+        .map(|(id, (_, artists))| (id.clone(), artists.clone()))
+        .collect();
+    Ok(())
+}
+
+/// One disc of a set, as `curation_decision` keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDisc {
+    /// Its number in the release.
+    pub disc: i64,
+    /// What it is called, where that is not what the release is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Its files.
+    pub items: Vec<i64>,
+}
+
+/// Folders that are together the discs of one release at MusicBrainz.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredSet {
+    /// The release that has them all, and its release group.
+    pub release: String,
+    /// Its release group.
+    pub album: String,
+    /// The discs, in order.
+    pub discs: Vec<SetDisc>,
+}
+
+impl StoredSet {
+    /// The set as the library has it now, unless a person keeps its discs apart.
+    pub(crate) fn in_force(&self, library: &Library) -> Option<DiscSet> {
+        let discs = self.discs.iter().map(|disc| {
+            let files = disc.items.iter().copied().map(SourceItemKey::from_raw);
+            (disc.disc, files.collect())
+        });
+        reconcile::disc_set(library, &self.release, discs.collect())
+    }
+
+    fn files(&self) -> impl Iterator<Item = i64> {
+        self.discs
+            .iter()
+            .flat_map(|disc| disc.items.iter().copied())
+    }
+}
+
+/// The disc sets that nothing withdrew, by row.
+pub(crate) fn stored_sets(connection: &Connection) -> Result<Vec<(i64, StoredSet)>, Error> {
+    active_curation_rows(connection, DecisionKind::DiscSet.as_str())?
+        .into_iter()
+        .map(|(row, record)| Ok((row, serde_json::from_str(&record)?)))
+        .collect()
+}
+
+/// The discs of a release that is put together of several, with the title of each,
+/// and the set's files by disc. There are none of any other release.
+pub(crate) fn set_of(
+    connection: &Connection,
+    files: &BTreeSet<i64>,
+) -> Result<Option<StoredSet>, Error> {
+    let sets = stored_sets(connection)?.into_iter().map(|(_, set)| set);
+    Ok(sets.rev().find(|set| {
+        let on = |disc: &&SetDisc| disc.items.iter().any(|item| files.contains(item));
+        set.discs.iter().filter(on).count() > 1
+    }))
+}
+
+/// What the audio of files is, as far as it says that they came from one source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSource {
+    /// Whether it is lossless. A lossy one is told by its codec, too.
+    lossless: bool,
+    codec: Option<String>,
+    sample_rate_hz: i64,
+    bit_depth: Option<i64>,
+    /// Whether a rip log or a CUE sheet is beside every file.
+    is_rip: bool,
+}
+
+/// A release that may be some discs of a set.
+#[derive(Debug)]
+pub struct SetPart {
+    /// It.
+    pub release: Id,
+    /// What it is matched to at MusicBrainz, and the album of that.
+    pub edition: Option<String>,
+    /// The match with its tracks, where it was not a listener that chose it.
+    pub matched: Option<Candidate>,
+    /// What its files say.
+    pub evidence: Evidence,
+    /// The rows of each of those files and its copies.
+    pub files: Vec<Vec<i64>>,
+    /// What its audio is. There is none when its files differ.
+    pub source: Option<AudioSource>,
+    /// The folders its files are in.
+    pub folders: BTreeSet<String>,
+}
+
+/// The releases that are matched to one album.
+#[derive(Debug)]
+pub struct SetParts {
+    /// The album's release group.
+    pub album: String,
+    /// They.
+    pub parts: Vec<SetPart>,
+    /// The folders that files of any other release are in.
+    pub others: BTreeSet<String>,
+}
+
+fn audio_source(
+    connection: &Connection,
+    files: &[i64],
+    is_rip: bool,
+) -> Result<Option<AudioSource>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT DISTINCT aa.lossless, aa.codec, aa.sample_rate_hz, aa.bit_depth
+         FROM source_item si
+         JOIN source_item_revision sr ON sr.id = si.current_revision_id
+         JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+         WHERE si.id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let found = statement.query_map([serde_json::to_string(files)?], |row| {
+        let lossless: bool = row.get("lossless")?;
+        let codec: String = row.get("codec")?;
+        Ok(AudioSource {
+            lossless,
+            // Any lossless codec holds the same audio.
+            codec: (!lossless).then_some(codec),
+            sample_rate_hz: row.get("sample_rate_hz")?,
+            bit_depth: row.get("bit_depth")?,
+            is_rip,
+        })
+    })?;
+    let mut found: Vec<AudioSource> = found.collect::<Result<_, _>>()?;
+    found.dedup();
+    let one = found.pop();
+    Ok(one.filter(|_| found.is_empty()))
+}
+
+/// The releases that share an album with another by their matches, for discs of one
+/// release to be found among them.
+fn set_parts(connection: &Connection, resident: &ResidentCatalog) -> Result<Vec<SetParts>, Error> {
+    let library = &resident.library;
+    let mut albums: BTreeMap<&str, Vec<(i64, Option<&String>)>> = BTreeMap::new();
+    for (release, of) in &library.matched {
+        if let Some(album) = &of.album {
+            let releases = albums.entry(album).or_default();
+            releases.push((release.raw(), of.release.as_ref()));
+        }
+    }
+    albums.retain(|_, releases| releases.len() > 1);
+    if albums.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut on: BTreeMap<i64, BTreeSet<&str>> = BTreeMap::new();
+    for item in library.items.iter().filter(|item| !item.retired) {
+        // Those on no release are others, too.
+        let release = resident.canonical_release_of(item).unwrap_or_default();
+        on.entry(release).or_default().insert(&item.folder);
+    }
+    let mut all = Vec::new();
+    for (album, mut releases) in albums {
+        releases.sort_unstable();
+        let mut parts = Vec::new();
+        for (row, edition) in &releases {
+            let release = public_id(connection, *row)?;
+            let read = Releases::read_of(connection, Some(*row))?;
+            let Some(evidence) = read.evidence(release) else {
+                continue;
+            };
+            let files = read.files_of(release).to_vec();
+            let every: Vec<i64> = files.iter().flatten().copied().collect();
+            let ripped = evidence.discs.iter().map(|disc| disc.files.len());
+            let is_rip = ripped.sum::<usize>() == files.len();
+            let decision = decision_about(connection, *row)?;
+            parts.push(SetPart {
+                release,
+                edition: edition.cloned(),
+                matched: decision.and_then(|(decision, _)| decision.matched),
+                source: audio_source(connection, &every, is_rip)?,
+                folders: on
+                    .get(row)
+                    .into_iter()
+                    .flatten()
+                    .map(|of| (*of).to_owned())
+                    .collect(),
+                evidence,
+                files,
+            });
+        }
+        let is_here = |row: &i64| releases.iter().any(|(release, _)| release == row);
+        let others = on.iter().filter(|(row, _)| !is_here(row));
+        all.push(SetParts {
+            album: album.to_owned(),
+            parts,
+            others: others
+                .flat_map(|(_, of)| of)
+                .map(|of| (*of).to_owned())
+                .collect(),
+        });
+    }
+    Ok(all)
+}
+
+impl Catalog {
+    /// The releases that may be discs of one another, in groups of one album.
+    pub fn set_parts(&self) -> Result<Vec<SetParts>, Error> {
+        self.resolver.with_resident(|resident| {
+            self.read_snapshot(|connection| set_parts(connection, resident))
+        })
+    }
+
+    /// The document of MusicBrainz about this release.
+    pub fn release_document(&self, release: &str) -> Result<Option<Document>, Error> {
+        let of = Subject {
+            source: "musicbrainz".to_owned(),
+            id: Identifier::given(RELEASE, release),
+        };
+        let found = self.read(|connection| document(connection, &of))?;
+        let found = found.map(|(document, _)| document);
+        Ok(found.filter(|document| matches!(document.said, Said::Found(_))))
+    }
+
+    /// Whether anything that artists and albums are joined by has changed since
+    /// [`Catalog::reconcile`] last looked.
+    pub fn is_reconciled(&self) -> Result<bool, Error> {
+        let mark = self.read(evidence_mark)?;
+        Ok(self.resolver.reconciled()? == Some(mark))
+    }
+
+    /// Keeps these disc sets, takes away those whose release a listener has refused
+    /// since, and shows the catalog as all matches have it now. Says whether anything
+    /// changed. Nothing is written otherwise.
+    pub fn reconcile(&self, found: Vec<StoredSet>) -> Result<bool, Error> {
+        let _ = self.catch_up_catalog()?;
+        let mark = self.read(evidence_mark)?;
+        let (sets, gone) = self.read_snapshot(move |connection| {
+            let stored = stored_sets(connection)?;
+            let gone = sets_refused(connection, &stored)?;
+            let stands = |set: &StoredSet| {
+                let mut stored = stored.iter().filter(|(row, _)| !gone.contains(row));
+                stored.any(|(_, of)| of == set)
+            };
+            let new: Vec<StoredSet> = found.into_iter().filter(|set| !stands(set)).collect();
+            // A set that has more discs by now takes the place of the one before.
+            let files: BTreeSet<i64> = new.iter().flat_map(StoredSet::files).collect();
+            let replaced = stored.iter().filter(|(_, set)| {
+                let mut of = set.files();
+                of.any(|file| files.contains(&file))
+            });
+            let replaced = replaced.map(|(row, _)| *row);
+            let gone: BTreeSet<i64> = gone.iter().copied().chain(replaced).collect();
+            Ok((new, gone))
+        })?;
+        let is_shown = sets.is_empty() && gone.is_empty() && {
+            let policy = Policy::current();
+            self.resolver.with_resident(|resident| {
+                let library = &resident.library;
+                let resolved = ritornel_domain::resolve(library, &policy);
+                let plan = Plan::new(resolved, library, &resident.shown, policy.version);
+                Ok(!plan.changes_shown())
+            })?
+        };
+        if !is_shown {
+            let request = WriteRequest {
+                method: "library.reconcile",
+                command: None,
+                client: None,
+            };
+            let scoped = request
+                .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
+                .search_when_marked();
+            let written = self.write(scoped, move |write: &Write<'_>| {
+                for row in &gone {
+                    let nothing = serde_json::Map::new();
+                    insert_rule(write, DecisionKind::Withdraw, &nothing, Some(*row))?;
+                }
+                for set in &sets {
+                    insert_rule(write, DecisionKind::DiscSet, set, None)?;
+                }
+                write.advance_catalog_revision();
+                Ok(String::new())
+            })?;
+            self.wait_for_projection(written.catalog_revision);
+        }
+        // What was stored meanwhile is looked at the next time.
+        let after = self.read(watermarks)?;
+        if after.projected_catalog_rev == after.catalog_rev {
+            let mark = if is_shown {
+                mark
+            } else {
+                self.read(evidence_mark)?
+            };
+            self.resolver.set_reconciled(mark)?;
+        }
+        Ok(!is_shown)
+    }
+}
+
+/// The sets whose release, or the album of it, a listener refused for a release that
+/// has files of theirs.
+fn sets_refused(
+    connection: &Connection,
+    stored: &[(i64, StoredSet)],
+) -> Result<BTreeSet<i64>, Error> {
+    if stored.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut refused = BTreeSet::new();
+    for (release, on) in by_hand(connection)? {
+        let ids = on.refused();
+        if ids.is_empty() {
+            continue;
+        }
+        let files = crate::curation_store::files_of(connection, release)?;
+        let is_refused = |(_, set): &&(i64, StoredSet)| {
+            let of = [(RELEASE, &set.release), (RELEASE_GROUP, &set.album)];
+            let mut of = of.iter().map(|(scheme, id)| Identifier::given(scheme, id));
+            of.any(|id| ids.contains(&id)) && set.files().any(|file| files.contains(&file))
+        };
+        refused.extend(stored.iter().filter(is_refused).map(|(row, _)| *row));
+    }
+    Ok(refused)
+}
