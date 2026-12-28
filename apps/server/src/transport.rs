@@ -4,6 +4,7 @@
 //! decided here is decided for every transport. See "Transport-neutral
 //! dispatcher" in docs/internals/contract.md.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,8 +13,8 @@ use ritornel_contract::{ErrorCode, ErrorReason, Frame, Request, Response, RpcErr
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::bounds::MAX_SESSION_SLOW_CALLS;
-use crate::dispatch::{Core, Received, is_slow_call};
+use crate::bounds::{MAX_SESSION_SLOW_CALLS, MAX_WAITING_CALLS};
+use crate::dispatch::{Core, Received, Turn, is_slow_call};
 use crate::session::Session;
 
 /// A data frame or evidence that the peer is still there.
@@ -108,6 +109,11 @@ impl Drop for DetachedSet {
 /// (`MAX_SERVER_SLOW_CALLS`) by owned semaphore permits released before the
 /// reply is queued, and any accepted slow call detaches on session exit while
 /// keeping its server-wide permit until it finishes.
+///
+/// On a satellite, a control of its own player ([`Turn::Control`]) passes the
+/// reads before it, running or waiting ([`Turn::Passable`]), as those may wait
+/// for the hub. It passes nothing else, and one control runs at a time, so a
+/// player's commands keep their order.
 ///
 /// Whatever this is waiting on, it stops waiting when the session closes.
 /// A write to a client that has stopped reading never finishes by itself,
@@ -213,6 +219,11 @@ async fn exchange_async<W, F, Fut>(
     tokio::pin!(closed);
     let session_permits = Arc::new(Semaphore::new(max_session_slow));
     let mut serial: Option<JoinHandle<()>> = None;
+    // The turn of the call in `serial`, and a control that has passed it.
+    let mut running = Turn::Ordered;
+    let mut control: Option<JoinHandle<()>> = None;
+    let mut waiting: VecDeque<(Turn, Request)> = VecDeque::new();
+    let mut heard_all = false;
     let mut concurrent = DetachedSet(JoinSet::new());
     // Whether the client can still be told that the server is closing.
     let goodbye = loop {
@@ -233,6 +244,20 @@ async fn exchange_async<W, F, Fut>(
                 ping = Some((mode, interval));
             }
         }
+        if heard_all && serial.is_none() && control.is_none() && waiting.is_empty() {
+            break false;
+        }
+        let passable = serial.is_none() || running == Turn::Passable;
+        // Which waiting call may start. With none waiting, the next frame is heard.
+        let ready = match (&serial, &control) {
+            (None, None) => Some(0),
+            (Some(_), None) if passable => waiting
+                .iter()
+                .position(|(turn, _)| *turn != Turn::Passable)
+                .filter(|&at| waiting[at].0 == Turn::Control),
+            _ => None,
+        };
+        let hears = !heard_all && passable && waiting.len() < MAX_WAITING_CALLS;
         tokio::select! {
             () = &mut closed => break true,
             _ = async {
@@ -253,19 +278,40 @@ async fn exchange_async<W, F, Fut>(
                     break false;
                 }
             }
+            passed = finish_serial(&mut control), if control.is_some() => {
+                control = None;
+                if passed.is_err() {
+                    break false;
+                }
+            }
             Some(finished) = concurrent.0.join_next(), if !concurrent.0.is_empty() => {
                 if finished.is_err() {
                     break false;
                 }
             }
-            text = wire.recv(), if serial.is_none() => {
-                let Some(message) = text else { break false };
-                session.heard();
-                let Incoming::Text(text) = message else { continue };
-                let request = match core.receive(session, &text) {
-                    Received::Request(request) => request,
-                    Received::Handled => continue,
-                    Received::Refused => break false,
+            // A waiting call is taken and given in one poll, so it cannot be lost.
+            next = async {
+                match ready.and_then(|at| waiting.remove(at)) {
+                    Some(call) => Ok(call),
+                    None => Err(wire.recv().await),
+                }
+            }, if ready.is_some() || hears => {
+                let (turn, request) = match next {
+                    Ok(call) => call,
+                    Err(None) => {
+                        heard_all = true;
+                        continue;
+                    }
+                    Err(Some(message)) => {
+                        session.heard();
+                        let Incoming::Text(text) = message else { continue };
+                        match core.receive(session, &text) {
+                            Received::Request(call) => waiting.push_back((core.turn(&call), call)),
+                            Received::Handled => {}
+                            Received::Refused => heard_all = true,
+                        }
+                        continue;
+                    }
                 };
                 let slow = session.greeted() && is_slow_call(&request.method);
                 let permits = if slow {
@@ -309,7 +355,10 @@ async fn exchange_async<W, F, Fut>(
                 };
                 if slow {
                     concurrent.0.spawn(run);
+                } else if serial.is_some() {
+                    control = Some(tokio::spawn(run));
                 } else {
+                    running = turn;
                     serial = Some(tokio::spawn(run));
                 }
             }
@@ -358,6 +407,9 @@ mod tests {
     use crate::session::SessionGrant;
 
     use super::*;
+
+    /// What a satellite's own controls may pass, and what they may not.
+    mod satellite;
 
     /// Says when it has been dropped.
     struct Gone(Arc<AtomicBool>);

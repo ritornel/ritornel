@@ -38,6 +38,8 @@ use super::support::{self, album, bounded, key};
 mod cache;
 /// Ending a link, joining again, and replacing a link's token.
 mod changes;
+/// A satellite's own controls beside what it waits for from its hub.
+mod controls;
 /// Masters played as they come from the hub.
 mod progressive;
 

@@ -21,9 +21,9 @@ use ritornel_contract::{
     Acknowledged, CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason,
     Event, Frame, FreeDisk, HelloParams, IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated,
     LibraryStatus, Limits, ListSupport, MAX_CLIENT_TEXT, MAX_MESSAGE_BYTES, MIN_CONTRACT_VERSION,
-    OnSatellite, Permission, PublicDescriptor, QueueEditParams, Receipt, Request, Response,
-    RpcError, ServerInfo, ServerRole, ServersEvent, Topic, Versions, capability, descriptor_proof,
-    hex,
+    MethodKind, OnSatellite, Permission, PublicDescriptor, QueueEditParams, Receipt, Request,
+    Response, RpcError, ServerInfo, ServerRole, ServersEvent, Topic, Versions, capability,
+    descriptor_proof, hex,
 };
 use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, MAX_PAGE_ROWS, Role, SQLITE_VERSION,
@@ -212,6 +212,19 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | OpsRuntime::NAME
             | OpsLogsCall::NAME
     )
+}
+
+/// How a call is ordered among those of its session. See "Transport-neutral
+/// dispatcher" in docs/internals/contract.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// After every call before it, and before every call after it.
+    Ordered,
+    /// As `Ordered`, but a `Control` may pass it, as it changes nothing here.
+    Passable,
+    /// A command that this satellite's own player carries out without reading
+    /// tracks from the hub. It may pass calls that are `Passable`, and no other.
+    Control,
 }
 
 /// Cloned database handles released from `Core.stores` and `Core.topology`
@@ -1333,6 +1346,13 @@ impl Core {
         lock(&self.own.player)
     }
 
+    /// Links this server to a hub that is not there.
+    #[cfg(test)]
+    pub(crate) fn link_for_test(&self) {
+        let uplink = Arc::new(crate::uplink::wait_tests::uplink());
+        lock(&self.topology).topology = Topology::Satellite(uplink);
+    }
+
     #[cfg(test)]
     pub(crate) fn poison_open_for_test(&self) {
         self.own
@@ -1782,6 +1802,32 @@ impl Core {
                 session.reply(Frame::Response(malformed.into_response()));
                 Received::Handled
             }
+        }
+    }
+
+    /// The turn a call takes. Every call to a hub is `Ordered`: it answers them
+    /// all itself.
+    pub(crate) fn turn(&self, request: &Request) -> Turn {
+        let (Some(method), Some(_)) = (MethodId::from_name(&request.method), self.uplink()) else {
+            return Turn::Ordered;
+        };
+        let row = method.info();
+        let params = request.params.as_ref();
+        let given = |name| params.and_then(|p| p.get(name)).filter(|v| !v.is_null());
+        let here = serde_json::json!(ritornel_contract::PlayerId::from(self.server_id));
+        match row.kind {
+            MethodKind::Query => Turn::Passable,
+            // It changes only the session at the hub, as `focus` does.
+            MethodKind::Session if row.on_satellite == OnSatellite::Forward => Turn::Passable,
+            // One with a `source` names tracks, which are read from the hub.
+            MethodKind::Command
+                if row.player_routed
+                    && given("source").is_none()
+                    && given("playerId").is_none_or(|player| *player == here) =>
+            {
+                Turn::Control
+            }
+            _ => Turn::Ordered,
         }
     }
 

@@ -21,6 +21,11 @@ pub const MAX_SESSIONS: usize = 64;
 /// Maximum number of remote players one client session can watch.
 pub(crate) const MAX_FOLLOWED_PLAYERS: usize = 64;
 
+/// How many calls of one session a satellite holds while they wait their turn,
+/// to look among them for one that may go first (`dispatch::Turn`). It reads no
+/// more until there is room.
+pub(crate) const MAX_WAITING_CALLS: usize = 32;
+
 /// How many slow calls (`dispatch::is_slow_call`) one session may run
 /// concurrently alongside its ordered calls.
 pub(crate) const MAX_SESSION_SLOW_CALLS: usize = 6;
