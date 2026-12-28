@@ -250,7 +250,10 @@
 # in playback.
 # Reading the library once for its overview, not for each count, adds 20 in the
 # catalog.
-max_shipped_loc = 266658
+# The stock iPod prototype adds 1,293 lines for the driver, sync registration,
+# server and desktop preview (#397). It uses the 203 available lines and adds
+# 1,090 to the cap on this draft only.
+max_shipped_loc = 267748
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -411,7 +414,8 @@ shipped = true
 # count, and sending `focus` add 708.
 # Keep separate, Split and undo, other names and disc headings add 205 lines (#1092).
 # Wrapping the words for volume levels not read yet adds 1.
-max_loc = 65539
+# The stock iPod preview adds 65 lines for startup and device details (#397).
+max_loc = 65604
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -471,7 +475,8 @@ shipped = true
 # one at a time and with a bound on how many wait, adds 55.
 # Checking after a scan what a start did not read, to repair it, adds 17 net of the
 # startup pass over unread gain that goes.
-max_loc = 50562
+# The stock iPod preview adds 108 lines for a mock volume and pending play data (#397).
+max_loc = 50670
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
