@@ -494,8 +494,12 @@ fn records_with_steps(connection: &mut Connection) -> (usize, i32) {
 /// may be of the library before it grew.
 #[test]
 fn records_of_an_artist_take_no_longer_in_a_library_that_has_grown() {
-    let draws: [(&str, fn(&Connection)); 3] = [
+    type Draw = (&'static str, fn(&Connection));
+    let draws: [Draw; 4] = [
         ("drawn", |connection| draw_records(connection, 1)),
+        ("one release", |connection| {
+            draw_shared_credit(connection, 1, false);
+        }),
         ("one credit", |connection| {
             draw_shared_credit(connection, 10, false);
         }),
