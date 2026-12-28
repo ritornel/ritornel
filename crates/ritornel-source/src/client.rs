@@ -1290,10 +1290,11 @@ mod tests {
             busy_is_403: true,
             ..HABITS
         });
-        fake.reply("front".to_owned(), 200, &[], picture(ImageFormat::Png));
+        let file = picture(ImageFormat::Png);
+        fake.reply("front".to_owned(), 200, &[], &file);
         fake.refuse_once("front".to_owned(), 403, &[]);
         let there = download(&client, &format!("{}front", fake.base_url())).await;
-        assert!(there.unwrap().unwrap().decode().is_ok());
+        assert_eq!(there.unwrap().unwrap().decode(), Ok(file));
         assert_eq!(fake.seen().len(), 2);
     }
 

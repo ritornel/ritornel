@@ -852,7 +852,11 @@ impl Convert {
         let (_, made) = fft
             .process_into_buffer(&input, &mut output, Some(&indexing))
             .map_err(|error| DecodeError::new("output", error.to_string()))?;
-        self.pending.drain(..needed * channels);
+        if last {
+            self.pending.clear();
+        } else {
+            self.pending.drain(..take * channels);
+        }
         // The resampler's start-up delay is silence before the track.
         let dropped = made.min(self.delay);
         self.delay -= dropped;
