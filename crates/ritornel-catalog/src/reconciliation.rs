@@ -488,30 +488,29 @@ impl Catalog {
             Ok((new, gone))
         })?;
         self.resolver.check()?;
+        let is_settled = !regroups && sets.is_empty() && gone.is_empty();
+        let scope = match is_settled {
+            true => WriteScope::NonCatalog,
+            false => WriteScope::CurationOnly,
+        };
         let request = WriteRequest {
             method: "library.reconcile",
             command: None,
             client: None,
         };
-        if !regroups && sets.is_empty() && gone.is_empty() {
-            let scoped = request
-                .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
-                .search_when_marked();
-            self.write(scoped, move |write: &Write<'_>| {
+        let scoped = request
+            .scoped(scope, InvalidationSet::NONE)
+            .search_when_marked();
+        let written = self.write(scoped, move |write: &Write<'_>| {
+            if is_settled {
                 write.connection().execute(
                     "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, ?2, ?3)
                      ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json,
                                                      rev = excluded.rev",
                     (LOOKED_SETTING, looked_at.0, write.rev()),
                 )?;
-                Ok(String::new())
-            })?;
-            return Ok(false);
-        }
-        let scoped = request
-            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
-            .search_when_marked();
-        let written = self.write(scoped, move |write: &Write<'_>| {
+                return Ok(String::new());
+            }
             for row in &gone {
                 let (kind, nothing) = (DecisionKind::Withdraw, serde_json::Map::new());
                 insert_row(write, None, kind, None, &nothing, Some(*row))?;
@@ -522,9 +521,11 @@ impl Catalog {
             write.advance_catalog_revision();
             Ok(String::new())
         })?;
-        // What came of it is looked at the next time.
-        self.wait_for_projection(written.catalog_revision);
-        Ok(true)
+        if !is_settled {
+            // What came of it is looked at the next time.
+            self.wait_for_projection(written.catalog_revision);
+        }
+        Ok(!is_settled)
     }
 }
 
