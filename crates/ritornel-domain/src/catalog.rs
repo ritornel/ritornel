@@ -11,7 +11,7 @@ use std::hash::Hash;
 
 /// The version of how claims become releases, discs and credits, beside
 /// the policy's. A library last resolved by another is resolved again.
-pub const CATALOG_VERSION: i64 = 10;
+pub const CATALOG_VERSION: i64 = 11;
 
 use crate::extract::{Facts, parse_date};
 use crate::identify::names;
@@ -1557,16 +1557,10 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     let track_edits = resolve_edits(Kind::TrackAppearance, &library.edits, &track_successors);
 
     // Artists: each MusicBrainz ID is one, and a name with no ID is the
-    // artist of that exact normalised name.
-    let mut artist_successors: HashMap<ArtistIdKey, Ref<ArtistIdKey>> = HashMap::new();
-    for &src in library.artist_merges.keys() {
-        let dst = artist_canon(src);
-        if dst != src {
-            artist_successors.insert(src, Ref::Row(dst));
-        }
-    }
-    let artist_edits = resolve_edits(Kind::Artist, &library.edits, &artist_successors);
-
+    // artist of that exact normalised name, unless its files' IDs or sort
+    // names say who it is. A name that had a row by then keeps it, as a
+    // redirect to that artist, so what a name stands for never depends on
+    // which files came first.
     struct Seen {
         names: Vec<String>,
         sorts: Vec<String>,
@@ -1603,11 +1597,14 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
     }
     let mut mbid_owner: HashMap<&str, ArtistIdKey> = HashMap::new();
+    // Rows with an ID of their own, or that a person merged one into.
+    let mut identified: HashSet<ArtistIdKey> = HashSet::new();
     let mut name_owner_current: HashMap<&str, ArtistIdKey> = HashMap::new();
     let mut old_name_owners: BTreeMap<i64, HashMap<&str, VecDeque<ArtistIdKey>>> = BTreeMap::new();
     for entry in &library.artist_keys {
         match entry.kind {
             ArtistKeyKind::Mbid => {
+                identified.extend([entry.artist, artist_canon(entry.artist)]);
                 mbid_owner
                     .entry(entry.value.as_str())
                     .or_insert(entry.artist);
@@ -1636,121 +1633,11 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
     }
 
-    let mut protected_owners: HashMap<&ArtistKey, ArtistIdKey> = HashMap::new();
-    for (key, entry) in &seen {
-        let ArtistKey::Name(name) = key else {
-            continue;
-        };
-        if let Some(&row) = name_owner_current.get(name.as_str()) {
-            protected_owners.insert(key, row);
-            continue;
-        }
-        if !old_name_owners.is_empty() {
-            'outer: for (&ver, map) in &old_name_owners {
-                for spelling in &entry.names {
-                    if let Some(old) = normalize_by(ver, spelling)
-                        && let Some(rows) = map.get(old.as_str())
-                        && let Some(&row) = rows.front()
-                    {
-                        protected_owners.insert(key, row);
-                        break 'outer;
-                    }
-                }
-            }
-        }
-    }
-    let protected_owner =
-        |key: &ArtistKey| -> Option<ArtistIdKey> { protected_owners.get(key).copied() };
-
-    let mut under: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
-    for (key, entry) in &seen {
-        if let ArtistKey::Mbid(mbid) = key {
-            let names: HashSet<String> = entry.names.iter().map(|name| normalize(name)).collect();
-            for name in names {
-                under
-                    .entry(name)
-                    .or_default()
-                    .push((entry.names.len(), mbid.as_str()));
-            }
-        }
-    }
-    let credited_under = |key: &ArtistKey| -> Option<ArtistKey> {
-        if let ArtistKey::Name(name) = key
-            && let Some(ids) = under.get(name)
-            && let Some((_, mbid)) = ids.iter().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(a.1)))
-        {
-            if let Some(protected) = protected_owner(key)
-                && mbid_owner.get(*mbid) != Some(&protected)
-            {
-                return None;
-            }
-            return Some(ArtistKey::Mbid((*mbid).to_owned()));
-        }
-        None
-    };
-    let words = |key: &str| -> Vec<String> {
-        let mut words: Vec<String> = key.split(' ').map(str::to_owned).collect();
-        words.sort();
-        words
-    };
-    let mut sorted_as: HashMap<String, BTreeSet<ArtistKey>> = HashMap::new();
-    for (key, entry) in &seen {
-        let names: HashSet<String> = entry.names.iter().map(|name| normalize(name)).collect();
-        let claimant = credited_under(key).unwrap_or_else(|| key.clone());
-        for sort in &entry.sorts {
-            let sort = normalize(sort);
-            let reordered = names.iter().any(|name| words(name) == words(&sort));
-            if !names.contains(&sort) && reordered {
-                sorted_as.entry(sort).or_default().insert(claimant.clone());
-            }
-        }
-    }
-    let by_sort = |key: &ArtistKey| -> Option<ArtistKey> {
-        let ArtistKey::Name(name) = key else {
-            return None;
-        };
-        if protected_owner(key).is_some()
-            || !on_tracks.contains(key)
-            || seen.get(key).is_some_and(|entry| !entry.sorts.is_empty())
-        {
-            return None;
-        }
-        match sorted_as.get(name)?.iter().collect::<Vec<_>>().as_slice() {
-            [one] => Some((*one).clone()),
-            _ => None,
-        }
-    };
-    let stands_for = |key: &ArtistKey| -> ArtistKey {
-        credited_under(key)
-            .or_else(|| by_sort(key))
-            .unwrap_or_else(|| key.clone())
-    };
-    let mut merged_artists: HashMap<ArtistKey, Seen> = HashMap::new();
     let mut ordered: Vec<(&ArtistKey, &Seen)> = seen.iter().collect();
     ordered.sort_by(|a, b| a.1.first.cmp(&b.1.first).then(a.0.cmp(b.0)));
-    for (key, entry) in ordered {
-        let merged = merged_artists
-            .entry(stands_for(key))
-            .or_insert_with(|| Seen {
-                names: Vec::new(),
-                sorts: Vec::new(),
-                first: entry.first,
-            });
-        merged.first = merged.first.min(entry.first);
-        let sort_written = credited_under(key).is_none() && by_sort(key).is_some();
-        if matches!(key, ArtistKey::Mbid(_)) {
-            merged.names.splice(0..0, entry.names.iter().cloned());
-        } else if !sort_written {
-            merged.names.extend(entry.names.iter().cloned());
-        }
-        merged.sorts.extend(entry.sorts.iter().cloned());
-    }
-    let mut artist_keys: Vec<(&ArtistKey, &Seen)> = merged_artists.iter().collect();
-    artist_keys.sort_by(|a, b| a.1.first.cmp(&b.1.first).then(a.0.cmp(b.0)));
-
     let mut migrated: HashMap<&ArtistKey, ArtistIdKey> = HashMap::new();
     if !old_name_owners.is_empty() {
-        let unnamed: Vec<(&ArtistKey, &Seen)> = artist_keys
+        let unnamed: Vec<(&ArtistKey, &Seen)> = ordered
             .iter()
             .copied()
             .filter(|(key, _)| {
@@ -1797,32 +1684,127 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
     }
 
+    let row_of = |key: &ArtistKey| -> Option<ArtistIdKey> {
+        match key {
+            ArtistKey::Mbid(mbid) => mbid_owner.get(mbid.as_str()).copied(),
+            ArtistKey::Name(name) => name_owner_current
+                .get(name.as_str())
+                .or_else(|| migrated.get(key))
+                .copied(),
+        }
+    };
+    // Whether what a name is known by may make it `target`. A row that a
+    // person merged, or that has an ID, is not moved by a name.
+    let may_stand_for = |key: &ArtistKey, target: &ArtistKey| -> bool {
+        let Some(row) = row_of(key) else {
+            return true;
+        };
+        let to = row_of(target);
+        to == Some(row)
+            || (artist_canon(row) == row
+                && !identified.contains(&row)
+                && to.map(artist_canon) != Some(row))
+    };
+
+    let mut under: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
+    for (key, entry) in &seen {
+        if let ArtistKey::Mbid(mbid) = key {
+            let names: HashSet<String> = entry.names.iter().map(|name| normalize(name)).collect();
+            for name in names {
+                under
+                    .entry(name)
+                    .or_default()
+                    .push((entry.names.len(), mbid.as_str()));
+            }
+        }
+    }
+    let credited_under = |key: &ArtistKey| -> Option<ArtistKey> {
+        if let ArtistKey::Name(name) = key
+            && let Some(ids) = under.get(name)
+            && let Some((_, mbid)) = ids.iter().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(a.1)))
+        {
+            let target = ArtistKey::Mbid((*mbid).to_owned());
+            return may_stand_for(key, &target).then_some(target);
+        }
+        None
+    };
+    let words = |key: &str| -> Vec<String> {
+        let mut words: Vec<String> = key.split(' ').map(str::to_owned).collect();
+        words.sort();
+        words
+    };
+    let mut sorted_as: HashMap<String, BTreeSet<ArtistKey>> = HashMap::new();
+    for (key, entry) in &seen {
+        let names: HashSet<String> = entry.names.iter().map(|name| normalize(name)).collect();
+        let claimant = credited_under(key).unwrap_or_else(|| key.clone());
+        for sort in &entry.sorts {
+            let sort = normalize(sort);
+            let reordered = names.iter().any(|name| words(name) == words(&sort));
+            if !names.contains(&sort) && reordered {
+                sorted_as.entry(sort).or_default().insert(claimant.clone());
+            }
+        }
+    }
+    let by_sort = |key: &ArtistKey| -> Option<ArtistKey> {
+        let ArtistKey::Name(name) = key else {
+            return None;
+        };
+        if !on_tracks.contains(key) || seen.get(key).is_some_and(|entry| !entry.sorts.is_empty()) {
+            return None;
+        }
+        match sorted_as.get(name)?.iter().collect::<Vec<_>>().as_slice() {
+            [one] => may_stand_for(key, one).then(|| (*one).clone()),
+            _ => None,
+        }
+    };
+    let stands_for = |key: &ArtistKey| -> ArtistKey {
+        credited_under(key)
+            .or_else(|| by_sort(key))
+            .unwrap_or_else(|| key.clone())
+    };
+    let mut merged_artists: HashMap<ArtistKey, Seen> = HashMap::new();
+    for &(key, entry) in &ordered {
+        let merged = merged_artists
+            .entry(stands_for(key))
+            .or_insert_with(|| Seen {
+                names: Vec::new(),
+                sorts: Vec::new(),
+                first: entry.first,
+            });
+        merged.first = merged.first.min(entry.first);
+        let sort_written = credited_under(key).is_none() && by_sort(key).is_some();
+        if matches!(key, ArtistKey::Mbid(_)) {
+            merged.names.splice(0..0, entry.names.iter().cloned());
+        } else if !sort_written {
+            merged.names.extend(entry.names.iter().cloned());
+        }
+        merged.sorts.extend(entry.sorts.iter().cloned());
+    }
+    let mut artist_keys: Vec<(&ArtistKey, &Seen)> = merged_artists.iter().collect();
+    artist_keys.sort_by(|a, b| a.1.first.cmp(&b.1.first).then(a.0.cmp(b.0)));
+
     let mut artists: Vec<ArtistOut> = Vec::new();
     let mut artist_index: HashMap<ArtistKey, usize> = HashMap::new();
     let mut row_to_index: HashMap<ArtistIdKey, usize> = HashMap::new();
     let mut redirected_claims: BTreeMap<ArtistIdKey, (Vec<String>, Vec<String>)> = BTreeMap::new();
-    for (key, entry) in artist_keys {
+    // After the artists, the rows of names that stand for one of them.
+    let redirected = ordered
+        .iter()
+        .copied()
+        .filter(|(key, _)| row_of(key).is_some() && stands_for(key) != **key);
+    for (key, entry) in artist_keys.into_iter().chain(redirected) {
         let Some(name) = pick(entry.names.iter().cloned()) else {
             continue;
         };
-        let match_name = match key {
-            ArtistKey::Name(own) => own.clone(),
-            ArtistKey::Mbid(_) => normalize(&name),
-        };
-        let (row, mbid, durable_key) = match key {
+        let (match_name, mbid, durable_key) = match key {
             ArtistKey::Mbid(mbid) => (
-                mbid_owner.get(mbid.as_str()).copied(),
+                normalize(&name),
                 Some(mbid.clone()),
                 (ArtistKeyKind::Mbid, mbid.clone()),
             ),
-            ArtistKey::Name(own) => {
-                let row = name_owner_current
-                    .get(own.as_str())
-                    .copied()
-                    .or_else(|| migrated.get(key).copied());
-                (row, None, (ArtistKeyKind::Name, own.clone()))
-            }
+            ArtistKey::Name(own) => (own.clone(), None, (ArtistKeyKind::Name, own.clone())),
         };
+        let row = row_of(key);
         if let Some(row_id) = row {
             let canon = artist_canon(row_id);
             if canon != row_id {
@@ -1837,17 +1819,15 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             artist_index.insert(key.clone(), existing_at);
             continue;
         }
-        let r = row.map_or(Ref::New(artists.len()), Ref::Row);
-        let name = artist_edits.get(&(r, "name")).cloned().unwrap_or(name);
         let at = artists.len();
         artist_index.insert(key.clone(), at);
         if let Some(row_id) = row {
             row_to_index.insert(row_id, at);
         }
         artists.push(ArtistOut {
-            r,
-            sort_name: pick(entry.sorts.iter().cloned()).unwrap_or_else(|| name.clone()),
+            r: row.map_or(Ref::New(at), Ref::Row),
             name,
+            sort_name: pick(entry.sorts.iter().cloned()).unwrap_or_default(),
             match_name,
             mbid,
             key: Some(durable_key),
@@ -1857,24 +1837,52 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         if row_to_index.contains_key(&canon) {
             continue;
         }
-        let r = Ref::Row(canon);
-        let Some(name) = artist_edits
-            .get(&(r, "name"))
-            .cloned()
-            .or_else(|| pick(names))
-        else {
+        let Some(name) = pick(names) else {
             continue;
         };
-        let sort_name = pick(sorts).unwrap_or_else(|| name.clone());
-        let match_name = normalize(&name);
         artists.push(ArtistOut {
-            r,
+            r: Ref::Row(canon),
+            match_name: normalize(&name),
             name,
-            sort_name,
-            match_name,
+            sort_name: pick(sorts).unwrap_or_default(),
             mbid: None,
             key: None,
         });
+    }
+
+    // Each redirect leads straight to the artist at its end, whether a
+    // person merged them or a name stands for them.
+    let mut redirects: HashMap<Ref<ArtistIdKey>, Ref<ArtistIdKey>> = library
+        .artist_merges
+        .iter()
+        .map(|(&from, &to)| (Ref::Row(from), Ref::Row(to)))
+        .collect();
+    for (key, _) in &ordered {
+        if let Some(row) = row_of(key)
+            && let Some(target) = artist_index
+                .get(&stands_for(key))
+                .and_then(|at| artists.get(*at))
+            && target.r != Ref::Row(row)
+        {
+            redirects.insert(Ref::Row(row), target.r);
+        }
+    }
+    let artist_successors: HashMap<ArtistIdKey, Ref<ArtistIdKey>> = redirects
+        .keys()
+        .filter_map(|&from| {
+            let to = follow_merge(&redirects, from);
+            (to != from).then_some((from.row()?, to))
+        })
+        .collect();
+    let artist_edits = resolve_edits(Kind::Artist, &library.edits, &artist_successors);
+    for artist in &mut artists {
+        if let Some(name) = artist_edits.get(&(artist.r, "name")) {
+            artist.name.clone_from(name);
+        }
+        // With no sort name in the tags, the name is one.
+        if artist.sort_name.is_empty() {
+            artist.sort_name.clone_from(&artist.name);
+        }
     }
 
     // Credits: values, the same wherever the same artists are credited the
