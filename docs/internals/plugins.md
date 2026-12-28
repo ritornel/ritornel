@@ -167,7 +167,7 @@ The server stores each reply as it is read (["What is stored" in `docs/internals
 - **Version notes:** the group's secondary types, such as `Live`.
 - **Disambiguation:** the release's own, where it has one.
 
-`MusicBrainz::subject_links` asks about an artist by their MusicBrainz ID, within the same limits. It says what they are (`SubjectKind`: a person, a group, something else, or not stated) and gives their Wikidata item and their number at Discogs, by which those services can be asked for pictures. A link that has ended is passed over, and the first of a kind is taken.
+`SubjectSource::links` asks MusicBrainz about an artist by their MusicBrainz ID, within the same limits. It says what they are (`SubjectKind`: a person, a group, something else, or not stated) and gives their Wikidata item and their number at Discogs, by which those services can be asked for pictures. A link that has ended is passed over, and the first of a kind is taken.
 
 #### Discogs
 
