@@ -5224,6 +5224,7 @@ mod tests {
     #[gpui::test]
     fn rows_stay_of_one_list_whatever_the_order(cx: &mut gpui::TestAppContext) {
         let (wall, link, fake, cx) = live_wall(cx);
+        only_page_of(520, &wall, &fake, cx);
         let mut state = 0x9e37_79b9_u64;
         let mut roll = |sides: u64| {
             state = state
@@ -5231,39 +5232,53 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             (state >> 33) % sides
         };
-        *lock(&fake.held) = Some(Vec::new());
-        for step in 0..400 {
+        // Answers let go that were of the wall's list, and of another.
+        let (mut same, mut other) = (0, 0);
+        for _ in 0..1_500 {
             let index = roll(ROWS) as usize;
-            match roll(9) {
-                0 => wall.update(cx, |wall, cx| {
+            match roll(40) {
+                0..4 => wall.update(cx, |wall, cx| {
                     wall.jump(index);
                     cx.notify();
                 }),
-                1 => wall.update(cx, |wall, cx| {
+                4..6 => wall.update(cx, |wall, cx| {
                     let speed = if index % 2 == 0 { 47_000. } else { -4_000. };
                     let now = scroll_steady(wall, wall.top, speed, 772.);
                     wall.plan(772., 464, 2., now, cx);
                 }),
-                2 => {
+                6 => {
                     *lock(&fake.locate_index) = Some(index as u64);
                     wall.update_in(cx, |wall, window, cx| {
                         wall.typed = index.to_string();
                         wall.ask(window, cx);
                     });
                 }
-                3 => library_moves(&fake, &link, roll(2) == 0, cx),
-                4 => cx.executor().advance_clock(Duration::from_secs(1)),
-                5 if step % 5 == 0 => drop_and_return(&wall, &link, &fake, cx),
+                7 => library_moves(&fake, &link, roll(2) == 0, cx),
+                8 => drop_and_return(&wall, &link, &fake, cx),
+                9..16 => cx.executor().advance_clock(Duration::from_secs(1)),
                 _ => {
                     let held = fake.held().len() as u64;
                     if held > 0 {
-                        fake.let_go(roll(held) as usize);
+                        let at = roll(held) as usize;
+                        let library = wall.read_with(cx, |wall, _| wall.library_revision);
+                        let of_wall = format!("\"libraryRevision\":{library},");
+                        let answer = lock(&fake.held).as_ref().map(|held| held[at].2.clone());
+                        match answer.is_some_and(|frame| frame.contains(&of_wall)) {
+                            true => same += 1,
+                            false => other += 1,
+                        }
+                        fake.let_go(at);
                     }
                 }
             }
-            cx.run_until_parked();
+            // Time for an answer let go to come over the network's thread.
+            for _ in 0..20 {
+                cx.run_until_parked();
+                std::thread::yield_now();
+            }
             wall.update(cx, |wall, _| assert_one_list(wall));
         }
+        assert!(same > 50 && other > 50, "{same} and {other}: too tame");
         while !fake.held().is_empty() {
             fake.let_go(0);
         }
