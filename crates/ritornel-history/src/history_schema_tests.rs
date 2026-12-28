@@ -439,7 +439,10 @@ fn records_of_an_artist_are_found_reading_no_table_whole() {
         let records = crate::history_heard::records_of(&connection, 1).unwrap();
         assert!(!records.is_empty());
         assert_eq!(runs.load(Ordering::Relaxed), 1);
-        assert_eq!(scanned.load(Ordering::Relaxed), 0, "analyzed {analyzed}");
+        // The artist and the few merged into them are stepped through, and no
+        // table, of which the least has twice as many rows.
+        let scanned = scanned.load(Ordering::Relaxed);
+        assert!(scanned < 10, "analyzed {analyzed}: {scanned}");
     }
 }
 
