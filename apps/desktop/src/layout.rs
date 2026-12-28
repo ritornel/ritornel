@@ -282,11 +282,6 @@ impl Layout {
         lines
     }
 
-    /// Whether a line at `y` in the viewport shows below the header's `strip`.
-    pub(crate) fn shows(&self, y: f32, strip: f32, viewport: f32) -> bool {
-        y + self.row_height > strip && y < viewport
-    }
-
     /// Where a tile is on the wall: its left, from the wall's left edge, and its top.
     pub(crate) fn tile_origin(&self, line: &Line, index: usize) -> (f32, f32) {
         let column = index - line.first;

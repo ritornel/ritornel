@@ -62,16 +62,13 @@ impl Wall {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(selected) = self.selected.clone() else {
+        let Some(selected) = self.chosen() else {
             return;
         };
         let Some(Row::Song(song)) = self.entry(selected.index) else {
             return;
         };
-        if selected.epoch != self.epoch
-            || selected.revision != self.revision
-            || selected.subject != Subject::Song(song.track_id)
-        {
+        if selected.subject != Subject::Song(song.track_id) {
             return;
         }
         self.keep_in_view(selected.index, self.viewport);
