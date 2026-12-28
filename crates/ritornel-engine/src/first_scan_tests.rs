@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 use ritornel_domain::library::Kind;
 
 use crate::proposal_tests::id3;
-use crate::scan_tests::Rig;
+use crate::scan_tests::{Rig, scrobble};
 use crate::{
     CATALOG_PROJECT_METHOD, Clock, Error, Id, JobState, JobStop, OsEntropy, ScanRun, ScanSettings,
     WriteRequest,
@@ -547,10 +547,10 @@ fn later_scan_shows_nothing_early() {
 }
 
 /// A scan that ended before it had read everything is not the first to finish,
-/// nor is one of an empty folder.
+/// nor is one that found no music.
 #[test]
 fn first_scan_is_the_first_that_finishes() {
-    let mut rig = rig_of(&Tree::new());
+    let mut rig = rig_of(&Tree::from([("notes.txt".to_owned(), Vec::new())]));
     scan(&mut rig, AT_ONCE);
     write(&mut rig, &five_albums());
     let (mut run, row) = rig.start(settings(4));
@@ -567,6 +567,14 @@ fn first_scan_is_the_first_that_finishes() {
         .unwrap();
     scan(&mut rig, settings(4));
     assert!(shown_early(&rig) > 1);
+}
+
+#[test]
+fn imported_plays_leave_the_first_scan_the_first() {
+    let mut rig = rig_of(&five_albums());
+    scrobble(&rig, "Moss Arcade", "Song 1 1");
+    scan(&mut rig, settings(4));
+    assert!(shown_early(&rig) > 0);
 }
 
 #[test]

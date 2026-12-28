@@ -66,7 +66,7 @@ pub struct ScanSettings {
     pub batch_files: usize,
     /// Threads that read and hash files.
     pub threads: usize,
-    /// The fewest files that a library's first scan reads before it shows
+    /// The fewest files that a library's first scan records before it shows
     /// their albums ([`FirstScan`]).
     pub show_files: usize,
     /// The most that is held of what was read of files that may have moved,
@@ -1039,7 +1039,8 @@ impl ScanRun {
         let Some(mut first) = first.filter(|first| left >= first.shown + first.waiting) else {
             return Ok(());
         };
-        if first.waiting >= first.shown.max(1) && self.is_between_albums(self.cursor) {
+        let enough = first.shown.max(self.settings.show_files);
+        if first.waiting >= enough && self.is_between_albums(self.cursor) {
             if library.first_files()?.is_none() {
                 return Ok(());
             }

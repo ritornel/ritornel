@@ -2594,21 +2594,8 @@ fn a_song_the_item_has_since_left_is_judged_after_a_failed_read() {
     );
 }
 
-#[test]
-fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_adds_it() {
-    // What the record's file says it is, read from a library of its own.
-    let mut first = Rig::new();
-    first.put("Moss Arcade/Tin Weather/a.flac", "a.flac");
-    first.scan();
-    let text = first.one(
-        "SELECT ac.display_text || '|' || r.display_title FROM recording r
-         JOIN artist_credit ac ON ac.id = r.display_artist_credit_id",
-    );
-    let (artist, title) = text.split_once('|').unwrap();
-
-    // Before the record is there, its scrobble and its stream are stored
-    // and bound to nothing.
-    let mut rig = Rig::new();
+/// Stores a scrobble of a song from another service.
+pub(crate) fn scrobble(rig: &Rig, artist: &str, title: &str) {
     let account = rig
         .library
         .history()
@@ -2640,6 +2627,24 @@ fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_ad
             full: false,
         })
         .unwrap();
+}
+
+#[test]
+fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_adds_it() {
+    // What the record's file says it is, read from a library of its own.
+    let mut first = Rig::new();
+    first.put("Moss Arcade/Tin Weather/a.flac", "a.flac");
+    first.scan();
+    let text = first.one(
+        "SELECT ac.display_text || '|' || r.display_title FROM recording r
+         JOIN artist_credit ac ON ac.id = r.display_artist_credit_id",
+    );
+    let (artist, title) = text.split_once('|').unwrap();
+
+    // Before the record is there, its scrobble and its stream are stored
+    // and bound to nothing.
+    let mut rig = Rig::new();
+    scrobble(&rig, artist, title);
     let mut stream = crate::history_tests::import_store_tests::stream(T0 - 30_000, 20_000, title);
     stream.artist = artist.to_owned();
     stream.album = None;
