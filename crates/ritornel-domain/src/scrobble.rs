@@ -934,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn an_exact_match_goes_before_a_loose_one() {
+    fn exact_match_goes_before_a_loose_one() {
         // Spelt as scrobbled on an edition of the album, and with a featured
         // artist on the album itself: compared loosely first, the second wins.
         let catalog = Catalog::new(vec![
