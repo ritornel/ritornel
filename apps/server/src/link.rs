@@ -362,14 +362,24 @@ fn usable(route: &str, found: &[SocketAddr]) -> Vec<SocketAddr> {
 /// next. An address on a home network answers in milliseconds.
 const STAGGER: Duration = Duration::from_millis(500);
 
+/// The same wait on the way to the address that answered last. It bounds how
+/// much sooner than a better one that address must answer to be taken: enough
+/// for a home network to win, though its Wi-Fi is slow for a moment.
+const HEAD_START: Duration = Duration::from_millis(50);
+
 /// Tries `attempt` at each of `candidates`, best first, each given
 /// [`CONNECT_WAIT`], and returns the first that succeeds, with the route and
 /// the address it was. The next is
 /// started when the one before fails or has not answered within
 /// [`STAGGER`], so the best way that answers soon is taken, and one that
 /// never answers does not hold up the rest. What failed is said.
+///
+/// `known` is the address that answered last. Each one up to it is given only
+/// [`HEAD_START`]. The order stays, none is passed over, and `known` is not
+/// tried unless it is a candidate.
 pub(crate) async fn first_answer<T, F>(
     candidates: Vec<(String, SocketAddr)>,
+    known: Option<SocketAddr>,
     attempt: impl Fn(SocketAddr) -> F,
 ) -> Result<(String, SocketAddr, T), Vec<String>>
 where
@@ -390,6 +400,8 @@ where
                 None => return Err(failed),
             }
         }
+        let known_waits = waiting.as_slice().iter().any(|next| Some(next.1) == known);
+        let wait = if known_waits { HEAD_START } else { STAGGER };
         tokio::select! {
             Some((route, address, tried)) = running.next() => match tried {
                 Ok(answer) => return Ok((route, address, answer)),
@@ -400,7 +412,7 @@ where
                     }
                 }
             },
-            () = tokio::time::sleep(STAGGER), if waiting.len() > 0 => {
+            () = tokio::time::sleep(wait), if waiting.len() > 0 => {
                 if let Some(next) = waiting.next() {
                     running.push(start(next));
                 }
@@ -894,7 +906,7 @@ mod tests {
         let (lan, tunnel) = ("192.168.1.20:4747", "100.64.0.1:4747");
         // The better answers a moment later than the next would: it is
         // still taken, since the next is not asked until it has had time.
-        let answered = first_answer(vec![at(lan), at(tunnel)], |address| async move {
+        let answered = first_answer(vec![at(lan), at(tunnel)], None, |address| async move {
             if address.ip().to_string() == "192.168.1.20" {
                 // sleep: the better address answers late, within the stagger.
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -908,7 +920,7 @@ mod tests {
         // One that never answers: the next is asked after the stagger, not
         // after the whole connect wait.
         let started = tokio::time::Instant::now();
-        let answered = first_answer(vec![at(lan), at(tunnel)], |address| async move {
+        let answered = first_answer(vec![at(lan), at(tunnel)], None, |address| async move {
             if address.ip().to_string() == "192.168.1.20" {
                 std::future::pending::<()>().await;
             }
@@ -920,12 +932,113 @@ mod tests {
         assert_eq!(started.elapsed(), STAGGER);
 
         // None answers: each says why.
-        let failed = first_answer(vec![at(lan), at(tunnel)], |_| async {
+        let failed = first_answer(vec![at(lan), at(tunnel)], None, |_| async {
             Err::<(), _>("refused".to_owned())
         })
         .await
         .unwrap_err();
         assert_eq!(failed.len(), 2, "{failed:?}");
+    }
+
+    const HOME: &str = "192.168.1.20:4747";
+    const NAMED: &str = "192.168.1.21:4747";
+    const TUNNEL: &str = "100.64.0.1:4747";
+
+    /// Dials `candidates` when `known` answered last, each answering after the
+    /// milliseconds beside it, or never. Returns the one taken, and those that
+    /// were dialled, with when.
+    async fn dial(
+        candidates: &[(&str, Option<u64>)],
+        known: &str,
+    ) -> (Option<String>, Vec<(String, Duration)>) {
+        let started = tokio::time::Instant::now();
+        let dialled = Mutex::new(Vec::new());
+        let open = std::sync::Arc::new(());
+        let answered = first_answer(
+            candidates.iter().map(|(address, _)| at(address)).collect(),
+            Some(known.parse().unwrap()),
+            |address| {
+                let held = std::sync::Arc::clone(&open);
+                let address = address.to_string();
+                let takes = candidates.iter().find(|next| next.0 == address).unwrap().1;
+                dialled.lock().unwrap().push((address, started.elapsed()));
+                async move {
+                    let _held = held;
+                    let Some(takes) = takes else {
+                        return std::future::pending().await;
+                    };
+                    // sleep: how long the address takes, on the paused clock.
+                    tokio::time::sleep(Duration::from_millis(takes)).await;
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert_eq!(std::sync::Arc::strong_count(&open), 1, "a loser is open");
+        let taken = answered.ok().map(|(route, ..)| route);
+        (taken, dialled.into_inner().unwrap())
+    }
+
+    fn after(address: &str, wait: Duration) -> (String, Duration) {
+        (address.to_owned(), wait)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_home_holds_up_the_known_address_for_a_head_start_only() {
+        let (taken, dialled) = dial(&[(HOME, None), (TUNNEL, Some(3))], TUNNEL).await;
+        assert_eq!(taken.as_deref(), Some(TUNNEL));
+        assert_eq!(
+            dialled,
+            [after(HOME, Duration::ZERO), after(TUNNEL, HEAD_START)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn home_that_is_back_is_taken_at_the_next_dial() {
+        let (taken, dialled) = dial(&[(HOME, Some(40)), (TUNNEL, Some(3))], TUNNEL).await;
+        assert_eq!(taken.as_deref(), Some(HOME));
+        assert_eq!(dialled, [after(HOME, Duration::ZERO)]);
+        // Slower than its head start, and still the first to answer.
+        let (taken, dialled) = dial(&[(HOME, Some(60)), (TUNNEL, Some(20))], TUNNEL).await;
+        assert_eq!(taken.as_deref(), Some(HOME));
+        assert_eq!(dialled.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn known_address_passes_over_no_better_one() {
+        let hub = [(HOME, None), (NAMED, Some(3)), (TUNNEL, Some(3))];
+        let (taken, dialled) = dial(&hub, TUNNEL).await;
+        assert_eq!(taken.as_deref(), Some(NAMED));
+        assert_eq!(
+            dialled,
+            [after(HOME, Duration::ZERO), after(NAMED, HEAD_START)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn known_address_that_died_leaves_the_next_its_chance() {
+        let hub = [(HOME, None), (NAMED, None), (TUNNEL, Some(3))];
+        let (taken, dialled) = dial(&hub, NAMED).await;
+        assert_eq!(taken.as_deref(), Some(TUNNEL));
+        assert_eq!(dialled[1], after(NAMED, HEAD_START));
+        assert_eq!(dialled[2], after(TUNNEL, HEAD_START + STAGGER));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dead_addresses_are_each_dialled_once() {
+        let (taken, dialled) = dial(&[(HOME, None), (TUNNEL, None)], TUNNEL).await;
+        assert_eq!(taken, None);
+        assert_eq!(dialled.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn known_address_the_link_no_longer_names_is_not_dialled() {
+        let (taken, dialled) = dial(&[(HOME, None), (NAMED, Some(3))], TUNNEL).await;
+        assert_eq!(taken.as_deref(), Some(NAMED));
+        assert_eq!(
+            dialled,
+            [after(HOME, Duration::ZERO), after(NAMED, STAGGER)]
+        );
     }
 
     #[tokio::test]

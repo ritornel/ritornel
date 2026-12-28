@@ -678,21 +678,24 @@ impl Uplink {
         presence: Option<PresenceHello>,
         report_loss: bool,
     ) -> Result<Client, String> {
-        {
+        let known = {
             let reach = lock(&self.reach);
             if let (Some(failed), Some(problem)) = (reach.failed_at_ms, &reach.problem)
                 && (0..RETRY_AFTER_MS).contains(&self.clock.now_ms().saturating_sub(failed))
             {
                 return Err(problem.clone());
             }
-        }
+            // Though the hub has been lost since: it is often found there again.
+            reach.route.as_deref().and_then(|route| route.parse().ok())
+        };
         // Each route is resolved again at each dial, so a hub found by its
         // name is found wherever its address has moved, and the best way
         // to it is chosen again: this network before a tailnet, and the
-        // next tried soon when one does not answer (`link::first_answer`).
+        // next tried soon when one does not answer, the sooner on the way to
+        // where the hub last did (`link::first_answer`).
         let (candidates, mut tried) = link::candidates(&self.link.routes).await;
         let ordinary = presence.is_none();
-        match link::first_answer(candidates, |address| async move {
+        match link::first_answer(candidates, known, |address| async move {
             let client = self.open(address, !ordinary).await?;
             let info = if ordinary {
                 Some(self.hello(&client, None).await?)
@@ -1802,6 +1805,42 @@ pub(crate) mod wait_tests {
             accepted = listener.accept() => { accepted.unwrap(); }
             result = uplink.connect(None, true) => panic!("expected a redial, got {result:?}"),
         }
+    }
+
+    /// The clock moves only as the test moves it, and by less than an address
+    /// that did not answer last would wait.
+    #[tokio::test(start_paused = true)]
+    async fn where_the_hub_last_answered_is_dialled_after_a_head_start() {
+        // tokio moves a paused clock by itself, but not beside blocking work.
+        let (done, held) = std::sync::mpsc::channel::<()>();
+        let holding =
+            tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(60)));
+        let home = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let away = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let last = away.local_addr().unwrap();
+        let mut uplink = uplink();
+        uplink.link.routes = vec![home.local_addr().unwrap().to_string(), last.to_string()];
+        let info = super::HubInfo {
+            contract_version: ritornel_contract::CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+            capabilities: Vec::new(),
+            permissions: Vec::new(),
+            image_sizes: Vec::new(),
+        };
+        uplink.seed_media_route_for_test(&last.to_string(), last, info);
+        // Lost since, as after a sleep: it is remembered all the same.
+        uplink.lost("the presence ping was not answered");
+        let dialled = async {
+            let _silent = home.accept().await.unwrap();
+            tokio::time::advance(Duration::from_millis(100)).await;
+            away.accept().await.unwrap()
+        };
+        tokio::select! {
+            _dialled = dialled => {}
+            result = uplink.connect(None, true) => panic!("never dialled: {result:?}"),
+        }
+        drop(done);
+        let _ = holding.await;
     }
 
     #[tokio::test]
