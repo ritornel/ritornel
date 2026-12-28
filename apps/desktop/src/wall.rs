@@ -2880,21 +2880,19 @@ impl Wall {
                 }
             }
         }
+        let shown: Vec<usize> = layout
+            .lines_between(self.top - header, self.top + viewport - header)
+            .iter()
+            .flat_map(|line| [line.first / PAGE, (line.first + line.count - 1) / PAGE])
+            .collect();
         // A page more each way, for the start of the next flick.
-        if let (Some(first), Some(last)) = (pages.iter().min(), pages.iter().max()) {
+        if let [first, .., last] = shown[..] {
             pages.extend([last + 1, first.saturating_sub(1)]);
         }
         // Return and the arrow keys still address a selection scrolled out of view.
-        if let Some(selected) = &self.selected {
-            pages.push(selected.index / PAGE);
-        }
-        // What is on screen comes first and may take every read. The rest
-        // leave one free: a read is never cancelled, and a fling's guesses go stale.
-        let shown = layout.lines_between(self.top - header, self.top + viewport - header);
-        let shown = shown
-            .iter()
-            .flat_map(|line| [line.first, line.first + line.count - 1].map(|row| row / PAGE))
-            .collect::<Vec<_>>();
+        pages.extend(self.selected.as_ref().map(|selected| selected.index / PAGE));
+        // What is on screen comes first and may take every read. The rest leave
+        // one free: a read is never cancelled, and a fling's guesses go stale.
         for page in shown.iter().copied().chain(pages) {
             let most = PAGES_IN_FLIGHT - usize::from(!shown.contains(&page));
             if self.pages_in_flight < most
@@ -5004,8 +5002,9 @@ mod tests {
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, _| w.jump(500));
+        draw(&wall, &fake, 1, cx);
         let visit = wall.update(cx, |w, cx| {
-            w.jump(500);
             let visit = w.leave(cx);
             w.collection(WallKind::Albums, cx);
             visit
@@ -5451,7 +5450,7 @@ mod tests {
         });
         wall.update_in(cx, |w, window, cx| {
             assert_eq!(w.shape(), Shape::List);
-            assert_eq!(w.loaded_rows(), PAGE);
+            assert_eq!(w.loaded_rows(), 2 * PAGE);
             w.typed = "Tune 0500".into();
             w.ask(window, cx);
         });
@@ -5621,8 +5620,9 @@ mod tests {
         until(&wall, &fake, cx, settled);
         wall.update(cx, |w, cx| w.edit(&Choice::Display(Style::List), cx));
         draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, _| w.jump(503));
+        draw(&wall, &fake, 1, cx);
         let original = wall.update(cx, |w, cx| {
-            w.jump(503);
             let saved = w.leave(cx);
             w.edit(&Choice::Display(Style::CompactGrid), cx);
             saved
@@ -5945,7 +5945,7 @@ mod tests {
         wall.update(cx, |w, cx| w.by_release(RecordType::Ep, cx));
         until(&wall, &fake, cx, |w| {
             w.open
-                && w.loaded_rows() == 600
+                && w.loaded_rows() == 2 * PAGE
                 && w.counts.values.len() == 12
                 && w.totals.contains_key(&WallKind::Albums)
         });
@@ -5959,6 +5959,9 @@ mod tests {
                 Some(&600)
             );
             w.jump(200);
+        });
+        draw(&wall, &fake, 1, cx);
+        wall.update_in(cx, |w, window, cx| {
             w.step(layout::Step::Right, window, cx);
             let top = w.top;
             w.reach(w.viewport).unwrap_or_else(|| unreachable!());
@@ -6668,6 +6671,7 @@ mod tests {
                 cx.notify();
             });
             until(&wall, &fake, cx, settled);
+            wall.update(cx, |w, _| w.jump(500));
             draw(&wall, &fake, 1, cx);
             wall.update(cx, |w, _| {
                 assert_eq!(w.shape(), shape);
