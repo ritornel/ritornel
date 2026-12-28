@@ -1840,7 +1840,9 @@ pub(crate) mod wait_tests {
             result = uplink.connect(None, true) => panic!("never dialled: {result:?}"),
         }
         drop(done);
-        let _ = holding.await;
+        let held = holding.await.unwrap();
+        let let_go = std::sync::mpsc::RecvTimeoutError::Disconnected;
+        assert_eq!(held, Err(let_go), "not dialled until the clock moved on");
     }
 
     #[tokio::test]
