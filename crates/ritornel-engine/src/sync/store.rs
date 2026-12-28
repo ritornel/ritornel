@@ -158,15 +158,12 @@ pub struct SyncInputs {
 
 impl SyncInputs {
     /// Whether what a wanted or recorded appearance is made from is there
-    /// now. It looks at the files and opens none.
+    /// now. It looks at the files and opens none. Nothing was read of any
+    /// other, so it is never said to be gone.
     pub fn master(&self, appearance: i64) -> Master {
-        state_of(
-            self.places
-                .get(&appearance)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            &self.roots,
-        )
+        self.places
+            .get(&appearance)
+            .map_or(Master::Unreachable, |places| state_of(places, &self.roots))
     }
 
     /// The records a plan stands on, for a device whose marker says this of
@@ -273,10 +270,16 @@ fn facts(size: Option<i64>, mtime_ms: Option<i64>) -> FileFacts {
 }
 
 /// Every copy of these appearances: those in this server's roots with where
-/// they are, and another server's as away.
+/// they are, and another server's as away. One with no copy has an empty list,
+/// so that one with no list was not read.
+///
+/// The files that `target`'s were written from are looked up by themselves as
+/// well, so that no song is taken to be gone while the file it was written from
+/// is still a copy of it.
 fn copies(
     connection: &Connection,
     server: Id,
+    target: i64,
     appearances: &[i64],
 ) -> Result<HashMap<i64, Vec<CopyRow>>, Error> {
     // `CROSS JOIN` keeps the sources inside, so that the appearances are
@@ -295,15 +298,19 @@ fn copies(
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
          JOIN audio_asset aa ON aa.id = sr.audio_asset_id
          CROSS JOIN source src ON src.id = si.source_id
-         JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
+         CROSS JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
          JOIN server s ON s.id = lr.server_id
          LEFT JOIN source_item_facts rg ON rg.revision_id = sr.id
-         WHERE a.track_id IN {WITH_MERGED}
+         WHERE a.source_item_id IN (
+                 SELECT source_item_id FROM placement WHERE track_id IN {WITH_MERGED}
+                 UNION ALL SELECT source_item_id FROM device_object
+                 WHERE device_id = ?3 AND ended_at_ms IS NULL)
+           AND a.track_id IS NOT NULL
            AND si.retired_at_ms IS NULL
            AND si.item_kind = 'file'"
     ))?;
     let asked = serde_json::to_string(appearances)?;
-    let rows = statement.query_map((asked, server.as_bytes()), |row| {
+    let rows = statement.query_map((asked, server.as_bytes(), target), |row| {
         let ours: bool = row.get(10)?;
         let codec: String = row.get(8)?;
         let facts = facts(row.get(15)?, row.get(16)?);
@@ -345,10 +352,13 @@ fn copies(
             },
         ))
     })?;
-    let mut found: HashMap<i64, Vec<CopyRow>> = HashMap::new();
+    let mut found: HashMap<i64, Vec<CopyRow>> =
+        appearances.iter().map(|one| (*one, Vec::new())).collect();
     for row in rows {
         let (appearance, copy) = row?;
-        found.entry(appearance).or_default().push(copy);
+        if let Some(copies) = found.get_mut(&appearance) {
+            copies.push(copy);
+        }
     }
     Ok(found)
 }
@@ -370,17 +380,19 @@ pub(super) struct Shown {
     pub(super) art: Option<(Id, blake3::Hash)>,
 }
 
-/// What each of these appearances shows, but for one merged into another.
+/// What each of these appearances shows: nothing, for one merged into another.
+/// One that is left out was not read.
 pub(super) fn shown(
     connection: &Connection,
     appearances: &[i64],
-) -> Result<HashMap<i64, Shown>, Error> {
+) -> Result<HashMap<i64, Option<Shown>>, Error> {
     let mut statement = connection.prepare(
         "SELECT ta.id, ta.public_uuid, rel.public_uuid,
                 coalesce(ta.display_title, rec.display_title),
                 ac.display_text, rel.display_title, rac.display_text, ta.display_disc_number,
                 ta.display_track_number, rel.display_year, pic.public_uuid, pic.content_hash,
-                coalesce(discs.several, 0), rel.id
+                coalesce(discs.several, 0), rel.id,
+                EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
          FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          JOIN recording rec ON rec.id = coalesce(sr.successor_id, ta.recording_id)
@@ -396,8 +408,7 @@ pub(super) fn shown(
                                          WHERE id IN (SELECT value FROM json_each(?1)))
                       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = other.id)
                     GROUP BY release_id) discs ON discs.release_id = ta.release_id
-         WHERE ta.id IN (SELECT value FROM json_each(?1))
-           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)",
+         WHERE ta.id IN (SELECT value FROM json_each(?1))",
     )?;
     let number = |row: &Row<'_>, at: usize| -> rusqlite::Result<Option<u32>> {
         Ok(row
@@ -407,9 +418,10 @@ pub(super) fn shown(
     let rows = statement.query_map([serde_json::to_string(appearances)?], |row| {
         let art: Option<[u8; 16]> = row.get(10)?;
         let hash: Option<Vec<u8>> = row.get(11)?;
+        let merged: bool = row.get(14)?;
         Ok((
             row.get::<_, i64>(0)?,
-            Shown {
+            (!merged).then_some(Shown {
                 id: Id::from_bytes(row.get(1)?),
                 album: row.get::<_, Option<[u8; 16]>>(2)?.map(Id::from_bytes),
                 title: row.get(3)?,
@@ -426,7 +438,7 @@ pub(super) fn shown(
                 }),
                 several_discs: row.get(12)?,
                 release: row.get(13)?,
-            },
+            }),
         ))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -483,7 +495,13 @@ fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error>
     })
 }
 
-fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>, ListError> {
+/// A target's rules, worked out. `held` is as in [`row_tracks`].
+fn rules(
+    connection: &Connection,
+    target: i64,
+    now_ms: i64,
+    held: &[i64],
+) -> Result<Vec<Rule>, ListError> {
     type Stored = (Id, String, String, String, Option<i64>);
     let mut statement = connection.prepare(
         "SELECT public_uuid, role, unit, query_json, row_limit FROM sync_rule
@@ -517,7 +535,7 @@ fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>,
                 } else {
                     DeviceUnit::Tracks
                 },
-                rows: row_tracks(connection, saved.list, &saved.query, limit, now_ms)?,
+                rows: row_tracks(connection, saved.list, &saved.query, limit, now_ms, held)?,
             })
         })
         .collect()
@@ -783,6 +801,12 @@ fn names(shown: &Shown) -> Names {
     }
 }
 
+/// Why there is no plan where it would stand on a song that was not read. The
+/// device's copy of a song taken for gone, or for not wanted, may be removed.
+fn not_read() -> ListError {
+    ListError::Engine(Error::Corrupt("a song a plan stands on was not read"))
+}
+
 struct BuiltTracks {
     tracks: HashMap<i64, Track>,
     recipes: HashMap<i64, Recipe>,
@@ -808,6 +832,9 @@ fn build_tracks(
         metadata_mode,
     };
     for baseline in &read.baselines {
+        if !read.copies.contains_key(&baseline.appearance) {
+            return Err(not_read());
+        }
         estimates
             .written
             .entry(baseline.appearance)
@@ -818,7 +845,7 @@ fn build_tracks(
     let mut tracks = HashMap::new();
     let mut recipes = HashMap::new();
     for appearance in read.units.iter().flat_map(|unit| &unit.tracks).copied() {
-        let Some(shown) = read.shown.get(&appearance) else {
+        let Some(shown) = read.shown.get(&appearance).ok_or_else(not_read)? else {
             continue;
         };
         let track = |file| Track {
@@ -828,11 +855,7 @@ fn build_tracks(
             names: names(shown),
             file,
         };
-        let rows = read
-            .copies
-            .get(&appearance)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let rows = read.copies.get(&appearance).ok_or_else(not_read)?;
         let offered: Vec<SourceCopy<'_>> = rows
             .iter()
             .map(|copy| SourceCopy {
@@ -1047,7 +1070,7 @@ impl LibraryStore {
         let now_ms = self.clock_now_ms();
         let found = self.read_snapshot(move |connection| {
             let row = target_row(connection, target)?;
-            Ok(rules(connection, row, now_ms))
+            Ok(rules(connection, row, now_ms, &[]))
         })?;
         let found = match found {
             Ok(rules) => rules,
@@ -1986,7 +2009,7 @@ struct Read {
     baselines: Vec<Baseline>,
     doubted: BTreeSet<ObjectKey>,
     copies: HashMap<i64, Vec<CopyRow>>,
-    shown: HashMap<i64, Shown>,
+    shown: HashMap<i64, Option<Shown>>,
 }
 
 fn read_inputs(
@@ -2001,8 +2024,9 @@ fn read_inputs(
         connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
             row.get(0)
         })?;
-    let units = claim(&rules(connection, row, now_ms)?);
     let baselines = baselines(connection, row, key_kind)?;
+    let held: Vec<i64> = baselines.iter().map(|one| one.appearance).collect();
+    let units = claim(&rules(connection, row, now_ms, &held)?);
     let wanted: Vec<i64> = units
         .iter()
         .flat_map(|unit| &unit.tracks)
@@ -2010,14 +2034,13 @@ fn read_inputs(
         .collect();
     // What is on the device and wanted no more is removed only while its
     // master is there, so its copies are read as well.
-    let held = baselines.iter().map(|baseline| baseline.appearance);
     let placed: Vec<i64> = wanted.iter().copied().chain(held).collect();
     Ok(Read {
         revision,
         settings: settings(connection, row)?,
         epoch: epoch(connection, row)?.map(|(_, number, root)| (number, root)),
         doubted: doubted(connection, row, key_kind)?,
-        copies: copies(connection, server, &placed)?,
+        copies: copies(connection, server, row, &placed)?,
         shown: shown(connection, &wanted)?,
         units,
         baselines,
@@ -2148,6 +2171,10 @@ impl ServerStore {
         })
     }
 }
+
+/// Plans against those made from a read of the whole library.
+#[cfg(test)]
+mod whole_library_tests;
 
 #[cfg(test)]
 mod saved_filter_tests {

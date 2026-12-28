@@ -2697,17 +2697,22 @@ fn hub_and_catalog_replica_answer_rated_at_least_identically() {
     let hub_songs: Vec<i64> = library
         .store
         .read_snapshot(|conn| {
-            Ok(
-                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &rated_query, None, 0)
-                    .unwrap(),
+            Ok(ritornel_catalog::list::row_tracks(
+                conn,
+                ListKind::Tracks,
+                &rated_query,
+                None,
+                0,
+                &[],
             )
+            .unwrap())
         })
         .unwrap()
         .into_iter()
         .map(|tracks| tracks[0].0)
         .collect();
     let rep_songs: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &rated_query, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &rated_query, None, 0, &[])
             .unwrap()
             .into_iter()
             .map(|tracks| tracks[0].0)
@@ -2718,17 +2723,22 @@ fn hub_and_catalog_replica_answer_rated_at_least_identically() {
     let hub_albums: Vec<i64> = library
         .store
         .read_snapshot(|conn| {
-            Ok(
-                ritornel_catalog::list::row_tracks(conn, ListKind::Albums, &rated_query, None, 0)
-                    .unwrap(),
+            Ok(ritornel_catalog::list::row_tracks(
+                conn,
+                ListKind::Albums,
+                &rated_query,
+                None,
+                0,
+                &[],
             )
+            .unwrap())
         })
         .unwrap()
         .into_iter()
         .filter_map(|tracks| tracks.first().and_then(|(_, rel)| *rel))
         .collect();
     let rep_albums: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Albums, &rated_query, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Albums, &rated_query, None, 0, &[])
             .unwrap()
             .into_iter()
             .filter_map(|tracks| tracks.first().and_then(|(_, rel)| *rel))
@@ -4308,7 +4318,7 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
         .store
         .read_snapshot(|conn| {
             Ok(
-                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &all_q, None, 0)
+                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &all_q, None, 0, &[])
                     .unwrap(),
             )
         })
@@ -4320,7 +4330,7 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
         .store
         .read_snapshot(|conn| {
             Ok(
-                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &artist_q, None, 0)
+                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &artist_q, None, 0, &[])
                     .unwrap(),
             )
         })
@@ -4329,13 +4339,13 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
         .map(|v| v[0].0)
         .collect();
     let rep_all_ids: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &all_q, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &all_q, None, 0, &[])
             .unwrap()
             .into_iter()
             .map(|v| v[0].0)
             .collect();
     let rep_artist_ids: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &artist_q, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &artist_q, None, 0, &[])
             .unwrap()
             .into_iter()
             .map(|v| v[0].0)
@@ -4488,7 +4498,7 @@ fn no_record_loose_tracks_sort_by_title_on_hub_and_replica() {
         .store
         .read_snapshot(|conn| {
             Ok(
-                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &all_q, None, 0)
+                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &all_q, None, 0, &[])
                     .unwrap(),
             )
         })
@@ -4499,23 +4509,28 @@ fn no_record_loose_tracks_sort_by_title_on_hub_and_replica() {
     let hub_loose_ids: Vec<i64> = library
         .store
         .read_snapshot(|conn| {
-            Ok(
-                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &no_record_q, None, 0)
-                    .unwrap(),
+            Ok(ritornel_catalog::list::row_tracks(
+                conn,
+                ListKind::Tracks,
+                &no_record_q,
+                None,
+                0,
+                &[],
             )
+            .unwrap())
         })
         .unwrap()
         .into_iter()
         .map(|v| v[0].0)
         .collect();
     let rep_all_ids: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &all_q, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &all_q, None, 0, &[])
             .unwrap()
             .into_iter()
             .map(|v| v[0].0)
             .collect();
     let rep_loose_ids: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &no_record_q, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &no_record_q, None, 0, &[])
             .unwrap()
             .into_iter()
             .map(|v| v[0].0)
