@@ -5950,7 +5950,7 @@ mod tests {
                 && w.totals.contains_key(&WallKind::Albums)
         });
         draw(&wall, &fake, 1, cx);
-        wall.update_in(cx, |w, window, cx| {
+        wall.update(cx, |w, _| {
             assert_eq!(w.count(), "600 of 1,000 albums");
             assert_eq!(
                 w.counts
