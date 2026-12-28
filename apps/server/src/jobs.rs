@@ -277,14 +277,7 @@ fn run(
         return crate::devices::start_run(core, job, shutdown);
     }
     if AUTOMATIC_LOOKUPS.contains(&job.kind.as_str()) {
-        let ended = core.with_stores(|stores| {
-            let server = stores.server();
-            server.finish_job(job.id, JobState::Canceled, None)
-        });
-        if let Some(Ok(job)) = ended {
-            core.publish_job(&job);
-        }
-        return;
+        return finish(core, (job.id, job.public_id), JobState::Canceled, None);
     }
     if matches!(job.kind.as_str(), ENCODE_JOB | PRUNE_JOB) {
         return core.run_transcode(job, shutdown);
