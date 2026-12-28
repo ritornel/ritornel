@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ritornel_contract::{
-    DEFAULT_IDENTIFICATIONS, DecisionCount, ExternalId, Identification, IdentificationList,
+    DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationList,
     IdentificationListParams, IdentificationOutcome, MAX_IDENTIFICATIONS, MatchedRelease,
     ReleaseId,
 };
@@ -131,20 +131,6 @@ pub struct Identifiable {
     pub successors: BTreeMap<Id, Id>,
 }
 
-/// The releases of the library by what is decided about them, as one read of it
-/// found them.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct IdentificationCounts {
-    /// All of them: those undecided, and each count of `decisions`.
-    pub releases: u32,
-    /// Those that nothing is decided about.
-    pub undecided: u32,
-    /// The others, by what `identification.list` shows on their rows.
-    pub decisions: Vec<DecisionCount>,
-    /// Those that are still to be identified, where that was asked.
-    pub outstanding: Option<u32>,
-}
-
 /// The releases that a check found to identify, with what each was identified by
 /// then.
 pub type PendingEvidence = BTreeMap<Id, EvidenceHashes>;
@@ -169,6 +155,25 @@ fn standing(connection: &Connection) -> Result<Vec<Standing>, Error> {
         (release, found.filter(|found| !is_refused(found, &on)), on)
     });
     Ok(decided.collect())
+}
+
+/// What is decided about each release that anything is, by its row.
+pub(crate) fn outcomes(
+    connection: &Connection,
+) -> Result<BTreeMap<i64, IdentificationOutcome>, Error> {
+    let mut by_hand = by_hand(connection)?;
+    let mut decisions = decisions(connection)?;
+    let releases: Vec<(i64, Id)> =
+        rows(connection, "SELECT id, public_uuid FROM release", |row| {
+            Ok((row.get("id")?, Id::from_bytes(row.get("public_uuid")?)))
+        })?;
+    let outcomes = releases.into_iter().map(|(row, release)| {
+        let on = by_hand.remove(&row).unwrap_or_default();
+        let found = decisions.remove(&release);
+        let found = found.filter(|found| !is_refused(found, &on));
+        (row, outcome(found.as_ref(), &on))
+    });
+    Ok(outcomes.collect())
 }
 
 /// Whether a release is still to be identified, of those that were `pending` at the
@@ -434,49 +439,9 @@ impl Catalog {
         })
     }
 
-    /// Counts the releases by what is decided about them. Of those `pending` at
-    /// the last check, the ones count as outstanding that are releases still,
-    /// have no album chosen by hand, and have no decision since that was made of
-    /// the same evidence with these versions. No file's tags are read for it.
-    pub fn identification_counts(
-        &self,
-        pending: Option<(&PendingEvidence, &Versions)>,
-    ) -> Result<IdentificationCounts, Error> {
-        self.read_snapshot(|connection| {
-            let mut counts = IdentificationCounts::default();
-            let mut decided = BTreeMap::<_, u32>::new();
-            let mut outstanding = 0;
-            for (release, found, on) in standing(connection)? {
-                let is_left = pending
-                    .is_some_and(|pending| is_outstanding(release, pending, found.as_ref(), &on));
-                outstanding += u32::from(is_left);
-                counts.releases += 1;
-                match outcome(found.as_ref(), &on) {
-                    IdentificationOutcome::Pending => counts.undecided += 1,
-                    outcome => {
-                        let found = found.filter(|_| on.chosen.is_none());
-                        let why = found.map(|found| (found.step, found.reason));
-                        *decided
-                            .entry((outcome, why.unwrap_or_default()))
-                            .or_default() += 1;
-                    }
-                }
-            }
-            let decided = decided.into_iter();
-            let decided = decided.map(|((outcome, (step, reason)), count)| DecisionCount {
-                outcome,
-                step,
-                reason,
-                count,
-            });
-            counts.decisions = decided.collect();
-            counts.outstanding = pending.map(|_| outstanding);
-            Ok(counts)
-        })
-    }
-
-    /// The releases that count as outstanding by
-    /// [`identification_counts`](Self::identification_counts).
+    /// The releases that are still to be identified, of those `pending` at the last check:
+    /// they are releases still, have no album chosen by hand, and have no decision since that
+    /// was made of the same evidence with these versions. No file's tags are read for it.
     pub fn yet_to_identify(
         &self,
         pending: (&PendingEvidence, &Versions),

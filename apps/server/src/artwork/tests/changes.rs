@@ -27,9 +27,11 @@ async fn new_album_is_identified_before_its_names_are_sent() {
     .await;
     // Nothing can be done for it yet, by the task as by what clients are told.
     assert!(rig.plan().ready.is_empty());
-    let waiting = json!({"kind": "cover", "subjects": 2, "outstanding": 2,
-        "states": [{"state": "waiting", "count": 2}]});
-    assert_eq!(rig.status()["kinds"][0], waiting);
+    let covers = rig.covers();
+    assert_eq!(
+        (states(&covers), &covers["outstanding"]),
+        ("waiting 2".into(), &json!(2))
+    );
     drop(held);
     until("covered", || (1..=2).all(|n| rig.source(n).is_some())).await;
     rig.settled().await;
@@ -65,7 +67,7 @@ async fn cover_of_a_service_that_is_off_keeps_its_place() {
     assert_eq!(rig.fakes.asked_archive(), asked);
     assert_eq!(rig.source(1).as_deref(), Some("coverartarchive"));
     assert!(is_near(rig.colour(1).await, RED));
-    assert_eq!(rig.status()["kinds"][0]["outstanding"], 0);
+    assert_eq!(rig.covers()["outstanding"], 0);
     rig.stop().await;
 }
 
@@ -96,7 +98,7 @@ async fn offer_without_an_address_is_never_downloaded() {
     assert!(is_near(rig.colour(1).await, GREEN));
     let asked = rig.fakes.asked_archive();
     assert_eq!(asked[1..], ["/1-1200.jpg", "/2-1200.jpg"]);
-    assert_eq!(rig.status()["kinds"][0]["outstanding"], 0);
+    assert_eq!(rig.covers()["outstanding"], 0);
     rig.stop().await;
 }
 
@@ -124,7 +126,7 @@ async fn cover_by_names_keeps_its_place_once_none_are_sent() {
     assert_eq!(rig.source(1).as_deref(), Some("itunes"));
     assert_eq!(rig.fakes.asked_itunes(), asked);
     assert_eq!(rig.fakes.asked_pictures_of_discogs(), 0);
-    assert_eq!(rig.status()["kinds"][0]["outstanding"], 0);
+    assert_eq!(rig.covers()["outstanding"], 0);
     rig.stop().await;
 }
 
@@ -137,7 +139,7 @@ const DISCOGS: Lookups = Lookups {
 
 /// Asks Discogs about a release that it is slow to give, so that all else waits behind it.
 async fn occupies_discogs(rig: &Rig) -> tokio::task::JoinHandle<bool> {
-    let credits = rig.core.services.providers.credits.as_ref().unwrap();
+    let credits = rig.core.providers().credits.clone().unwrap();
     let client = Arc::clone(credits.sources.last().unwrap());
     let flight = tokio::spawn(async move {
         let id = ExternalId::new("discogs:release", "123");
@@ -169,12 +171,10 @@ async fn waiting_download_is_not_sent_once_the_token_is_refused() {
     drop(held);
     assert!(flight.await.unwrap());
     until("refused", || {
-        let status = rig.call("lookups.status", json!({}));
-        let services = status["services"].as_array().unwrap().clone();
-        services.iter().any(|of| of["token"] == "refused")
+        rig.provider("discogs")["credential"]["state"] == "refused"
     })
     .await;
-    until("idle", || rig.status()["activity"]["state"] == "idle").await;
+    idle(&rig.core).await;
     assert_eq!(rig.fakes.asked_pictures_of_discogs(), 0);
     assert_eq!(rig.offers(), ["pending"]);
     assert_eq!(rig.source(1), None);
@@ -201,7 +201,7 @@ async fn waiting_download_is_not_sent_once_the_service_rests() {
     assert_eq!(outages.count(), 1);
     drop(held);
     let _ = flight.await.unwrap();
-    until("waiting", || rig.status()["activity"]["state"] == "waiting").await;
+    rig.settled().await;
     assert_eq!(rig.fakes.asked_pictures_of_discogs(), 0);
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
     until("covered", || rig.source(1).is_some()).await;
@@ -231,8 +231,7 @@ async fn undone_match_takes_its_cover_with_it_while_lookups_are_off() {
         rig.fakes.musicbrainz.seen().len(),
     );
     rig.reopen(OFF, "").await;
-    let fetched = json!([{"state": "fetched", "count": 1}]);
-    assert_eq!(rig.status()["kinds"][0]["states"], fetched);
+    assert_eq!(states(&rig.covers()), "fetched 1");
     let undo = json!({
         "commandId": CommandId::from(Id::from_bytes([0xd3; 16])), "decisionId": decision,
     });
@@ -240,8 +239,7 @@ async fn undone_match_takes_its_cover_with_it_while_lookups_are_off() {
     let page = rig.call("albums.get", json!({"ref": rig.tile(1)["ref"]}));
     assert_eq!(page.get("coverSource"), None);
     assert_eq!(rig.page(1).tile.image_id, None);
-    let off = json!([{"state": "lookups_off", "count": 1}]);
-    assert_eq!(rig.status()["kinds"][0]["states"], off);
+    assert_eq!(states(&rig.covers()), "off 1");
     // What its names found is there for when lookups are on.
     let by_names = "SELECT status FROM artwork_offer WHERE key_kind = 'names'";
     assert_eq!(rig.rows(by_names), ["stored"]);
@@ -269,10 +267,10 @@ async fn lost_cover_is_counted_while_lookups_are_off() {
     for entry in std::fs::read_dir(rig.scratch.path().join("data/cache/pictures")).unwrap() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
-    assert!(!rig.core.lookup_hints().is_owed());
+    rig.core.provider_hints().take_owed();
     let lost = rig.core.cover(art.into(), 64).await;
     assert_eq!(lost, Err(crate::NoCover::NotFound));
-    assert!(rig.core.lookup_hints().is_owed());
+    assert!(rig.core.provider_hints().take_owed());
 }
 
 impl Fakes {
@@ -306,7 +304,7 @@ async fn archive_wait_leaves_itunes_free_before_and_after_restart() {
         .archive
         .refuse_once(path, 429, &[("Retry-After", "3600")]);
     let mut rig = matched(2, fakes).await;
-    rig.call("albums.get", json!({"ref": rig.tile(2)["ref"]}));
+    rig.focus(2);
     rig.start();
     until("archive started", || !rig.fakes.asked_archive().is_empty()).await;
     drop(held);
@@ -316,8 +314,9 @@ async fn archive_wait_leaves_itunes_free_before_and_after_restart() {
     .await;
     assert_eq!(rig.source(2), None);
     rig.reopen(ON, "").await;
-    let status = rig.call("lookups.status", json!({}));
-    assert!(status["services"][1]["resting"]["endsAtMs"].is_number());
+    let wait = rig.provider("coverartarchive")["waits"][0].clone();
+    assert_eq!(wait["cause"], "global");
+    assert!(wait["endsAtMs"].is_number());
     write_tagged(&rig.scratch.path().join("music"), "Album 3", &release_id(3));
     rig.start();
     rig.rescan();
@@ -369,11 +368,10 @@ async fn paused_archive_keeps_its_place_without_a_token_error() {
     let fakes = Fakes::start();
     fakes.describes(1, "CD");
     let mut rig = matched(1, fakes).await;
-    rig.core
-        .with_stores(|s| s.server().pause_provider(Some("coverartarchive"), true))
-        .unwrap()
-        .unwrap();
+    crate::testing::pause(&rig.core, Some("coverartarchive"), true);
     rig.reopen(ON, "").await;
+    assert_eq!(rig.provider("coverartarchive")["pause"], true);
+    assert_eq!(states(&rig.covers()), "paused 1");
     let offers = rig.chooser(1);
     assert_eq!(offers["keys"][0]["state"], "not_now");
     let pending = rig.plan();

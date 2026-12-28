@@ -250,9 +250,8 @@ pub struct IdentificationListParams {
 pub struct IdentificationList {
     /// The library revision it read.
     pub library_revision: u64,
-    /// Whether the hub looks its albums up at online services by itself in
-    /// this run, as its configuration says. What a listener asks to have
-    /// looked up is allowed by `lookups` of `library.settings`.
+    /// Whether the hub asks an online service which albums it has, as
+    /// `providers.list` says of each.
     pub automatic_lookups: bool,
     /// Each decision, that of the release that came last first.
     pub identifications: Vec<Identification>,

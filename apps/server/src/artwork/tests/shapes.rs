@@ -63,9 +63,11 @@ async fn small_cover_shows_where_there_is_no_other() {
     let mut rig = settled_with(&[("1", RED, SMALL)]).await;
     assert!(is_near(rig.colour(1).await, RED));
     assert_eq!(rig.fakes.asked_itunes(), ["/lookup", "/search"]);
-    let status = rig.status()["kinds"][0].clone();
-    assert_eq!(status["outstanding"], 0);
-    assert_eq!(status["states"], json!([{"state": "fetched", "count": 1}]));
+    let covers = rig.covers();
+    assert_eq!(
+        (states(&covers), &covers["outstanding"]),
+        ("fetched 1".into(), &json!(0))
+    );
     rig.stop().await;
 }
 
@@ -88,7 +90,9 @@ async fn small_cover_shows_while_a_service_is_waited_for() {
     until("covered", || rig.source(1).is_some()).await;
     rig.settled().await;
     assert!(is_near(rig.colour(1).await, RED));
-    assert_eq!(rig.status()["activity"]["state"], "waiting");
+    // It is covered, and a better one is waited for.
+    assert_eq!(states(&rig.covers()), "fetched 1");
+    assert!(rig.covers()["earliestRetryAtMs"].is_number());
     assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
     rig.fakes.has_fronts(&group, &[("2", GREEN)]);
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
@@ -113,7 +117,9 @@ async fn small_cover_shows_while_a_service_rests() {
     until("covered", || rig.source(1).is_some()).await;
     rig.settled().await;
     assert!(is_near(rig.colour(1).await, RED));
-    assert_eq!(rig.status()["activity"]["state"], "waiting");
+    // It is covered, and a better one is waited for.
+    assert_eq!(states(&rig.covers()), "fetched 1");
+    assert!(rig.covers()["earliestRetryAtMs"].is_number());
     assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
     rig.stop().await;
 }
@@ -132,8 +138,7 @@ async fn unfolded_sleeve_gives_way_to_the_next() {
 async fn unfolded_sleeve_shows_only_once_it_is_picked() {
     let mut rig = settled_with(&[("1", RED, UNFOLDED)]).await;
     assert_eq!(rig.source(1), None);
-    let absent = json!([{"state": "absent", "count": 1}]);
-    assert_eq!(rig.status()["kinds"][0]["states"], absent);
+    assert_eq!(states(&rig.covers()), "absent 1");
     let tiles = rig.chooser(1)["tiles"].clone();
     assert_eq!(tiles[0]["width"], UNFOLDED.0);
     assert_eq!(tiles[0]["isAutomatic"], false);
@@ -240,7 +245,7 @@ async fn digipak_shows_while_the_next_front_cannot_be_had() {
     rig.start();
     rig.settled().await;
     assert!(is_near(rig.colour(1).await, RED));
-    assert_eq!(rig.status()["kinds"][0]["outstanding"], 0);
+    assert_eq!(rig.covers()["outstanding"], 0);
     rig.stop().await;
 }
 
@@ -259,7 +264,7 @@ async fn front_after_one_that_cannot_be_had_is_tried() {
     rig.settled().await;
     assert!(is_near(rig.colour(1).await, GREEN));
     assert_eq!(rig.fakes.asked_archive().last().unwrap(), "/3-1200.jpg");
-    assert_eq!(rig.status()["kinds"][0]["outstanding"], 0);
+    assert_eq!(rig.covers()["outstanding"], 0);
     rig.stop().await;
 }
 

@@ -290,7 +290,7 @@ fn render_lookups(of: &Lookups) -> String {
         )
     };
     let others =
-        "`ritornelctl lookups status` lists every service, those for credits and covers too.";
+        "`ritornelctl providers list` lists every service, those for credits and covers too.";
     format!("Identification lookups: {state}\n{what}\n{others}\n")
 }
 
@@ -699,7 +699,7 @@ mod tests {
         assert!(shown(false).starts_with(off));
         // iTunes and others may be asked either way.
         for is_on in [true, false] {
-            assert!(shown(is_on).contains("`ritornelctl lookups status`"));
+            assert!(shown(is_on).contains("`ritornelctl providers list`"));
         }
     }
 }

@@ -18,6 +18,7 @@ pub mod artist_ids;
 pub mod artist_pictures;
 pub mod artwork_decisions;
 pub mod artwork_store;
+pub mod coverage;
 pub mod covers;
 pub mod credit_store;
 pub mod curation_store;
