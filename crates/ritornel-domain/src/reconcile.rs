@@ -212,15 +212,14 @@ impl<'a> ArtistRows<'a> {
         self.ids.entry(of).or_default().extend(ids);
     }
 
-    /// Joins two artists by how their names are written or matched, unless their IDs,
-    /// with those of all that were joined to either, tell them apart.
+    /// Joins two artists by how their names are written or matched, if they have one ID
+    /// at most between them and all that were joined to either. A person may have merged
+    /// artists of two, which says nothing of a third name.
     pub(crate) fn join_alike(&mut self, from: ArtistRef, to: ArtistRef) -> bool {
         let none = BTreeSet::new();
         let ids = |of| self.ids.get(&self.root(of)).unwrap_or(&none);
-        let (one, other) = (ids(from), ids(to));
-        let is_unknown = one.is_empty() || other.is_empty();
-        let agree = is_unknown || one.is_subset(other) || other.is_subset(one);
-        agree && self.join(from, to)
+        let is_one = ids(from).union(ids(to)).nth(1).is_none();
+        is_one && self.join(from, to)
     }
 
     /// The merges a person made that hold. One of two artists whom files give

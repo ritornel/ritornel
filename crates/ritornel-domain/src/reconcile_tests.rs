@@ -315,6 +315,56 @@ mod names {
         assert_eq!(redirects(&settled(&mut world)).len(), 2);
     }
 
+    /// A person made artists of two IDs one. That is of those two, and says nothing of a
+    /// third name, which would lead there by its article, a sort name or its match.
+    #[test]
+    fn rules_join_nothing_to_two_ids_that_a_person_merged() {
+        for (name, is_matched) in [
+            ("Moss Trio, The", true),
+            ("Moss Trio, The", false),
+            ("Trio The Moss", true),
+            ("Trio The Moss", false),
+            ("Moss Trio", true),
+        ] {
+            let mut world = World::default();
+            world.add(tagged(album(1, "Low Field", "Iris Vane"), OTHER));
+            let the = album(2, "Tin Weather", "The Moss Trio");
+            let the = world.add(the.with(|facts| {
+                facts.artist_sort = Some("Trio The Moss".to_owned());
+            }));
+            let third = world.add(album(3, "Salt Road", name));
+            world.settle();
+            matched(&mut world, the, "r2", ("The Moss Trio", TRIO));
+            if is_matched {
+                matched(&mut world, third, "r3", (name, TRIO));
+            }
+            // It leads to the one name for as long as that is of one ID.
+            let by = |world: &mut World| {
+                let resolution = settled(world);
+                let [the, third] = [the, third].map(|item| {
+                    let of = Ref::Row(release_of(world, item));
+                    let mut releases = resolution.releases.iter();
+                    let credit = releases.find(|out| out.r == of).unwrap().credit;
+                    let artist = resolution.credits[credit.unwrap()].names[0].0;
+                    let row = resolution.artists[artist].r;
+                    let led = redirects(&resolution).into_iter();
+                    let mut led = led.filter(|(from, _)| Ref::Row(*from) == row);
+                    led.next().map_or(row, |(_, to)| to)
+                });
+                (the, third)
+            };
+            let (one, other) = by(&mut world);
+            assert_eq!(one, other, "{name} {is_matched}");
+            let rows = world.library.artist_keys.iter();
+            let of = |value: &str| rows.clone().find(|key| key.value == value).unwrap().artist;
+            let (the_row, iris) = (of("the moss trio"), of(OTHER));
+            world.library.artist_merges.insert(the_row, iris);
+            let (one, other) = by(&mut world);
+            assert_eq!(one, Ref::Row(iris), "{name} {is_matched}");
+            assert_ne!(other, one, "{name} {is_matched}");
+        }
+    }
+
     #[test]
     fn article_leads_to_a_name_that_files_only_give_with_an_id() {
         let mut world = World::default();
