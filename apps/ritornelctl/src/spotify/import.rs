@@ -330,17 +330,12 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
         .iter()
         .map(|tier| tier_name(&tier.tier))
         .collect();
-    let tiers: Vec<(&str, String)> = names
-        .iter()
-        .zip(&report.tiers)
-        .map(|(name, tier)| {
-            (
-                name.as_str(),
-                format!("{} joined, {} second reports", tier.joined, tier.second),
-            )
-        })
-        .collect();
-    lines.extend(tiers);
+    lines.extend(names.iter().zip(&report.tiers).map(|(name, tier)| {
+        (
+            name.as_str(),
+            format!("{} joined, {} second reports", tier.joined, tier.second),
+        )
+    }));
     lines.push((
         "Offline",
         format!(
