@@ -1091,6 +1091,7 @@ impl ScanRun {
                 let stale = !self.dirty && library.needs_resolving()?;
                 if stale && library.catalog_is_current()? {
                     tracing::warn!("a scan found stale files that a start would have missed");
+                    library.resolver.unload();
                 }
                 if self.dirty || stale {
                     self.label = Some("resolving".to_owned());

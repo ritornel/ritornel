@@ -1,10 +1,10 @@
 //! What a start does about data another build left, or a start cut off, and
 //! what a scan puts right that a start would have missed.
 
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ritornel_client::contract::methods::{JobsGet, LibraryScan, SourcesAdd};
 use ritornel_client::contract::{
@@ -49,11 +49,14 @@ fn stale(library: &Connection) -> (i64, i64, i64) {
         .unwrap()
 }
 
-async fn start(data: &Path) -> (Server, Client) {
+async fn try_start(data: &Path) -> Result<Server, ritornel_server::Error> {
     let held = HeldDir::take(data.to_owned()).unwrap();
     let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
-    let server = Server::start(held, Listen::on_port(0), clock, entropy);
-    let server = server.await.unwrap();
+    Server::start(held, Listen::on_port(0), clock, entropy).await
+}
+
+async fn start(data: &Path) -> (Server, Client) {
+    let server = try_start(data).await.unwrap();
     let (outgoing, incoming) = server.connect_in_memory(TokenRole::Owner);
     let client = Client::over_memory(outgoing, incoming);
     let hello = HelloParams {
@@ -84,7 +87,8 @@ async fn scan(client: &Client, source_id: SourceId) {
 }
 
 /// Marks that are wrong all the same, so that a start believes them, are
-/// found out by the next scan, though no file changed.
+/// found out by the next scan, though no file changed, and so is a change
+/// that something else makes to the library while the server runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn scan_derives_what_start_missed() {
     bounded(async {
@@ -102,21 +106,34 @@ async fn scan_derives_what_start_missed() {
         server.stop().await.unwrap();
         assert_eq!(stale(&library), (0, 0, 0));
 
-        library
-            .execute_batch(
+        // Each alone, so that none is put right along with another.
+        for (change, left) in [
+            (
                 "UPDATE source_item_facts SET extractor_version = 1
-                   WHERE revision_id = (SELECT min(revision_id) FROM source_item_facts);
-                 UPDATE source_item_facts SET gain_read = 0
-                   WHERE revision_id = (SELECT max(revision_id) FROM source_item_facts);
-                 UPDATE play_event SET grouper_version = 1
-                   WHERE id = (SELECT min(id) + 1 FROM play_event);",
-            )
-            .unwrap();
-        let (server, client) = start(&data).await;
-        assert_eq!(stale(&library), (1, 1, 1), "the start believed the marks");
-        scan(&client, source.source_id).await;
-        assert_eq!(stale(&library), (0, 0, 0));
-        server.stop().await.unwrap();
+                 WHERE revision_id = (SELECT min(revision_id) FROM source_item_facts)",
+                (1, 0, 0),
+            ),
+            (
+                "UPDATE source_item_facts SET gain_read = 0
+                 WHERE revision_id = (SELECT max(revision_id) FROM source_item_facts)",
+                (0, 1, 0),
+            ),
+            (
+                "UPDATE play_event SET grouper_version = 1
+                 WHERE id = (SELECT min(id) + 1 FROM play_event)",
+                (0, 0, 1),
+            ),
+        ] {
+            library.execute(change, []).unwrap();
+            let (server, client) = start(&data).await;
+            assert_eq!(stale(&library), left, "the start believed the marks");
+            scan(&client, source.source_id).await;
+            assert_eq!(stale(&library), (0, 0, 0), "left: {left:?}");
+            library.execute(change, []).unwrap();
+            scan(&client, source.source_id).await;
+            assert_eq!(stale(&library), (0, 0, 0), "while it ran: {left:?}");
+            server.stop().await.unwrap();
+        }
     })
     .await;
 }
@@ -156,63 +173,99 @@ fn derived(data: &Path) -> Vec<String> {
     .collect()
 }
 
-/// A server killed at any of the writes its start makes after an upgrade
-/// leaves marks that do not agree, or nothing stale: the next start ends
-/// where one that nothing cut off does.
-#[test]
-fn start_after_a_kill_at_any_write_ends_as_one_left_alone() {
-    let scratch = Scratch::new("ritornel-server-startup-");
-    drop(left_by_another_build(&scratch));
-    let run = |data: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
+fn revision(library: &Connection) -> i64 {
+    let sql = "SELECT rev FROM library_meta";
+    library.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+/// Copies what another build left to a data directory of its own, and opens
+/// its library.
+fn copy_of(scratch: &Scratch, name: &str) -> (PathBuf, Connection) {
+    let data = scratch.0.join(name);
+    copy_dir(&scratch.data_dir(), &data);
+    let library = Connection::open(data.join("library.db")).unwrap();
+    library.busy_timeout(WAIT).unwrap();
+    (data, library)
+}
+
+/// What a start that nothing cuts off derives, and the revisions of its
+/// library before and after.
+async fn left_alone(scratch: &Scratch) -> (Vec<String>, i64, i64) {
+    drop(left_by_another_build(scratch));
+    let (data, library) = copy_of(scratch, "alone");
+    let from = revision(&library);
+    try_start(&data).await.unwrap().stop().await.unwrap();
+    assert_eq!(stale(&library), (0, 0, 0));
+    (derived(&data), from, revision(&library))
+}
+
+/// A start after an upgrade that ends at any of its writes leaves marks that
+/// do not agree, or nothing stale: the next one ends where one left alone
+/// does. The library refuses each write after a chosen one here, so that
+/// what is committed is just what a crash there leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_after_one_cut_off_at_any_write_ends_as_one_left_alone() {
+    bounded(async {
+        let scratch = Scratch::new("ritornel-server-startup-");
+        let (expected, from, to) = left_alone(&scratch).await;
+        for last in from..to {
+            let (data, library) = copy_of(&scratch, &format!("cut-off-{last}"));
+            library
+                .execute_batch(&format!(
+                    "CREATE TRIGGER cut_off BEFORE INSERT ON library_revision
+                       WHEN NEW.rev > {last}
+                       BEGIN SELECT RAISE(ABORT, 'cut off here'); END;"
+                ))
+                .unwrap();
+            if let Ok(server) = try_start(&data).await {
+                assert_eq!(derived(&data), expected, "it listened after {last}");
+                server.stop().await.unwrap();
+            }
+            assert_eq!(revision(&library), last);
+            library.execute_batch("DROP TRIGGER cut_off").unwrap();
+            try_start(&data).await.unwrap().stop().await.unwrap();
+            assert_eq!(derived(&data), expected, "cut off after {last}");
+        }
+    })
+    .await;
+}
+
+/// A server's process, killed when the test is done with it.
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+/// The same after a real kill, which leaves the write-ahead log behind.
+/// Where in the start it lands is not known: the test above has each place.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_after_a_kill_ends_as_one_left_alone() {
+    bounded(async {
+        let scratch = Scratch::new("ritornel-server-startup-");
+        let (expected, from, _) = left_alone(&scratch).await;
+        let (data, library) = copy_of(&scratch, "killed");
+        let server = Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
             .envs([("RITORNEL_NO_VOLUMES", "1"), ("RITORNEL_NO_LOOKUPS", "1")])
             .args(["serve", "--listen", "127.0.0.1:0", "--output", "null"])
             .args(["--no-watch", "--data-dir"])
-            .arg(data)
+            .arg(&data)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
-    // Starts a server and kills it once its library is `writes` past `from`,
-    // or it is ready. It returns whether it was ready.
-    let killed = |data: &Path, writes: i64| {
-        let library = Connection::open(data.join("library.db")).unwrap();
-        library.busy_timeout(WAIT).unwrap();
-        let revision = || -> i64 {
-            let sql = "SELECT rev FROM library_meta";
-            library.query_row(sql, [], |row| row.get(0)).unwrap()
-        };
-        let (from, mut server) = (revision(), run(data));
-        let deadline = Instant::now() + WAIT;
-        let mut ready = false;
-        while !ready && revision() < from + writes {
-            ready = data.join("server.json").exists();
-            assert!(Instant::now() < deadline, "the server never got ready");
-            // sleep: looks again until the write is there, within the deadline.
-            std::thread::sleep(Duration::from_millis(1));
+            .spawn();
+        let mut server = Process(server.unwrap());
+        while revision(&library) == from {
+            let ended = server.0.try_wait().unwrap();
+            assert_eq!(ended, None, "the server ended before it wrote anything");
+            // sleep: looks again until the first write, within the test's bound.
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        server.kill().unwrap();
-        server.wait().unwrap();
-        ready
-    };
-    let alone = scratch.0.join("alone");
-    copy_dir(&scratch.data_dir(), &alone);
-    assert!(killed(&alone, i64::MAX / 2));
-    let library = Connection::open(alone.join("library.db")).unwrap();
-    assert_eq!(stale(&library), (0, 0, 0));
-    drop(library);
-    let expected = derived(&alone);
-    for writes in 1.. {
-        let cut_off = scratch.0.join(format!("cut-off-{writes}"));
-        copy_dir(&scratch.data_dir(), &cut_off);
-        let ready = killed(&cut_off, writes);
-        std::fs::remove_file(cut_off.join("server.json")).ok();
-        assert!(killed(&cut_off, i64::MAX / 2));
-        assert_eq!(derived(&cut_off), expected, "killed after {writes} writes");
-        if ready {
-            assert!(writes > 2, "a start after an upgrade makes several writes");
-            break;
-        }
-    }
+        drop(server);
+        try_start(&data).await.unwrap().stop().await.unwrap();
+        assert_eq!(derived(&data), expected);
+    })
+    .await;
 }

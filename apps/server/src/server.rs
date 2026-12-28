@@ -800,7 +800,8 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))
 }
 
-/// The write request of a rebuild of the history at startup.
+/// The write request of a rebuild of the history that the server runs on its
+/// own: at a start, or after a scan.
 const HISTORY_REBUILD: ritornel_engine::WriteRequest = ritornel_engine::WriteRequest {
     method: "history.rebuild",
     command: None,
@@ -837,7 +838,7 @@ pub(crate) fn recheck_plays(
     library: &ritornel_engine::LibraryStore,
 ) -> Result<(), ritornel_engine::Error> {
     let history = library.history();
-    if library.is_rebuilding_history() || !history.any_play_needs_rebuild()? {
+    if !history.any_play_needs_rebuild()? {
         return Ok(());
     }
     warn!("plays that a start would have missed are derived again");
@@ -1042,36 +1043,6 @@ mod tests {
             Run::default(),
         );
         server.await.unwrap().stop().await.unwrap();
-    }
-
-    /// The first start after an upgrade derives what another build left. The
-    /// next looks at no file and no play but the first and last: it leaves
-    /// alone a file's facts and a play that no build leaves so.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn start_on_current_marks_checks_no_file_or_play() {
-        let scratch = Scratch::new();
-        let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
-        let library = left_by_another_build(&data, &root);
-        let count = |of: &str| -> i64 {
-            let sql = format!("SELECT count(*) FROM {of}");
-            library.query_row(&sql, [], |row| row.get(0)).unwrap()
-        };
-        start_and_stop(&data).await;
-        let (stale_play, stale_facts) = (
-            "play_event WHERE grouper_version = 1",
-            "source_item_facts WHERE extractor_version = 1",
-        );
-        assert_eq!((count(stale_play), count(stale_facts)), (0, 0));
-        library
-            .execute_batch(
-                "UPDATE source_item_facts SET extractor_version = 1
-                   WHERE revision_id = (SELECT min(revision_id) FROM source_item_facts);
-                 UPDATE play_event SET grouper_version = 1
-                   WHERE id = (SELECT min(id) + 1 FROM play_event);",
-            )
-            .unwrap();
-        start_and_stop(&data).await;
-        assert_eq!((count(stale_play), count(stale_facts)), (1, 1));
     }
 
     /// Opening a library, which migrates it, and backing it up leave the

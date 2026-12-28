@@ -200,6 +200,14 @@ impl ResolverHandle {
         }
     }
 
+    /// Has the catalog read whole from SQLite when it is next needed, for a
+    /// change that no write of this process made.
+    pub(crate) fn unload(&self) {
+        if let Ok(mut resident) = self.shared.resident() {
+            *resident = None;
+        }
+    }
+
     pub(super) fn store(&self) -> &Arc<ritornel_store::LibraryStore> {
         &self.shared.store
     }
