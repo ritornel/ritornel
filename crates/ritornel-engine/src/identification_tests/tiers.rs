@@ -3,7 +3,7 @@
 
 use super::*;
 
-const THIRD: [Song; 3] = [("Copper", 200), ("Static", 80), ("Northbound", 95)];
+pub(super) const THIRD: [Song; 3] = [("Copper", 200), ("Static", 80), ("Northbound", 95)];
 
 /// The policies as shipped before this one, the oldest first.
 const BEFORE: &str = "6-539dd2bb2d3c9af63699866a28a262b1c55825e6";
@@ -121,7 +121,7 @@ async fn missing_audio_disc_holds_the_set_for_review() {
     // When the second ID names the last medium, its titles disagree.
     fake.discs.insert(second, vec![on_medium(&all, 2)]);
     let found = super::found(&evidence, &fake).await;
-    assert_eq!(found, nothing(Some("disc_id"), Misfit::Titles));
+    rejected(found, "disc_id", Misfit::TrackCount);
 }
 
 /// Files numbered from 0, the first being before the disc's first track, with
@@ -192,7 +192,7 @@ fn hidden_is_written_of_hidden_files_alone() {
 
 /// What an ID excuses, a release that was found by its lengths has to have.
 #[tokio::test]
-async fn contents_find_only_what_fits_exactly() {
+async fn contents_ask_about_one_difference() {
     let ripped = only(&ripped());
     let pregap = only(&with_pregap());
     let release = || pressing("1", "g", 1987, &[&FIRST]);
@@ -220,7 +220,12 @@ async fn contents_find_only_what_fits_exactly() {
             assert_eq!(attached(by_id).0, "disc_id", "{misfit:?}");
         }
         let close = found(evidence, &close(&[release])).await;
-        assert_eq!(close, nothing(Some("toc"), misfit));
+        match misfit {
+            Misfit::UnknownLength => asks(close, "toc", "unknown_length"),
+            Misfit::Version => asks(close, "toc", "album_type"),
+            Misfit::TrackCount if evidence == &ripped => asks(close, "toc", "part_of_set"),
+            _ => rejected(close, "toc", misfit),
+        }
     }
 }
 
@@ -349,7 +354,7 @@ async fn retag_does_not_leave_a_match_whose_note_may_be_the_releases_own() {
         assert_eq!(left, suggested, "{policy:?}");
         // The lookup then finds that the release is another version.
         let found = by(&shipped, &only(&rig), &fake).await.unwrap();
-        assert_eq!(found, nothing(Some("file_identifier"), Misfit::Version));
+        rejected(found, "file_identifier", Misfit::Version);
     }
 }
 
@@ -473,7 +478,7 @@ async fn disc_id_needs_two_ordinary_tracks() {
             assert!(asked(&fake).is_empty());
             assert!(matches!(
                 result.decision,
-                Decision::Nothing(Misfit::TooFewFiles)
+                Decision::Nothing(Misfit::TooFewFiles, None)
             ));
         } else {
             assert_eq!(attached(result).0, "disc_id");

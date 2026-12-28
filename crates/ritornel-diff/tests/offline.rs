@@ -568,3 +568,16 @@ fn restore_json_report_omits_session_keys() {
 
 #[path = "offline/on_demand.rs"]
 mod on_demand;
+
+#[test]
+fn restore_checks_nearest_release_on_both_legs() {
+    let r = Restore::new();
+    change_evidence(
+        &r.backup,
+        r#"UPDATE release_identification SET near_json='{"delta":"Track 4 · +51 s"}'"#,
+    );
+    let out = output(r.check(None), false);
+    for leg in ["source/backup", "backup/restored"] {
+        mismatches(&out, &format!("{leg} library.release_identification"));
+    }
+}

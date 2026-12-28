@@ -31,6 +31,7 @@ mod credits;
 mod layouts;
 mod list_size;
 mod one_release;
+mod reconciliation;
 mod refused_covers;
 mod search;
 mod state;
@@ -598,10 +599,28 @@ fn tied(found: Identified) -> (&'static str, Vec<String>) {
     (found.step.unwrap(), releases.collect())
 }
 
+fn rejected(found: Identified, step: &str, why: Misfit) {
+    assert_eq!(found.step, Some(step));
+    let Decision::Nothing(misfit, Some(near)) = found.decision else {
+        panic!("{found:?}")
+    };
+    assert_eq!(misfit, why);
+    assert!(!near.delta.is_empty());
+    assert!(near.candidate.summary.id().is_some());
+}
+
+fn asks(found: Identified, step: &str, reason: &str) {
+    assert_eq!(found.step, Some(step));
+    let Decision::Ask(of) = found.decision else {
+        panic!("{found:?}")
+    };
+    assert_eq!(of.reason, Some(reason));
+}
+
 fn nothing(step: Option<&'static str>, misfit: Misfit) -> Identified {
     Identified {
         step,
-        decision: Decision::Nothing(misfit),
+        decision: Decision::Nothing(misfit, None),
     }
 }
 
@@ -627,7 +646,7 @@ async fn artist_credited_by_another_name_fits() {
     }
     let evidence = only(&ripped());
     let stranger = found(&evidence, &known(std::slice::from_ref(&release))).await;
-    assert_eq!(stranger, nothing(Some("disc_id"), Misfit::Artist));
+    asks(stranger, "disc_id", "artist");
     release.artists[0].own_name = Some("Moss Arcade".to_owned());
     let found = found(&evidence, &known(&[release])).await;
     assert_eq!(attached(found).0, "disc_id");
@@ -648,7 +667,7 @@ async fn own_name_of_nobody_fits_no_artist() {
         file.artist = "The Unknowns".to_owned();
     }
     let missed = found(&evidence, &known(std::slice::from_ref(&release))).await;
-    assert_eq!(missed, nothing(Some("disc_id"), Misfit::Artist));
+    asks(missed, "disc_id", "artist");
     // Files with the credited name still fit.
     for file in &mut evidence.album.files {
         file.artist = "Guest Ensemble".to_owned();
@@ -681,13 +700,15 @@ async fn set_is_a_release_that_has_every_disc() {
     assert_eq!(attached(found(&evidence, &fake).await).2, "1");
     // The second disc is the first medium too.
     fake.discs.insert(disc_id(&SECOND), vec![both.clone()]);
-    let same = nothing(Some("disc_id"), Misfit::Discs);
-    assert_eq!(found(&evidence, &fake).await, same);
+    rejected(found(&evidence, &fake).await, "disc_id", Misfit::Discs);
     // The first disc alone rules every release out, so the second is not
     // asked about.
     let short = known(&[pressing("1", "g", 1987, &[&FIRST])]);
-    let other = nothing(Some("disc_id"), Misfit::TrackCount);
-    assert_eq!(found(&evidence, &short).await, other);
+    rejected(
+        found(&evidence, &short).await,
+        "disc_id",
+        Misfit::TrackCount,
+    );
     assert_eq!(*short.asked.lock().unwrap(), [disc_id(&FIRST)]);
     // Two albums may still be told apart by it.
     let more = pressing("2", "h", 1987, &[&FIRST, &SECOND]);
@@ -734,7 +755,7 @@ async fn release_told_of_in_two_ways_is_a_failure() {
 async fn medium_that_is_the_disc_has_its_tracks() {
     let mut empty = pressing("1", "g", 1987, &[&[], &FIRST]);
     let found_on = found(&only(&ripped()), &known(&[empty.clone()])).await;
-    assert_eq!(found_on, nothing(Some("disc_id"), Misfit::Discs));
+    rejected(found_on, "disc_id", Misfit::Discs);
     empty
         .media
         .iter_mut()
@@ -764,12 +785,15 @@ async fn titles_keep_a_live_release_out_where_notes_do_not() {
     let evidence = only(&ripped());
     let noted = found(&evidence, &live(|_| {})).await;
     assert_eq!(attached(noted).0, "disc_id");
-    let version = nothing(Some("disc_id"), Misfit::Version);
     let titled = live(|of| of.title.push_str(" (Live)"));
-    assert_eq!(found(&evidence, &titled).await, version);
+    rejected(found(&evidence, &titled).await, "disc_id", Misfit::Version);
     // Nor does a note say little when a length could say more.
     let unknown = live(|of| of.media[0].tracks[1].length = None);
-    assert_eq!(found(&evidence, &unknown).await, version);
+    rejected(
+        found(&evidence, &unknown).await,
+        "disc_id",
+        Misfit::UnknownLength,
+    );
 }
 
 #[test]
@@ -879,6 +903,7 @@ async fn single_is_looked_up_by_its_identifier_alone() {
     for songs in [&FIRST[..1], &FIRST[..2]] {
         let (mut single, fake) = tagged(songs);
         single.album.files.truncate(songs.len());
+        single.discs.clear();
         single.identifiers.truncate(songs.len());
         let (step, _, edition) = attached(found(&single, &fake).await);
         assert_eq!((step, &*edition), ("file_identifier", TAG));
@@ -887,7 +912,7 @@ async fn single_is_looked_up_by_its_identifier_alone() {
         let (_, other) = tagged(&SECOND[..songs.len()]);
         let refused = found(&single, &other).await;
         assert_eq!(refused.step, Some("file_identifier"));
-        let Decision::Nothing(misfit) = refused.decision else {
+        let Decision::Nothing(misfit, Some(_)) = refused.decision else {
             panic!("{refused:?}");
         };
         assert!(misfit > Misfit::TooFewFiles, "{misfit:?}");
@@ -1234,7 +1259,10 @@ async fn discs_without_numbers_in_one_folder_fit_nothing() {
     assert_eq!(places, [[0, 3, 5], [1, 2, 4]]);
     let fake = known(&[pressing("1", "g", 1987, &[&FIRST, &SECOND])]);
     let found = found(&evidence, &fake).await;
-    assert!(matches!(found.decision, Decision::Nothing(_)), "{found:?}");
+    assert!(
+        matches!(found.decision, Decision::Nothing(_, Some(_))),
+        "{found:?}"
+    );
 }
 
 fn asked(fake: &Fake) -> Vec<String> {
@@ -1256,7 +1284,7 @@ async fn release_close_to_an_unknown_disc_attaches() {
     let fake = close(&[stranger.clone(), one, pressing("1", "g", 1991, &[&FIRST])]);
     assert_eq!(attached(found(&evidence, &fake).await).2, "2");
     let alone = found(&evidence, &close(&[stranger])).await;
-    assert_eq!(alone, nothing(Some("toc"), Misfit::Album));
+    asks(alone, "toc", "album");
 }
 
 #[tokio::test]
@@ -1283,7 +1311,7 @@ async fn toc_is_tried_only_when_nothing_was_found_before() {
     fake.discs.clear();
     fake.close = close(&[good]).close;
     let first = found(&evidence, &fake).await;
-    assert_eq!(first, nothing(Some("file_identifier"), Misfit::Titles));
+    asks(first, "file_identifier", "titles");
     let after_all = "toc.only_without_candidate = false";
     let found = found_by(after_all, &evidence, &fake).await.unwrap();
     assert_eq!(attached(found).0, "toc");
@@ -1302,7 +1330,7 @@ async fn known_disc_of_a_set_keeps_the_toc_out_in_any_order() {
         let mut fake = close(std::slice::from_ref(&both));
         fake.discs.insert(disc_id(songs), vec![release]);
         let found = found(&evidence, &fake).await;
-        assert_eq!(found, nothing(Some("disc_id"), Misfit::Discs));
+        rejected(found, "disc_id", Misfit::Discs);
     }
 }
 
@@ -1312,10 +1340,15 @@ async fn set_close_to_its_discs_has_each_as_a_medium() {
     let both = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
     let fake = close(std::slice::from_ref(&both));
     assert_eq!(attached(found(&evidence, &fake).await).0, "toc");
-    // The first disc's answer holds it, so the second is not asked about.
+    // The second reply could name an equally good rival.
     let (first, second) = (disc_id(&FIRST), disc_id(&SECOND));
     let close_to = |id: &str| format!("close to {id}");
-    let expected = [first.clone(), second.clone(), close_to(&first)];
+    let expected = [
+        first.clone(),
+        second.clone(),
+        close_to(&first),
+        close_to(&second),
+    ];
     assert_eq!(asked(&fake), expected);
     // Only the second disc's answer does.
     let mut fake = close(std::slice::from_ref(&both));
@@ -1331,7 +1364,7 @@ async fn set_close_to_its_discs_has_each_as_a_medium() {
     let split = pressing("1", "g", 1987, &[&FIRST, &SECOND[..1], &SECOND[1..]]);
     for other in [one, split] {
         let found = found(&evidence, &close(&[other])).await;
-        assert_eq!(found, nothing(Some("toc"), Misfit::Discs));
+        rejected(found, "toc", Misfit::Discs);
     }
 }
 
@@ -1520,7 +1553,7 @@ async fn cue_sheets_title_is_no_name_of_the_album() {
         let releases = [release];
         for (fake, step) in [(known(&releases), "disc_id"), (close(&releases), "toc")] {
             let found = found(&evidence, &fake).await;
-            assert_eq!(found, nothing(Some(step), Misfit::Album), "{sheets:?}");
+            asks(found, step, "album");
         }
     }
 }
@@ -1899,7 +1932,10 @@ async fn retag_does_not_leave_a_match_that_the_files_do_not_name_alone() {
     let release = read.releases[0].0;
     read.decisions.get_mut(&release).unwrap().evidence = before;
     let found = check(read, &attaching(""), Some(READER)).unwrap();
-    assert_eq!((found.demoted, found.withdrawn), (vec![release], vec![]));
+    assert_eq!(
+        (found.demoted, found.withdrawn),
+        ([(release, None)].into(), vec![])
+    );
     // Files that name another release were looked up by another.
     named_by(&mut rig, &[OTHER; 3], "Tin Wether");
     assert_eq!(fate(&rig, ""), WITHDRAWN);
@@ -2084,9 +2120,15 @@ async fn policy_counts_for_a_release_whose_files_are_all_away() {
         assert_eq!(found.pending.len(), 1);
         (found.demoted, found.withdrawn)
     };
-    assert_eq!(found(""), (vec![], vec![]));
-    assert_eq!(found("disc_id.on = false"), (vec![], vec![release]));
-    assert_eq!(found("disc_id.outcome = \"ask\""), (vec![release], vec![]));
+    assert_eq!(found(""), (BTreeMap::new(), vec![]));
+    assert_eq!(
+        found("disc_id.on = false"),
+        (BTreeMap::new(), vec![release])
+    );
+    assert_eq!(
+        found("disc_id.outcome = \"ask\""),
+        ([(release, None)].into(), vec![])
+    );
 }
 
 #[tokio::test]
@@ -2105,7 +2147,7 @@ async fn late_write_changes_nothing() {
     assert!(!rig.library.store_decisions(mark, all).unwrap());
     let withdrawn = rig
         .library
-        .settle_decisions(mark, Vec::new(), vec![release]);
+        .settle_decisions(mark, BTreeMap::new(), vec![release]);
     assert!(!withdrawn.unwrap());
     // Not even a revision.
     assert_eq!(rig.library.meta().unwrap().revision, revision);
@@ -2130,7 +2172,9 @@ async fn decision_about_a_release_that_is_no_more_is_withdrawn() {
     let old = Id::from_bytes([0x99; 16]);
     let now = checked(&rig, &attaching(""), READER);
     assert_eq!((now.withdrawn, now.pending.len()), (vec![old], 1));
-    let settled = rig.library.settle_decisions(mark, Vec::new(), vec![old]);
+    let settled = rig
+        .library
+        .settle_decisions(mark, BTreeMap::new(), vec![old]);
     assert!(settled.unwrap());
     assert!(!rig.library.any_decision().unwrap());
 }
@@ -2331,9 +2375,22 @@ fn rebuilt_catalog_keeps_every_decision() {
     assert_eq!(read.decisions, before);
     let decided = *before.keys().next().unwrap();
     let found = check(read, &policy, Some(READER)).unwrap();
-    assert_eq!((found.demoted, found.withdrawn), (Vec::new(), Vec::new()));
+    assert_eq!(
+        (found.demoted, found.withdrawn),
+        (BTreeMap::new(), Vec::new())
+    );
     // Only the other release is to be identified.
     assert_eq!(found.pending.len(), 1);
     assert_ne!(found.pending[0].0, decided);
     library.close().unwrap();
+}
+
+#[tokio::test]
+async fn later_disc_can_supply_an_equal_rival() {
+    let first = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
+    let rival = pressing("2", "h", 1989, &[&FIRST, &SECOND]);
+    let mut fake = close(&[first]);
+    fake.close.insert(disc_id(&SECOND), vec![rival]);
+    let result = found(&only(&set()), &fake).await;
+    assert_eq!(tied(result).1, ["1", "2"]);
 }

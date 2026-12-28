@@ -281,21 +281,7 @@ impl Rig {
 
     /// Has the running worker scan the folder again, to its end.
     async fn rescan(&self) {
-        let sources = self.call("sources.list", json!({}));
-        let command = CommandId::from(ritornel_engine::new_id(1, &OsEntropy).unwrap());
-        let params = json!({"commandId": command, "sourceId": sources["sources"][0]["sourceId"]});
-        let started = self.call("library.scan", params);
-        let job = started["job"]["jobId"].as_str().unwrap();
-        let id: ritornel_contract::JobId = job.parse().unwrap();
-        until("scanned", || {
-            let job = self
-                .core
-                .with_stores(|stores| stores.server().job(id.into()).unwrap());
-            let job = job.flatten().unwrap();
-            assert_ne!(job.state, JobState::Failed, "{:?}", job.error);
-            job.state == JobState::Succeeded && !self.core.is_scanning()
-        })
-        .await;
+        rescan(&self.core, |method, params| self.call(method, params)).await;
     }
 
     fn folder(&self) -> std::path::PathBuf {
@@ -316,6 +302,23 @@ impl Rig {
             .unwrap();
         self.scratch
     }
+}
+
+/// Has the running worker of this core scan its only folder again, to its end.
+pub(crate) async fn rescan(core: &Core, call: impl Fn(&str, Value) -> Value) {
+    let sources = call("sources.list", json!({}));
+    let command = CommandId::from(ritornel_engine::new_id(1, &OsEntropy).unwrap());
+    let params = json!({"commandId": command, "sourceId": sources["sources"][0]["sourceId"]});
+    let started = call("library.scan", params);
+    let job = started["job"]["jobId"].as_str().unwrap();
+    let id: ritornel_contract::JobId = job.parse().unwrap();
+    until("scanned", || {
+        let job = core.with_stores(|stores| stores.server().job(id.into()).unwrap());
+        let job = job.flatten().unwrap();
+        assert_ne!(job.state, JobState::Failed, "{:?}", job.error);
+        job.state == JobState::Succeeded && !core.is_scanning()
+    })
+    .await;
 }
 
 /// Opens the databases of a core that has ended again, for one that is yet to
@@ -461,6 +464,18 @@ async fn tie_and_nothing_are_not_asked_about_again() {
             (decision.outcome, decision.reason.as_deref()),
             (outcome, reason)
         );
+        if outcome == DecisionOutcome::Tie {
+            let list = rig.call("identification.list", json!({}));
+            let id = &list["identifications"][0]["releaseId"];
+            let compare = rig.call("identification.compare", json!({"releaseId":id}));
+            let candidates = compare["comparisons"].as_array().unwrap();
+            assert_eq!(candidates.len(), 2);
+            assert!(
+                candidates
+                    .iter()
+                    .all(|of| of["rows"].as_array().unwrap().len() == 3)
+            );
+        }
         let asked = rig.asked();
         // Nor by the next run of the server, which looks at it all again.
         rig.crash().await;
@@ -793,10 +808,12 @@ async fn retag_that_does_not_fit_withdraws_the_match() {
     write_disc_as(&rig.folder(), "Copper Hours");
     rig.rescan().await;
     until("withdrawn", || rig.stored().is_empty()).await;
-    // It is pending again.
+    // A fresh lookup finds just one difference.
     rig.restart(true).await;
     rig.settled().await;
-    assert_eq!(rig.only().outcome, DecisionOutcome::Nothing);
+    let decision = rig.only();
+    assert_eq!(decision.outcome, DecisionOutcome::Suggested);
+    assert_eq!(decision.reason.as_deref(), Some("album"));
     assert_eq!(rig.asked().len(), 2);
     rig.stop().await;
 }
