@@ -1,6 +1,7 @@
 //! The decisions about which album each release is, in
 //! `release_identification`. They are no corrections of the library: nothing
-//! here changes a tag, the catalog or the ledger of a listener's answers. What
+//! here writes a tag, the catalog or the ledger of a listener's answers. The
+//! catalog joins artists and albums by them later (`reconciliation.rs`). What
 //! a listener decided is in `match_decisions.rs`, and stands above them. See
 //! "Stored decisions" in docs/internals/identification.md.
 
@@ -15,7 +16,7 @@ use ritornel_contract::{
 use ritornel_domain::identify::{Candidate, Identifier, Summary};
 use ritornel_store::{InvalidationSet, WriteScope, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{SubjectRow, settle, settle_artists};
 use crate::curation_store::release_row;
@@ -36,6 +37,34 @@ const METHOD: &str = "library.identify";
 /// whatever the services call their releases.
 const MOST_IN_A_PAGE: usize = 512 * 1024;
 
+/// Keep the summary at the top level so older ties remain readable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alternative {
+    /// The part that goes into lists and listener decisions.
+    #[serde(flatten)]
+    pub summary: Summary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basis: Option<StoredMatch>,
+}
+
+impl From<Candidate> for Alternative {
+    fn from(candidate: Candidate) -> Self {
+        Self {
+            summary: candidate.summary(),
+            basis: Some(StoredMatch::from(&candidate)),
+        }
+    }
+}
+
+/// The closest rejected release and the difference to show with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejected {
+    /// The release, including the tracks that were compared.
+    pub candidate: Alternative,
+    /// The most informative difference from the files.
+    pub delta: String,
+}
+
 /// A decision about a release, as it is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoredDecision {
@@ -50,18 +79,43 @@ pub struct StoredDecision {
     /// suggested release has one, and no other does.
     pub matched: Option<Candidate>,
     /// For a tie, what fits.
-    pub tied: Vec<Summary>,
+    pub tied: Vec<Alternative>,
+    /// Only for a miss. This is never an offer to accept or refuse.
+    pub near: Option<Rejected>,
     /// The evidence that it rests on.
     pub evidence: EvidenceHashes,
     /// The policy and the readers that it was made with.
     pub versions: Versions,
 }
 
+/// Why a match by a disc's ID is held whose release has other discs of audio.
+pub const PART_OF_SET: &str = "part_of_set";
+
 impl StoredDecision {
+    /// Whether it would be attached, but that its release has discs of audio, or that may
+    /// be, which the files are not. No other check held it then. A release that only looks
+    /// like more discs than the files are is suggested by the same word, and is no part.
+    pub fn is_held_as_part(&self) -> bool {
+        self.outcome == DecisionOutcome::Suggested
+            && self.step.as_deref() == Some("disc_id")
+            && self.reason.as_deref() == Some(PART_OF_SET)
+            && self.matched.as_ref().is_some_and(Candidate::missing_audio)
+    }
+
+    /// Whether it is suggested like that, by a hub that stored no reason yet.
+    pub fn lacks_reason_as_part(&self) -> bool {
+        let reason = Some(PART_OF_SET.to_owned());
+        let of = Self {
+            reason,
+            ..self.clone()
+        };
+        self.reason.is_none() && of.is_held_as_part()
+    }
+
     /// What it names: the match, or those of a tie.
     pub(crate) fn named(&self) -> impl Iterator<Item = Summary> {
         let matched = self.matched.iter().map(Candidate::summary);
-        matched.chain(self.tied.iter().cloned())
+        matched.chain(self.tied.iter().map(|of| of.summary.clone()))
     }
 }
 
@@ -212,6 +266,15 @@ fn decision(row: &rusqlite::Row<'_>) -> Result<StoredDecision, Error> {
     let outcome: String = row.get("outcome")?;
     let basis: Option<String> = row.get("basis_json")?;
     let tied: Option<String> = row.get("tied_json")?;
+    let near: Option<String> = row.get("near_json")?;
+    let near: Option<Rejected> = near.map(|json| serde_json::from_str(&json)).transpose()?;
+    if let Some(of) = &near
+        && (of.delta.trim().is_empty()
+            || of.candidate.basis.is_none()
+            || of.candidate.summary.id().is_none())
+    {
+        return Err(Error::Corrupt("nearest release"));
+    }
     let edition = identifier(row.get("edition_scheme")?, row.get("edition_value")?);
     let album = identifier(row.get("album_scheme")?, row.get("album_value")?);
     Ok(StoredDecision {
@@ -223,6 +286,7 @@ fn decision(row: &rusqlite::Row<'_>) -> Result<StoredDecision, Error> {
             .map(|basis| serde_json::from_str::<StoredMatch>(&basis))
             .transpose()?
             .map(|basis| basis.candidate(edition, album)),
+        near,
         tied: tied
             .map(|tied| serde_json::from_str(&tied))
             .transpose()?
@@ -530,15 +594,15 @@ impl Catalog {
     }
 
     /// Withdraws the decisions about the releases `withdrawn`, and makes the
-    /// matches of those `demoted` suggestions. The hash of zeros is of no
-    /// evidence, so such a release is looked up again also when its files or
-    /// the policy are changed back. Changes nothing, and says so with `false`,
-    /// when the library is no longer as it was at `at`. A cover that only such a match
-    /// found shows no longer.
+    /// matches of those `demoted` suggestions, each for its reason, if they are not
+    /// yet. The hash of zeros is of no evidence, so such a release is looked up again
+    /// also when its files or the policy are changed back. Changes nothing, and says so
+    /// with `false`, when the library is no longer as it was at `at`. A cover that only
+    /// such a match found shows no longer.
     pub fn settle_decisions(
         &self,
         at: Mark,
-        demoted: Vec<Id>,
+        demoted: BTreeMap<Id, Option<&'static str>>,
         withdrawn: Vec<Id>,
     ) -> Result<bool, Error> {
         let rules = self.artwork;
@@ -546,11 +610,11 @@ impl Catalog {
             let (connection, rev) = (write.connection(), write.rev());
             let mut demote = connection.prepare(
                 "UPDATE release_identification
-                 SET outcome = 'suggested', describing_hash = zeroblob(32), rev = ?2
+                 SET outcome = 'suggested', reason = ?3, describing_hash = zeroblob(32), rev = ?2
                  WHERE release_id = (SELECT id FROM entity WHERE public_uuid = ?1)",
             )?;
-            for release in &demoted {
-                demote.execute((release.as_bytes(), rev))?;
+            for (release, reason) in &demoted {
+                demote.execute((release.as_bytes(), rev, reason))?;
             }
             let mut withdraw = connection.prepare(
                 "DELETE FROM release_identification
@@ -559,7 +623,7 @@ impl Catalog {
             for release in &withdrawn {
                 withdraw.execute([release.as_bytes()])?;
             }
-            settle_artwork(write, demoted.iter().chain(&withdrawn), rules)
+            settle_artwork(write, demoted.keys().chain(&withdrawn), rules)
         })
     }
 
@@ -641,8 +705,8 @@ fn insert_decisions(
                    (release_id, outcome, step, reason, album_scheme, album_value,
                     edition_scheme, edition_value, basis_json, tied_json,
                     identifying_hash, describing_hash, policy_version, reader_version,
-                    decided_at_ms, rev)
-                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+                    decided_at_ms, rev, near_json)
+                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
                  FROM entity WHERE public_uuid = ?1",
     )?;
     for (release, decision) in decisions {
@@ -671,7 +735,12 @@ fn insert_decisions(
             decision.versions.policy,
             decision.versions.reader,
             now_ms,
-            rev
+            rev,
+            decision
+                .near
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?
         ])?;
     }
     settle_artwork(write, decisions.keys(), rules)

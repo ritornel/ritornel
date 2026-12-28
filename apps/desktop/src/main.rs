@@ -48,6 +48,7 @@ mod sandbox;
 #[cfg(feature = "dev-tools")]
 mod script;
 mod search;
+mod separate;
 #[cfg(test)]
 mod server_tests;
 mod settings;

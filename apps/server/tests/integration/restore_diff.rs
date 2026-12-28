@@ -85,35 +85,34 @@ fn decide(data_dir: &Path, shows: Cover) {
         link: None,
         track_count: 2,
     };
-    let tie = || Decision::Tie(vec![album("1"), album("2")]);
+    let candidate = |of: Summary| Candidate {
+        edition: of.edition,
+        album: of.album,
+        title: of.title,
+        artist: of.artist,
+        year: of.year,
+        country: of.country,
+        formats: of.formats,
+        link: of.link,
+        album_title: None,
+        version_notes: Vec::new(),
+        disambiguation: None,
+        edition_track_count: None,
+        composers: Vec::new(),
+        non_audio: Vec::new(),
+        barcode: None,
+        relaxed: false,
+        media: Vec::new(),
+        artists: Vec::new(),
+        tracks: Vec::new(),
+    };
+    let tie = || Decision::Tie(vec![candidate(album("1")), candidate(album("2"))]);
     let suggestion = || {
-        let of = album("2");
-        let found = Candidate {
-            edition: of.edition,
-            album: of.album,
-            title: of.title,
-            artist: of.artist,
-            year: of.year,
-            country: of.country,
-            formats: of.formats,
-            link: of.link,
-            album_title: None,
-            version_notes: Vec::new(),
-            disambiguation: None,
-            edition_track_count: None,
-            composers: Vec::new(),
-            non_audio: Vec::new(),
-            barcode: None,
-            relaxed: false,
-            media: Vec::new(),
-            artists: Vec::new(),
-            tracks: Vec::new(),
-        };
         Decision::Ask(Match {
-            found,
+            found: candidate(album("2")),
             fit: Fit::Exact,
             complete: true,
-            safe: true,
+            reason: None,
         })
     };
     let store = |decision: Decision| {
@@ -234,7 +233,7 @@ fn matched_release(library: &LibraryStore) -> Decision {
         found,
         fit: Fit::Exact,
         complete: true,
-        safe: true,
+        reason: None,
     })
 }
 

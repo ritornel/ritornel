@@ -1,6 +1,7 @@
 use super::*;
 
 mod compare;
+mod review;
 mod search;
 mod tiers;
 
@@ -818,6 +819,54 @@ fn by_disc(releases: &[Named]) -> Result<(String, String), Unmatched> {
 
 fn says(album: &str, edition: &str) -> Result<(String, String), Unmatched> {
     Ok((album.to_owned(), edition.to_owned()))
+}
+
+/// The files of each of these places of an album of ten.
+fn parts(of: &[&[usize]]) -> Vec<Album> {
+    let all = files(10);
+    let part = |places: &&[usize]| Album {
+        files: places.iter().map(|at| all.files[*at].clone()).collect(),
+        ..all.clone()
+    };
+    of.iter().map(part).collect()
+}
+
+#[test]
+fn sets_of_files_are_the_media_they_fit_together() {
+    let policy = policy("");
+    let on = |parts: &[Album], media: &[usize]| {
+        let release = Candidate {
+            media: media.to_vec(),
+            ..release(10)
+        };
+        joint_media(parts, &release, policy.limits())
+    };
+    let (main, bonus): (&[usize], &[usize]) = (&[0, 1, 2, 3, 4, 5, 6], &[7, 8, 9]);
+    assert_eq!(on(&parts(&[main, bonus]), &[7, 3]), Some(vec![0, 1]));
+    assert_eq!(on(&parts(&[bonus, main]), &[7, 3]), Some(vec![1, 0]));
+    // Two of three media, and a medium with nothing to hear.
+    let three: [&[usize]; 2] = [&[0, 1, 2], &[7, 8, 9]];
+    assert_eq!(on(&parts(&three), &[3, 4, 3]), Some(vec![0, 2]));
+    assert_eq!(on(&parts(&[main, bonus]), &[7, 0, 3]), Some(vec![0, 2]));
+    // A bonus disc with a title of its own is known by the first disc's.
+    let mut named = parts(&[main, bonus]);
+    named[1].names = texts(&["Copper Hours"]);
+    assert_eq!(on(&named, &[7, 3]), Some(vec![0, 1]));
+
+    // Divided otherwise, one disc twice, a disc with a track missing, a release of
+    // one medium or of media that are not known, and a set alone.
+    assert_eq!(on(&parts(&[main, bonus]), &[5, 5]), None);
+    assert_eq!(on(&parts(&[main, main]), &[7, 3]), None);
+    assert_eq!(on(&parts(&[main, &[7, 8]]), &[7, 3]), None);
+    assert_eq!(on(&parts(&[main, bonus]), &[10]), None);
+    assert_eq!(on(&parts(&[main, bonus]), &[]), None);
+    assert_eq!(on(&parts(&[main]), &[7, 3]), None);
+    // Other names altogether.
+    let mut other = parts(&[main, bonus]);
+    for part in &mut other {
+        part.names = texts(&["Copper Hours"]);
+    }
+    assert_eq!(on(&other, &[7, 3]), None);
 }
 
 #[test]
