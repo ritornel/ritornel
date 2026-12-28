@@ -410,12 +410,11 @@ fn records_of_an_artist_are_those_their_credits_redirect_to() {
 }
 
 /// Finding what every name heard is asks for the records of each artist, so
-/// one that read a table through would read it for each. Not with statistics
-/// either, which here are of a small library, as those of one that has grown
-/// since they were taken are.
+/// one that read through what other artists have would do so for each. Not
+/// with statistics either, which here are of the library before it grew.
 #[test]
-fn records_of_an_artist_are_found_reading_no_table_whole() {
-    use rusqlite::StatementStatus::FullscanStep;
+fn records_of_an_artist_take_no_longer_in_a_library_that_has_grown() {
+    use rusqlite::StatementStatus::VmStep;
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -425,24 +424,50 @@ fn records_of_an_artist_are_found_reading_no_table_whole() {
         if analyzed {
             connection.execute_batch("ANALYZE").unwrap();
         }
-        let (runs, scanned) = (Arc::new(AtomicI32::new(0)), Arc::new(AtomicI32::new(0)));
-        let (ran, steps) = (Arc::clone(&runs), Arc::clone(&scanned));
+        let steps = Arc::new(AtomicI32::new(0));
+        let counted = Arc::clone(&steps);
         let profile = move |event: TraceEvent<'_>| {
             if let TraceEvent::Profile(statement, _) = event {
-                ran.fetch_add(1, Ordering::Relaxed);
-                steps.fetch_add(statement.get_status(FullscanStep), Ordering::Relaxed);
+                counted.store(statement.get_status(VmStep), Ordering::Relaxed);
             }
         };
         connection
             .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile))
             .unwrap();
-        let records = crate::history_heard::records_of(&connection, 1).unwrap();
-        assert!(!records.is_empty());
-        assert_eq!(runs.load(Ordering::Relaxed), 1);
-        // The artist and the few merged into them are stepped through, and no
-        // table, of which the least has twice as many rows.
-        let scanned = scanned.load(Ordering::Relaxed);
-        assert!(scanned < 10, "analyzed {analyzed}: {scanned}");
+        let taken = || {
+            let records = crate::history_heard::records_of(&connection, 1).unwrap();
+            (records.len(), steps.load(Ordering::Relaxed))
+        };
+        let (found, before) = taken();
+        assert!(found > 0 && before > 0);
+        connection
+            .execute_batch(
+                "WITH RECURSIVE seq(n) AS (SELECT 5001 UNION ALL SELECT n + 1 FROM seq
+                                           WHERE n < 7000)
+                 INSERT INTO artist (id, public_uuid, rev) SELECT n, randomblob(16), 1 FROM seq;
+                 INSERT INTO artist_credit (id, display_text, rev)
+                 SELECT id, 'name', 1 FROM artist WHERE id > 5000;
+                 INSERT INTO artist_credit_name
+                   (artist_credit_id, position, artist_id, credited_name, rev)
+                 SELECT id, 0, id, 'name', 1 FROM artist WHERE id > 5000;
+                 INSERT INTO release
+                   (id, public_uuid, release_group_id, tile_key, display_title,
+                    display_artist_credit_id, rev)
+                 SELECT 20000 + id, randomblob(16), 20000 + id, 20000 + id, 'Record', id, 1
+                 FROM artist WHERE id > 5000;
+                 INSERT INTO heard_album (release_group_id, rev)
+                 SELECT 20000 + id, 1 FROM artist WHERE id > 5000;
+                 INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 SELECT id, 'artist', id + 1, 1 FROM artist WHERE id > 5000 AND id % 2 = 0;",
+            )
+            .unwrap();
+        let grown = taken();
+        assert_eq!(grown.0, found);
+        assert!(
+            grown.1 < before * 2,
+            "analyzed {analyzed}: {before} steps, then {}",
+            grown.1
+        );
     }
 }
 
