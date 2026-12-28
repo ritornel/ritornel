@@ -62,6 +62,8 @@ pub(crate) struct Tracks {
     /// The record's cover, for a song carried to Up next to show: an
     /// album's songs have it, an artist's have none.
     pub art: Option<std::sync::Arc<gpui::RenderImage>>,
+    /// The discs that have a title of their own, by number.
+    pub disc_titles: HashMap<i64, String>,
     _player: Subscription,
 }
 
@@ -83,6 +85,7 @@ impl Tracks {
             marked: std::rc::Rc::default(),
             menued: None,
             art: None,
+            disc_titles: HashMap::new(),
             _player: followed,
         }
     }
@@ -600,12 +603,14 @@ impl Render for Tracks {
             let several = discs.len() > 1;
             for (index, disc) in discs.iter().enumerate() {
                 if several {
+                    let title = self.disc_titles.get(disc).map(String::as_str);
+                    let heading = crate::words::disc_heading(*disc, title);
                     list = list.child(
                         div()
                             .mt(px(if index == 0 { 14. } else { 30. }))
                             .mb(px(8.))
                             .pl(px(14.))
-                            .child(crate::record::heading_sized(format!("Disc {disc}"), 15.)),
+                            .child(crate::record::heading_sized(heading, 15.)),
                     );
                 }
                 for (at, song) in songs

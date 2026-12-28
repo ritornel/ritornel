@@ -129,6 +129,8 @@ pub(crate) struct Artist {
 pub(crate) struct Medium {
     #[serde(default, deserialize_with = "text")]
     pub(crate) format: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    title: Option<String>,
     /// How many `tracks` there are, without the hidden and data ones.
     track_count: usize,
     pregap: Option<ReleaseTrack>,
@@ -294,10 +296,23 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         details: Details {
             barcode: release.barcode.filter(|barcode| !barcode.is_empty()),
             media: release.media.iter().map(|of| of.format.clone()).collect(),
+            media_titles: titles_of(&release.media),
             // The reply has no pictures, and labels and genres are not asked for.
             ..Details::default()
         },
     })
+}
+
+/// The titles of the media, where any has one.
+fn titles_of(media: &[Medium]) -> Vec<Option<String>> {
+    let titles = media.iter();
+    let titles = titles.map(|of| of.title.clone().filter(|title| !title.is_empty()));
+    let titles: Vec<_> = titles.collect();
+    if titles.iter().any(Option::is_some) {
+        titles
+    } else {
+        Vec::new()
+    }
 }
 
 /// A failure to read the reply. `what` says where, and never holds anything
