@@ -9,9 +9,9 @@ use ritornel_contract::methods::{CurationApply, CurationLookup, LibraryEditMetad
 use ritornel_contract::{
     AnswerGot, AnswerList, AnswerParams, AnswerWritten, Answered, AnswersParams, CommandId,
     ConfirmParams, CurationApplyParams, CurationList, DeclineParams, DiscList, DiscLookup,
-    DiscsParams, EditMetadataParams, ErrorCode, ErrorReason, Id, KeepApartParams, LookupDone,
-    LookupOutcome, LookupParams, MetadataTarget, PreviewParams, PreviewShown, ProposalGetParams,
-    ProposalGot, Receipt, ReceiptStatus, RpcError, UndoParams,
+    DiscsParams, EditMetadataParams, ErrorCode, ErrorReason, Id, LookupDone, LookupOutcome,
+    LookupParams, MetadataTarget, PreviewParams, PreviewShown, ProposalGetParams, ProposalGot,
+    Receipt, ReceiptStatus, RpcError, UndoParams,
 };
 use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
 use ritornel_source::Priority;
@@ -107,6 +107,35 @@ pub(super) fn stored<T: serde::de::DeserializeOwned>(
     })
 }
 
+fn ids<K: ritornel_contract::IdKind>(all: &[ritornel_contract::EntityId<K>]) -> Vec<Id> {
+    all.iter().map(|&id| id.into()).collect()
+}
+
+/// What an answer is about: releases or artists.
+enum About {
+    Releases(Vec<Id>),
+    Artists(Vec<Id>),
+}
+
+impl About {
+    fn of_kind(self) -> (EntityKind, Vec<Id>) {
+        match self {
+            Self::Releases(ids) => (EntityKind::Release, ids),
+            Self::Artists(ids) => (EntityKind::Artist, ids),
+        }
+    }
+}
+
+fn one_of(releases: Vec<Id>, artists: Vec<Id>) -> Result<About, ritornel_engine::Error> {
+    match (releases.is_empty(), artists.is_empty()) {
+        (false, true) => Ok(About::Releases(releases)),
+        (true, false) => Ok(About::Artists(artists)),
+        _ => Err(ritornel_engine::Error::Invalid(
+            "name two releases or two artists",
+        )),
+    }
+}
+
 impl Core {
     /// `curation.discs`: the disc layouts the sidecars give.
     pub(super) fn corrections_discs(
@@ -139,7 +168,26 @@ impl Core {
             CurationApplyParams::Undo(p) => self.corrections_undo(stores, session, apply, p),
             CurationApplyParams::Decline(p) => self.corrections_decline(stores, session, apply, p),
             CurationApplyParams::KeepApart(p) => {
-                self.corrections_keep_apart(stores, session, apply, p)
+                let (releases, artists) = (ids(&p.release_ids), ids(&p.artist_ids));
+                self.corrections_about(stores, session, apply, move |library, request, finish| {
+                    match one_of(releases, artists)? {
+                        About::Releases(both) => library.keep_apart(request, both, finish),
+                        About::Artists(both) => library.keep_artists_apart(request, both, finish),
+                    }
+                })
+            }
+            CurationApplyParams::Merge(p) => {
+                let (releases, artists) = (ids(&p.release_ids), ids(&p.artist_ids));
+                self.corrections_about(stores, session, apply, move |library, request, finish| {
+                    let (kind, both) = one_of(releases, artists)?.of_kind();
+                    library.merge(request, kind, both, finish)
+                })
+            }
+            CurationApplyParams::Split(p) => {
+                let release = p.release_id.into();
+                self.corrections_about(stores, session, apply, move |library, request, finish| {
+                    library.split_release(request, release, finish)
+                })
             }
         }
     }
@@ -167,6 +215,25 @@ impl Core {
         stores: &Stores,
         params: &PreviewParams,
     ) -> Result<PreviewShown, RpcError> {
+        let merge = (
+            ids(&params.merge_release_ids),
+            ids(&params.merge_artist_ids),
+        );
+        if !(merge.0.is_empty() && merge.1.is_empty()) {
+            if !(params.choices.is_empty() && params.undo_decision_ids.is_empty()) {
+                return Err(RpcError::new(
+                    ErrorCode::Invalid,
+                    "preview a merge by itself",
+                ));
+            }
+            return self.library(stores, |library| {
+                let preview = one_of(merge.0, merge.1).and_then(|about| {
+                    let (kind, both) = about.of_kind();
+                    library.preview_merge(kind, &both)
+                });
+                preview.map_err(answer_refused)
+            });
+        }
         match (
             params.choices.is_empty(),
             params.undo_decision_ids.is_empty(),
@@ -330,41 +397,36 @@ impl Core {
         stored(CurationApply::NAME, &written.result_json)
     }
 
-    /// A `curation.apply` that keeps apart: two albums never one, in one write.
-    fn corrections_keep_apart(
+    /// A `curation.apply` about releases or artists themselves, in one write: two are
+    /// never one, two are one, or the discs of one are not.
+    fn corrections_about(
         &self,
         stores: &Stores,
         session: &Session,
         apply: &CurationApplyParams,
-        params: &KeepApartParams,
+        write: impl FnOnce(
+            &ritornel_engine::LibraryStore,
+            WriteRequest,
+            Box<dyn FnOnce(i64, Id, bool) -> String + Send>,
+        ) -> Result<ritornel_engine::ProjectedWrite, ritornel_engine::Error>,
     ) -> Result<Answered, RpcError> {
-        let key = params.command_id;
+        let key = apply.command_id();
         let request = command_write::<CurationApply>(key, apply, session)?;
         // No scan is claimed from this check to the end of the write.
         let _answering = lock(&self.answering);
         if let Some(replayed) = self.replay_or_require_no_scan(stores, &request)? {
             return Ok(replayed);
         }
-        let releases = params
-            .release_ids
-            .iter()
-            .map(|&id| id.into())
-            .collect::<Vec<_>>();
+        let finish = Box::new(move |rev, answer: Id, moved| {
+            let written = AnswerWritten {
+                decision_id: answer.into(),
+                proposal_id: None,
+                undoes_decision_id: None,
+            };
+            answered(key.into(), rev, std::iter::once(written), moved)
+        });
         let written = self.library(stores, |library| {
-            library
-                .keep_apart(request, releases, move |rev, answer, moved| {
-                    answered(
-                        key.into(),
-                        rev,
-                        std::iter::once(AnswerWritten {
-                            decision_id: answer.into(),
-                            proposal_id: None,
-                            undoes_decision_id: None,
-                        }),
-                        moved,
-                    )
-                })
-                .map_err(answer_refused)
+            write(library, request, finish).map_err(answer_refused)
         })?;
         answered_response(CurationApply::NAME, written)
     }

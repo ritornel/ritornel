@@ -3,7 +3,7 @@
 
 use super::*;
 
-const THIRD: [Song; 3] = [("Copper", 200), ("Static", 80), ("Northbound", 95)];
+pub(super) const THIRD: [Song; 3] = [("Copper", 200), ("Static", 80), ("Northbound", 95)];
 
 /// The policies as shipped before this one, the oldest first.
 const BEFORE: &str = "6-539dd2bb2d3c9af63699866a28a262b1c55825e6";

@@ -34,6 +34,7 @@ mod match_state;
 pub mod media;
 mod one_release;
 pub mod platform;
+pub mod reconciliation;
 pub mod replay_gain;
 pub mod resolver_task;
 pub mod scan;
@@ -86,7 +87,7 @@ impl Catalog {
             artwork_decisions::project_shown(write, artists)
         }));
         let inner = Arc::new(store);
-        let resolver = resolver_task::ResolverHandle::start(Arc::clone(&inner));
+        let resolver = resolver_task::ResolverHandle::start(Arc::clone(&inner), artists);
         Self {
             resolver,
             inner,
