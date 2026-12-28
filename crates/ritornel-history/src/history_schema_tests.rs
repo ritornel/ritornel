@@ -6,9 +6,18 @@
 //! history table whole, none sorts in a temporary tree, and each uses the
 //! index it was made for. Checked as SQLite plans without statistics and
 //! again once `ANALYZE` has run.
+//!
+//! And the records of an artist, asked for once for each artist heard: that
+//! they are those a plainer query gives, and that finding them takes no
+//! longer in a larger library, whatever library the statistics are of.
 
-use rusqlite::Connection;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use rusqlite::StatementStatus::VmStep;
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::types::Value;
+use rusqlite::{Connection, ToSql, params};
 
 use crate::history_store::{CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, SCROBBLES_AT};
 use crate::history_streams::{STREAM_CANDIDATES, STREAMS_NEAR};
@@ -245,8 +254,9 @@ fn rebuild_batch_searches_play_ids_by_range() {
     }
 }
 
-/// The records of an artist as they were found before: by the redirect of
-/// every credit of every release, which reads them all.
+/// The records of an artist by the redirect of every credit of every release.
+/// Nothing asks this any more, as it reads them all: it is kept only to
+/// compare [`crate::history_heard::records_of`] with.
 const RECORDS_BY_REDIRECT: &str = "SELECT DISTINCT r.release_group_id, r.display_title
     FROM release r
     JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
@@ -279,91 +289,65 @@ fn draw_records(connection: &Connection, seed: u64) {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         i64::try_from((z ^ (z >> 31)) % bound).unwrap()
     };
-    let run = |sql: &str, values: &[Option<i64>]| {
-        let values = rusqlite::params_from_iter(values);
+    let run = |sql: &str, values: &[&dyn ToSql]| {
         connection
             .prepare_cached(sql)
             .unwrap()
             .execute(values)
             .unwrap();
     };
-    let merge = |kind: &str, from: i64, into: i64| {
-        let sql = "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
-                   VALUES (?1, ?2, ?3, 1)";
-        connection.execute(sql, (from, kind, into)).unwrap();
-    };
+    let merge = "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 VALUES (?1, ?2, ?3, 1)";
     for artist in 1..=40 {
-        run(
-            "INSERT INTO artist (id, public_uuid, display_name, rev)
-             VALUES (?1, randomblob(16), 'Artist ' || ?1 % 9, 1)",
-            &[Some(artist)],
-        );
+        let sql = "INSERT INTO artist (id, public_uuid, display_name, rev)
+                   VALUES (?1, randomblob(16), 'Artist ' || (?1 % 9), 1)";
+        run(sql, params![artist]);
         // As a resolve leaves them: into one that is merged into no other.
         if artist > 25 && below(3) > 0 {
-            merge("artist", artist, 1 + below(25));
+            run(merge, params![artist, "artist", 1 + below(25)]);
         }
     }
     for credit in 1..=60 {
-        run(
-            "INSERT INTO artist_credit (id, display_text, rev) VALUES (?1, 'name', 1)",
-            &[Some(credit)],
-        );
         for position in 0..=below(3) {
-            run(
-                "INSERT INTO artist_credit_name
-                   (artist_credit_id, position, artist_id, credited_name, rev)
-                 VALUES (?1, ?2, ?3, 'name', 1)",
-                &[Some(credit), Some(position), Some(1 + below(40))],
-            );
+            let sql = "INSERT INTO artist_credit_name
+                         (artist_credit_id, position, artist_id, credited_name, rev)
+                       VALUES (?1, ?2, ?3, 'name', 1)";
+            run(sql, params![credit, position, 1 + below(40)]);
         }
     }
     for release in 1001..=1120 {
-        let group = 2001 + below(80);
+        let title = (below(12) > 0).then(|| format!("Record {}", below(30)));
         let credit = (below(12) > 0).then(|| 1 + below(60));
-        let title = (below(12) > 0).then(|| below(30));
-        run(
-            "INSERT INTO release (id, public_uuid, release_group_id, tile_key, display_title,
-                                  display_artist_credit_id, rev)
-             VALUES (?1, randomblob(16), ?2, ?2, 'Record ' || ?3, ?4, 1)",
-            &[Some(release), Some(group), title, credit],
-        );
+        let sql = "INSERT INTO release (id, public_uuid, release_group_id, tile_key,
+                                        display_title, display_artist_credit_id, rev)
+                   VALUES (?1, randomblob(16), ?2, ?2, ?3, ?4, 1)";
+        run(sql, params![release, 2001 + below(80), title, credit]);
         if release > 1100 && below(2) == 0 {
-            merge("release", release, 1001 + below(100));
+            run(merge, params![release, "release", 1001 + below(100)]);
         }
-        for track in 0..below(3) {
-            let track = release * 10 + track;
-            run(
-                "INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
-                 VALUES (?1, randomblob(16), ?1, ?2, 'song', 1)",
-                &[Some(track), Some(release)],
-            );
+        for track in release * 10..release * 10 + below(3) {
+            let sql = "INSERT INTO track (id, public_uuid, recording_id, release_id,
+                                          filed_title, rev)
+                       VALUES (?1, randomblob(16), ?1, ?2, 'song', 1)";
+            run(sql, params![track, release]);
             if below(6) == 0 {
-                merge("track", track, track + 5);
+                run(merge, params![track, "track", track + 5]);
             }
-            run(
-                "INSERT INTO source_item (id, public_uuid, source_id, item_kind, provider_key,
-                                          first_seen_at_ms, retired_at_ms, rev)
-                 VALUES (?1, randomblob(16), 1, iif(?3 = 0, 'scrobble_subject', 'file'), ?1, 0,
-                         ?2, 1)",
-                &[
-                    Some(track),
-                    (below(3) == 0).then_some(1),
-                    Some(below(6).min(1)),
-                ],
-            );
-            run(
-                "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-                 VALUES (?1, ?1, ?1, 'new', 1)",
-                &[Some(track)],
-            );
+            let kind = ["scrobble_subject", "file"][usize::from(below(6) > 0)];
+            let retired = (below(3) == 0).then_some(1);
+            let sql = "INSERT INTO source_item (id, public_uuid, source_id, item_kind,
+                                                provider_key, first_seen_at_ms, retired_at_ms, rev)
+                       VALUES (?1, randomblob(16), 1, ?2, ?1, 0, ?3, 1)";
+            run(sql, params![track, kind, retired]);
+            let sql = "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+                       VALUES (?1, ?1, ?1, 'new', 1)";
+            run(sql, params![track]);
         }
     }
     for group in 2001..=2080 {
         if below(4) == 0 {
-            run(
-                "INSERT INTO heard_album (release_group_id, rev) VALUES (?1, 1)",
-                &[Some(group)],
-            );
+            let sql = "INSERT INTO heard_album (release_group_id, rev) VALUES (?1, 1)";
+            run(sql, params![group]);
         }
     }
 }
@@ -422,68 +406,134 @@ fn records_of_an_artist_are_those_their_credits_redirect_to() {
     assert!(found > 4_000, "too few records drawn to compare: {found}");
 }
 
+/// Gives artist 1 `count` releases under one credit, and as many credits with
+/// a guest that no release is under, as the songs of a record have. With
+/// `gone`, no file is left of them.
+fn draw_shared_credit(connection: &Connection, count: i64, gone: bool) {
+    connection
+        .execute_batch(&format!(
+            "CREATE TEMP TABLE seq AS WITH RECURSIVE seq(n) AS (
+               SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < {count}) SELECT n FROM seq;
+             INSERT INTO artist (id, public_uuid, rev) VALUES (1, randomblob(16), 1);
+             INSERT INTO artist (id, public_uuid, rev) SELECT 10000 + n, randomblob(16), 1 FROM seq;
+             INSERT INTO artist_credit_name
+               (artist_credit_id, position, artist_id, credited_name, rev)
+             SELECT 10000, 0, 1, 'name', 1
+             UNION ALL SELECT 10000 + n, 0, 1, 'name', 1 FROM seq
+             UNION ALL SELECT 10000 + n, 1, 10000 + n, 'guest', 1 FROM seq;
+             INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             VALUES (10001, 'artist', 10002, 1);
+             INSERT INTO release
+               (id, public_uuid, release_group_id, tile_key, display_title,
+                display_artist_credit_id, rev)
+             SELECT 30000 + n, randomblob(16), 40000 + n, 40000 + n, 'Record ' || n, 10000, 1
+             FROM seq;
+             INSERT INTO heard_album (release_group_id, rev) SELECT 40000 + n, 1 FROM seq;
+             INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
+             SELECT 50000 + n, randomblob(16), 50000 + n, 30000 + n, 'song', 1 FROM seq;
+             INSERT INTO source_item
+               (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms,
+                retired_at_ms, rev)
+             SELECT 50000 + n, randomblob(16), 1, 'file', n, 0, iif({gone}, 1, NULL), 1 FROM seq;
+             INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+             SELECT 50000 + n, 50000 + n, 50000 + n, 'new', 1 FROM seq;
+             DROP TABLE temp.seq;"
+        ))
+        .unwrap();
+}
+
+/// Adds 2,000 artists that have a release and a file each, half of them
+/// merged into another.
+const OTHERS: &str = "
+    CREATE TEMP TABLE seq AS WITH RECURSIVE seq(n) AS (
+      SELECT 5001 UNION ALL SELECT n + 1 FROM seq WHERE n < 7000) SELECT n FROM seq;
+    INSERT INTO artist (id, public_uuid, rev) SELECT n, randomblob(16), 1 FROM seq;
+    INSERT INTO artist_credit_name (artist_credit_id, position, artist_id, credited_name, rev)
+    SELECT n, 0, n, 'name', 1 FROM seq;
+    INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+    SELECT n, 'artist', n + 1, 1 FROM seq WHERE n % 2 = 1;
+    INSERT INTO release
+      (id, public_uuid, release_group_id, tile_key, display_title, display_artist_credit_id, rev)
+    SELECT 20000 + n, randomblob(16), 20000 + n, 20000 + n, 'Record', n, 1 FROM seq;
+    INSERT INTO heard_album (release_group_id, rev) SELECT 20000 + n, 1 FROM seq;
+    INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
+    SELECT 60000 + n, randomblob(16), 60000 + n, 20000 + n, 'song', 1 FROM seq;
+    INSERT INTO source_item
+      (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
+    SELECT 60000 + n, randomblob(16), 1, 'file', 'of ' || n, 0, 1 FROM seq;
+    INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+    SELECT 60000 + n, 60000 + n, 60000 + n, 'new', 1 FROM seq;
+    DROP TABLE temp.seq;";
+
+/// What the store runs as it opens a library.
+const OPTIMIZE: &str = "PRAGMA optimize = 0x10012";
+
+/// How many records artist 1 has, and the steps SQLite takes to find them.
+fn records_with_steps(connection: &mut Connection) -> (usize, i32) {
+    // A statement that is kept counts on from the time before.
+    connection.flush_prepared_statement_cache();
+    let steps = Arc::new(AtomicI32::new(0));
+    let counted = Arc::clone(&steps);
+    let profile = move |event: TraceEvent<'_>| {
+        if let TraceEvent::Profile(statement, _) = event {
+            counted.store(statement.get_status(VmStep), Ordering::Relaxed);
+        }
+    };
+    connection
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile))
+        .unwrap();
+    let records = crate::history_heard::records_of(connection, 1).unwrap();
+    connection
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
+    (records.len(), steps.load(Ordering::Relaxed))
+}
+
 /// Finding what every name heard is asks for the records of each artist, so
-/// one that read through what other artists have would do so for each. Not
-/// with statistics either, which here are of the library before it grew.
+/// one that read through what others have would do so for each. Statistics
+/// may be of the library before it grew.
 #[test]
 fn records_of_an_artist_take_no_longer_in_a_library_that_has_grown() {
-    use rusqlite::StatementStatus::VmStep;
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicI32, Ordering};
-    for analyzed in [false, true] {
-        let mut connection = library();
-        draw_records(&connection, 1);
-        if analyzed {
-            connection.execute_batch("ANALYZE").unwrap();
-        }
-        let steps = Arc::new(AtomicI32::new(0));
-        let counted = Arc::clone(&steps);
-        let profile = move |event: TraceEvent<'_>| {
-            if let TraceEvent::Profile(statement, _) = event {
-                counted.store(statement.get_status(VmStep), Ordering::Relaxed);
+    let draws: [(&str, fn(&Connection)); 3] = [
+        ("drawn", |connection| draw_records(connection, 1)),
+        ("one credit", |connection| {
+            draw_shared_credit(connection, 10, false);
+        }),
+        ("one credit, files gone", |connection| {
+            draw_shared_credit(connection, 10, true);
+        }),
+    ];
+    for (name, draw) in draws {
+        for optimized in [false, true] {
+            let mut connection = library();
+            draw(&connection);
+            if optimized {
+                connection.execute_batch(OPTIMIZE).unwrap();
             }
-        };
-        connection
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile))
-            .unwrap();
-        let taken = || {
-            // A statement that is kept counts on from the time before.
-            connection.flush_prepared_statement_cache();
-            let records = crate::history_heard::records_of(&connection, 1).unwrap();
-            (records.len(), steps.load(Ordering::Relaxed))
-        };
-        let (found, before) = taken();
-        assert!(found > 0 && before > 0);
-        connection
-            .execute_batch(
-                "WITH RECURSIVE seq(n) AS (SELECT 5001 UNION ALL SELECT n + 1 FROM seq
-                                           WHERE n < 7000)
-                 INSERT INTO artist (id, public_uuid, rev) SELECT n, randomblob(16), 1 FROM seq;
-                 INSERT INTO artist_credit (id, display_text, rev)
-                 SELECT id, 'name', 1 FROM artist WHERE id > 5000;
-                 INSERT INTO artist_credit_name
-                   (artist_credit_id, position, artist_id, credited_name, rev)
-                 SELECT id, 0, id, 'name', 1 FROM artist WHERE id > 5000;
-                 INSERT INTO release
-                   (id, public_uuid, release_group_id, tile_key, display_title,
-                    display_artist_credit_id, rev)
-                 SELECT 20000 + id, randomblob(16), 20000 + id, 20000 + id, 'Record', id, 1
-                 FROM artist WHERE id > 5000;
-                 INSERT INTO heard_album (release_group_id, rev)
-                 SELECT 20000 + id, 1 FROM artist WHERE id > 5000;
-                 INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
-                 SELECT id, 'artist', id + 1, 1 FROM artist WHERE id > 5000 AND id % 2 = 0;",
-            )
-            .unwrap();
-        let grown = taken();
-        assert_eq!(grown.0, found);
-        assert!(
-            grown.1 < before * 2,
-            "analyzed {analyzed}: {before} steps, then {}",
-            grown.1
-        );
+            let (found, before) = records_with_steps(&mut connection);
+            assert!(found > 0 && before > 0);
+            connection.execute_batch(OTHERS).unwrap();
+            let grown = records_with_steps(&mut connection);
+            assert_eq!(grown.0, found);
+            assert!(
+                grown.1 < before * 2,
+                "{name}, optimized {optimized}: {before} steps, then {}",
+                grown.1
+            );
+        }
     }
+}
+
+/// With many releases under one credit, statistics make the index of credits
+/// look worthless, and a scan for each of the artist's other credits cheap.
+#[test]
+fn records_of_an_artist_with_many_collaborations_are_each_found_once() {
+    let mut connection = library();
+    draw_shared_credit(&connection, 1_000, false);
+    connection.execute_batch(OPTIMIZE).unwrap();
+    let (found, steps) = records_with_steps(&mut connection);
+    assert_eq!(found, 1_000);
+    assert!(steps < 200_000, "{steps} steps");
 }
 
 #[test]

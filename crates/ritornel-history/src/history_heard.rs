@@ -86,12 +86,13 @@ use crate::answer::shorten;
 use crate::history_pages::ZONES_APART_MS;
 use crate::{Error, Id, Today};
 
+/// Whether a file reaches release `r`. The order and the indexes are given,
+/// since SQLite goes by statistics that may be of a much smaller library.
 const REACHED_RELEASE_SQL: &str = "EXISTS (
-  SELECT 1 FROM track y
-  JOIN placement asg ON asg.track_id = y.id
-  JOIN source_item si ON si.id = asg.source_item_id
-  WHERE y.release_id = r.id
-    AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = y.id)
+  SELECT 1 FROM track y INDEXED BY track_release
+  CROSS JOIN placement asg INDEXED BY placement_track ON asg.track_id = y.id
+  CROSS JOIN source_item si NOT INDEXED ON si.id = asg.source_item_id
+  WHERE y.release_id = r.id AND y.id NOT IN (SELECT entity_id FROM entity_successor)
     AND si.item_kind = 'file' AND si.retired_at_ms IS NULL
 )";
 
@@ -299,11 +300,12 @@ pub(crate) fn records_of(
 ) -> Result<Vec<(String, i64)>, Error> {
     let mut statement = connection.prepare_cached(&format!(
         "SELECT DISTINCT r.release_group_id, r.display_title FROM (
-           SELECT ?1 AS id UNION ALL SELECT entity_id FROM entity_successor WHERE successor_id = ?1
-         ) a CROSS JOIN artist_credit_name acn ON acn.artist_id = a.id
-         CROSS JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
-           AND r.display_title IS NOT NULL
+           SELECT ?1 AS id UNION ALL SELECT entity_id
+           FROM entity_successor INDEXED BY entity_successor_successor WHERE successor_id = ?1
+         ) a CROSS JOIN artist_credit_name acn INDEXED BY artist_credit_name_artist
+         CROSS JOIN release r INDEXED BY release_display_artist_credit
+         WHERE acn.artist_id = a.id AND r.display_artist_credit_id = acn.artist_credit_id
+           AND r.id NOT IN (SELECT entity_id FROM entity_successor) AND r.display_title IS NOT NULL
            AND ({REACHED_RELEASE_SQL}
                 OR r.release_group_id IN (SELECT release_group_id FROM heard_album))"
     ))?;
