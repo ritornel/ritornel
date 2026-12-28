@@ -1532,27 +1532,25 @@ mod enabled {
                             );
                             // A full sync asked for while this one ran: the job
                             // reads the whole history again rather than end.
-                            let ended = core.with_stores(|stores| {
-                                stores.server().save_progress(row, summed(&summary))?;
-                                stores.server().finish_succeeded_job(row, &job.params_json)
+                            let ended = crate::jobs::until_saved(core, job_id, || {
+                                core.with_stores(|stores| {
+                                    stores.server().save_progress(row, summed(&summary))?;
+                                    stores.server().finish_succeeded_job(row, &job.params_json)
+                                })
                             });
                             match ended {
-                                Some(Ok(Ok(job))) => {
+                                Some(Ok(job)) => {
                                     info!(job_id = %job_id, state = job.state.as_str(), "a job ended");
                                     core.publish_job(&job);
                                     return;
                                 }
-                                Some(Ok(Err(upgraded))) => {
+                                Some(Err(upgraded)) => {
                                     info!(
                                         job_id = %job_id,
                                         "a full sync was asked for while this one ran: it reads \
                                          the whole history now"
                                     );
                                     job.params_json = upgraded;
-                                }
-                                Some(Err(failed)) => {
-                                    error!(job_id = %job_id, error = %failed, "a job's end could not be saved");
-                                    return;
                                 }
                                 None => return,
                             }

@@ -196,7 +196,7 @@ pub(crate) fn caught(
     job: ritornel_engine::Job,
     body: impl FnOnce(ritornel_engine::Job),
 ) {
-    let ended = (job.id, job.public_id);
+    let job_key = (job.id, job.public_id);
     let Err(panicked) = std::panic::catch_unwind(AssertUnwindSafe(|| body(job))) else {
         return;
     };
@@ -206,8 +206,8 @@ pub(crate) fn caught(
         .or_else(|| panicked.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "no reason given".to_owned());
     let failure = format!("the job stopped on an error it did not expect: {why}");
-    error!(job_id = %ended.1, error = %failure, "a job panicked");
-    finish(core, ended, JobState::Failed, Some(failure));
+    error!(job_id = %job_key.1, error = %failure, "a job panicked");
+    finish(core, job_key, JobState::Failed, Some(failure));
 }
 
 /// Ends a job that this run claimed, by its row and its ID.
@@ -241,21 +241,22 @@ pub(crate) fn until_saved<T>(
     job_id: Id,
     write: impl Fn() -> Option<Result<T, Error>>,
 ) -> Option<T> {
-    let mut is_told = false;
+    let mut is_logged = false;
     loop {
         match write()? {
             Ok(saved) => return Some(saved),
             Err(Error::Invalid(_)) => return None,
-            Err(failed) if !is_told => {
+            Err(failed) if !is_logged => {
                 error!(job_id = %job_id, error = %failed, "a job's end could not be saved yet");
-                is_told = true;
+                is_logged = true;
             }
             Err(_) => {}
         }
+        std::thread::sleep(WRITE_AGAIN_AFTER);
+        // The next server on this folder may have taken the job up by now.
         if core.is_stopping() {
             return None;
         }
-        std::thread::sleep(WRITE_AGAIN_AFTER);
     }
 }
 
