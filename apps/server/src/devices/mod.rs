@@ -1708,98 +1708,142 @@ mod tests {
         assert!(consumed);
     }
 
+    /// How a run ended whose writes of its end, and of its job's, are each refused once: the
+    /// run's outcome and its job's state as stored, and how often each write was tried. It is
+    /// done, or `outcome` says that it is stopped or panics. With `stops`, the server is told to
+    /// stop just before that.
+    fn end_refused_once(
+        outcome: &'static str,
+        stops: bool,
+    ) -> ((Option<String>, u32), (ritornel_contract::JobState, u32)) {
+        use ritornel_contract::{CommandId, Frame, Request, RequestId};
+        use serde_json::json;
+
+        let stopped: Arc<std::sync::OnceLock<std::sync::Weak<Core>>> = Arc::default();
+        let told = Arc::clone(&stopped);
+        let panics = outcome == "cut_off";
+        let last = if panics {
+            RunPoint::EpochBegun
+        } else {
+            RunPoint::MarkerWritten
+        };
+        let hook: RunHook = Arc::new(move |point| {
+            if point == last {
+                if let Some(core) = told.get().and_then(std::sync::Weak::upgrade) {
+                    core.begin_shutdown();
+                }
+                assert!(!panics, "a test ends the run");
+            }
+            true
+        });
+        let (core, session, _scratch, device_id, device) = read_folder_device(Some(hook));
+        if stops {
+            stopped.set(Arc::downgrade(&core)).unwrap();
+        }
+        let dispatch = |method: &str, params: serde_json::Value| {
+            let request = Frame::Request(Request {
+                id: RequestId::Number(1),
+                method: method.to_owned(),
+                params: Some(params),
+            });
+            let Some(Frame::Response(response)) = core.dispatch(&session, request) else {
+                panic!("request {method} gets a response");
+            };
+            response.outcome.unwrap_or_else(|e| panic!("{method}: {e}"))
+        };
+        assert!(device.claim(DeviceActivity::Reading));
+        let planned = read::read_and_plan(&core, &device).expect("a plan");
+        core.device_done(&device, None);
+        dispatch(
+            "devices.sync",
+            json!({
+                "commandId": CommandId::from(Id::from_bytes([0x13; 16])),
+                "deviceId": device_id,
+                "planRevision": planned.revision,
+                "beginAgain": true,
+            }),
+        );
+        let job = core
+            .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0x14; 16])))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let job_id = job.public_id;
+        if outcome == "stopped" {
+            dispatch(
+                "jobs.cancel",
+                json!({
+                    "commandId": CommandId::from(Id::from_bytes([0x15; 16])),
+                    "jobId": ritornel_contract::JobId::from(job_id),
+                }),
+            );
+        }
+        let job_tries = crate::testing::refuse_job_end(&core);
+        let run_tries = core
+            .with_library(|_, library| {
+                library.run_on_writer_for_test(|connection| {
+                    Ok(crate::testing::refuse_once(
+                        connection,
+                        "UPDATE OF ended_at_ms ON sync_run",
+                    )?)
+                })
+            })
+            .unwrap()
+            .unwrap();
+
+        run::start_run(&core, job, &Arc::new(AtomicBool::new(false)));
+        let threads = std::mem::take(&mut *lock(&core.synced().threads));
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let is_idle = device.state().activity() == DeviceActivity::Idle;
+        assert_eq!(
+            is_idle, !stops,
+            "the device is let go unless a stop left its run"
+        );
+        let stored = core
+            .with_library(|_, library| {
+                library.run_on_writer_for_test(|connection| {
+                    let sql = "SELECT outcome FROM sync_run";
+                    Ok(connection.query_row(sql, [], |row| row.get(0))?)
+                })
+            })
+            .unwrap()
+            .unwrap();
+        let state = core
+            .with_stores(|stores| stores.server().job(job_id).unwrap().unwrap().state)
+            .unwrap();
+        (
+            (stored, run_tries.load(Ordering::SeqCst)),
+            (state, job_tries.load(Ordering::SeqCst)),
+        )
+    }
+
     /// A run that is done, one that is stopped and one that panics each end as what they were,
     /// and so do their jobs, where the write that ends them fails once.
     #[tokio::test]
     async fn end_of_a_run_that_was_not_saved_is_written_again() {
-        use ritornel_contract::{CommandId, Frame, JobState, Request, RequestId};
-        use serde_json::json;
+        use ritornel_contract::JobState;
 
         for (outcome, state) in [
             ("complete", JobState::Succeeded),
             ("stopped", JobState::Canceled),
             ("cut_off", JobState::Failed),
         ] {
-            let hook: RunHook = Arc::new(move |point| {
-                let panics = outcome == "cut_off" && point == RunPoint::EpochBegun;
-                assert!(!panics, "a test ends the run");
-                true
-            });
-            let (core, session, _scratch, device_id, device) = read_folder_device(Some(hook));
-            let dispatch = |method: &str, params: serde_json::Value| {
-                let request = Frame::Request(Request {
-                    id: RequestId::Number(1),
-                    method: method.to_owned(),
-                    params: Some(params),
-                });
-                let Some(Frame::Response(response)) = core.dispatch(&session, request) else {
-                    panic!("request {method} gets a response");
-                };
-                response.outcome.unwrap_or_else(|e| panic!("{method}: {e}"))
-            };
-            assert!(device.claim(DeviceActivity::Reading));
-            let planned = read::read_and_plan(&core, &device).expect("a plan");
-            core.device_done(&device, None);
-            dispatch(
-                "devices.sync",
-                json!({
-                    "commandId": CommandId::from(Id::from_bytes([0x13; 16])),
-                    "deviceId": device_id,
-                    "planRevision": planned.revision,
-                    "beginAgain": true,
-                }),
-            );
-            let job = core
-                .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0x14; 16])))
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let job_id = job.public_id;
-            if outcome == "stopped" {
-                dispatch(
-                    "jobs.cancel",
-                    json!({
-                        "commandId": CommandId::from(Id::from_bytes([0x15; 16])),
-                        "jobId": ritornel_contract::JobId::from(job_id),
-                    }),
-                );
-            }
-            let job_tries = crate::testing::refuse_job_end(&core);
-            let run_tries = core
-                .with_library(|_, library| {
-                    library.run_on_writer_for_test(|connection| {
-                        Ok(crate::testing::refuse_once(
-                            connection,
-                            "UPDATE OF ended_at_ms ON sync_run",
-                        )?)
-                    })
-                })
-                .unwrap()
-                .unwrap();
+            let ended = end_refused_once(outcome, false);
+            assert_eq!(ended, ((Some(outcome.to_owned()), 2), (state, 2)));
+        }
+    }
 
-            run::start_run(&core, job, &Arc::new(AtomicBool::new(false)));
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while device.state().activity() != DeviceActivity::Idle {
-                assert!(Instant::now() < deadline, "the device was never let go");
-                // sleep: the run is on a thread of its own, and tells only the state.
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let stored: Option<String> = core
-                .with_library(|_, library| {
-                    library.run_on_writer_for_test(|connection| {
-                        let sql = "SELECT outcome FROM sync_run";
-                        Ok(connection.query_row(sql, [], |row| row.get(0))?)
-                    })
-                })
-                .unwrap()
-                .unwrap();
-            assert_eq!(stored.as_deref(), Some(outcome));
-            assert_eq!(run_tries.load(Ordering::SeqCst), 2);
-            assert_eq!(job_tries.load(Ordering::SeqCst), 2);
-            let ended = core
-                .with_stores(|stores| stores.server().job(job_id).unwrap().unwrap().state)
-                .unwrap();
-            assert_eq!(ended, state);
+    /// Where the server stops before the first of the two is saved, neither is written after
+    /// that: a server that has started since may have settled both.
+    #[tokio::test]
+    async fn stop_leaves_a_run_and_its_job_that_were_not_ended_to_the_next_server() {
+        use ritornel_contract::JobState;
+
+        for (outcome, run_tries, job_tries) in [("complete", 1, 0), ("cut_off", 0, 1)] {
+            let ended = end_refused_once(outcome, true);
+            assert_eq!(ended, ((None, run_tries), (JobState::Running, job_tries)));
         }
     }
 }

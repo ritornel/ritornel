@@ -299,8 +299,12 @@ pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) 
 }
 
 /// Lets go of a device whose run never began, or panicked, with whatever it
-/// left open: the next read settles what it was at.
+/// left open: the next read settles what it was at. What a stop left open is
+/// closed as the server starts again.
 fn let_go(core: &Core, device: &Device, job: Id) {
+    if core.is_stopping() {
+        return;
+    }
     let mut state = device.state();
     let (was_frozen, last_step) = match state.run.as_ref() {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -516,8 +520,9 @@ impl<'a> Run<'a> {
             .changed(self.device, &[DeviceChange::State]);
     }
 
-    /// Opens the run, carries it out and closes it. `None` where a test ended
-    /// it as a crash would.
+    /// Opens the run, carries it out and closes it. `None` where a stop kept
+    /// it from being closed, which leaves its job as well, or where a test
+    /// ended it as a crash would.
     fn carry_out(mut self) -> Option<(DeviceOutcome, Option<String>)> {
         // Guard opening the run under `writing_both` so an online backup that
         // snapshotted `server.db` before this sync job was queued cannot
@@ -577,7 +582,7 @@ impl<'a> Run<'a> {
             self.device.state().read = None;
         }
         let why = run_error.as_ref().map(run_error_text);
-        crate::jobs::until_saved(self.core, self.job.public_id, "a run's end", || {
+        let closed = crate::jobs::until_saved(self.core, self.job.public_id, "a run's end", || {
             self.core.with_library(|server, library| {
                 library.close_sync_run(
                     self.run,
@@ -592,6 +597,9 @@ impl<'a> Run<'a> {
                 Ok(())
             })
         });
+        if closed.is_none() && self.core.is_stopping() {
+            return None;
+        }
         info!(device = %self.device.id, run = %self.run, ?outcome, why, "a sync has ended");
         Some((outcome, why))
     }
