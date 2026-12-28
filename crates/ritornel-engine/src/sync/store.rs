@@ -358,7 +358,7 @@ pub(super) struct Shown {
     id: Id,
     /// Its album's row.
     pub(super) release: Option<i64>,
-    pub(super) album: Option<Id>,
+    album: Option<Id>,
     pub(super) title: Option<String>,
     pub(super) artist: Option<String>,
     pub(super) album_title: Option<String>,
@@ -833,10 +833,6 @@ fn build_tracks(
             .get(&appearance)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        // A figure that came later would change the tags it is sent with.
-        if metadata_mode == MetadataMode::Embedded && rows.iter().any(|copy| copy.gain.is_none()) {
-            return Err(ListError::Engine(Error::ReplayGainUnread));
-        }
         let offered: Vec<SourceCopy<'_>> = rows
             .iter()
             .map(|copy| SourceCopy {
@@ -864,7 +860,13 @@ fn build_tracks(
             .iter()
             .find(|copy| copy.candidate == *candidate)
             .ok_or(Error::Corrupt("a source was chosen from no copy"))?;
-        let gain = copy.gain.unwrap_or_default();
+        let gain = match (copy.gain, metadata_mode) {
+            // A figure that came later would change the tags it is sent with.
+            (None, MetadataMode::Embedded) => {
+                return Err(ListError::Engine(Error::ReplayGainUnread));
+            }
+            (gain, _) => gain.unwrap_or_default(),
+        };
         let (sent, how, codec) = match pass {
             Some(codec) => (Sent::AsIs(codec), DeviceHow::AsIs, codec),
             None => {
