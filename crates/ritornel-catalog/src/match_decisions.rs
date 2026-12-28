@@ -1,7 +1,8 @@
 //! What a listener said about which album a release is: that it is one, or
 //! that it is not one. Both are kept in the ledger, `curation_decision`, and
 //! go by the files they were said about, as its other answers do. Nothing
-//! here changes the catalog. See "Decisions by hand" in
+//! here writes the catalog, which joins artists and albums by it later
+//! (`reconciliation.rs`). See "Decisions by hand" in
 //! docs/internals/identification.md.
 
 use std::collections::{BTreeMap, BTreeSet};

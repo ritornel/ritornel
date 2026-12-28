@@ -35,12 +35,14 @@ const _: () = assert!(ritornel_store::NORMALIZER_VERSION == NORMALIZER_VERSION);
 
 pub(crate) use evidence::{
     EvidenceCache, EvidenceKey, InRamDisc, StoredValue, disagree, evidence_key, file_value, method,
-    paths_of, read_discs, read_discs_of,
+    paths_of, preview_shown, read_discs, read_discs_of,
 };
 pub(crate) use plan::Plan;
 #[cfg(feature = "test-helpers")]
 pub use plan::StagedPlan;
-pub(crate) use resident::{Shown, load_files, load_in, reset_answers_for_undo};
+pub(crate) use resident::{
+    ResidentCatalog, Shown, load_files, load_in, reset_answers_for_undo, without_sets_of,
+};
 pub use resident::{claims_for_revision, facts_upsert};
 pub(crate) use worker::ResolverHandle;
 use worker::{ExplicitMode, INTERACTIVE_WAIT_TIMEOUT};
@@ -306,7 +308,11 @@ impl Catalog {
     }
 
     pub fn plan_by(&self, policy: &Policy) -> Result<Option<StagedPlan>, Error> {
-        let (library, shown) = self.load()?;
+        let (mut library, shown) = self.load()?;
+        self.read_snapshot(|connection| {
+            let (artists, cache) = (self.artwork.artists, &mut Default::default());
+            crate::reconciliation::load(connection, artists, cache, &mut library)
+        })?;
         let plan = Plan::new(
             ritornel_domain::resolve(&library, policy),
             &library,

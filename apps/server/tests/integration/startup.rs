@@ -86,9 +86,16 @@ async fn scan(client: &Client, source_id: SourceId) {
     assert_eq!(job.state, contract::JobState::Succeeded, "{job:?}");
 }
 
+const STALE_FACTS: &str = "UPDATE source_item_facts SET extractor_version = 1
+    WHERE revision_id = (SELECT min(revision_id) FROM source_item_facts)";
+const UNREAD_GAIN: &str = "UPDATE source_item_facts SET gain_read = 0
+    WHERE revision_id = (SELECT max(revision_id) FROM source_item_facts)";
+const STALE_PLAY: &str = "UPDATE play_event SET grouper_version = 1
+    WHERE id = (SELECT min(id) + 1 FROM play_event)";
+
 /// Marks that are wrong all the same, so that a start believes them, are
-/// found out by the next scan, though no file changed, and so is a change
-/// that something else makes to the library while the server runs.
+/// found out after it: each scan looks at every file and play, though no file
+/// changed, also where something else changed the library while the server ran.
 #[tokio::test(flavor = "multi_thread")]
 async fn scan_derives_what_start_missed() {
     bounded(async {
@@ -103,35 +110,40 @@ async fn scan_derives_what_start_missed() {
         };
         let source = client.call::<SourcesAdd>(&add).await.unwrap().source;
         scan(&client, source.source_id).await;
-        server.stop().await.unwrap();
         assert_eq!(stale(&library), (0, 0, 0));
-
         // Each alone, so that none is put right along with another.
-        for (change, left) in [
-            (
-                "UPDATE source_item_facts SET extractor_version = 1
-                 WHERE revision_id = (SELECT min(revision_id) FROM source_item_facts)",
-                (1, 0, 0),
-            ),
-            (
-                "UPDATE source_item_facts SET gain_read = 0
-                 WHERE revision_id = (SELECT max(revision_id) FROM source_item_facts)",
-                (0, 1, 0),
-            ),
-            (
-                "UPDATE play_event SET grouper_version = 1
-                 WHERE id = (SELECT min(id) + 1 FROM play_event)",
-                (0, 0, 1),
-            ),
-        ] {
-            library.execute(change, []).unwrap();
-            let (server, client) = start(&data).await;
-            assert_eq!(stale(&library), left, "the start believed the marks");
+        for change in [STALE_FACTS, UNREAD_GAIN, STALE_PLAY] {
+            assert_eq!(library.execute(change, []).unwrap(), 1);
             scan(&client, source.source_id).await;
-            assert_eq!(stale(&library), (0, 0, 0), "left: {left:?}");
-            library.execute(change, []).unwrap();
-            scan(&client, source.source_id).await;
-            assert_eq!(stale(&library), (0, 0, 0), "while it ran: {left:?}");
+            assert_eq!(stale(&library), (0, 0, 0), "{change}");
+        }
+        server.stop().await.unwrap();
+
+        library.execute(STALE_PLAY, []).unwrap();
+        let (server, client) = start(&data).await;
+        assert_eq!(stale(&library), (0, 0, 1), "the start believed the marks");
+        scan(&client, source.source_id).await;
+        assert_eq!(stale(&library), (0, 0, 0));
+        server.stop().await.unwrap();
+    })
+    .await;
+}
+
+/// The reconciler's first look after a start checks every file, with no scan.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_look_after_start_derives_stale_files() {
+    bounded(async {
+        let scratch = Scratch::new("ritornel-server-startup-");
+        let library = left_by_another_build(&scratch);
+        let data = scratch.data_dir();
+        try_start(&data).await.unwrap().stop().await.unwrap();
+        for change in [STALE_FACTS, UNREAD_GAIN] {
+            assert_eq!(library.execute(change, []).unwrap(), 1);
+            let server = try_start(&data).await.unwrap();
+            while stale(&library) != (0, 0, 0) {
+                // sleep: looks again until it is put right, within the test's bound.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             server.stop().await.unwrap();
         }
     })

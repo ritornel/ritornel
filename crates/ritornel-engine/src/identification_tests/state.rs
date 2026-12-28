@@ -115,9 +115,11 @@ async fn one_of_each() -> Rig {
     let one = pressing("1", "g", 1987, &[&FIRST]);
     let two = [one.clone(), pressing("2", "h", 1987, &[&FIRST])];
     let one = std::slice::from_ref(&one);
+    // Copies matched to one album would be one album here.
+    let another = known(&[pressing("3", "a", 1987, &[&FIRST])]);
     let (attach, ask) = (attaching(""), attaching("disc_id.outcome = \"ask\""));
     for (title, fake, policy) in [
-        ("Attached", known(one), &attach),
+        ("Attached", another, &attach),
         ("Nothing", Fake::default(), &attach),
         ("Refused", known(one), &attach),
         ("Suggested", known(one), &ask),

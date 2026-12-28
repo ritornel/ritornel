@@ -82,6 +82,7 @@ mod media_fixtures;
 mod platform;
 #[cfg(test)]
 mod proposal_tests;
+pub mod reconciliation;
 #[cfg(all(test, feature = "transcode"))]
 mod replay_gain_tests;
 #[cfg(test)]

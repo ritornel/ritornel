@@ -10,7 +10,7 @@ type Kinds = BTreeSet<&'static str>;
 
 /// These distinctions guard automatic decisions. They do not change the
 /// comparison shown when the listener picks an edition.
-fn kinds(name: &str) -> Kinds {
+pub(super) fn kinds(name: &str) -> Kinds {
     let name = name
         .to_lowercase()
         .replace("re-record", "rerecord")
@@ -146,18 +146,28 @@ impl Candidate {
         !self.formats.is_empty() && self.formats.iter().all(|format| format == "Digital Media")
     }
 
-    /// Extra checks for strict matches by name or table of contents.
-    pub fn safe_by_text(
+    /// What keeps a text match from attaching or relaxing another check.
+    pub fn text_conflict(
         &self,
         album: &Album,
         performers: &[String],
         composers: &[String],
         limits: Limits<'_>,
-    ) -> bool {
+    ) -> Option<Misfit> {
+        self.conflict(album, performers, composers, &Said::new(album, limits.fit))
+    }
+
+    pub(super) fn conflict(
+        &self,
+        album: &Album,
+        performers: &[String],
+        composers: &[String],
+        said: &Said,
+    ) -> Option<Misfit> {
         if !self.versions_agree(album, true) {
-            return false;
+            return Some(Misfit::Version);
         }
-        let various = matches!(Said::new(album, limits.fit).artist, search::Artist::Various)
+        let various = matches!(said.artist, search::Artist::Various)
             || self.artists.iter().any(|name| is_various(&plain(name)));
         if various {
             let all = self.tracks.len() == album.files.len();
@@ -174,13 +184,13 @@ impl Candidate {
                 })
                 .count();
             if matching * 10 < count * 9 {
-                return false;
+                return Some(Misfit::TrackArtists);
             }
         }
         let files = album.files.iter().filter(|file| !file.hidden);
         let count = files.clone().count();
         if files.filter(|file| classical(&file.title)).count() * 2 < count {
-            return true;
+            return None;
         }
         let local = album
             .artists
@@ -197,7 +207,7 @@ impl Candidate {
             .artists
             .iter()
             .chain(self.ordinary().flat_map(|t| &t.artists));
-        credited
+        let performer = credited
             .filter(|name| !is_placeholder_artist(name))
             .any(|name| {
                 if !local.clone().any(|of| agrees(of, name)) {
@@ -229,7 +239,8 @@ impl Candidate {
                         .first()
                         .is_some_and(|lead| !same_writer(name, lead));
                 explicit || self.artists.contains(name) && (known || later)
-            })
+            });
+        (!performer).then_some(Misfit::Performer)
     }
 
     /// A search may also turn up a boxed set under another title.

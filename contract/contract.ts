@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 25;
+export const CONTRACT_VERSION = 27;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 25;
@@ -590,6 +590,20 @@ export type AlbumCredits = {
 };
 
 /**
+ * One disc of a joined multi-disc release.
+ */
+export type AlbumDisc = {
+  /**
+   * Its number, as its tracks have it.
+   */
+  disc: number,
+  /**
+   * What it is called, where it has a title of its own.
+   */
+  title?: string,
+};
+
+/**
  * The params of `albums.get`.
  */
 export type AlbumGetParams = {
@@ -639,6 +653,12 @@ export type AlbumPage = {
    * Its tracks, in disc and track order.
    */
   tracks: Array<TrackRow>,
+  /**
+   * The discs of a release that the hub put together of discs filed apart, in order.
+   * Its files are as they were, and `curation.apply` splits it. Left out for any
+   * other release. Since contract 27.
+   */
+  discs?: Array<AlbumDisc>,
   /**
    * The other versions of the record: every other release of its group,
    * oldest first.
@@ -907,7 +927,7 @@ export type Answer = {
   mbReleaseId?: string,
   /**
    * For a yes or a no to a candidate: the album's title, as it was
-   * shown.
+   * shown. For a merge, a split or a keep-apart: what it was about.
    */
   title?: string,
   /**
@@ -1010,7 +1030,7 @@ export type AnswerParams = {
 /**
  * What an answer said.
  */
-export type AnswerVerb = "confirm" | "decline" | "stop_asking" | "keep_apart" | "undo" | (string & {});
+export type AnswerVerb = "confirm" | "decline" | "stop_asking" | "keep_apart" | "merge" | "undo" | (string & {});
 
 /**
  * One answer a command wrote.
@@ -1190,6 +1210,20 @@ export type AppliedRun = {
 };
 
 /**
+ * A name that files give an artist, besides the one they are shown by.
+ */
+export type ArtistAlias = {
+  /**
+   * The artist of that name, to keep apart from this one with `curation.apply`.
+   */
+  artistId: `artist_${string}`,
+  /**
+   * The name.
+   */
+  name: string,
+};
+
+/**
  * The params of `artists.get`.
  */
 export type ArtistGetParams = {
@@ -1238,6 +1272,11 @@ export type ArtistPage = {
    * Where their header comes from. Omitted when they have none.
    */
   headerSource?: ArtworkSource,
+  /**
+   * The other names that files give them, each once. Left out when there are none.
+   * Since contract 27.
+   */
+  alsoTaggedAs?: Array<ArtistAlias>,
   /**
    * The library revision this was read at.
    */
@@ -1326,6 +1365,24 @@ export type ArtistRow = {
    * Whether `imageId` is their portrait, not a cover.
    */
   portrait: boolean,
+};
+
+/**
+ * One artist as a preview shows them.
+ */
+export type ArtistShape = {
+  /**
+   * Their name.
+   */
+  name: string,
+  /**
+   * How many albums they are credited on.
+   */
+  albums: number,
+  /**
+   * How many tracks they are credited on.
+   */
+  tracks: number,
 };
 
 /**
@@ -2552,7 +2609,7 @@ export type CreditState = "fetched" | "waiting" | "failed" | "blocked" | "lookup
 /**
  * The params of `curation.apply`: the answer it records.
  */
-export type CurationApplyParams = { "type": "confirm" } & ConfirmParams | { "type": "decline" } & DeclineParams | { "type": "keep_apart" } & KeepApartParams | { "type": "undo" } & UndoParams;
+export type CurationApplyParams = { "type": "confirm" } & ConfirmParams | { "type": "decline" } & DeclineParams | { "type": "keep_apart" } & KeepApartParams | { "type": "merge" } & MergeParams | { "type": "split" } & SplitParams | { "type": "undo" } & UndoParams;
 
 /**
  * The result of `curation.list`: where curation stands, and every open
@@ -6811,6 +6868,11 @@ export type Identification = {
    */
   tied: Array<MatchedRelease>,
   /**
+   * Since contract 26, on a miss with a candidate. Track lists for this and ties are served
+   * separately by `identification.compare`.
+   */
+  near?: RejectedRelease,
+  /**
    * When it was decided, as Unix milliseconds: 0 when nothing was.
    */
   decidedAtMs: number,
@@ -8336,7 +8398,8 @@ export type JoinSample = {
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
 /**
- * The params of a `curation.apply` that keeps apart: two albums never to be one.
+ * The params of a `curation.apply` that keeps apart: two albums, or two artists,
+ * never to be one. It names two of either.
  */
 export type KeepApartParams = {
   /**
@@ -8345,9 +8408,15 @@ export type KeepApartParams = {
   commandId: `command_${string}`,
   /**
    * Two releases, by their IDs: the files on each now are never put on
-   * one release, or in one release group, with the other's.
+   * one release, or in one release group, with the other's. Empty for artists.
    */
   releaseIds: Array<`release_${string}`>,
+  /**
+   * Or two artists, by their IDs, since contract 27. One may be a name that the other is
+   * [also tagged as](crate::ArtistPage::also_tagged_as), which then has a page of
+   * its own again. This goes before a merge of the two.
+   */
+  artistIds?: Array<`artist_${string}`>,
 };
 
 /**
@@ -9639,6 +9708,10 @@ export type MatchComparisons = {
    */
   localArtist?: string,
   /**
+   * Since contract 26, the difference shown for the closest rejected edition, if kept.
+   */
+  nearDelta?: string,
+  /**
    * Whether a rip log or CUE sheet shows that files of the release are the
    * tracks of a CD, to show beside the `formats` of a candidate.
    */
@@ -9819,6 +9892,27 @@ export type MediaToken = {
    * session that asked for it ends.
    */
   token: string,
+};
+
+/**
+ * The params of a `curation.apply` that merges: two artists, or two releases, that
+ * are one. It names two of either, and the first is joined to the second.
+ */
+export type MergeParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The two artists. Two that the files give different MusicBrainz IDs, or
+   * that are kept apart, are refused as `invalid`.
+   */
+  artistIds?: Array<`artist_${string}`>,
+  /**
+   * Or the two releases, whose files are then on one. Two that are kept apart
+   * are refused as `invalid`.
+   */
+  releaseIds?: Array<`release_${string}`>,
 };
 
 /**
@@ -11364,6 +11458,14 @@ export type PreviewParams = {
    * `choices`.
    */
   undoDecisionIds?: Array<`decision_${string}`>,
+  /**
+   * Or two artists, to preview a merge of the first into the second.
+   */
+  mergeArtistIds?: Array<`artist_${string}`>,
+  /**
+   * Or two releases, in the same way.
+   */
+  mergeReleaseIds?: Array<`release_${string}`>,
 };
 
 /**
@@ -11384,6 +11486,14 @@ export type PreviewShown = {
    * The albums after.
    */
   after: Array<AlbumShape>,
+  /**
+   * For a merge of artists, or an undo that is about artists: those artists now.
+   */
+  artistsNow?: Array<ArtistShape>,
+  /**
+   * The same artists after.
+   */
+  artistsAfter?: Array<ArtistShape>,
   /**
    * For an undo: every answer it would undo, those asked for and those
    * resting on them, oldest first. Empty for choices.
@@ -12404,6 +12514,21 @@ export type RecordingHistoryParams = {
    * its record.
    */
   trackId: `track_${string}`,
+};
+
+/**
+ * The closest rejected edition. It can be compared, but cannot be accepted
+ * as a listed match.
+ */
+export type RejectedRelease = {
+  /**
+   * The edition or album the hub compared.
+   */
+  candidate: MatchedRelease,
+  /**
+   * A short difference, such as “Track 2 · +51 s”. Positive means a longer file.
+   */
+  delta: string,
 };
 
 /**
@@ -13788,6 +13913,22 @@ export type SpanTopParams = {
    * docs/internals/contract.md).
    */
   limit?: number,
+};
+
+/**
+ * The params of a `curation.apply` that splits a release that the hub put together
+ * of discs filed apart: each of its [discs](crate::AlbumPage::discs) is an album
+ * again, until this is undone.
+ */
+export type SplitParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The release.
+   */
+  releaseId: `release_${string}`,
 };
 
 /**
@@ -15336,7 +15477,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listsByVersion: Record<number, ListSupport[]> = {"25":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
+const listsByVersion: Record<number, ListSupport[]> = {"25":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"26":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"27":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 

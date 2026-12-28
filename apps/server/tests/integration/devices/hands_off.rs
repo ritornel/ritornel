@@ -205,6 +205,7 @@ async fn music_root_is_byte_identical_after_every_operation() {
         rig.client.call::<LibrarySetRating>(&rating).await.unwrap();
         let apart = CurationApplyParams::KeepApart(KeepApartParams {
             command_id: key().into(),
+            artist_ids: Vec::new(),
             release_ids: vec![release, night[0].release_id.unwrap()],
         });
         rig.client.call::<CurationApply>(&apart).await.unwrap();

@@ -238,6 +238,17 @@ mod tests {
     use crate::{InvalidationSet, Role, ServerIdentity, WriteRequest};
 
     #[test]
+    fn replica_omits_identification_evidence() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(REPLICA_SCHEMA).unwrap();
+        let absent: bool = db.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'release_identification')",
+            [], crate::sql_row::scalar,
+        ).unwrap();
+        assert!(absent);
+    }
+
+    #[test]
     fn export_catalog_replica_refuses_mid_rebuild() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("library.db");
