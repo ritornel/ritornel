@@ -199,6 +199,9 @@ fn start_after_a_kill_at_any_write_ends_as_one_left_alone() {
     let alone = scratch.0.join("alone");
     copy_dir(&scratch.data_dir(), &alone);
     assert!(killed(&alone, i64::MAX / 2));
+    let library = Connection::open(alone.join("library.db")).unwrap();
+    assert_eq!(stale(&library), (0, 0, 0));
+    drop(library);
     let expected = derived(&alone);
     for writes in 1.. {
         let cut_off = scratch.0.join(format!("cut-off-{writes}"));
