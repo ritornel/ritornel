@@ -33,6 +33,8 @@ pub struct Held {
     pub step: Option<String>,
     /// Why they are not its match, where there is more to say.
     pub reason: Option<String>,
+    /// The difference stored with a rejected release.
+    pub near_delta: Option<String>,
     /// The releases.
     pub found: Vec<HeldRelease>,
     /// The library revision that this was read at.
@@ -110,12 +112,23 @@ impl Catalog {
                 Ok::<_, Error>(HeldRelease::Shown(of, said.flatten()))
             };
             let mut held = Vec::new();
+            let mut near_delta = None;
             if let Some(choice) = &on.chosen {
                 held.push(shown(choice.record.summary())?);
             } else if let Some(decision) = decided {
                 held.extend(decision.matched.map(HeldRelease::Match));
-                for tied in decision.tied {
-                    held.push(shown(tied)?);
+                let near = decision.near.map(|of| {
+                    near_delta = Some(of.delta);
+                    of.candidate
+                });
+                for other in decision.tied.into_iter().chain(near) {
+                    let summary = other.summary;
+                    held.push(match other.basis {
+                        Some(basis) => {
+                            HeldRelease::Match(basis.candidate(summary.edition, summary.album))
+                        }
+                        None => shown(summary)?,
+                    });
                 }
             }
             if held.is_empty() {
@@ -134,6 +147,7 @@ impl Catalog {
                 evidence,
                 step,
                 reason,
+                near_delta,
                 found: held,
                 library_revision,
             })

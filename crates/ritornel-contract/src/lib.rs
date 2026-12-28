@@ -97,11 +97,11 @@ pub use command::{CommandResult, LibraryCreateParams, LibraryCreated, Receipt, R
 pub use corrections::{
     AlbumShape, Answer, AnswerEvidence, AnswerGot, AnswerList, AnswerParams, AnswerVerb,
     AnswerWritten, Answered, AnsweredCandidate, AnsweredLayout, AnsweredReply, AnswersParams,
-    CatalogAlbum, Choice, ConfirmParams, Confirmation, CurationApplyParams, CurationList,
-    CurationSummary, DeclineParams, Disc, DiscFile, DiscList, DiscLookup, DiscsParams, FileValue,
-    KeepApartParams, LayoutMethod, LookupDone, LookupOutcome, LookupParams, PreviewParams,
-    PreviewShown, Proposal, ProposalCandidate, ProposalChange, ProposalEvidence, ProposalGetParams,
-    ProposalGot, UndoParams,
+    ArtistShape, CatalogAlbum, Choice, ConfirmParams, Confirmation, CurationApplyParams,
+    CurationList, CurationSummary, DeclineParams, Disc, DiscFile, DiscList, DiscLookup,
+    DiscsParams, FileValue, KeepApartParams, LayoutMethod, LookupDone, LookupOutcome, LookupParams,
+    MergeParams, PreviewParams, PreviewShown, Proposal, ProposalCandidate, ProposalChange,
+    ProposalEvidence, ProposalGetParams, ProposalGot, SplitParams, UndoParams,
 };
 pub use coverage::{
     Coverage, CoverageCount, CoverageFailure, CoverageMeasure, CoverageOf, CoverageParams,
@@ -149,7 +149,7 @@ pub use identification::{
     IdentificationListParams, IdentificationOutcome, IdentificationRefuseParams,
     IdentificationSearchParams, IdentificationUndoParams, LibraryRelease, MAX_IDENTIFICATIONS,
     MatchChosen, MatchComparisons, MatchDecision, MatchRefused, MatchState, MatchUndone,
-    MatchedRelease, NamedId,
+    MatchedRelease, NamedId, RejectedRelease, identification_reason,
 };
 pub use identity::{FileFacts, Nearest, Penalties, Review, ReviewCause, ReviewList};
 pub use imports::{
@@ -203,8 +203,8 @@ pub use methods::{
 };
 pub use open::{OpenEnum, OpenValue};
 pub use pages::{
-    AlbumGetParams, AlbumPage, AlbumVersion, ArtistGetParams, ArtistPage, ArtworkSource,
-    CoverSource, DominantColor, RecordType,
+    AlbumDisc, AlbumGetParams, AlbumPage, AlbumVersion, ArtistAlias, ArtistGetParams, ArtistPage,
+    ArtworkSource, CoverSource, DominantColor, RecordType,
 };
 pub use patch::Patch;
 pub use permissions::{Permission, PermissionSet, TokenRole};
@@ -248,7 +248,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 25;
+pub const CONTRACT_VERSION: u32 = 27;
 
 /// The oldest contract version this build accepts from a peer.
 ///

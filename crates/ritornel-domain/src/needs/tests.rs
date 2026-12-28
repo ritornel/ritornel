@@ -87,12 +87,11 @@ mod identification {
         DecisionFacts {
             policy: policy.to_owned(),
             reader: "reader 1".to_owned(),
-            step: Some("disc_id".to_owned()),
             is_settled: true,
-            is_suggested: false,
             is_of_evidence: true,
             is_named: false,
             is_partial: false,
+            missing_audio: false,
         }
     }
 
@@ -135,20 +134,33 @@ mod identification {
     #[test]
     fn what_a_policy_shipped_before_settled_is_an_answer() {
         assert!(asked(&of(Some(attached(BEFORE)))).is_empty());
+        let partial = DecisionFacts {
+            missing_audio: true,
+            ..attached(BEFORE)
+        };
+        assert_eq!(asked(&of(Some(partial))).len(), 1);
         let miss = DecisionFacts {
             is_settled: false,
             ..attached(BEFORE)
         };
-        assert_eq!(asked(&of(Some(miss.clone()))).len(), 1);
-        // Name searches skip a suggestion by the table of contents alone.
-        for (step, count) in [("toc", 0), ("disc_id", 1)] {
-            let suggested = DecisionFacts {
-                is_suggested: true,
-                step: Some(step.to_owned()),
-                ..miss.clone()
-            };
-            assert_eq!(asked(&of(Some(suggested))).len(), count, "{step}");
-        }
+        assert_eq!(asked(&of(Some(miss))).len(), 1);
+    }
+
+    #[test]
+    fn added_disc_evidence_only_preserves_valid_stock_matches() {
+        let mut decision = attached("8-dbab30e9658f42c2d3643cfdd666cef6749bf4e5");
+        decision.reader = "musicbrainz releases 7, musicbrainz discs 1".to_owned();
+        let now = Some("musicbrainz releases 7, musicbrainz discs 2");
+        assert!(decision.is_answer(&shipped(), now));
+        assert!(!decision.is_answer(
+            &shipped(),
+            Some("musicbrainz releases 8, musicbrainz discs 2")
+        ));
+        decision.missing_audio = true;
+        assert!(!decision.is_answer(&shipped(), now));
+        assert!(!decision.is_answer(&shipped(), None));
+        decision.policy = shipped().recorded_version();
+        assert!(!decision.is_answer(&shipped(), None));
     }
 
     #[test]

@@ -189,7 +189,7 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 | Fanart.tv | None (`lookups.fanarttv` in the file) | None | On (`true`) |
 | TheAudioDB | None (`lookups.theaudiodb` in the file) | None | On (`true`) |
 | Wikimedia Commons | None (`lookups.wikimedia` in the file) | None | On (`true`) |
-| Identification policy | None (`[identification.policy]`) | None | The shipped policy |
+| Identification policy | None (`[identification.policy]`) | None | The [shipped policy](identification.md#the-policy) allows guarded attachment by ID, table of contents and name. Each step accepts `outcome = "ask"`. |
 | Cover policy | None (`[artwork.policy]`) | None | The shipped policy |
 | Covers by suggested matches | None (`artwork.suggested_covers` in the file) | None | Off (`false`) |
 | Portrait and header policies | None (`[artwork.portrait_policy]`, `[artwork.header_policy]`) | None | The shipped policies |

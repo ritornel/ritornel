@@ -2,15 +2,13 @@
 # tried in order. Raise `version` with any change: what is decided about an
 # album records it.
 #
-# A release that the files name, or that a disc of theirs is known to be on, is
-# attached once it fits. One found by the lengths of the tracks alone, or by the
-# names of the album and its artist, is only suggested. A listener can refuse
-# either, or choose another release.
+# Each step can attach an album or leave it to the listener. Incomplete
+# answers and matches held by the step's guards are only suggested.
 #
 # `[identification.policy]` in the server's config.toml can change any setting:
 # those of `fit`, a step's by its kind, and with `order`, which names every
 # step, the order. `search` may be left out of that, and is then the last.
-version = 8
+version = 10
 
 # When a release fits the files, whichever step found it. `fit.named` has what
 # is looser for one that an ID names. Shares and likenesses are from 0 to 1, and
@@ -68,8 +66,8 @@ max_identifiers = 4
 [[step]]
 kind = "disc_id"
 on = true
-# An album of fewer files is not looked up: one or two lengths tell little.
-min_files = 3
+# An album of fewer files is not looked up: single tracks often share a disc ID.
+min_files = 2
 outcome = "attach"
 # Which release stands for the album when several of its pressings fit:
 # `earliest`, the one of the earliest year where that is known, and of those
@@ -83,9 +81,9 @@ representative = "earliest"
 [[step]]
 kind = "toc"
 on = true
-# As for `disc_id`.
+# A table of contents needs at least three files.
 min_files = 3
-outcome = "ask"
+outcome = "attach"
 # Whether to try it only when no step before it found a release to test. A tie
 # or an attached release that fits exactly ends the search in any case.
 only_without_candidate = true
@@ -93,16 +91,14 @@ only_without_candidate = true
 representative = "earliest"
 
 # A release of an album that is found by the name of the album and that of its
-# artist, only where no earlier step found a match or a tie. Names
-# are shared by other albums, so a match is only ever asked about, and there is
-# no `outcome` to set.
+# artist, only where no earlier step found a match or a tie. A match needs
+# four files to attach, even when fewer are enough for a suggestion.
 [[step]]
 kind = "search"
 on = true
-# As for `disc_id`.
+outcome = "attach"
 min_files = 3
-# The most albums whose editions are looked at, each with a request of its own
-# after the one that searches: 3 at most.
-max_albums = 3
+# At most six albums across two search pages and twelve edition pages.
+max_albums = 6
 # As for `disc_id`.
 representative = "earliest"

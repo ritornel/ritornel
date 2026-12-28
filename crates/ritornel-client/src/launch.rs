@@ -974,11 +974,15 @@ mod tests {
     #[tokio::test]
     async fn subsequent_find_or_start_drains_in_flight_teardown() {
         let scratch = Scratch::new("drain-teardown");
-        let polite = scratch.program(
-            "echo ready pid=$$ server_id=x; cat >/dev/null",
-            "echo ready pid=1 server_id=x\nfindstr \"^\" >nul\nexit /b 0",
+        let hold = scratch.0.join("hold");
+        std::fs::write(&hold, "").unwrap();
+        // It outlives its pipe until `hold` is gone, so the teardown cannot
+        // end before it is seen and cancelled.
+        let lingering = scratch.program(
+            "echo ready pid=$$ server_id=x; while [ -e \"$3/hold\" ]; do sleep 0.02; done",
+            "echo ready pid=1 server_id=x\n:held\nif exist \"%~dp0hold\" goto held\nexit /b 0",
         );
-        let (owned, ready) = Owned::spawn(&polite, &scratch.0).unwrap();
+        let (owned, ready) = Owned::spawn(&lingering, &scratch.0).unwrap();
         ready.said_ready.await.unwrap();
 
         let launcher = std::sync::Arc::new(Launcher::new(scratch.0.join("data"), None));
@@ -1009,7 +1013,15 @@ mod tests {
         cancelling.abort();
         let _ = cancelling.await;
 
-        let found = tokio::time::timeout(Duration::from_secs(5), launcher.find_or_start())
+        let mut finding = std::pin::pin!(launcher.find_or_start());
+        let early = tokio::time::timeout(Duration::ZERO, &mut finding).await;
+        assert!(
+            early.is_err(),
+            "it did not wait for the teardown: {early:?}"
+        );
+        std::fs::remove_file(&hold).unwrap();
+
+        let found = tokio::time::timeout(Duration::from_secs(5), finding)
             .await
             .expect("find_or_start hung while draining teardown")
             .unwrap_err();
