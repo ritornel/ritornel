@@ -46,7 +46,7 @@ pub(super) struct Found {
     /// Whether the first is added once what is typed is answered.
     adds_first: bool,
     /// The search for what is typed, until it is answered.
-    asking: Option<Task<()>>,
+    pub(super) asking: Option<Task<()>>,
 }
 
 #[derive(Clone)]
@@ -645,7 +645,9 @@ impl DevicesPage {
                     Ok(Err(error)) => page.found.failed = Some(words::refusal(&error)),
                     Err(error) => page.found.failed = Some(error.to_string()),
                 }
-                if page.found.adds_first {
+                // Not while more is being composed, which says nothing until it is committed.
+                let is_all = page.field.read(cx).text().trim() == page.found.text;
+                if std::mem::take(&mut page.found.adds_first) && is_all {
                     page.add_first_found(cx);
                 }
                 cx.notify();
@@ -656,7 +658,7 @@ impl DevicesPage {
 
     /// Looks again in a session that has just begun, and forgets what the last one found.
     pub(super) fn find_again(&mut self, cx: &mut Context<Self>) {
-        let text = self.field.read(cx).text().to_string();
+        let text = self.field.read(cx).committed_text().to_string();
         self.find(text, cx);
     }
 
@@ -707,7 +709,8 @@ impl DevicesPage {
             let kept = hit.clone();
             ritornel_ui::reveal_focus(
                 div()
-                    .id(("found", at))
+                    // By what it is, so that a press is not taken over by what replaces it.
+                    .id(SharedString::from(format!("found-{:?}", hit.is)))
                     .debug_selector(move || format!("found-{at}"))
                     .flex()
                     .items_center()

@@ -756,7 +756,12 @@ impl Render for UpNextCard {
             })
             .collect();
         let carrying = carry::carried(cx).is_some();
-        if !carrying {
+        if carrying {
+            // The list may have moved under a pointer that kept still.
+            cx.on_next_frame(window, |card, window, cx| {
+                card.aim(window.mouse_position(), cx);
+            });
+        } else {
             self.target = None;
         }
 
@@ -945,11 +950,7 @@ impl Render for UpNextCard {
             .on_drag_move(cx.listener(|card, event: &DragMoveEvent<Carried>, _, cx| {
                 card.aim(event.event.position, cx);
             }))
-            .on_drop(cx.listener(|card, carried: &Carried, window, cx| {
-                // The list may have been scrolled under a pointer that kept still.
-                card.aim(window.mouse_position(), cx);
-                card.dropped(carried, cx);
-            }))
+            .on_drop(cx.listener(|card, carried: &Carried, _, cx| card.dropped(carried, cx)))
             // What is behind the card, blurred, under its fill (`frost.rs`).
             .child(
                 gpui::canvas(
@@ -1248,6 +1249,14 @@ mod tests {
         let at = row(&card, 4, cx);
         carry_to(row(&card, 1, cx), at, cx);
         scroll_to_end(&card, cx);
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        // The line shows where it goes before it is let go.
+        let shown = card.read_with(cx, |card, _| card.target);
+        assert!(
+            matches!(shown, Some(Target::Row { index: 31.., .. })),
+            "{shown:?}"
+        );
         cx.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::none());
         let moved = order(&player, cx)
             .iter()

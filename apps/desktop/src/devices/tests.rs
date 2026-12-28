@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext as _, Entity, IntoElement as _, Modifiers, ParentElement as _, Styled as _,
-    TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
+    AppContext as _, Entity, EntityInputHandler as _, IntoElement as _, Modifiers,
+    ParentElement as _, Styled as _, TestAppContext, VisualContext as _, VisualTestContext, point,
+    px, size,
 };
 use ritornel_contract::transcode::Mp3;
 use ritornel_contract::{
@@ -7653,5 +7654,36 @@ fn new_session_takes_back_enter_and_looks_again(cx: &mut TestAppContext) {
     enter_while_held(&mut open);
     open.reconnect();
     settle_until(&mut open, |open| open.drawn("found-0"));
+    assert!(open.fake.asked("devices.set").is_empty());
+}
+
+#[gpui::test]
+fn composing_more_takes_back_enter(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    open.fake.hold("library.search", true);
+    open.cx.simulate_input(" Arcade");
+    enter_while_held(&mut open);
+    let field = open.page.read_with(open.cx, |page, _| page.field.clone());
+    field.update_in(open.cx, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, "s", None, window, cx);
+    });
+    settle_until(&mut open, |open| open.drawn("found-0"));
+    assert!(open.fake.asked("devices.set").is_empty());
+}
+
+#[gpui::test]
+fn press_on_a_result_is_not_for_the_one_that_replaces_it(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    let at = open.cx.debug_bounds("found-0").unwrap_or_default().center();
+    let (left, none) = (gpui::MouseButton::Left, Modifiers::none());
+    open.cx.simulate_mouse_down(at, left, none);
+    open.page
+        .update(open.cx, |page, cx| page.find("Moss Arcade".to_owned(), cx));
+    settle_until(&mut open, |open| {
+        open.page
+            .read_with(open.cx, |page, _| page.found.asking.is_none())
+    });
+    open.cx.simulate_mouse_up(at, left, none);
+    open.settle();
     assert!(open.fake.asked("devices.set").is_empty());
 }
