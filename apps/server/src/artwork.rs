@@ -1,24 +1,22 @@
 //! Finds a cover for each album that has no art of its own or only a small cover, and a
 //! portrait and a header for each artist, in the background, and has them show. Somebody
-//! that an album credits has a portrait looked for once its credits are read. See "How
+//! that an album credits has a portrait looked for while a client has that album in focus. See "How
 //! pictures are fetched" in docs/internals/artwork.md.
 //!
 //! It is a stage of `reconciler.rs`. Each answer is stored as it comes, and
-//! `lookups.status` says how far it is.
+//! `library.coverage` says how far it is.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ritornel_contract::{
-    AlbumRef, ArtworkKind, ArtworkKindProgress, ArtworkState, ArtworkStateCount,
-};
+use ritornel_contract::{AlbumRef, CoverageState};
 use ritornel_engine::artist_links::{links_in as artist_links_in, store_links};
 use ritornel_engine::artwork::{
     AlbumCoverInput, Answer, ArtistInput, ArtworkAnswer, ArtworkKey, ArtworkOf, ArtworkOffer,
     ArtworkPolicy, ArtworkRecord, ArtworkRole, Asked, AskedBy, At, KeyKind, KnownBy, LinkedRelease,
-    LookedFor, MatchedAlbum, MissingPick, OfferId, Offered, PersonId, Picture, ShownPicture,
-    StoredAnswer, StoredOffer, artwork_keys, kept_keys, kind_for, stored_offers,
+    LookedFor, MatchedAlbum, MissingPick, OfferId, Offered, Picture, ShownPicture, StoredAnswer,
+    StoredOffer, artwork_keys, kept_keys, kind_for, stored_offers,
 };
 use ritornel_engine::covers::CoverError;
 use ritornel_engine::credit_page::links_in;
@@ -41,7 +39,7 @@ use crate::covers::ArtworkPolicies;
 use crate::crediting::{known, read};
 use crate::dispatch::{Core, lock, stopped};
 use crate::providers::CREDIT_SOURCES;
-use crate::reconciler::{Plan, RETRY_AFTER, Stage, Task};
+use crate::reconciler::{Plan, RETRY_AFTER, Task};
 
 mod chooser;
 mod crop;
@@ -117,8 +115,7 @@ impl ArtworkServices {
     }
 }
 
-/// How many people who are credited are looked for at once. Those of the albums that were
-/// read longest ago are left out first.
+/// How many people who are credited are looked for at once, of all the albums in view.
 const MAX_PEOPLE: usize = 256;
 
 /// What this stage shares with the rest of the server.
@@ -126,13 +123,6 @@ const MAX_PEOPLE: usize = 256;
 pub(crate) struct Artwork {
     /// Tells when another picture shows for anything.
     shown: watch::Sender<()>,
-    /// The release or the artist that somebody looked at last.
-    looked_at: Mutex<Option<Id>>,
-    /// Whoever is credited on an album whose credits were read, and may still get a
-    /// portrait: those of the album that was read last first, [`MAX_PEOPLE`] at most.
-    /// Nobody else is looked for, and nobody is after a restart until their album is read
-    /// again.
-    people: Mutex<Vec<ArtworkOf>>,
     /// The choices whose picked picture is not at its address any more. It is not asked for
     /// again in this run, unless a listener looks at the pictures there are.
     gone: Mutex<HashSet<Id>>,
@@ -147,12 +137,6 @@ pub(crate) struct Artwork {
 type Kept = (i64, Option<Arc<ReleaseCredits>>);
 
 impl Artwork {
-    /// Has nobody look for this person any more: they have a portrait by now, or nobody
-    /// has one.
-    fn is_done_with(&self, person: ArtworkOf) {
-        lock(&self.people).retain(|of| *of != person);
-    }
-
     /// How many listeners look at pictures.
     pub(crate) fn looks(&self) -> watch::Receiver<usize> {
         self.looks.count()
@@ -162,29 +146,6 @@ impl Artwork {
     pub(crate) fn shows_another(&self) {
         self.shown.send_replace(());
     }
-}
-
-/// Has the pictures of this release or artist looked for first.
-pub(crate) fn look_at(core: &Core, id: Id) {
-    if lock(&core.artwork().looked_at).replace(id) != Some(id) {
-        core.reconciler().wake(Stage::Artwork);
-    }
-}
-
-/// Has the portraits of these people looked for first, in this order, unless they were
-/// first already.
-fn look_for(core: &Core, mut people: Vec<ArtworkOf>) {
-    people.truncate(MAX_PEOPLE);
-    let mut wanted = lock(&core.artwork().people);
-    if wanted.starts_with(&people) {
-        return;
-    }
-    wanted.retain(|of| !people.contains(of));
-    people.append(&mut wanted);
-    people.truncate(MAX_PEOPLE);
-    *wanted = people;
-    drop(wanted);
-    core.reconciler().wake(Stage::Artwork);
 }
 
 /// The other picture of the same artist, which a source tells of in the same answer.
@@ -259,7 +220,7 @@ enum Next {
 /// How far an album or an artist is.
 #[derive(Debug)]
 struct Outlook {
-    state: ArtworkState,
+    state: CoverageState,
     next: Next,
 }
 
@@ -505,10 +466,13 @@ impl Wanted {
     fn outlook(&self, core: &Core, services: &ArtworkServices) -> Outlook {
         let next = self.next(core, services);
         let state = match &next {
-            _ if self.record.shown.is_some() => ArtworkState::Fetched,
-            Next::Do(_) | Next::Identify | Next::Paused => ArtworkState::Waiting,
-            Next::Until(_) => ArtworkState::Failed,
-            Next::Nothing(_) => ArtworkState::Absent,
+            _ if self.record.shown.is_some() => CoverageState::Fetched,
+            Next::Do(_) | Next::Identify => CoverageState::Waiting,
+            Next::Paused => CoverageState::Paused,
+            Next::Until(_) => CoverageState::Failed,
+            // Nobody was asked, as nothing that is known leads to anybody who can be.
+            Next::Nothing(_) if self.record.answers.is_empty() => CoverageState::Blocked,
+            Next::Nothing(_) => CoverageState::Absent,
         };
         Outlook { state, next }
     }
@@ -707,7 +671,7 @@ fn one(
     };
     let album = AlbumRef::Release { id: release.into() };
     let sources: Vec<&str> = CREDIT_SOURCES.iter().map(|known| known.key).collect();
-    let lookups = core.services.providers.online.is_some();
+    let lookups = core.providers().online.is_some();
     let Some(evidence) = library.credit_evidence(album, lookups, &sources, links_in)? else {
         return Ok(None);
     };
@@ -737,7 +701,8 @@ impl<'a> Releases<'a> {
         let (Credited { albums, .. }, stored) = read(core, library)?;
         let sources = stored.asked.keys().map(|of| of.source.clone()).collect();
         let albums = albums.into_iter().map(|album| (album.to.clone(), album));
-        let online = core.services.providers.online.as_ref();
+        let providers = core.providers();
+        let online = providers.online.as_ref();
         let pending = online.zip(core.identifying().pending());
         let left = pending.map(|(online, (mark, pending))| {
             let left = library.yet_to_identify((&pending, online.versions()))?;
@@ -856,91 +821,89 @@ fn survey(
     Ok(far.collect())
 }
 
-/// Counts the albums and the artists by how far each is, for `lookups.status`. It asks
-/// nobody and changes nothing that the task goes by. People who are only credited are
-/// not counted, as nobody is to have a portrait before their album is looked at.
-pub(crate) fn tally(
-    core: &Core,
-    library: &LibraryStore,
-) -> Result<Vec<ArtworkKindProgress>, Error> {
-    let kinds = [
-        (ArtworkRole::Cover, ArtworkKind::Cover),
-        (ArtworkRole::Portrait, ArtworkKind::Portrait),
-        (ArtworkRole::Header, ArtworkKind::Header),
-    ];
-    let kinds = kinds.into_iter();
-    kinds.map(|of| tally_of(core, library, of)).collect()
+/// How far the search for a picture is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Far {
+    /// How far.
+    pub(crate) state: CoverageState,
+    /// Whether anybody is still to be asked, or a picture to be downloaded.
+    pub(crate) is_left: bool,
+    /// When that may be, where it may not now.
+    pub(crate) retry_at: Option<Instant>,
 }
 
-fn tally_of(
+/// How far each album or artist is that a picture of this role is looked for. It asks nobody
+/// and changes nothing that the stage goes by. People who are only credited are not among
+/// them, as nobody is to have a portrait before their album is looked at.
+pub(crate) fn far(
     core: &Core,
     library: &LibraryStore,
-    (role, kind): (ArtworkRole, ArtworkKind),
-) -> Result<ArtworkKindProgress, Error> {
-    let far: Vec<(ArtworkState, bool)> = match &core.services.providers.artwork {
+    role: ArtworkRole,
+) -> Result<BTreeMap<Id, Far>, Error> {
+    let providers = core.providers();
+    let far: Vec<(ArtworkOf, Far)> = match &providers.artwork {
         Some(services) => survey(core, library, services, role)?
             .into_iter()
-            .map(|(_, of)| (of.state, !matches!(of.next, Next::Nothing(_))))
+            .map(|(wanted, of)| {
+                let retry_at = match of.next {
+                    Next::Until(at) => Some(at),
+                    _ => None,
+                };
+                let far = Far {
+                    state: of.state,
+                    is_left: !matches!(of.next, Next::Nothing(_)),
+                    retry_at,
+                };
+                (wanted.of(), far)
+            })
             .collect(),
         None => {
-            let records: Vec<ArtworkRecord> = if role == ArtworkRole::Cover {
-                library.artwork_wanted(role)?
-            } else {
-                let artists = artists(library, role)?.into_iter();
-                artists.map(|of| of.record).collect()
-            };
-            let states = records.into_iter().map(|of| match of.shown {
-                Some(_) => ArtworkState::Fetched,
-                None => ArtworkState::LookupsOff,
+            let shown = library.artwork_wanted(role)?.into_iter();
+            let shown = shown.map(|of| {
+                let state = match of.shown {
+                    Some(_) => CoverageState::Fetched,
+                    None => CoverageState::Off,
+                };
+                let far = Far {
+                    state,
+                    is_left: false,
+                    retry_at: None,
+                };
+                (of.of.of, far)
             });
-            states.map(|state| (state, false)).collect()
+            shown.collect()
         }
     };
-    let mut states: BTreeMap<ArtworkState, u32> = BTreeMap::new();
-    let (mut subjects, mut outstanding) = (0, 0);
-    for (state, is_outstanding) in far {
-        *states.entry(state).or_default() += 1;
-        subjects += 1;
-        outstanding += u32::from(is_outstanding);
-    }
-    let states = states.into_iter();
-    Ok(ArtworkKindProgress {
-        kind,
-        subjects,
-        states: states
-            .map(|(state, count)| ArtworkStateCount { state, count })
-            .collect(),
-        outstanding,
-    })
+    let far = far.into_iter();
+    Ok(far
+        .filter_map(|(of, far)| Some((of.library_id()?, far)))
+        .collect())
 }
 
-/// Has portraits looked for of these people, whom an album credits whose credits are
-/// read now, and of nobody else. One of whom nothing is left to ask is passed over.
-pub(crate) fn look_for_people(
+/// Whoever is credited on an album that is in view and has no portrait, in the order of its
+/// page. Nobody else is looked for.
+fn people_in_view(
     core: &Core,
     library: &LibraryStore,
-    people: Vec<PersonId>,
-) -> Result<(), Error> {
-    let Some(services) = &core.services.providers.artwork else {
-        return Ok(());
-    };
+    services: &ArtworkServices,
+) -> Result<Vec<ArtworkOf>, Error> {
+    let mut people = Vec::new();
     if services.sources_for(ArtworkRole::Person).is_empty() {
-        return Ok(());
+        return Ok(people);
     }
-    let mut wanted = Vec::new();
-    for of in people.into_iter().map(ArtworkOf::Person) {
-        if next_for(core, library, services, of)?.is_some() {
-            wanted.push(of);
+    for album in &core.reconciler().focuses.view().albums {
+        for person in core.people_without_portrait(library, *album)? {
+            let person = ArtworkOf::Person(person);
+            if !people.contains(&person) {
+                people.push(person);
+            }
         }
     }
-    if !wanted.is_empty() {
-        look_for(core, wanted);
-    }
-    Ok(())
+    people.truncate(MAX_PEOPLE);
+    Ok(people)
 }
 
 /// Somebody credited, and what is next for a portrait of them. `None` when nothing is.
-/// A source that had none is asked again only once their album is read after that.
 fn next_for(
     core: &Core,
     library: &LibraryStore,
@@ -969,7 +932,8 @@ pub(crate) enum Search {
 /// yet to say which albums have art. Its end wakes the stage.
 pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
     let mut plan = Plan::default();
-    let Some(services) = &core.services.providers.artwork else {
+    let providers = core.providers();
+    let Some(services) = &providers.artwork else {
         return Ok(plan);
     };
     if core.is_scanning() {
@@ -979,8 +943,8 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
     let survey = core.with_library(|_, library| {
         let roles = ArtworkRole::OF_LIBRARY.into_iter();
         let surveys = roles.map(|role| survey(core, library, services, role));
-        let people = lock(&core.artwork().people).clone().into_iter();
-        let people = people.map(|of| Ok((of, next_for(core, library, services, of)?)));
+        let people = people_in_view(core, library, services)?.into_iter();
+        let people = people.map(|of| next_for(core, library, services, of));
         Ok::<_, Error>((
             library.missing_picks()?,
             surveys.collect::<Result<Vec<_>, _>>()?,
@@ -1005,16 +969,6 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
             None => {}
         }
     }
-    // The people of the page that is open go before the rest.
-    for (of, next) in people {
-        match next {
-            Some((wanted, Next::Do(step))) => push(&mut plan, &step, wanted),
-            Some((_, Next::Until(at))) => plan.waits_until(at),
-            Some((_, Next::Paused)) => {}
-            // They have one by now, or nobody has any.
-            _ => core.artwork().is_done_with(of),
-        }
-    }
     let mut asks_again_ms: Option<i64> = None;
     let mut now_do = Vec::new();
     let places = surveys
@@ -1035,10 +989,25 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
         let ahead = at.saturating_sub(core.clock_ms()).max(0);
         now + Duration::from_millis(ahead.unsigned_abs())
     });
-    let looked_at = *lock(&core.artwork().looked_at);
     // Covers, portraits and headers take turns, so that none waits for all the others.
-    now_do.sort_by_key(|(place, _, wanted)| (wanted.of().library_id() != looked_at, *place));
-    for (_, step, wanted) in now_do {
+    now_do.sort_by_key(|(place, _, _)| *place);
+    let view = core.reconciler().focuses.view();
+    let (in_view, others): (Vec<_>, Vec<_>) = now_do
+        .into_iter()
+        .partition(|(_, _, wanted)| view.has(wanted.of()));
+    for (_, step, wanted) in in_view {
+        push(&mut plan, &step, wanted);
+    }
+    // The people of an album that is in view go after its cover, and before the rest.
+    for (wanted, next) in people.into_iter().flatten() {
+        match next {
+            Next::Do(step) => push(&mut plan, &step, wanted),
+            Next::Until(at) => plan.waits_until(at),
+            // They have one by now, or nobody has any.
+            Next::Paused | Next::Identify | Next::Nothing(_) => {}
+        }
+    }
+    for (_, step, wanted) in others {
         push(&mut plan, &step, wanted);
     }
     Ok(plan)
@@ -1099,7 +1068,8 @@ pub(crate) fn superseded() -> bool {
 
 /// Looks for one picture, for as long as its service is the one to ask.
 pub(crate) async fn carry(core: &Arc<Core>, search: Search) -> Result<bool, Error> {
-    let Some(services) = &core.services.providers.artwork else {
+    let providers = core.providers();
+    let Some(services) = &providers.artwork else {
         return Ok(false);
     };
     let looks = core.artwork().looks();
@@ -1137,24 +1107,17 @@ impl Asking<'_> {
         while self.read_again(&mut wanted).await? {
             let step = match wanted.next(core, services) {
                 Next::Do(step) if ["", service].contains(&step.service()) => step,
-                Next::Nothing(_) => {
-                    // At once, so that reading the same album again wakes nobody.
-                    core.artwork().is_done_with(wanted.of());
-                    return Ok(());
-                }
                 _ => return Ok(()),
             };
             if core.is_stopping() || superseded() {
                 return Ok(());
             }
             let mut asking = *self;
-            if let Some(view) = *lock(&core.artwork().looked_at)
-                && wanted.of().library_id() == Some(view)
-            {
+            if core.reconciler().focuses.view().has(wanted.of()) {
                 asking.priority = Priority::InView;
             }
             asking.take(&wanted, *step).await?;
-            core.lookup_hints().counted();
+            core.provider_hints().changed();
         }
         Ok(())
     }

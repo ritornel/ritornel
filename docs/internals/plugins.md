@@ -28,13 +28,15 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 - `ritornel-discogs`, `ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb` and `ritornel-wikimedia` each depend only on `ritornel-source` among workspace crates and never link `rusqlite`, and `ritornel-engine` never depends on any of them. `ritornelctl`, `ritornel-client` and the desktop app link none of the last four, and neither does the server built for iOS.
 - `ritornel-server --no-default-features --features artist-pictures,musicbrainz,discogs,itunes,portable-sync,extra-image-formats`, the headless hub, links none of `ritornel-lastfm`, `scrobl`, `ritornel-device-zune`, `mtp-rs`, `mdns-sd`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
 
-### Provider registry
+### The registry
 
-At startup, `Providers` in `apps/server/src/providers.rs` builds the clients and the inventory for `lookups.status` from the same settings. The inventory includes disabled services and services missing credentials. The album page uses `CREDIT_SOURCES` for names, links and role vocabulary even when the server cannot make a new request.
+`Registry` in `apps/server/src/providers.rs` holds the providers as they are set now: the clients, who is asked for what, and the inventory for `providers.list`, with those that are off or lack a credential. They are one `Providers`, which never changes. `providers.set` has another made from the settings that the server started with and what calls have set since (`Setup`), and puts it in place of the last. A client that is there already is used again, with its gate and its rests, also when a provider was switched off for a while. One whose credential was replaced is stopped, which breaks off its requests as held and not as failed, and another is made.
 
-MusicBrainz shares one client across manual corrections, identification, credits and artist links. Turning off automatic lookups leaves the catalogue available for manual corrections. Turning off MusicBrainz disables the catalogue too. Stored links can still identify editions to ask Discogs about. Discogs shares one client across credits and pictures. The Cover Art Archive has its own client.
+**What gives a setting** goes in this order: a flag or variable of the server, `config.toml`, what a call set (`provider_settings` in `crates/ritornel-store/src/provider_state.rs`) and the default. So a call cannot change what the listener wrote down.
 
-The registry also holds Last.fm. Its account, import jobs, Now Playing and scrobble delivery run independently of the lookup switches and stay out of `lookups.status`.
+MusicBrainz shares one client across manual corrections, identification, credits and artist links. `enabled` and the switch of MusicBrainz hold for all four. Stored links can still identify editions to ask Discogs about while it is off. Discogs shares one client across credits and pictures. The Cover Art Archive has its own client. The album page uses `CREDIT_SOURCES` for names, links and role vocabulary even when the server cannot make a new request.
+
+Last.fm is in the inventory too. Its account, import jobs, Now Playing and scrobble delivery run independently of the switches and pauses.
 
 ### What is still needed
 
@@ -56,7 +58,7 @@ It gives a set of `Need`: the subject, the key of the provider, the operation an
 
 One loop in the server (`apps/server/src/reconciler.rs`) has all of it asked. It replaces a queue: what there is to do is worked out again from the library, the settings and what failed whenever any of them changes, so a restart loses nothing but what was under way. It makes no job, as a row in `jobs.list` is for work that somebody asked for. A lookup job that an earlier version left in `server.db` is ended as cancelled and not carried out.
 
-- **Three stages,** [identification](identification.md#how-a-hub-identifies-its-albums), [credits](album-credits.md#how-credits-are-fetched) and [artwork](artwork.md#how-pictures-are-fetched). A commit to the library, a page that is opened, the end of a scan or an answer wakes those stages whose needs it may change (`Reconciler::wake`), and only they are worked out again.
+- **Three stages,** [identification](identification.md#how-a-hub-identifies-its-albums), [credits](album-credits.md#how-credits-are-fetched) and [artwork](artwork.md#how-pictures-are-fetched). A commit to the library, a focus, a change of the providers, the end of a scan or an answer wakes those stages whose needs it may change (`Reconciler::wake`), and only they are worked out again.
 - **A lane for each service in each stage.** One lane does one thing after another. A service that is slow or left alone keeps no other waiting, and [the shared client](#the-shared-client) decides between the lanes that ask it.
 - **A need is checked twice.** Before anything is sent, the lane looks whether it still stands, as another answer may have met it. Before what came is stored, it is checked that the subject still has the same input, in the transaction that writes it or under the lock that the next check takes.
 - **Reads are shared.** While a release is on its way, whoever else wants it waits for the same request (`SharedReads`), unless theirs is more urgent. Each makes its own use of the reply. The request ends once nobody waits for it any more, whoever was first. A listener who waits has one of their own, which goes first and is given up after 20 seconds.
@@ -64,7 +66,16 @@ One loop in the server (`apps/server/src/reconciler.rs`) has all of it asked. It
 - **A service that gives no usable answer to five requests in a row is left alone for an hour,** whoever asked (`Availability`). Every usable answer starts the count again. A pause, a refused credential and a rest that the service asks for stop it as well. All but the refusal survive a restart. What a cooldown stops has not failed, and is asked for when that ends.
 - **No album is identified and no picture is looked for while a scan runs,** as the scan has yet to say what there is. Credits go on, as they go by matches that stand.
 
-How far each stage is, and when it goes on, is told by `lookups.status` (["Lookups status" in `docs/internals/contract.md`](contract.md#lookups-status)).
+How far each stage is, and when it goes on, is told by `library.coverage` and `providers.list` (["Coverage" in `docs/internals/contract.md`](contract.md#coverage)).
+
+### Focus
+
+What clients have on screen goes before all that nobody waits for (`apps/server/src/reconciler/focus.rs`). A session says it with `focus` (["Focus" in `docs/internals/contract.md`](contract.md#focus)). All focuses of all sessions count alike, and what they stand for is worked out again whenever a stage plans, as an album may be joined to another since:
+
+- **An album or a release:** its releases are identified, have their credits asked for and a cover looked for, and then the people whom it credits have [portraits](artwork.md#people-that-an-album-credits) looked for. Nobody else has those people looked for.
+- **An artist:** their portrait and header are looked for. Where their tags have no MusicBrainz ID, their releases go first as those of an album do, as a match may give the artist an ID.
+
+Requests for it have the priority `InView` at [the shared client](#the-shared-client). A focus only decides what goes first. It asks for nothing that is not outstanding, and what failed still waits for its hour.
 
 ## Traits and storage boundary
 
@@ -107,14 +118,16 @@ Traits in `ritornel-source` are treated as unstable until at least two plugins h
 
 `secret::Secret` in `ritornel-source` finds a credential that a listener gives and keeps it out of sight: it has no `Display`, and its `Debug` does not show it. `Secret::find` looks in the environment, then in a file in the data directory, and never on the command line, where other users of the machine could see it. The file must be a regular one, of 1,024 bytes at most. On Unix it is refused if its mode gives anybody but its owner any access. On Windows its access rules are not checked: it is as private as the data directory. The default one, in `%LOCALAPPDATA%`, is private to the user. A custom `--data-dir` keeps whatever access it was given, so a credential belongs there only if that folder is private. A file that cannot be used is an error that names it and never says what is in it.
 
-| Service | Variable | File | Without either |
+| Service | Variable | Files, in order | Without any |
 |---|---|---|---|
 | Discogs, the listener's token | `RITORNEL_DISCOGS_TOKEN` | `discogs.token` | There is no source to ask |
-| Fanart.tv, the program's key | `RITORNEL_FANARTTV_KEY` | `fanarttv.key` | The key that the build was given, else there is no source to ask |
+| Fanart.tv, the program's key | `RITORNEL_FANARTTV_KEY` | `fanarttv.key`, `fanarttv.token` | The key that the build was given, else there is no source to ask |
 | Fanart.tv, the listener's personal key | `RITORNEL_FANARTTV_CLIENT_KEY` | `fanarttv.client-key` | Only the program's key is sent |
-| TheAudioDB | `RITORNEL_THEAUDIODB_KEY` | `theaudiodb.key` | The key that the build was given, else the free one |
+| TheAudioDB | `RITORNEL_THEAUDIODB_KEY` | `theaudiodb.key`, `theaudiodb.token` | The key that the build was given, else the free one |
 
 A build is given a key by the same variable when it is compiled. What the listener gives always goes before it.
+
+**`providers.set` writes a `<provider>.token` file,** and removes it when the credential is cleared (`write_secret` in `apps/server/src/credential.rs`). It is written beside its place and renamed, with mode `0600` on Unix, so it is whole or not there. A listener may write `discogs.token` by hand as well, and a call replaces it. A credential in the environment or in a `.key` file goes first, and is refused a change by a call. No backup has any of these files.
 
 ### Credits
 

@@ -1038,6 +1038,18 @@ impl ServerStore {
         })
     }
 
+    /// Whether a job of this kind waits to run or is running.
+    pub fn is_active(&self, kind: &str) -> Result<bool, Error> {
+        self.read(|connection| {
+            Ok(connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM job
+                                WHERE kind = ?1 AND state IN ('queued', 'running', 'canceling'))",
+                [kind],
+                sql_row::scalar,
+            )?)
+        })
+    }
+
     /// The newest finished job of this kind and key. Jobs with the same key run
     /// one at a time, so their row order survives a wall-clock correction.
     pub fn last_ended_job(&self, kind: &str, dedupe_key: &str) -> Result<Option<Job>, Error> {

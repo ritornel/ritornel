@@ -180,11 +180,40 @@ fn rotation_error(path: &Path, published: bool, error: ritornel_engine::Error) -
     }
 }
 
-/// Writes the token under a temporary name, readable by the OS user alone
-/// from the moment it exists, then renames it into place.
+/// Writes the token, and says when the file has it, which it may though this fails.
 fn write(path: &Path, token: &SessionToken, published: &AtomicBool) -> io::Result<()> {
-    let temporary = path.with_extension("tmp");
-    match std::fs::remove_file(&temporary) {
+    write_whole(path, token.expose(), &path.with_extension("tmp"), published)
+}
+
+/// Keeps the credential of a provider in a file that the OS user alone can read, in place
+/// of the one before.
+pub(crate) fn write_secret(path: &Path, secret: &str) -> io::Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    write_whole(path, secret, Path::new(&temporary), &AtomicBool::new(false))
+}
+
+/// Forgets the credential of a provider, if there is any.
+pub(crate) fn remove_secret(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    if let Some(parent) = path.parent() {
+        let _ = platform::sync_dir(parent);
+    }
+    Ok(())
+}
+
+/// Writes a secret under a temporary name, readable by the OS user alone
+/// from the moment it exists, then renames it into place.
+fn write_whole(
+    path: &Path,
+    secret: &str,
+    temporary: &Path,
+    published: &AtomicBool,
+) -> io::Result<()> {
+    match std::fs::remove_file(temporary) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
             return Err(error);
         }
@@ -192,11 +221,11 @@ fn write(path: &Path, token: &SessionToken, published: &AtomicBool) -> io::Resul
     }
     let written = (|| {
         {
-            let mut file = platform::create_private_file(&temporary)?;
-            writeln!(file, "{}", token.expose())?;
+            let mut file = platform::create_private_file(temporary)?;
+            writeln!(file, "{}", secret)?;
             file.sync_all()?;
         }
-        std::fs::rename(&temporary, path)?;
+        std::fs::rename(temporary, path)?;
         published.store(true, Ordering::Release);
         if let Some(parent) = path.parent() {
             // Best effort: the file is already replaced, so a directory sync
@@ -206,7 +235,7 @@ fn write(path: &Path, token: &SessionToken, published: &AtomicBool) -> io::Resul
         Ok(())
     })();
     if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(temporary);
     }
     written
 }

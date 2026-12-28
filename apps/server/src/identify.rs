@@ -89,7 +89,11 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
         let Some(evidence) = releases.evidence(release) else {
             continue;
         };
-        let line = match runtime.block_on(online.identify(&evidence, &mut Vec::new())) {
+        let line = match runtime.block_on(online.identify(
+            &evidence,
+            &mut Vec::new(),
+            ritornel_source::Priority::Background,
+        )) {
             Ok(Ok(decision)) => Line::of(release.into(), decision),
             Err(error) => return Err(Error::Library(error)),
             Ok(Err(Failed { step, error })) => Line {

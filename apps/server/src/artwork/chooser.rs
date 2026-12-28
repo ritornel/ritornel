@@ -82,7 +82,8 @@ fn keys(
     policy: &ArtworkPolicy,
 ) -> Vec<(String, KeyKind, ArtworkKeyState)> {
     let input = wanted.input();
-    let services = core.services.providers.artwork.as_ref();
+    let providers = core.providers();
+    let services = providers.artwork.as_ref();
     let sources = services.map(|of| of.sources_for(wanted.of().role()));
     let open = artwork_keys(&*input, policy, sources.unwrap_or_default());
     // Nobody is asked for a picture of an artist before that is known.
@@ -163,7 +164,8 @@ fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
     if !matches!(wanted.record.of.known_by, KnownBy::Artist(_)) {
         return None;
     }
-    let services = core.services.providers.artwork.as_ref()?;
+    let providers = core.providers();
+    let services = providers.artwork.as_ref()?;
     let source = services.links.as_ref()?.description().key;
     let artwork = core.artwork();
     if artwork.looks.tried(wanted.of(), source).is_some() {
@@ -195,9 +197,10 @@ fn in_the_way(
     (role, source): (ArtworkRole, &str),
     is_taken: bool,
 ) -> Option<ArtworkKeyState> {
-    let services = core.services.providers.artwork.as_ref();
+    let providers = core.providers();
+    let services = providers.artwork.as_ref();
     let Some(service) = services.and_then(|services| services.by_key(role, source)) else {
-        let lacks_token = core.services.providers.lacks_token(source);
+        let lacks_token = providers.lacks_token(source);
         return Some(if lacks_token {
             ArtworkKeyState::NoToken
         } else {
@@ -218,8 +221,9 @@ fn in_the_way(
 /// Why a picked picture does not show.
 fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     let source = &pick.picked.source;
+    let providers = core.providers();
     // Nothing says where it is, or this version does not know its source at all.
-    if pick.picked.address.is_none() || !core.services.providers.has_service(source) {
+    if pick.picked.address.is_none() || !providers.has(source) {
         return ArtworkKeyState::NotThere;
     }
     let looked_for = core.artwork().looks.tried(pick.of, source);
@@ -232,7 +236,7 @@ fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     if let Some(state) = in_the_way(core, (pick.of.role(), source), true) {
         return state;
     }
-    let services = core.services.providers.artwork.as_ref();
+    let services = providers.artwork.as_ref();
     let now = Instant::now();
     match services.and_then(|services| pick_opens(core, services, pick, now)) {
         Some(at) if at > now => ArtworkKeyState::NotNow,

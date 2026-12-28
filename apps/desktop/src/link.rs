@@ -31,8 +31,8 @@ use ritornel_client::launch::{Launcher, Program};
 use ritornel_client::local::LocalServer;
 use ritornel_client::{Error, EventError, EventReceiver, NotRunning, local};
 use ritornel_contract::local::PreparingStatus;
-use ritornel_contract::methods::ServerStatus;
-use ritornel_contract::{Event, LibraryChange, NoParams};
+use ritornel_contract::methods::{Focus, ServerStatus};
+use ritornel_contract::{Event, FocusParams, LibraryChange, LibrarySubject, NoParams};
 
 use crate::logs;
 use crate::net::{Net, rt};
@@ -183,6 +183,11 @@ pub(crate) struct Link {
     pub(crate) preparing: Option<PreparingStatus>,
     /// Reads that again until there is a session.
     watching: Option<Task<()>>,
+    /// The album or artist whose page is on screen.
+    in_view: Option<LibrarySubject>,
+    /// What this session was last told of it.
+    told: Option<LibrarySubject>,
+    telling: Option<Task<()>>,
 }
 
 impl EventEmitter<LinkEvent> for Link {}
@@ -222,6 +227,9 @@ impl Link {
             stops_on_quit: false,
             preparing: None,
             watching: None,
+            in_view: None,
+            told: None,
+            telling: None,
         }
     }
 
@@ -478,11 +486,42 @@ impl Link {
                 let net = Arc::new(net.restated(&status));
                 link.state = State::Connected(Arc::clone(&net));
                 link.say_when_quiet_ends(&net, cx);
+                // A hub that was away may be there to tell now.
+                link.tell_focus(cx);
                 cx.emit(LinkEvent::Restated(net));
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Notes whose page is on screen, for the hub to look up first
+    /// ("Focus" in docs/internals/contract.md). `None` once it is left.
+    pub(crate) fn focus(&mut self, subject: Option<LibrarySubject>, cx: &mut Context<Self>) {
+        self.in_view = subject;
+        self.tell_focus(cx);
+    }
+
+    /// Tells the server what is in view, one call at a time, so that the last
+    /// one it hears is the page on screen however fast pages change.
+    fn tell_focus(&mut self, cx: &mut Context<Self>) {
+        let State::Connected(net) = &self.state else {
+            return;
+        };
+        let subject = self.in_view;
+        if self.telling.is_some() || self.told == subject || !net.client.can::<Focus>() {
+            return;
+        }
+        let client = Arc::clone(&net.client);
+        let call = rt().spawn(async move { client.call::<Focus>(&FocusParams { subject }).await });
+        self.telling = Some(cx.spawn(async move |link, cx| {
+            // One that fails is not sent again: it only sets what is asked first.
+            let _ = call.await;
+            let _ = link.update(cx, |link, cx| {
+                (link.told, link.telling) = (subject, None);
+                link.tell_focus(cx);
+            });
+        }));
     }
 
     /// A hub that has just gone is not spoken of for a few seconds
@@ -540,6 +579,9 @@ impl Link {
         self.watching = None;
         self.preparing = None;
         self.say_when_quiet_ends(&net, cx);
+        // A new session has nothing in view until it is told.
+        (self.told, self.telling) = (None, None);
+        self.tell_focus(cx);
         cx.emit(LinkEvent::Connected(net));
         cx.notify();
         let quitting = self.quitting.clone();

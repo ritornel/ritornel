@@ -15,7 +15,7 @@ use crate::session::Session;
 impl Core {
     /// Last.fm, if wired for this run.
     pub(crate) fn lastfm(&self) -> Option<&Lastfm> {
-        self.services.providers.lastfm.as_ref()
+        self.registry().lastfm.as_ref()
     }
 
     /// Wakes the scrobbler: a play that counts may be due.

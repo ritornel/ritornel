@@ -46,6 +46,15 @@ struct Waiting {
     passed: u64,
 }
 
+/// A request that is under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Active {
+    /// Who waits for it.
+    pub priority: Priority,
+    /// When it was sent.
+    pub since: Instant,
+}
+
 /// Priority and recency belong to the original request across retries and pages.
 type Ticket = (Priority, u64);
 
@@ -78,8 +87,8 @@ struct Schedule {
     waiting: BTreeMap<Ticket, Waiting>,
     /// How many tickets were given out.
     tickets: u64,
-    /// Requests under way.
-    running: usize,
+    /// The requests under way, by when each began to wait.
+    running: BTreeMap<u64, Active>,
     /// Includes the pace shared by every request.
     global: Cooldown,
     search: Cooldown,
@@ -130,6 +139,33 @@ impl Gate {
         }
     }
 
+    /// Whether a [`Control`] was bound to it.
+    pub fn is_bound(&self) -> bool {
+        self.control.get().is_some()
+    }
+
+    /// The requests that are under way, the one that was sent first before the others.
+    /// There are never more than the service takes at once.
+    pub fn active(&self) -> Vec<Active> {
+        let running = &self.schedule.borrow().running;
+        let mut active: Vec<_> = running.values().copied().collect();
+        active.sort_by_key(|of| of.since);
+        active
+    }
+
+    /// For a test: whether nothing is under way or waits for its turn.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn is_idle(&self) -> bool {
+        let schedule = self.schedule.borrow();
+        schedule.running.is_empty() && schedule.waiting.is_empty()
+    }
+
+    /// Until when no search is sent, though anything else may be.
+    pub fn search_rests_until(&self) -> Option<Instant> {
+        let until = self.schedule.borrow().search.until;
+        (until > Instant::now()).then_some(until)
+    }
+
     pub(crate) fn new(
         name: &'static str,
         pace: Duration,
@@ -147,7 +183,7 @@ impl Gate {
             schedule: watch::Sender::new(Schedule {
                 waiting: BTreeMap::new(),
                 tickets: 0,
-                running: 0,
+                running: BTreeMap::new(),
                 global: Cooldown::new(),
                 search: Cooldown::new(),
             }),
@@ -237,8 +273,8 @@ impl<'a> Place<'a> {
             let started = schedule.send_if_modified(|schedule| {
                 let now = Instant::now();
                 let next = schedule.next_start(self.zone);
-                let blocked =
-                    schedule.running >= *concurrency || schedule.first(now) != Some(self.ticket);
+                let blocked = schedule.running.len() >= *concurrency
+                    || schedule.first(now) != Some(self.ticket);
                 too_late = latest
                     .is_some_and(|latest| now.max(next) > latest || (blocked && now == latest));
                 // A hub worker must be free to serve other providers. Return
@@ -262,7 +298,9 @@ impl<'a> Place<'a> {
                         w.passed += 1;
                     }
                 }
-                schedule.running += 1;
+                let (priority, id) = self.ticket;
+                let since = now;
+                schedule.running.insert(id, Active { priority, since });
                 schedule.global.until = now + *pace;
                 true
             });
@@ -372,17 +410,21 @@ struct Operation {
 /// What says nothing of the service, unlike a refusal that is on hold for its cooldown.
 const UNSENT: Option<crate::Lasting> = Some(crate::Lasting::Held { sent: false });
 
-struct Permit(watch::Sender<Schedule>);
+/// One request under way, by its ticket.
+struct Permit(watch::Sender<Schedule>, u64);
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.send_modify(|s| s.running -= 1);
+        self.0.send_modify(|s| {
+            s.running.remove(&self.1);
+        });
     }
 }
 
 impl Drop for Turn<'_, '_> {
     fn drop(&mut self) {
-        let permit = Permit(self.place.gate.schedule.clone());
+        let (_, id) = self.place.ticket;
+        let permit = Permit(self.place.gate.schedule.clone(), id);
         let _ = LAST.try_with(|last| last.borrow_mut().permit.replace(permit));
     }
 }
@@ -515,7 +557,7 @@ mod tests {
         }
 
         fn running(&self) -> usize {
-            self.client.gate.schedule.borrow().running
+            self.client.gate.active().len()
         }
 
         /// How many lookups of this priority wait.

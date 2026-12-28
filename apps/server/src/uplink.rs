@@ -36,7 +36,7 @@ use ritornel_client::{Client, Credential};
 use ritornel_engine::{Clock, HubLink, SessionToken};
 use serde_json::Value;
 use tokio::runtime::Handle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::dispatch::lock;
 use crate::link;
@@ -51,7 +51,7 @@ pub(crate) const HUB_TOPICS: [Topic; 5] = [
     Topic::Jobs,
     Topic::Players,
     Topic::Devices,
-    Topic::Lookups,
+    Topic::Providers,
 ];
 
 /// Whether the hub at the other end of this connection knows a topic. One that
@@ -892,6 +892,18 @@ impl Uplink {
         }
     }
 
+    /// Says on a new connection what the client has on screen, which the hub forgot with the
+    /// one before. Where the hub cannot be told, that is only asked about in its turn.
+    async fn repeat_focus(&self, session: &Session, client: &Arc<Client>) {
+        let Some(focus) = session.focus() else {
+            return;
+        };
+        let (said, _) = self.ask_async(client, "focus", focus).await;
+        if let Err(error) = said {
+            debug!(%error, "the hub was not told what a client has on screen");
+        }
+    }
+
     /// The session's connection, opened if it is not. A new one, or one
     /// asked to, is subscribed to the hub's topics the session has.
     async fn session_client_async(
@@ -901,6 +913,7 @@ impl Uplink {
     ) -> Result<Arc<Client>, RpcError> {
         let _updating = session.upstream.lock().await;
         let held = lock(&self.sessions).get(&session.id()).cloned();
+        let is_new = held.is_none();
         let (client, subscribe) = match held {
             Some(client) => (client, subscribe),
             None => {
@@ -937,6 +950,9 @@ impl Uplink {
                 (client, Subscribe::All)
             }
         };
+        if is_new {
+            self.repeat_focus(session, &client).await;
+        }
         // The topics as they are once connected: one unsubscribed from
         // meanwhile is not asked for.
         if matches!(subscribe, Subscribe::OnConnect) {
@@ -2013,10 +2029,10 @@ mod relay_tests {
         }
     }
 
-    /// A hub that speaks contract 21, by what it answers and by what it refuses.
+    /// A hub that knows no topic `weather`, by what it answers and by what it refuses.
     /// Hands on what it is asked, and sends a library event once it is
     /// subscribed to.
-    async fn hub_of_contract_21() -> (Client, std::sync::mpsc::Receiver<(String, Value)>) {
+    async fn hub_without_weather() -> (Client, std::sync::mpsc::Receiver<(String, Value)>) {
         use ritornel_contract::{ErrorCode, Response, RpcError};
 
         let hello = json!({
@@ -2035,8 +2051,7 @@ mod relay_tests {
         else {
             panic!("a request gets a response");
         };
-        let mut descriptor = greeting.outcome.unwrap();
-        descriptor["contractVersion"] = json!(21);
+        let descriptor = greeting.outcome.unwrap();
 
         let (to_hub, mut from_client) = mpsc::channel::<String>(8);
         let (to_client, from_hub) = mpsc::channel::<String>(8);
@@ -2051,7 +2066,7 @@ mod relay_tests {
                 let topics = params["topics"].as_array().cloned().unwrap_or_default();
                 let outcome = if request.method == "server.hello" {
                     Ok(descriptor.clone())
-                } else if topics.contains(&json!("lookups")) {
+                } else if topics.contains(&json!("weather")) {
                     Err(RpcError::new(ErrorCode::Invalid, "unknown topic"))
                 } else {
                     Ok(json!({ "topics": topics }))
@@ -2088,17 +2103,19 @@ mod relay_tests {
     async fn hub_is_not_asked_for_a_topic_it_does_not_know() {
         use ritornel_contract::Topic;
 
-        let (mut client, heard) = hub_of_contract_21().await;
+        let (mut client, heard) = hub_without_weather().await;
         let events = client.take_events();
         let client = Arc::new(client);
         let uplink = super::wait_tests::uplink();
         let session = Arc::new(crate::session::Session::new(1, SessionGrant::OWNER));
+        // As a later contract may add.
+        let weather = Topic::parse("weather");
         let topics = [
             Topic::Library,
             Topic::Jobs,
             Topic::Players,
             Topic::Devices,
-            Topic::Lookups,
+            weather.clone(),
         ];
         session.subscribe(&topics);
         super::lock(&uplink.sessions).insert(session.id(), Arc::clone(&client));
@@ -2127,7 +2144,7 @@ mod relay_tests {
 
         // Alone, it is not worth a call.
         uplink
-            .unsubscribe_async(&session, None, &[Topic::Lookups])
+            .unsubscribe_async(&session, None, std::slice::from_ref(&weather))
             .await;
         uplink.unsubscribe_async(&session, None, &topics).await;
         let (method, params) = heard.recv().unwrap();
@@ -2135,7 +2152,7 @@ mod relay_tests {
         assert_eq!(sorted(&params["topics"]), sorted(&known));
         // The session is subscribed on the next connection, which may be to a
         // newer hub.
-        assert!(session.subscriptions()[&None].contains(&Topic::Lookups));
+        assert!(session.subscriptions()[&None].contains(&weather));
     }
 
     #[tokio::test]
@@ -2220,6 +2237,42 @@ mod relay_tests {
             vec!["library.stats", "events.subscribe", "events.unsubscribe"]
         );
         assert_eq!(own_hub.await.unwrap(), vec!["players.list"]);
+    }
+
+    #[tokio::test]
+    async fn new_connection_is_told_what_is_on_screen_and_nothing_else() {
+        use ritornel_contract::Response;
+
+        use crate::session::Session;
+
+        let (to_hub, mut from_client) = mpsc::channel::<String>(8);
+        let (to_client, from_hub) = mpsc::channel::<String>(8);
+        let hub = tokio::spawn(async move {
+            let mut heard = Vec::new();
+            while let Some(raw) = from_client.recv().await {
+                let Ok(Frame::Request(request)) = Frame::decode(&raw) else {
+                    continue;
+                };
+                heard.push((request.method, request.params));
+                let reply = Frame::Response(Response {
+                    id: Some(request.id),
+                    outcome: Ok(json!({})),
+                });
+                to_client.send(reply.encode()).await.unwrap();
+            }
+            heard
+        });
+        let uplink = super::wait_tests::uplink();
+        let client = Arc::new(Client::over_memory(to_hub, from_hub));
+        let session = Session::new(7, SessionGrant::OWNER);
+        uplink.repeat_focus(&session, &client).await;
+        let shown = json!({"subject": {"type": "artist", "id": "invented"}});
+        session.note_focus(Some(&shown));
+        uplink.repeat_focus(&session, &client).await;
+        session.note_focus(Some(&json!({ "subject": null })));
+        uplink.repeat_focus(&session, &client).await;
+        drop(client);
+        assert_eq!(hub.await.unwrap(), [("focus".to_owned(), Some(shown))]);
     }
 
     #[tokio::test]

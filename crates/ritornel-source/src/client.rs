@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use url::Url;
 
-pub use self::gate::{Control, Gate};
+pub use self::gate::{Active, Control, Gate};
 use self::gate::{Place, Turn, Zone};
 pub use self::picture::PictureFile;
 use crate::{Description, Download, Error, LISTENER_WAITS, Priority, Reply};
@@ -262,6 +262,15 @@ impl Client {
         self.stopped.send_replace(true);
     }
 
+    /// Why a stopped client sends nothing. It is no failure of what was asked for, which
+    /// another client may be asked in its place.
+    fn when_stopped(&self) -> Error {
+        Error {
+            lasting: Some(crate::Lasting::Held { sent: false }),
+            ..self.failed("lookup stopped")
+        }
+    }
+
     /// The address of a request: `path` below the service's own address, and
     /// nowhere else.
     fn below(&self, path: &str) -> Result<Url, Error> {
@@ -380,7 +389,7 @@ impl Client {
             request = request.headers(self.credentials.clone());
         }
         if *self.stopped.borrow() {
-            return Err(Failure::Final(self.failed("lookup stopped")));
+            return Err(Failure::Final(self.when_stopped()));
         }
         self.gate.check().map_err(Failure::Final)?;
         self.gate.sending(wanted);
@@ -564,7 +573,7 @@ impl Lookup<'_> {
         tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => {
-                Err(client.failed("lookup stopped"))
+                Err(client.when_stopped())
             }
             result = async { client.ask(place, url?, wanted, max_bytes, read).await } => result,
         }
@@ -852,7 +861,7 @@ mod tests {
     async fn stopped_client_says_so_whatever_the_address() {
         let client = Client::on_loopback(&TIN_WEATHER, "http://127.0.0.1:9/", None).unwrap();
         client.stop();
-        let stopped = Error::source("Tin Weather lookup stopped");
+        let stopped = client.when_stopped();
         assert_eq!(get(&client, "//other.example/").await, Err(stopped.clone()));
         assert_eq!(download(&client, "front.jpeg").await, Err(stopped));
     }

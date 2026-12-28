@@ -42,10 +42,9 @@ open_enum! { in_params
         /// A portable player or a synced folder changed: a hint to read it
         /// again.
         Devices = "devices",
-        /// How far online lookups are changed: a hint to read `lookups.status`
-        /// again. Since contract 22.
-        #[cfg_attr(test, schemars(extend("x-ritornel-since" = 22)))]
-        Lookups = "lookups",
+        /// What `providers.list` or `library.coverage` gives changed: a hint to
+        /// read them again.
+        Providers = "providers",
     }
 }
 
@@ -59,7 +58,6 @@ impl Topic {
     /// an older version refuses every topic of a call that names it.
     pub const fn since(&self) -> u32 {
         match self {
-            Self::Lookups => 22,
             Self::Unrecognized(_) => u32::MAX,
             _ => crate::MIN_CONTRACT_VERSION,
         }
@@ -75,7 +73,7 @@ impl Topic {
                 Permission::StatusRead,
             ],
             Self::Jobs => &[Permission::StatusRead],
-            Self::Library | Self::Devices | Self::Lookups => &[Permission::LibraryRead],
+            Self::Library | Self::Devices | Self::Providers => &[Permission::LibraryRead],
             Self::Playback | Self::Progress | Self::Queue => &[Permission::PlaybackControl],
             Self::Unrecognized(_) => &[],
         }
@@ -106,8 +104,8 @@ pub enum Event {
     Queue(QueueEvent),
     /// A portable player or a synced folder changed.
     Devices(Box<DevicesEvent>),
-    /// A hint to read how far online lookups are again.
-    Lookups,
+    /// A hint to read the providers and the coverage of the library again.
+    Providers,
     /// An event on a topic this side does not know, from a newer server. It
     /// is read and never written.
     #[serde(other, skip_serializing)]
@@ -148,7 +146,7 @@ impl Event {
             Self::Progress(_) => Topic::Progress,
             Self::Queue(_) => Topic::Queue,
             Self::Devices(_) => Topic::Devices,
-            Self::Lookups => Topic::Lookups,
+            Self::Providers => Topic::Providers,
             Self::Unrecognized => Topic::Unrecognized(String::new()),
         }
     }
@@ -316,12 +314,12 @@ mod tests {
     }
 
     #[test]
-    fn lookups_event_is_only_its_topic() {
-        let wire = json!({ "topic": "lookups" });
-        assert_eq!(serde_json::to_value(Event::Lookups).unwrap(), wire);
+    fn providers_event_is_only_its_topic() {
+        let wire = json!({ "topic": "providers" });
+        assert_eq!(serde_json::to_value(Event::Providers).unwrap(), wire);
         assert_eq!(
             serde_json::from_value::<Event>(wire).unwrap(),
-            Event::Lookups
+            Event::Providers
         );
     }
 

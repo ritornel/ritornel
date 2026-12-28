@@ -25,7 +25,7 @@ fn command(byte: u8) -> WriteRequest {
 /// Every confirmation of the group's album proposals, as shown.
 fn group(rig: &Rig) -> Vec<Confirmation> {
     rig.library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()
@@ -44,7 +44,7 @@ fn group(rig: &Rig) -> Vec<Confirmation> {
 fn edition(rig: &Rig) -> Option<Confirmation> {
     let proposal = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()
@@ -180,7 +180,7 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
     // one release of it.
     let open: Vec<String> = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()
@@ -210,7 +210,7 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
         "the library is as it was, IDs and all"
     );
     // Proposed for again: each disc as the album, and both as an edition.
-    assert_eq!(rig.library.curation_list().unwrap().proposals.len(), 3);
+    assert_eq!(rig.library.curation_list(true).unwrap().proposals.len(), 3);
     assert_eq!(
         rig.one(
             "SELECT count(*) FROM curation_decision d
@@ -1298,7 +1298,7 @@ fn files_asked_no_more_about_are_in_no_proposal_until_the_no_is_undone() {
     let no = decline(&rig, 1, &main, true);
     let about_main = |rig: &Rig| {
         rig.library
-            .curation_list()
+            .curation_list(true)
             .unwrap()
             .proposals
             .iter()
@@ -1321,7 +1321,7 @@ fn files_asked_no_more_about_as_an_edition_are_still_asked_about_as_an_album() {
     decline(&rig, 1, &edition_now, true);
     let kinds: Vec<String> = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()
@@ -1351,7 +1351,7 @@ fn two_albums_kept_apart_are_never_joined_and_the_no_is_undone() {
     let apart: Id = written.written.result_json.parse().unwrap();
     // The bonus disc is proposed as the album alone, joining nothing, and
     // the two are no one release.
-    let proposals = rig.library.curation_list().unwrap().proposals;
+    let proposals = rig.library.curation_list(true).unwrap().proposals;
     assert!(proposals.iter().all(|proposal| proposal.kind == "album"));
     let answers = confirm(&rig, 2, group(&rig)).unwrap();
     assert_eq!(releases(&rig).len(), 2, "still two albums");
@@ -1993,7 +1993,7 @@ fn undoing_an_answer_of_a_batch_leaves_what_another_answer_of_it_moved() {
     // The main disc's yes and the other artist's album's, together.
     let batch: Vec<Confirmation> = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()

@@ -83,12 +83,8 @@ fn public_descriptor(running: &Running) -> PublicDescriptor {
         revision: 1,
         contract_version: CONTRACT_VERSION,
         min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
-        capabilities: [capability::LINK]
-            .into_iter()
-            // A server built with MusicBrainz can ask it.
-            .chain(cfg!(feature = "musicbrainz").then_some(capability::CURATION_LOOKUP))
-            .map(str::to_owned)
-            .collect(),
+        // The tests' servers look nothing up, so there is nobody to ask for `curation.lookup`.
+        capabilities: vec![capability::LINK.to_owned()],
         limits: Limits {
             max_message_bytes: 1 << 20,
             max_page_rows: 500,

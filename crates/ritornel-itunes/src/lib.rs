@@ -20,6 +20,7 @@
 
 mod names;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ritornel_source::client::{Client, Habits};
@@ -64,7 +65,7 @@ const MAX_REPLY_BYTES: usize = 1024 * 1024;
 #[derive(Debug)]
 pub struct ITunes {
     client: Client,
-    by_names: bool,
+    by_names: AtomicBool,
 }
 
 impl ITunes {
@@ -78,7 +79,10 @@ impl ITunes {
     /// barcode alone, and no name ever leaves the machine.
     pub fn new(by_names: bool) -> Result<Self, Error> {
         let client = Client::new(&DESCRIPTION, BASE_URL, None)?.with(HABITS);
-        Ok(Self { client, by_names })
+        Ok(Self {
+            client,
+            by_names: AtomicBool::new(by_names),
+        })
     }
 
     /// The same for a fake at a loopback address, with no pause but one it asks
@@ -91,7 +95,15 @@ impl ITunes {
             ..DESCRIPTION
         };
         let client = Client::on_loopback(&description, url, None)?.with(HABITS);
-        Ok(Self { client, by_names })
+        Ok(Self {
+            client,
+            by_names: AtomicBool::new(by_names),
+        })
+    }
+
+    /// Has it asked by names too from now on, or no more.
+    pub fn search_by_names(&self, by_names: bool) {
+        self.by_names.store(by_names, Ordering::Relaxed);
     }
 
     /// The request that a key makes, if iTunes is asked by it.
@@ -104,7 +116,7 @@ impl ITunes {
             }
             PictureKey::Names { artist, title } => {
                 let (artist, title) = (artist.trim(), title.trim());
-                if !self.by_names || artist.is_empty() || title.is_empty() {
+                if !self.by_names.load(Ordering::Relaxed) || artist.is_empty() || title.is_empty() {
                     return None;
                 }
                 query.append_pair("term", &format!("{artist} {title}"));

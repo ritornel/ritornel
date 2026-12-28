@@ -1,51 +1,38 @@
-//! The corrections calls: the disc layouts, the library's settings, whose
-//! one setting is the switch that lets it be asked about at MusicBrainz,
-//! the lookup of one album, the proposals and their previews, and the
-//! answers: a yes, a no, a keep-apart and an undo, and the ledger of them.
+//! The corrections calls: the disc layouts, the lookup of one album, the proposals and
+//! their previews, and the answers: a yes, a no, a keep-apart and an undo, and the ledger
+//! of them.
 //! See docs/internals/corrections.md.
 
 use std::sync::Arc;
 
-use ritornel_contract::methods::{
-    CurationApply, CurationLookup, LibraryEditMetadata, LibrarySetSettings, Method,
-};
+use ritornel_contract::methods::{CurationApply, CurationLookup, LibraryEditMetadata, Method};
 use ritornel_contract::{
     AnswerGot, AnswerList, AnswerParams, AnswerWritten, Answered, AnswersParams, CommandId,
     ConfirmParams, CurationApplyParams, CurationList, DeclineParams, DiscList, DiscLookup,
-    DiscsParams, EditMetadataParams, ErrorCode, ErrorReason, Id, KeepApartParams, LibrarySettings,
-    LibrarySettingsSet, LookupDone, LookupOutcome, LookupParams, MetadataTarget, PreviewParams,
-    PreviewShown, ProposalGetParams, ProposalGot, Receipt, ReceiptStatus, RpcError, SetBy,
-    SetLibrarySettingsParams, Setting, UndoParams,
+    DiscsParams, EditMetadataParams, ErrorCode, ErrorReason, Id, KeepApartParams, LookupDone,
+    LookupOutcome, LookupParams, MetadataTarget, PreviewParams, PreviewShown, ProposalGetParams,
+    ProposalGot, Receipt, ReceiptStatus, RpcError, UndoParams,
 };
 use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
 use ritornel_source::Priority;
 
 use super::playback::refused;
 use super::{Core, Stores, command_write, fingerprint, lock, revision};
+use crate::providers::Providers;
 use crate::session::Session;
 
-/// The library's settings, from whether a call let it be asked about.
-fn settings(lookups: Option<bool>) -> LibrarySettings {
-    LibrarySettings {
-        lookups: Setting {
-            value: lookups == Some(true),
-            set_by: if lookups.is_some() {
-                SetBy::Call
-            } else {
-                SetBy::Default
-            },
-        },
+/// Why MusicBrainz is not asked for a listener who asks: it or all providers are switched
+/// off, or this build has no client for it.
+pub(super) fn musicbrainz_off(providers: &Providers) -> RpcError {
+    let off =
+        |why: &str| RpcError::new(ErrorCode::Unavailable, why).with_reason(ErrorReason::LookupsOff);
+    if !providers.has("musicbrainz") || providers.is_on("musicbrainz") {
+        RpcError::not_built("MusicBrainz")
+    } else if providers.enabled.value {
+        off("MusicBrainz is off on this hub: `providers.set` or its config.toml turns it on")
+    } else {
+        off("online lookups are off on this hub: `providers.set` or its settings turn them on")
     }
-}
-
-/// What needs MusicBrainz is refused so while the settings turn it off.
-pub(super) fn musicbrainz_off() -> RpcError {
-    RpcError::new(
-        ErrorCode::Unavailable,
-        "MusicBrainz is off for this server: `musicbrainz` under `[lookups]` in its config.toml \
-         turns it on again",
-    )
-    .with_reason(ErrorReason::LookupsOff)
 }
 
 /// An answer's result, as it is stored and answered with.
@@ -134,8 +121,9 @@ impl Core {
 
     /// `curation.list`.
     pub(super) fn curation_list(&self, stores: &Stores) -> Result<CurationList, RpcError> {
+        let lookups = self.providers().catalogue.is_some();
         self.library(stores, |library| {
-            library.curation_list().map_err(answer_refused)
+            library.curation_list(lookups).map_err(answer_refused)
         })
     }
 
@@ -401,51 +389,6 @@ impl Core {
         })
     }
 
-    /// `library.settings`: whether the library may be asked about, and
-    /// whether a call said so.
-    pub(super) fn library_settings(&self, stores: &Stores) -> Result<LibrarySettings, RpcError> {
-        let set = self.library(stores, |library| library.lookups_set().map_err(refused))?;
-        Ok(settings(set))
-    }
-
-    /// `library.setSettings`: the change and its receipt are kept in the
-    /// library together. Turning lookups off signals the lookup before this
-    /// returns, and one that is waiting ends as `lookups_off`. A request may
-    /// still start if the lookup has already checked for that signal in its
-    /// current poll.
-    pub(super) fn library_set_settings(
-        &self,
-        stores: &Stores,
-        session: &Session,
-        params: &SetLibrarySettingsParams,
-    ) -> Result<LibrarySettingsSet, RpcError> {
-        let Some(enabled) = params.lookups else {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                "name a setting to change: lookups",
-            ));
-        };
-        let key = params.command_id;
-        let request = command_write::<LibrarySetSettings>(key, params, session)?;
-        let written = self.library(stores, |library| {
-            library
-                .set_lookups(request, enabled, move |rev| {
-                    let set = LibrarySettingsSet {
-                        receipt: Receipt::done(key, Some(revision(rev))),
-                        settings: settings(Some(enabled)),
-                    };
-                    serde_json::to_string(&set).unwrap_or_default()
-                })
-                .map_err(refused)
-        })?;
-        // The change is committed before the lookup is told of it, so a
-        // request whose turn opens in between may still be sent.
-        if !enabled && !written.replayed {
-            self.lookups_off.send_replace(());
-        }
-        stored(LibrarySetSettings::NAME, &written.result_json)
-    }
-
     /// `library.editMetadata`: the library's own value for one field, or
     /// its withdrawal, answered once the catalog shows it or the wait ends.
     pub(super) fn library_edit_metadata(
@@ -506,7 +449,7 @@ impl Core {
     /// album, and keeps each reply. One lookup runs at a time, from its
     /// receipt's check to its commit, so the same question is never sent
     /// twice at once. A lookup that is waiting to send a request, or for its
-    /// reply, when the library's switch is turned off ends there and keeps
+    /// reply, when MusicBrainz or all providers are turned off ends there and keeps
     /// nothing. One that has every reply by then goes on to keep them. The
     /// replies and the receipt are kept in one write: a call sent again with
     /// its key is answered from the receipt and asks nothing.
@@ -537,27 +480,12 @@ impl Core {
                 "name one album: a release or a folder",
             ));
         }
-        if self.services.providers.musicbrainz_off {
-            return Err(musicbrainz_off());
-        }
-        let Some(catalogue) = self.services.providers.catalogue.clone() else {
-            return Err(RpcError::not_built("MusicBrainz"));
+        // Watched from before they are read, so no change is missed.
+        let mut changes = self.registry().changes();
+        let providers = self.providers();
+        let Some(catalogue) = providers.catalogue.clone() else {
+            return Err(musicbrainz_off(&providers));
         };
-        let off = || {
-            RpcError::new(
-                ErrorCode::Unavailable,
-                "asking MusicBrainz is off for this library: turn it on with library.setSettings",
-            )
-            .with_reason(ErrorReason::LookupsOff)
-        };
-        // Watched from before the switch is read, so no change is missed.
-        let mut turned_off = self.lookups_off.subscribe();
-        if !self
-            .lookup_library_async(|library| library.lookups_enabled().map_err(refused))
-            .await?
-        {
-            return Err(off());
-        }
         let (album, root, folder) = (
             params.release_id,
             params.root.clone(),
@@ -597,13 +525,20 @@ impl Core {
                 continue;
             }
             let question = catalogue.disc(disc);
-            let asked = tokio::select! {
-                // Looked at first, so a turn that opens with the signal already
-                // sent is not taken. A signal sent later in the same poll is
-                // seen at the next one.
-                biased;
-                _ = turned_off.changed() => return Err(off()),
-                asked = catalogue.ask(&question, Priority::Interactive) => asked,
+            let mut asked = catalogue.ask(&question, Priority::Interactive);
+            let asked = loop {
+                tokio::select! {
+                    // Looked at first, so a turn that opens once MusicBrainz is off is not
+                    // taken. A change later in the same poll is seen at the next one.
+                    biased;
+                    Ok(()) = changes.changed() => {
+                        let providers = self.providers();
+                        if providers.catalogue.is_none() {
+                            return Err(musicbrainz_off(&providers));
+                        }
+                    }
+                    asked = &mut asked => break asked,
+                }
             };
             let reply = match asked {
                 Ok(reply) => {
@@ -947,10 +882,7 @@ pub(crate) mod tests {
         clock: Arc<dyn ritornel_engine::Clock>,
     ) -> (Arc<Core>, Scratch, Arc<Session>) {
         let services = CoreServices {
-            providers: crate::providers::Providers {
-                catalogue,
-                ..Default::default()
-            },
+            providers: crate::providers::Providers::answered_by(catalogue),
             ..Default::default()
         };
         scanned_with(scratch, services, clock)
@@ -1044,18 +976,11 @@ pub(crate) mod tests {
         .await
     }
 
-    fn switch(core: &Core, session: &Session, byte: u8, enabled: bool) {
-        let set = call(
-            core,
-            session,
-            "library.setSettings",
-            json!({ "commandId": CommandId::from(key(byte)), "lookups": enabled }),
-        )
-        .unwrap();
-        assert_eq!(
-            set["settings"]["lookups"],
-            json!({ "value": enabled, "setBy": "call" })
-        );
+    /// Turns MusicBrainz on or off, as `providers.set` does.
+    fn switch(core: &Core, session: &Session, byte: u8, on: bool) {
+        let providers = json!([{ "key": "musicbrainz", "on": on }]);
+        let params = json!({ "commandId": CommandId::from(key(byte)), "providers": providers });
+        call(core, session, "providers.set", params).unwrap();
     }
 
     #[tokio::test]
@@ -1065,7 +990,6 @@ pub(crate) mod tests {
         let (release, gate) = tokio::sync::oneshot::channel();
         *catalogue.gate.lock().unwrap() = Some((entered, gate));
         let (core, _scratch, session) = hub(Some(catalogue));
-        switch(&core, &session, 1, true);
         let request = tokio::spawn({
             let (core, session) = (Arc::clone(&core), Arc::clone(&session));
             async move { lookup(&core, &session, 2, false).await }
@@ -1080,77 +1004,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// Both the switch of MusicBrainz and that of all say it at once.
     #[tokio::test]
-    async fn nothing_is_asked_until_the_library_says_it_may_be() {
+    async fn nothing_is_asked_while_the_providers_are_off() {
         let catalogue = Arc::new(Recorded::default());
         let (core, _scratch, session) = hub(Some(catalogue.clone()));
-        assert_eq!(
-            call(&core, &session, "library.settings", json!({})).unwrap(),
-            json!({ "lookups": { "value": false, "setBy": "default" } })
-        );
-        let refused = lookup(&core, &session, 1, false).await.unwrap_err();
-        assert_eq!(refused.0, ErrorCode::Unavailable);
-        assert_eq!(refused.1["reason"], "lookups_off");
-        // A change that names no setting is refused.
-        assert_eq!(
-            call(
-                &core,
-                &session,
-                "library.setSettings",
-                json!({ "commandId": CommandId::from(key(9)) })
-            )
-            .unwrap_err()
-            .0,
-            ErrorCode::Invalid
-        );
-        switch(&core, &session, 2, true);
-        switch(&core, &session, 3, false);
-        // Kept under the namespace of the calls that read it.
-        let kept = call(
-            &core,
-            &session,
-            "ops.table",
-            json!({ "db": "library", "table": "library_setting",
-                    "column": "key", "equals": "curation.lookups" }),
-        )
-        .unwrap();
-        assert_eq!(kept["total"], 1, "{kept}");
-        assert_eq!(
-            lookup(&core, &session, 4, false).await.unwrap_err().1["reason"],
-            "lookups_off"
-        );
+        for (byte, change) in [
+            (
+                2,
+                json!({ "providers": [{ "key": "musicbrainz", "on": false }] }),
+            ),
+            (3, json!({ "enabled": false })),
+        ] {
+            let mut params = change;
+            params["commandId"] = json!(CommandId::from(key(byte)));
+            call(&core, &session, "providers.set", params).unwrap();
+            let refused = lookup(&core, &session, byte + 8, false).await.unwrap_err();
+            assert_eq!(refused.0, ErrorCode::Unavailable);
+            assert_eq!(refused.1["reason"], "lookups_off");
+            let list = call(&core, &session, "curation.list", json!({})).unwrap();
+            assert_eq!(list["lookups"], false);
+        }
         assert!(catalogue.asked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_server_built_without_musicbrainz_says_so() {
         let (core, _scratch, session) = hub(None);
-        switch(&core, &session, 2, true);
         let refused = lookup(&core, &session, 1, false).await.unwrap_err();
         assert_eq!(
             (refused.0, refused.1["reason"].clone()),
             (ErrorCode::Unsupported, json!("not_built"))
-        );
-    }
-
-    /// Whatever the library's own switch says: the settings go before it.
-    #[tokio::test]
-    async fn a_server_whose_settings_turn_musicbrainz_off_says_so() {
-        let scratch = Scratch::new();
-        write_disc(&scratch.path().join("music/Moss Arcade/Tin Weather"));
-        let services = CoreServices {
-            providers: crate::providers::Providers {
-                musicbrainz_off: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let (core, _scratch, session) = scanned_with(scratch, services, Arc::new(SystemClock));
-        switch(&core, &session, 2, true);
-        let refused = lookup(&core, &session, 1, false).await.unwrap_err();
-        assert_eq!(
-            (refused.0, refused.1["reason"].clone()),
-            (ErrorCode::Unavailable, json!("lookups_off"))
         );
     }
 
@@ -1163,7 +1047,6 @@ pub(crate) mod tests {
             .unwrap()
             .insert(DISC.to_owned(), (200, REPLY.to_owned()));
         let (core, _scratch, session) = hub(Some(catalogue.clone()));
-        switch(&core, &session, 2, true);
 
         let done = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(done["status"], "done");
@@ -1205,7 +1088,6 @@ pub(crate) mod tests {
                 .unwrap()
                 .insert(DISC.to_owned(), (200, reply));
             let (core, _scratch, session) = hub(Some(catalogue));
-            switch(&core, &session, 2, true);
             let done = lookup(&core, &session, 3, false).await.unwrap();
             let disc = &done["discs"][0];
             assert_eq!(disc["outcome"], "replied", "{id}");
@@ -1223,7 +1105,6 @@ pub(crate) mod tests {
     async fn no_such_disc_is_kept_as_a_reply_and_a_failure_is_not() {
         let catalogue = Arc::new(Recorded::default());
         let (core, _scratch, session) = hub(Some(catalogue.clone()));
-        switch(&core, &session, 2, true);
 
         *catalogue.failing.lock().unwrap() = true;
         let failed = lookup(&core, &session, 3, false).await.unwrap();
@@ -1249,7 +1130,6 @@ pub(crate) mod tests {
     async fn an_album_names_one_folder_or_one_release_and_must_have_a_disc() {
         let catalogue = Arc::new(Recorded::default());
         let (core, _scratch, session) = hub(Some(catalogue));
-        switch(&core, &session, 2, true);
         let neither = call_async(
             &core,
             &session,
@@ -1272,7 +1152,6 @@ pub(crate) mod tests {
     async fn a_release_names_the_discs_of_the_folders_its_files_are_in() {
         let catalogue = Arc::new(Recorded::default());
         let (core, _scratch, session) = hub(Some(catalogue.clone()));
-        switch(&core, &session, 2, true);
         let found = call(
             &core,
             &session,
@@ -1309,7 +1188,6 @@ pub(crate) mod tests {
     async fn a_folder_two_roots_have_is_asked_about_only_in_the_root_named() {
         let catalogue = Arc::new(Recorded::default());
         let (core, scratch, session) = hub(Some(catalogue.clone()));
-        switch(&core, &session, 2, true);
         // A second root with a folder of the same path and the same disc.
         write_disc(&scratch.path().join("other/Moss Arcade/Tin Weather"));
         let added = call(
@@ -1363,7 +1241,6 @@ pub(crate) mod tests {
             (200, r#"{"id":"another","releases":[]}"#.to_owned()),
         );
         let (core, _scratch, session) = hub(Some(catalogue.clone()));
-        switch(&core, &session, 2, true);
         let failed = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(failed["discs"][0]["outcome"], "failed");
         assert_eq!(
@@ -1386,7 +1263,6 @@ pub(crate) mod tests {
         fake.reply(DISC, 200, REPLY);
         let (core, _scratch, session) =
             hub_with_clock(musicbrainz(&fake.base_url()), Arc::new(SystemClock));
-        switch(&core, &session, 2, true);
         let done = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(done["discs"][0]["albums"][0]["title"], "Tin Weather");
         let seen = fake.seen();
@@ -1404,7 +1280,6 @@ pub(crate) mod tests {
         fake.reply(DISC, 200, REPLY);
         let (core, _scratch, session) =
             hub_with_clock(musicbrainz(&fake.base_url()), Arc::new(SystemClock));
-        switch(&core, &session, 2, true);
         let kept = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(kept["discs"][0]["outcome"], "replied");
 
@@ -1430,7 +1305,6 @@ pub(crate) mod tests {
         let (open, gate) = tokio::sync::oneshot::channel();
         *catalogue.gate.lock().unwrap() = Some((entered, gate));
         let (core, _scratch, session) = hub(Some(catalogue));
-        switch(&core, &session, 2, true);
         let looking = tokio::spawn({
             let (core, session) = (Arc::clone(&core), Arc::clone(&session));
             async move { lookup(&core, &session, 3, false).await }
@@ -1483,7 +1357,6 @@ pub(crate) mod tests {
             let catalogue = musicbrainz(&fake.base_url()).unwrap();
             let (core, scratch, session) =
                 hub_with_clock(Some(Arc::clone(&catalogue)), Arc::new(SystemClock));
-            switch(&core, &session, 2, true);
             Self {
                 fake,
                 catalogue,
@@ -1656,7 +1529,6 @@ pub(crate) mod tests {
         runtime.block_on(async {
             let (core, _scratch, session) =
                 hub_with_clock(Some(Arc::new(DnsLikeCatalogue)), Arc::new(SystemClock));
-            switch(&core, &session, 2, true);
             let done = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 lookup(&core, &session, 3, false),
@@ -1679,8 +1551,7 @@ pub(crate) mod tests {
         let t0 = 1_700_000_000_000;
         let t1 = t0 + 10_000;
         let clock = Arc::new(SetClock::at(t0));
-        let (core, _scratch, owner) = hub_with_clock(Some(catalogue), clock.clone());
-        switch(&core, &owner, 2, true);
+        let (core, _scratch, _) = hub_with_clock(Some(catalogue), clock.clone());
 
         let peer = ritornel_contract::Id::from_bytes([0x6a; 16]);
         let link = core.open_link(peer, SessionGrant::OWNER).unwrap();
@@ -1734,7 +1605,6 @@ pub(crate) mod tests {
                 Some(Arc::clone(&catalogue) as Arc<dyn Catalogue>),
                 clock.clone(),
             );
-            switch(&core, &owner, 2, true);
 
             let peer = ritornel_contract::Id::from_bytes([0x6b; 16]);
             let link = core.open_link(peer, SessionGrant::OWNER).unwrap();
@@ -1797,9 +1667,8 @@ pub(crate) mod tests {
         let summary = call(&core, &session, "curation.list", json!({})).unwrap();
         assert_eq!(
             (summary["open"].as_u64(), summary["lookups"].as_bool()),
-            (Some(0), Some(false))
+            (Some(0), Some(true))
         );
-        switch(&core, &session, 2, true);
         lookup(&core, &session, 3, false).await.unwrap();
         let summary = call(&core, &session, "curation.list", json!({})).unwrap();
         assert_eq!(
@@ -1850,7 +1719,6 @@ pub(crate) mod tests {
             .unwrap()
             .insert(DISC.to_owned(), (200, REPLY.to_owned()));
         let (core, _scratch, session) = hub(Some(catalogue));
-        switch(&core, &session, 2, true);
         lookup(&core, &session, 3, false).await.unwrap();
         let list = call(&core, &session, "curation.list", json!({})).unwrap();
         let proposal = list["proposals"][0].clone();
@@ -1923,7 +1791,6 @@ pub(crate) mod tests {
             .unwrap()
             .insert(DISC.to_owned(), (200, REPLY.to_owned()));
         let (core, _scratch, session) = hub(Some(catalogue));
-        switch(&core, &session, 2, true);
         lookup(&core, &session, 3, false).await.unwrap();
         let list = call(&core, &session, "curation.list", json!({})).unwrap();
         let proposal = list["proposals"][0].clone();
@@ -2017,7 +1884,6 @@ pub(crate) mod tests {
         })
         .unwrap();
 
-        switch(&core, &session, 2, true);
         lookup(&core, &session, 3, false).await.unwrap();
         let list = call(&core, &session, "curation.list", json!({})).unwrap();
         let proposal = list["proposals"][0].clone();

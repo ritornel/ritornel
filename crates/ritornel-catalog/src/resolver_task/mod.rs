@@ -157,21 +157,6 @@ pub(crate) fn revision(connection: &Connection) -> Result<u64, Error> {
     Ok(unsigned(watermarks(connection)?.rev))
 }
 
-/// Sets a library setting at revision `rev`.
-pub(crate) fn set_setting(
-    connection: &Connection,
-    key: &str,
-    value: &str,
-    rev: i64,
-) -> Result<(), Error> {
-    connection.execute(
-        "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, ?2, ?3)
-         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, rev = excluded.rev",
-        (key, value, rev),
-    )?;
-    Ok(())
-}
-
 fn versions(resolver: i64) -> String {
     format!(
         "{{\"extractor\":{EXTRACTOR_VERSION},\

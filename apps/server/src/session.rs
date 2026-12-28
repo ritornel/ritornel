@@ -92,6 +92,9 @@ struct State {
     /// The unsent event behind each [`Queued::Event`].
     events: HashMap<(Option<Id>, Topic, String), Event>,
     closed: bool,
+    /// On a satellite, the params of the last `focus` that this client made, for a new
+    /// connection to the hub, which knows nothing of the one before.
+    focus: Option<serde_json::Value>,
     next_request: i64,
     pending: HashMap<i64, tokio::sync::oneshot::Sender<PlayerAnswer>>,
 }
@@ -147,7 +150,7 @@ fn key(event: &Event) -> String {
         Event::Jobs(event) => event.job.job_id.to_string(),
         // The library, the player and the queue are one resource each.
         Event::Players
-        | Event::Lookups
+        | Event::Providers
         | Event::Library(_)
         | Event::Playback(_)
         | Event::Progress(_)
@@ -352,6 +355,17 @@ impl Session {
             .flatten()
             .cloned()
             .collect())
+    }
+
+    /// Notes what this client last said that it has on screen.
+    pub(crate) fn note_focus(&self, params: Option<&serde_json::Value>) {
+        self.state().focus = params.cloned();
+    }
+
+    /// The params of that, if it has anything there.
+    pub(crate) fn focus(&self) -> Option<serde_json::Value> {
+        let focus = self.state().focus.clone();
+        focus.filter(|params| params.get("subject").is_some_and(|of| !of.is_null()))
     }
 
     pub(crate) fn subscriptions(&self) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {

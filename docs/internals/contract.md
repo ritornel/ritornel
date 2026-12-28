@@ -78,7 +78,7 @@ A satellite sends `link.event` on its current player presence connection. The pa
 
 ### Satellites
 
-A satellite (`apps/server/src/uplink.rs`) answers its own status, settings, events, player and queue, link and backups, and forwards every other call to its hub unchanged, on a hub connection of the client session's own, with the client's request IDs. That connection is opened on the session's first forwarded call or subscription, subscribed to those of the hub's `library`, `jobs`, `players`, `devices` and `lookups` topics (`HUB_TOPICS`) that the session holds, and closed with the session; the hub's events on them go to that session alone. Unsubscribing from those topics unsubscribes the connection at the hub too. When the hub closes the connection, as it does when it stops, the satellite lets it go; if the session still follows any of those topics, a new connection is opened and subscribed when the hub begins to answer again, before the satellite's `servers` event says it is back, or at the next ten-second check if the hub was back before it was missed, after which the satellite sends a `servers` event to the restored sessions (and likewise after a link-token rotation) so clients subscribed to `servers` reconcile state missed during the gap. A session that subscribes while the hub is away, or whose subscription at the hub fails on its connection, is subscribed the same way. Where each call is answered is the `ON_SATELLITE` column of the method table (`OnSatellite`: `Local`, `Forward` or `Refused`), which every method fills in, so a new call cannot go unplaced. Calls that are about something on the hub's machine (`HubOnly`: the library's folders, the transcode cache, a folder to sync to, the Last.fm account) are refused with `unsupported` and the reason `hub_only`. Covers are fetched from the hub with the link session, over TLS on the route where the hub last proved its key, and kept in the satellite's cover cache.
+A satellite (`apps/server/src/uplink.rs`) answers its own status, settings, events, player and queue, link and backups, and forwards every other call to its hub unchanged, on a hub connection of the client session's own, with the client's request IDs. That connection is opened on the session's first forwarded call or subscription, subscribed to those of the hub's `library`, `jobs`, `players`, `devices` and `providers` topics (`HUB_TOPICS`) that the session holds, and closed with the session; the hub's events on them go to that session alone. Unsubscribing from those topics unsubscribes the connection at the hub too. When the hub closes the connection, as it does when it stops, the satellite lets it go; if the session still follows any of those topics, a new connection is opened and subscribed when the hub begins to answer again, before the satellite's `servers` event says it is back, or at the next ten-second check if the hub was back before it was missed, after which the satellite sends a `servers` event to the restored sessions (and likewise after a link-token rotation) so clients subscribed to `servers` reconcile state missed during the gap. A session that subscribes while the hub is away, or whose subscription at the hub fails on its connection, is subscribed the same way. Where each call is answered is the `ON_SATELLITE` column of the method table (`OnSatellite`: `Local`, `Forward` or `Refused`), which every method fills in, so a new call cannot go unplaced. Calls that are about something on the hub's machine (`HubOnly`: the library's folders, the transcode cache, a folder to sync to, the Last.fm account) are refused with `unsupported` and the reason `hub_only`. Covers are fetched from the hub with the link session, over TLS on the route where the hub last proved its key, and kept in the satellite's cover cache.
 
 Each connection resolves the hub's routes again (at most eight; a route may be a name), tries what they give this network first and a tailnet last (see ["Hub and satellites" in `docs/internals/linking.md`](linking.md#hub-and-satellites)), over TLS pinned to the hub's key at each address, and presents the link session only once the handshake has proved it; `server.hello` on that connection then confirms the hub's ID, that it is a hub, and its contract version. A connection gets three seconds to resolve a name, four at each address and a call eight; a lost connection is replaced once at once, but not after a wait ran out. While the hub does not answer, a forwarded call fails with `unavailable`, reason `hub_unreachable`, the hub's name and `sinceAtMs`, and for two seconds after a failed try without trying again. `server.status` on a satellite reports the hub's library ID as its `library`, with a revision of 0, since a status answers without waiting on the hub (`ritornelctl status` leaves the revision out there), and a `hub` (`HubStatus`) with `answers`, `sinceAtMs`, `route` and `problem`. A satellite says hello to its hub with `ClientKind::Server`. It tells its own clients each time the hub begins or stops answering, with a `servers` event, on which they read `server.status` again for its `hub`, and pings the hub every ten seconds with `link.ping`, saying whether it plays, so that a hub that went while nothing was asked of it is found out (`uplink::follow`). Whether it plays is read from a flag each call and tick sets as it lets the player go (`Core::playing`), never by waiting on the player: the ping runs on the async runtime, and a call that holds the player may itself be waiting on that runtime for the hub.
 
@@ -200,7 +200,7 @@ Each rule is stated once, in one of three places:
 | `history.recording` | Facts about the song that is playing and its record | `RecordingHistoryParams`, `RecordingHistory` | 18 |
 | `history.stream` | The whole history by month, in layers by the year each artist was first heard. Kept for installed clients: see ["Compatibility"](#compatibility) | `NoParams`, `HistoryStream` | 18 |
 
-"Since" is the contract version a call arrived in. 18 is `MIN_CONTRACT_VERSION`, so every supported server has those.
+"Since" is the contract version a call arrived in. `MIN_CONTRACT_VERSION` is later than all of them, so every supported server has these calls.
 
 ### Counting
 
@@ -633,11 +633,11 @@ Sessions opt into server-pushed notifications via `events.subscribe` and `events
 | `progress` | `entryId`, `positionMs`, `playing` | Player | Anchor position and extrapolate locally between ~1 s ticks. |
 | `queue` | `queueRevision` | Player | Re-read visible queue windows. |
 | `devices` | `deviceId`, `deviceRevision`, `changed`, and the run under way | `deviceId` | Read `devices.get` again, the visible rows of `devices.actions` when `actions` changed, and the visible rows of `devices.music` when `music` changed. |
-| `lookups` | Change hint | Singleton | Read `lookups.status` again. |
+| `providers` | Change hint | Singleton | Read `providers.list` and `library.coverage` again. |
 
 For `playback`, `progress` and `queue`, `events.subscribe` and `events.unsubscribe` accept a `playerId` from `players.list`. The reply echoes the requested player and lists the topics held for that player. Without a target the reply lists the local session topics. Remote player subscriptions coexist with local topics. A satellite restores its clients' remote subscriptions when their hub connections return, and drops them when the client disconnects. Delivered player events carry `playerId` only for another server's player.
 
-A server refuses a call that names a topic it does not know, and every other topic of the call with it. So a client asks for a topic only from the version that has it (`Topic::since`): `lookups` came with contract 22, and on a satellite the hub's version decides. A satellite does the same for its clients. It takes a subscription to any topic it knows, and leaves out of the calls to its hub those that are newer than the version in the hub's `server.hello` on that connection (`knows` in `apps/server/src/uplink.rs`). The other topics are subscribed as usual, and once the hub is updated the new connection asks for all of them.
+A server refuses a call that names a topic it does not know, and every other topic of the call with it. So a client asks for a topic only from the version that has it (`Topic::since`), and on a satellite the hub's version decides. A satellite does the same for its clients. It takes a subscription to any topic it knows, and leaves out of the calls to its hub those that are newer than the version in the hub's `server.hello` on that connection (`knows` in `apps/server/src/uplink.rs`). The other topics are subscribed as usual, and once the hub is updated the new connection asks for all of them.
 
 Events never carry deltas and are never replayed across disconnects. Each session maintains an ordered outbound queue (`apps/server/src/session.rs`) that never drops responses and holds at most one unsent event per `(topic, key)`. Merging a newer event into an unsent slot preserves its queue position while taking the highest revision and the union of `LibraryChange` or `DeviceChange` values. After reconnecting, clients re-handshake, resubscribe, and re-read visible state.
 
@@ -705,7 +705,7 @@ Clients gate optional behavior on `PublicDescriptor.capabilities` rather than ve
 - `devices` — portable players and synced folders: the `devices.*` calls and the `devices` event topic. A hub advertises it when built with the `portable-sync` feature. A satellite advertises it unless its hub has answered without it, forwards reads such as `devices.list` to the hub, and refuses `devices.addFolder` as `unsupported` with the reason `on_the_hub`. An unassigned server, holding no library, answers every call `unsupported` with the reason `no_devices` in a `portable-sync` build, and `not_built` in one without it.
 - `players` — player discovery, the `players` topic, and routing playback and queue calls on a hub or a linked satellite.
 - `playback` — `playback.*` and `queue.*` calls and `playback`, `progress`, `queue` topics (advertised only when the server has a player).
-- `curation.lookup` — `curation.lookup`, the MusicBrainz lookup, which the hub carries out. A hub advertises it only when built with the `musicbrainz` feature and its MusicBrainz client started, and otherwise refuses the call `unsupported` with the reason `not_built`. A satellite forwards the call whatever its own build, so a client of a satellite reads the hub's flag (`hubCapabilities`).
+- `curation.lookup` — `curation.lookup`, the MusicBrainz lookup, which the hub carries out. A hub advertises it only when built with the `musicbrainz` feature and while neither lookups nor MusicBrainz are off. Without the feature it refuses the call `unsupported` with the reason `not_built`, and while they are off `unavailable` with `lookups_off`. A satellite forwards the call whatever its own build, so a client of a satellite reads the hub's flag (`hubCapabilities`).
 - `lastfm` — Last.fm scrobbling and history import, the `lastfm.*` calls, advertised only by a hub built with the `lastfm` feature. A hub built without it answers `lastfm.status` with `available: false` and refuses the other calls with the reason `not_built`. A satellite forwards `lastfm.status`, `lastfm.sync` and `lastfm.report` to its hub, and refuses sign-in, sign-out and `lastfm.setScrobbling` as `unsupported` with the reason `on_the_hub`; a client of a satellite reads the hub's flag (`hubCapabilities`).
 
 ## Database inspection
@@ -735,7 +735,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | Session & server | `server.hello`, `server.status`, `ops.logs`, `servers.list`, `players.list`, `events.subscribe`, `events.unsubscribe`, `server.backup`, `health.dismiss`, `server.settings`, `server.setSettings` |
 | Transcoding | `transcode.run` |
 | Linking | `link.invite`, `link.manage`, `link.status`, `link.tracks`, `link.copies`, `link.observation`, `link.event`, `link.ping`, `link.renew`, `link.confirm`, `link.handoff` |
-| Library & sources | `library.create`, `sources.list`, `sources.add`, `sources.items`, `library.scan`, `library.stats`, `sources.setWatching`, `library.settings`, `library.setSettings`, `images.import`, `images.folders` |
+| Library & sources | `library.create`, `sources.list`, `sources.add`, `sources.items`, `library.scan`, `library.stats`, `sources.setWatching`, `library.coverage`, `library.coverageSubjects`, `images.import`, `images.folders` |
 | Jobs & identity | `jobs.list`, `jobs.get`, `jobs.cancel`, `ops.identityReview` |
 | Browse & media | `artists.list`, `artists.locate`, `albums.list`, `albums.locate`, `tracks.list`, `tracks.locate`, `library.search`, `albums.get`, `albums.credits`, `artists.get`, `tracks.get`, `media.token` |
 | Playback & queue | `playback.get`, `playback.play`, `playback.pause`, `playback.resume`, `playback.stop`, `playback.seek`, `playback.skip`, `playback.jump`, `playback.set`, `playback.move`, `playback.setMediaTarget`, `queue.window`, `queue.edit`, `player.loadTracks` |
@@ -745,7 +745,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | Curation | `curation.discs`, `curation.lookup`, `curation.list`, `curation.get`, `curation.preview`, `curation.apply`, `curation.answers`, `curation.answer`, `library.editMetadata` |
 | Identification | `identification.list`, `identification.compare`, `identification.search`, `identification.editions`, `identification.choose`, `identification.refuse`, `identification.undo` |
 | Covers | `artwork.offers`, `artwork.look`, `artwork.choose`, `artwork.undo` |
-| Online lookups | `lookups.status` |
+| Online lookups | `providers.list`, `providers.set`, `focus` |
 | Devices | `devices.list`, `devices.get`, `devices.formats`, `devices.actions`, `devices.music`, `devices.unmanaged`, `devices.plays`, `devices.set`, `devices.addFolder`, `devices.resolve`, `devices.sync`, `devices.eject`, `devices.forget` |
 | Inspection | `ops.db`, `ops.table`, `ops.entity`, `ops.play`, `ops.conflicts`, `ops.runtime`, `ops.revisions` |
 
@@ -778,7 +778,7 @@ Contract 21 adds five calls, and changes no shape that contract 20 has. Contract
 
 The three commands take a `commandId` and answer with a receipt, as every command does. An ID is compared as its service writes it: those of MusicBrainz and AcoustID are taken in either case, and an ISRC too, while any other ID keeps the case it has.
 
-Every change to what `identification.list` gives sends a `library` event with the word `identification`, once for each write: a command's, and by the hub itself one for each batch of decisions and each check that took something back. The word stands alone unless the same write changed something else, and a client that shows no matches and filters no list by them passes over it. The `lookups` events tell how far the hub has come.
+Every change to what `identification.list` gives sends a `library` event with the word `identification`, once for each write: a command's, and by the hub itself one for each batch of decisions and each check that took something back. The word stands alone unless the same write changed something else, and a client that shows no matches and filters no list by them passes over it. The `providers` events tell how far the hub has come.
 
 Whatever changes the answer of `albums.credits` for any album sends a `library` event with the word `credits`: credits that were fetched, and a service that fails, refuses the token or may be asked again. It is sent at once for the album whose credits were last read, while something is left to ask about it, and otherwise every half a minute at most. It does not say which albums it is about, and how far a service is moves no `libraryRevision`. So a client reads the credits that it shows again on the word, whatever the revision, and once it is connected again. A change of an album's match, told by `identification`, changes its credits too.
 
@@ -819,31 +819,83 @@ A choice sends a `library` event with the word `artwork`, as every change of a d
 
 `artists.get` gives what shows. The artist's `imageId` is their portrait as before, with `portrait` false where a cover stands in. A listener who wants none gets no `imageId` at all. Three more fields came with contract 23, each left out where there is nothing to say: `headerImageId`, three times as wide as it is high, and `portraitSource` and `headerSource`, which name the service that a downloaded one comes from, with the credit line and link where it asks for them. A client shows that line with the picture. Without a `headerImageId` it draws the page from the portrait, as it does with an earlier server.
 
-## Lookups status
+## Providers
 
-Contract 22 adds `lookups.status` (query, `library:read`, forwarded), which says how far the hub's online lookups are and what is in their way, and the topic `lookups`, which says when to read it again. `ritornelctl lookups status` prints it. The lookups have three stages, [identification](identification.md#how-a-hub-identifies-its-albums), [credits](album-credits.md#how-credits-are-fetched) and [artwork](artwork.md#how-pictures-are-fetched), and each is counted in its own unit. Artwork came with contract 23, and a client of contract 22 reads past it.
+Contract 25 replaces `lookups.status` and `library.settings` with the calls of this section and the next two. A provider is an online service that the hub asks for what the library lacks. What each does is in ["The registry" in `docs/internals/plugins.md`](plugins.md#the-registry). Both calls are forwarded by a satellite, and `ritornelctl providers list` and `ritornelctl providers set` make them.
 
-- **`enabled`** and each service's `on` are the switches under `[lookups]`, with what set them, as `server.settings` gives a setting.
-- **`services`** has those of the build, in the order they are asked, whether they are switched on or not.
-  - `token` is there for a service that takes one: `none`, `set`, `unusable` (a file that cannot be used, with the reason in the server's log) or `refused` (not used again until the server restarts). The key of Fanart.tv and that of TheAudioDB count as tokens. Fanart.tv has `none` in a build that was given no key. The token is read as the server starts, so `set` says nothing of the switches.
-  - `paceMs` is the least time between the starts of two requests.
+**`providers.list`** (query, `library:read`) says how each provider is set and what keeps it from being asked:
+
+- **`enabled`** is the switch of all of them, and `globalPause` whether all are paused.
+- **`providers`** has those of the build in the order they are asked, also those that are off or lack a credential. Last.fm comes last.
+  - `capabilities` says what a provider is asked for: `identification`, `credits`, `covers`, `portraits`, `headers`, `history` or `scrobbling`.
+  - `on` is its switch, and `options.searchByNames` that of iTunes for artists and titles. Each has a `setBy`, as in `server.settings`.
+  - `credential` is there for a provider that takes one, with its `state`: `none`, `set`, `unusable` (a file that cannot be used, with the reason in the server's log) or `refused`. Its `setBy` is `environment`, `file` (a file that the listener made), `call` or `default` (the one of the build). The credential itself is in no answer.
   - `url` is the address that is asked. Its `value` is there only for a session with `folders:manage`, as `[musicbrainz] url` may name a server on the listener's own network. A link session never holds that, so a satellite's client gets `setBy` alone.
-  - `resting` is there while credits and artwork leave the service alone for an hour, until its `endsAtMs`, after five requests in a row without a usable answer. The seconds that a client waits after one refused request are not told.
-- **`identification`** counts the releases of the library. `undecided` and the counts of `decisions` add up to `releases`, and a decision counts by the outcome, step and reason that `identification.list` shows on its row. `outstanding` counts the releases that are still to be looked up, which is another question: an undecided release that misses a file is not outstanding, and an attached one is after a new version of a reader. It is 0 while the stage is off, and is left out until the stage has checked the library for the first time in the run.
-- **`credits`** counts matched albums, where several releases with one match are one album. For each service, `states` counts the albums by the `state` that `albums.credits` gives, and `outstanding` those that it is still to be asked about. Discogs is asked by what MusicBrainz says of the release, so an album whose release is still to come is outstanding for both, and one whose release is absent or cannot be read is outstanding for neither. A `fetched` album is outstanding when it was read by an older reader.
-- **`artwork`** has a count for each kind of picture (`kinds`): `cover`, `portrait` and `header`. The `subjects` of covers are the albums with no art of their own or only a small cover, those of portraits the artists with a MusicBrainz ID who have none in a picture folder, and those of headers all artists with such an ID. Those for whom a listener said what shows are never among them. `states` adds up to them: `fetched` (one shows), `absent`, `waiting`, `failed` (the service whose turn it is could not say, or is left alone) or `lookups_off`. `outstanding` counts those with something still to ask or to download, a `fetched` one with a better key among them. `searchByNames` is the switch for sending an album's artist and title to iTunes, and is left out by a build without iTunes.
-- **`activity`** of a stage is `off`, `running` (something is asked, or can be now), `waiting` with the time in `nextAtMs`, or `idle`. The time is when something is next asked, and never one at which the hub only looks or tells clients. Artwork is `idle` while all that is left is to ask again, weeks later, a service that had nothing.
+  - `paceMs` is the least time between the starts of two requests.
+  - `pause` is the provider's own pause, whatever `globalPause` is.
+  - `waits` has what holds requests back, each with its `endsAtMs`: `global` (the provider said to wait), `search` (that holds for searches alone) and `hub` (it is left alone for an hour after five requests in a row without a usable answer).
+  - `active` has the requests under way, each with its `priority` (`asked`, `in_view` or `background`) and `startedAtMs`.
 
-**It is passive.** The call is worked out from what is stored and from what [the reconciler](plugins.md#the-reconciler) holds in memory. It wakes nothing, puts no album first and reads no file's tags. So the pending releases are those of the last check (`Identifying::pending`), and those that were decided, chosen by hand or joined to another since are left out in the snapshot that counts the decisions (`Catalog::identification_counts`). A decision that is made and not stored yet moves no count.
+**`providers.set`** (command, `services:connect`) changes what it names and answers with a receipt and the `list` as it is then. `enabled` and `globalPause` are for all providers, and `providers` has a change for each `key`: `on`, `pause`, `options` and `credential`, where `null` removes the credential that a call set.
+
+- **It holds at once.** The hub makes the providers again, goes on with those that did not change, breaks off what is under way with a credential that is replaced, and wakes [the reconciler](plugins.md#the-reconciler). Turning providers off also ends the lookup that a listener waits for. Where that makes the hub gain or lose the capability `curation.lookup`, a `servers` event says so.
+- **What was set elsewhere stays.** A change of what a flag, the environment or a file in the data directory sets is refused as `conflict` with the reason `set_elsewhere`. Nothing of the call is done then.
+- **A credential is written to a file.** It goes to `<provider>.token` in the data directory (["Credentials" in `docs/internals/plugins.md`](plugins.md#credentials)) before anything else is stored, so a call that is cut off and sent again does the rest. It is never in `server.db`, in a log or in a backup. A new one ends a refusal.
+- **All else is kept in `server.db`,** in one transaction with the receipt.
+- **Last.fm is not set here.** Its `on` is whether it scrobbles, which `lastfm.setScrobbling` changes, and neither `enabled` nor `globalPause` holds for it.
+
+A pause differs from a switch in what is said of it and not in what is sent: a paused provider is asked nothing, whoever asks, and what waits for it stays outstanding.
+
+## Coverage
+
+**`library.coverage`** (query, `library:read`, forwarded) says how much of the library has what the hub looks for. `ritornelctl coverage` prints it. Its `scope` is an album, an artist or a release (`{"type": "album", "id": …}`), and the whole library when it is left out. An artist's scope has the artist and the releases credited to them, and an album's has its releases and their artists.
+
+There are five `measures`. `identification`, `credits` and `covers` count releases, and `portraits` and `headers` artists, as `unit` says. For each:
+
+- **`total`** is every release or artist that has a tile on the wall, also those that nobody can be asked about. `states` adds up to it.
+- **`covered`** counts those whose state is `local` (the listener's files have it), `chosen` (the listener said what holds) or `fetched`.
+- **`outstanding`** counts those about whom something is still to be asked. It overlaps with `covered`: a cover that shows may still have a better one to look for, and an album may have the credits of one provider and wait for those of another.
+- **`earliestRetryAtMs`** is when the first of those that failed is asked about again. It promises no answer.
+- **`providers`** has the same counts for each provider of credits. The other measures leave it empty, as their providers are asked in turn, and the next only for what the last did not have.
+
+| State | Meaning |
+|---|---|
+| `local`, `chosen`, `fetched` | Covered |
+| `review` | Matches were found, and the listener has to say which one holds |
+| `waiting` | Still to be asked about |
+| `failed` | The last try failed or the provider is left alone, and it is asked again later |
+| `paused` | It waits for a provider that is paused |
+| `blocked` | There is nothing to ask by, such as credits for an album without a match |
+| `no_credential`, `credential_refused` | The provider needs a credential, or a new one |
+| `off` | Nobody is asked, by the settings |
+| `unreadable` | The provider's reply cannot be read |
+| `absent` | Everybody who can be asked had nothing |
+
+An album's credits are in the state of the provider that says most, in the order of `MOST_TELLING` in `apps/server/src/dispatch/coverage.rs`.
+
+`provisional` is true while a scan runs or is queued, as the totals grow until it is done.
+
+**`library.coverageSubjects`** (query, `library:read`, forwarded) lists the releases or artists behind one count: those in a `state` by a `measure`, in a `scope`, and for credits also by one `provider`. What came last to the library comes first. `limit` is 50 when it is left out and 500 at most. `nextCursor` is there while there are more, and is the `cursor` of the next page. Each subject has its `title`, its `artist` for a release, and the last `failure` that is kept about it, with the provider, when it failed and when it is asked again. The `reason` is there only for a session with `folders:manage`.
+
+**Both are passive.** They are worked out from what is stored and from what the reconciler holds in memory. They ask nobody, wake nothing and put nothing first.
+
+## Focus
+
+**`focus`** (session call, `library:read`, forwarded) says what a client has on screen: a `subject` as a `scope` names it, or none when it is left out or `null`. The hub asks about that before all that it looks up by itself, and after what somebody waits for (["Focus" in `docs/internals/plugins.md`](plugins.md#focus)). It takes no `commandId`, as sending it again changes nothing. A client sends it as it opens the page of an album or an artist, and as it leaves.
+
+Opening a page is no focus: `albums.get`, `artists.get` and `albums.credits` read and put nothing first.
+
+A session has one focus. It ends with the session, and nothing keeps it. A satellite has a session at the hub for each of its clients, so one client that leaves ends its own focus, and a satellite that goes ends those of all its clients. When a satellite opens the hub connection of a client again, it says the client's focus again.
 
 ### When it is told
 
-The `lookups` event carries nothing, and one sender (`apps/server/src/lookup_hints.rs`) sends it:
+The `providers` event carries nothing. It says that `providers.list` or `library.coverage` may have another answer, and one sender (`apps/server/src/provider_hints.rs`) sends it. The first change is told at once. What changes in the five seconds after an event is told together when they are over, so the last change of a burst is always told. It is sent:
 
-- **At once** when a stage does something else, when a service is left alone or may be asked again, and when a token is refused. The end of a rest has a timer of its own, as nothing wakes for it when no album is left to ask about.
-- **Every five seconds at most** when only counts change: with a commit that touches the library's releases, their tags, their covers or a decision, also while lookups are off, with a check that finds other releases to identify, with each album that credits were asked about, with each step of the search for a cover, and when `albums.credits` finds that something stored of an album is damaged or that a choice of editions does not hold. The last change of a burst is always told.
+- when `providers.set` changes anything, a stage of the reconciler does something else, a provider is left alone or may be asked again, or a credential is refused,
+- with a commit that touches the library's releases, their tags, their covers or a decision, also while lookups are off,
+- with each album that credits were asked about and each step of the search for a picture.
 
-What it tells is not stored and has no revision, so a client reads the status again whenever it connects as well.
+What it tells is not stored and has no revision, so a client reads again whenever it connects as well.
 
 ## Decisions
 
@@ -851,7 +903,8 @@ What it tells is not stored and has no revision, so a client reads the status ag
 - **Stateless revision-stamped list queries.** `{artists,albums,tracks}.list` and `.locate` resolve pages inside a single SQLite snapshot read transaction and stamp both `catalogRevision` and `libraryRevision` on `Page<T>` and `Located`, avoiding server-side view state, idle eviction, and cross-page snapshot drift without blocking WAL checkpointing.
 - **Events carry no deltas and no replay log.** Coalescing per `(topic, key)` bounds server memory for slow clients and keeps reconnect recovery simple (re-handshake, resubscribe, and re-read visible state).
 - **A satellite restores its clients' hub subscriptions itself.** A client that only listens makes no call that would find the hub's connection gone, so the satellite opens and subscribes a new one when the hub answers again, and does so before its `servers` event says the hub is back: a client told the hub is back hears its events from then on. When a periodic ten-second check or link-token rotation restores subscriptions without a reachability transition, the satellite sends a `servers` event to the restored sessions so clients reconcile missed hub state. It never redials the moment a connection closes, so a hub that closes each new connection is not dialled in a loop.
-- **Lookups have a topic of their own.** A client takes a word of the `library` event that it does not know for any change, and would read its lists again at every step of a lookup. A client that does not subscribe to `lookups` is sent nothing.
+- **Providers have a topic of their own.** A client takes a word of the `library` event that it does not know for any change, and would read its lists again at every step of a lookup. A client that does not subscribe to `providers` is sent nothing.
+- **Reading puts nothing first.** What a listener looks at goes first by `focus` alone, so a client that reads ahead, prints a page once or keeps one in the background does not change what the hub asks.
 - **A command ID on every command, retry-safe playback by design.** Commands carry a `commandId` and replay stored receipts (except the four commands noted under "Commands, playback, and jobs" whose semantics do not store receipts), so clients can safely retry timed-out commands without duplicating side effects, and late playback commands targeting a previous entry become no-ops rather than skipping ahead twice.
 
 ## Later

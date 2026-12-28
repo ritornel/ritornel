@@ -1,22 +1,36 @@
-//! Built-in providers for one server run. See "Plugin model" in docs/internals/plugins.md.
+//! The providers that the hub asks: which there are, how each is set, and the clients
+//! that ask them. See "Plugin model" and "The registry" in docs/internals/plugins.md.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
-use ritornel_contract::{LookupService, LookupToken, Setting};
+#[cfg(any(
+    feature = "artist-pictures",
+    all(feature = "musicbrainz", feature = "discogs")
+))]
+use ritornel_contract::ProviderCredential;
+use ritornel_contract::{CredentialState, Provider, SetBy, Setting};
+#[cfg(any(feature = "musicbrainz", feature = "itunes", feature = "lastfm"))]
+use ritornel_contract::{OptionalSetting, ProviderCapability, ProviderOptions};
 use ritornel_engine::identification::Policy;
+use ritornel_engine::provider_state::ProviderSettings;
 #[cfg(feature = "musicbrainz")]
 use ritornel_musicbrainz::{CoverArtArchive, MusicBrainz};
 #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
 use ritornel_source::Error;
+#[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+use ritornel_source::client::Gate;
 use ritornel_source::{Catalogue, ExternalId, PictureSource};
+use tokio::sync::watch;
 
-#[cfg(any(test, feature = "test-hooks", feature = "musicbrainz"))]
+#[cfg(any(test, feature = "musicbrainz", feature = "test-hooks"))]
 use crate::MusicBrainzServer;
 use crate::Run;
 use crate::covers::{ArtworkPolicies, ArtworkRun};
 #[cfg(all(feature = "musicbrainz", feature = "discogs"))]
 use crate::crediting::DiscogsRun;
-use crate::dispatch::set_by;
+use crate::dispatch::{lock, set_by};
 use crate::identifying::Online;
 
 /// What is known of a service without asking it.
@@ -54,49 +68,52 @@ pub(crate) const CREDIT_SOURCES: &[CreditSourceInfo] = &[
 #[cfg(not(feature = "musicbrainz"))]
 pub(crate) const CREDIT_SOURCES: &[CreditSourceInfo] = &[];
 
-/// Live handles are separate from the list shown to operators. A disabled service
-/// or one without credentials still has a name, a switch and possibly saved evidence.
+/// The providers as they are set now. It is never changed: [`Registry`] has another in
+/// its place once anything is set otherwise.
 #[derive(Debug)]
 pub(crate) struct Providers {
     pub(crate) lastfm: Option<crate::lastfm::Lastfm>,
-    /// Whether the settings turn MusicBrainz off, so that there is no
-    /// catalogue in a build that has one.
-    pub(crate) musicbrainz_off: bool,
+    /// Who answers a listener's own questions. None while MusicBrainz is not to be asked.
     pub(crate) catalogue: Option<Arc<dyn Catalogue>>,
     /// What the library's albums are identified by, over the catalogue's own
-    /// client where that is the same service. None when online lookups are off
-    /// for this run, or it has no service to ask.
+    /// client where that is the same service. None when nobody is asked, or it has no
+    /// service to ask.
     pub(crate) online: Option<Online>,
     /// Stored links can still lead to editions when MusicBrainz is off.
     pub(crate) credits: Option<crate::crediting::CreditServices>,
-    /// Who is asked for pictures. None when online lookups are off for this run, or
-    /// nobody may be asked.
+    /// Who is asked for pictures. None when nobody is asked, or nobody may be.
     pub(crate) artwork: Option<crate::artwork::ArtworkServices>,
+    /// Whether any of them is asked.
     pub(crate) enabled: Setting<bool>,
-    pub(crate) lookups: Vec<LookupService>,
-    pub(crate) search_by_names: Option<Setting<bool>>,
+    /// What an operator is shown of each but Last.fm, in the order they are asked, without
+    /// what only a running hub knows. One that is off or has no credential is among them.
+    pub(crate) inventory: Vec<Provider>,
+    /// What they were made of, to make them again. None in a test that made them by hand.
+    pub(crate) setup: Option<Setup>,
 }
 
 #[cfg(test)]
 impl Default for Providers {
     fn default() -> Self {
-        let run = Run::default();
-        Self::lookups(
-            &run,
-            run.lookups.enabled,
-            None,
-            &run.artwork.policies().unwrap(),
-        )
+        Self::answered_by(None)
     }
 }
 
 impl Providers {
-    pub(crate) fn new(run: &Run, policy: Arc<Policy>, policies: &ArtworkPolicies) -> Self {
+    /// Those of a run, with what calls have set. The credentials that calls set are in
+    /// `data_dir`.
+    pub(crate) fn new(
+        run: &Run,
+        policy: Arc<Policy>,
+        policies: &ArtworkPolicies,
+        stored: ProviderSettings,
+        data_dir: PathBuf,
+    ) -> Self {
         // Test builds only do automatic lookups against an explicit server.
         #[cfg(any(test, feature = "test-hooks"))]
-        let enabled = run.lookups.enabled && run.musicbrainz != MusicBrainzServer::default();
+        let may_ask = run.musicbrainz != MusicBrainzServer::default();
         #[cfg(not(any(test, feature = "test-hooks")))]
-        let enabled = run.lookups.enabled;
+        let may_ask = true;
         #[cfg(feature = "musicbrainz")]
         let source = catalogue(&run.musicbrainz, policy);
         #[cfg(not(feature = "musicbrainz"))]
@@ -104,7 +121,13 @@ impl Providers {
             let _ = policy;
             None
         };
-        Self::lookups(run, enabled, source, policies)
+        let setup = Setup {
+            may_ask,
+            stored,
+            data_dir: Some(data_dir),
+            ..Setup::of(run, source, policies)
+        };
+        setup.assemble()
     }
 
     /// Last.fm has its own account, permissions and delivery queue.
@@ -113,58 +136,96 @@ impl Providers {
         self
     }
 
-    pub(crate) fn lookups(
+    #[cfg(all(test, any(feature = "musicbrainz", feature = "itunes")))]
+    pub(crate) fn of(
         run: &Run,
         enabled: bool,
         source: Option<(Arc<dyn Catalogue>, Online)>,
         policies: &ArtworkPolicies,
     ) -> Self {
-        let (catalogue, online) = source.unzip();
-        let (switches, origins) = (run.lookups, run.origins);
-        let registered = Registration::build(run, enabled);
-        let mut providers = Self {
-            enabled: setting(enabled, origins.lookups_enabled),
-            lookups: registered.lookups,
-            search_by_names: cfg!(feature = "itunes")
-                .then(|| setting(switches.itunes_names, origins.lookups_itunes_names)),
-            musicbrainz_off: !switches.musicbrainz,
-            catalogue: catalogue.filter(|_| switches.musicbrainz),
+        let mut setup = Setup::of(run, source, policies);
+        setup.lookups.enabled = enabled;
+        setup.assemble()
+    }
+
+    /// Those of a hub that only this answers for.
+    #[cfg(test)]
+    pub(crate) fn answered_by(catalogue: Option<Arc<dyn Catalogue>>) -> Self {
+        let run = Run::default();
+        let mut setup = Setup::of(&run, None, &run.artwork.policies().unwrap());
+        setup.lookups.enabled = true;
+        setup.catalogue = catalogue;
+        setup.assemble()
+    }
+
+    /// Nobody at all.
+    fn nobody() -> Self {
+        Self {
+            lastfm: None,
+            catalogue: None,
             online: None,
             credits: None,
             artwork: None,
-            lastfm: None,
-        };
-
-        #[cfg(feature = "musicbrainz")]
-        if let Some(reader) = online.as_ref().filter(|_| enabled) {
-            // Even with MusicBrainz off its stored releases can lead to Discogs.
-            let keys = CREDIT_SOURCES.iter().map(|of| of.key);
-            let off = keys.filter(|key| providers.service(key).is_some_and(|of| !of.on.value));
-            let sources = [Arc::clone(&reader.releases)]
-                .into_iter()
-                .chain(registered.editions);
-            providers.credits = Some(crate::crediting::CreditServices::new(
-                sources.collect(),
-                off.collect(),
-                Arc::clone(&reader.policy),
-            ));
+            enabled: setting(false, None),
+            inventory: Vec::new(),
+            setup: None,
         }
-        providers.online = online.filter(|_| enabled && switches.musicbrainz);
-        if !registered.picture_error && !registered.pictures.is_empty() {
-            let links = providers
-                .online
-                .as_ref()
-                .map(|reader| Arc::clone(&reader.subjects));
-            providers.artwork = Some(crate::artwork::ArtworkServices::new(
-                registered.pictures,
-                links,
-                policies.clone(),
-            ));
-        }
-        providers
     }
 
-    pub(crate) fn stop(&self) {
+    fn provider(&self, key: &str) -> Option<&Provider> {
+        self.inventory.iter().find(|provider| provider.key == key)
+    }
+
+    /// Whether this build has a provider of this key, switched on or not.
+    pub(crate) fn has(&self, key: &str) -> bool {
+        self.provider(key).is_some()
+    }
+
+    /// Whether the settings let a provider be asked.
+    pub(crate) fn is_on(&self, key: &str) -> bool {
+        self.enabled.value && self.provider(key).is_some_and(|of| of.on.value)
+    }
+
+    /// The name of a provider, or its key where this build does not have it.
+    pub(crate) fn name_of<'a>(&'a self, key: &'a str) -> &'a str {
+        self.provider(key).map_or(key, |provider| &provider.name)
+    }
+
+    /// Whether a provider is asked with a credential.
+    pub(crate) fn takes_token(&self, key: &str) -> bool {
+        self.provider(key).is_some_and(|of| of.credential.is_some())
+    }
+
+    /// Whether a provider is not asked only because there is no credential for it that can
+    /// be used.
+    pub(crate) fn lacks_token(&self, key: &str) -> bool {
+        let credential = self.provider(key).and_then(|of| of.credential.as_ref());
+        let state = credential.map(|of| &of.state);
+        let is_lacking = matches!(
+            state,
+            Some(CredentialState::None | CredentialState::Unusable)
+        );
+        is_lacking && self.is_on(key)
+    }
+
+    /// The allowance of each provider that has one, by its key. One that several clients
+    /// share is given for each.
+    #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+    pub(crate) fn gates(&self) -> impl Iterator<Item = (&'static str, &Gate)> {
+        let catalogue = self.catalogue.iter();
+        let catalogue = catalogue.map(|of| (of.description().key, of.gate()));
+        let credits = self.credits.iter().flat_map(|of| &of.sources);
+        let credits = credits.map(|of| (of.description().key, of.gate()));
+        let pictures = self.artwork.iter().flat_map(|of| &of.sources);
+        let pictures = pictures.map(|of| (of.description().key, of.gate()));
+        let all = catalogue.chain(credits).chain(pictures);
+        all.filter_map(|(key, gate)| Some((key, gate?)))
+    }
+
+    fn stop(&self) {
+        if let Some(setup) = &self.setup {
+            setup.stop();
+        }
         if let Some(catalogue) = &self.catalogue {
             catalogue.stop();
         }
@@ -175,35 +236,388 @@ impl Providers {
             artwork.stop();
         }
     }
+}
 
-    fn service(&self, key: &str) -> Option<&LookupService> {
-        self.lookups.iter().find(|service| service.key == key)
+/// The providers of a running hub, which a call may set otherwise at any time.
+#[derive(Debug)]
+pub(crate) struct Registry {
+    now: RwLock<Arc<Providers>>,
+    /// Held from the check of a change until it is in force, so that there is one at a
+    /// time.
+    changing: Mutex<()>,
+    /// Tells whoever waits for a provider that they were set otherwise.
+    changes: watch::Sender<()>,
+    pub(crate) lastfm: Option<crate::lastfm::Lastfm>,
+}
+
+impl Registry {
+    /// Takes these out of the services that a core is made of.
+    pub(crate) fn taking(providers: &mut Providers) -> Self {
+        let mut providers = std::mem::replace(providers, Providers::nobody());
+        Self {
+            lastfm: providers.lastfm.take(),
+            now: RwLock::new(Arc::new(providers)),
+            changing: Mutex::default(),
+            changes: watch::Sender::new(()),
+        }
     }
 
-    /// Whether this build has a service of this key, switched on or not.
-    pub(crate) fn has_service(&self, key: &str) -> bool {
-        self.service(key).is_some()
+    pub(crate) fn now(&self) -> Arc<Providers> {
+        Arc::clone(&self.now.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// The name of a service, or its key where this build does not have it.
-    pub(crate) fn name_of<'a>(&'a self, key: &'a str) -> &'a str {
-        self.service(key).map_or(key, |service| &service.name)
+    pub(crate) fn change(&self) -> MutexGuard<'_, ()> {
+        lock(&self.changing)
     }
 
-    /// Whether a service is asked with a credential.
-    pub(crate) fn takes_token(&self, key: &str) -> bool {
-        self.service(key).is_some_and(|of| of.token.is_some())
+    /// Has the providers as calls have set them by now. Whoever's credential was `renewed`
+    /// is asked with the one that is there now, and what is under way with the one before is
+    /// broken off. Every other keeps its client, and so its allowance.
+    pub(crate) fn set(&self, stored: ProviderSettings, renewed: &[&str]) {
+        let Some(mut setup) = self.now().setup.clone() else {
+            return;
+        };
+        setup.stored = stored;
+        setup.renew(renewed);
+        let providers = Arc::new(setup.assemble());
+        *self.now.write().unwrap_or_else(PoisonError::into_inner) = providers;
+        self.changes.send_replace(());
     }
 
-    /// Whether a service is not asked only because there is no token for it that can
-    /// be used.
-    pub(crate) fn lacks_token(&self, key: &str) -> bool {
-        let is_on = |of: &&LookupService| self.enabled.value && of.on.value;
-        let token = self
-            .service(key)
-            .filter(is_on)
-            .and_then(|of| of.token.as_ref());
-        matches!(token, Some(LookupToken::None | LookupToken::Unusable))
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    pub(crate) fn stop(&self) {
+        self.now().stop();
+    }
+
+    /// Where the credential of this provider is kept that a call sets, if it takes one.
+    pub(crate) fn token_file(&self, key: &str) -> Option<PathBuf> {
+        let place = CREDENTIALS.iter().find(|of| of.provider == key)?;
+        let providers = self.now();
+        let data_dir = providers.setup.as_ref()?.data_dir.as_ref()?;
+        Some(data_dir.join(place.token_file))
+    }
+}
+
+/// Where the credential of a provider may be.
+struct CredentialPlace {
+    provider: &'static str,
+    /// The environment variable, which goes before all else.
+    variable: &'static str,
+    /// The file of the listener's own, which goes before the one of a call.
+    #[cfg(any(
+        feature = "artist-pictures",
+        all(feature = "musicbrainz", feature = "discogs")
+    ))]
+    own_file: Option<&'static str>,
+    /// The file that a call keeps it in. A listener may put one there too.
+    token_file: &'static str,
+}
+
+const CREDENTIALS: &[CredentialPlace] = &[
+    #[cfg(all(feature = "musicbrainz", feature = "discogs"))]
+    CredentialPlace {
+        provider: ritornel_discogs::KEY,
+        variable: ritornel_discogs::TOKEN_VARIABLE,
+        own_file: None,
+        token_file: ritornel_discogs::TOKEN_FILE,
+    },
+    #[cfg(feature = "artist-pictures")]
+    CredentialPlace {
+        provider: ritornel_fanarttv::FanartTv::DESCRIPTION.key,
+        variable: ritornel_fanarttv::KEY_VARIABLE,
+        own_file: Some(ritornel_fanarttv::KEY_FILE),
+        token_file: ritornel_fanarttv::TOKEN_FILE,
+    },
+    #[cfg(feature = "artist-pictures")]
+    CredentialPlace {
+        provider: ritornel_theaudiodb::TheAudioDb::DESCRIPTION.key,
+        variable: ritornel_theaudiodb::KEY_VARIABLE,
+        own_file: Some(ritornel_theaudiodb::KEY_FILE),
+        token_file: ritornel_theaudiodb::TOKEN_FILE,
+    },
+];
+
+/// Whether this can be the credential of a provider: it goes into a header or an address.
+pub(crate) fn is_credential(key: &str, text: &str) -> bool {
+    #[cfg(feature = "artist-pictures")]
+    if key == ritornel_theaudiodb::TheAudioDb::DESCRIPTION.key
+        && ritornel_theaudiodb::Key::new(text).is_err()
+    {
+        return false;
+    }
+    let _ = key;
+    (1..=MOST_CREDENTIAL).contains(&text.len()) && text.bytes().all(|of| of.is_ascii_graphic())
+}
+
+/// The most bytes that a credential may have, which is no more than its file may hold.
+const MOST_CREDENTIAL: usize = 512;
+
+/// The environment variables that hold a credential, as they were when the server
+/// started. `Debug` shows none.
+#[derive(Clone, Default)]
+pub struct CredentialVariables(BTreeMap<String, String>);
+
+impl CredentialVariables {
+    pub(crate) fn read(env: crate::Env<'_>) -> Self {
+        let own = CREDENTIALS.iter().map(|of| of.variable);
+        #[cfg(feature = "artist-pictures")]
+        let own = own.chain([ritornel_fanarttv::CLIENT_KEY_VARIABLE]);
+        let set = own.filter_map(|name| {
+            let value = env(name)?.into_string().ok()?;
+            Some((name.to_owned(), value))
+        });
+        Self(set.collect())
+    }
+
+    #[cfg(any(feature = "discogs", feature = "artist-pictures"))]
+    fn get(&self, name: &str) -> Option<String> {
+        self.0.get(name).cloned()
+    }
+
+    /// Whether this one is set to anything.
+    #[cfg(any(
+        feature = "artist-pictures",
+        all(feature = "musicbrainz", feature = "discogs")
+    ))]
+    fn has(&self, name: &str) -> bool {
+        self.0
+            .get(name)
+            .is_some_and(|value| !value.trim().is_empty())
+    }
+}
+
+impl std::fmt::Debug for CredentialVariables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// All that the providers are made of: the settings that the server started with, what
+/// calls set since, and the clients there are.
+#[derive(Debug, Clone)]
+pub(crate) struct Setup {
+    /// Whether this build asks anybody by itself.
+    may_ask: bool,
+    lookups: crate::Lookups,
+    origins: crate::Origins,
+    stored: ProviderSettings,
+    #[cfg(any(
+        feature = "artist-pictures",
+        all(feature = "musicbrainz", feature = "discogs")
+    ))]
+    variables: CredentialVariables,
+    data_dir: Option<PathBuf>,
+    #[cfg(feature = "musicbrainz")]
+    musicbrainz: MusicBrainzServer,
+    #[cfg(feature = "discogs")]
+    discogs: crate::DiscogsRun,
+    #[cfg(feature = "artist-pictures")]
+    artist_keys: crate::ArtistKeys,
+    #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+    artwork: ArtworkRun,
+    /// Who answers what a listener looks up, and what identifies albums, over one client.
+    catalogue: Option<Arc<dyn Catalogue>>,
+    online: Option<Online>,
+    policies: ArtworkPolicies,
+    clients: Clients,
+}
+
+/// The clients that were made so far, also of a provider that was switched off since. So
+/// one that is switched on again has the allowance that it had.
+#[derive(Debug, Clone, Default)]
+struct Clients {
+    #[cfg(feature = "musicbrainz")]
+    coverartarchive: Option<Arc<CoverArtArchive>>,
+    #[cfg(feature = "itunes")]
+    itunes: Option<Arc<ritornel_itunes::ITunes>>,
+    #[cfg(feature = "artist-pictures")]
+    fanarttv: Option<Arc<ritornel_fanarttv::FanartTv>>,
+    #[cfg(feature = "artist-pictures")]
+    theaudiodb: Option<Arc<ritornel_theaudiodb::TheAudioDb>>,
+    #[cfg(feature = "artist-pictures")]
+    wikimedia: Option<Arc<ritornel_wikimedia::Wikimedia>>,
+    #[cfg(all(feature = "musicbrainz", feature = "discogs"))]
+    discogs: Option<Arc<ritornel_discogs::Discogs>>,
+}
+
+/// Interrupts what is asked through this client, and has another made.
+#[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+fn retire<T: PictureSource>(client: &mut Option<Arc<T>>) {
+    if let Some(client) = client.take() {
+        client.stop();
+    }
+}
+
+impl Clients {
+    fn stop(mut self) {
+        #[cfg(feature = "musicbrainz")]
+        retire(&mut self.coverartarchive);
+        #[cfg(feature = "itunes")]
+        retire(&mut self.itunes);
+        #[cfg(feature = "artist-pictures")]
+        {
+            retire(&mut self.fanarttv);
+            retire(&mut self.theaudiodb);
+            retire(&mut self.wikimedia);
+        }
+        #[cfg(all(feature = "musicbrainz", feature = "discogs"))]
+        retire(&mut self.discogs);
+        let _ = &mut self;
+    }
+}
+
+impl Setup {
+    fn of(
+        run: &Run,
+        source: Option<(Arc<dyn Catalogue>, Online)>,
+        policies: &ArtworkPolicies,
+    ) -> Self {
+        let (catalogue, online) = source.unzip();
+        Self {
+            may_ask: true,
+            lookups: run.lookups,
+            origins: run.origins,
+            stored: ProviderSettings::default(),
+            #[cfg(any(
+                feature = "artist-pictures",
+                all(feature = "musicbrainz", feature = "discogs")
+            ))]
+            variables: run.credential_variables.clone(),
+            data_dir: None,
+            #[cfg(feature = "musicbrainz")]
+            musicbrainz: run.musicbrainz.clone(),
+            #[cfg(feature = "discogs")]
+            discogs: run.discogs.clone(),
+            #[cfg(feature = "artist-pictures")]
+            artist_keys: run.artist_keys.clone(),
+            #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+            artwork: run.artwork.clone(),
+            catalogue,
+            online,
+            policies: policies.clone(),
+            clients: Clients::default(),
+        }
+    }
+
+    fn stop(&self) {
+        self.clients.clone().stop();
+    }
+
+    /// Reads the credentials of these providers again.
+    fn renew(&mut self, providers: &[&str]) {
+        let Some(data_dir) = &self.data_dir else {
+            return;
+        };
+        let _ = data_dir;
+        #[cfg(all(feature = "musicbrainz", feature = "discogs"))]
+        if providers.contains(&ritornel_discogs::KEY) {
+            self.discogs = self
+                .discogs
+                .found(|name| self.variables.get(name), data_dir);
+            retire(&mut self.clients.discogs);
+        }
+        #[cfg(feature = "artist-pictures")]
+        {
+            let has = |key| providers.contains(&key);
+            let fanarttv = has(ritornel_fanarttv::FanartTv::DESCRIPTION.key);
+            let theaudiodb = has(ritornel_theaudiodb::TheAudioDb::DESCRIPTION.key);
+            if fanarttv || theaudiodb {
+                let get = |name: &str| self.variables.get(name);
+                self.artist_keys = crate::ArtistKeys::find(get, data_dir);
+            }
+            if fanarttv {
+                retire(&mut self.clients.fanarttv);
+            }
+            if theaudiodb {
+                retire(&mut self.clients.theaudiodb);
+            }
+        }
+        #[cfg(not(any(feature = "discogs", feature = "artist-pictures")))]
+        let _ = providers;
+    }
+
+    /// What gave a provider its credential.
+    #[cfg(any(
+        feature = "artist-pictures",
+        all(feature = "musicbrainz", feature = "discogs")
+    ))]
+    fn credential_set_by(&self, key: &str) -> SetBy {
+        let Some(place) = CREDENTIALS.iter().find(|of| of.provider == key) else {
+            return SetBy::Default;
+        };
+        if self.variables.has(place.variable) {
+            return SetBy::Environment;
+        }
+        // One that is there and cannot be used is in the way all the same.
+        let holds = |file: &str| {
+            let dir = self.data_dir.as_ref()?;
+            let found = ritornel_source::secret::Secret::find("", file, |_| None, dir);
+            (!matches!(found, Ok(None))).then_some(())
+        };
+        if place.own_file.and_then(holds).is_some() {
+            SetBy::File
+        } else if holds(place.token_file).is_some() {
+            SetBy::Call
+        } else {
+            SetBy::Default
+        }
+    }
+
+    /// The switch of a provider: as the server was started with it, else as a call set it.
+    #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+    fn switch(&self, key: &str, value: bool, origin: Option<crate::Origin>) -> Setting<bool> {
+        let stored = self.stored.providers.get(key).and_then(|of| of.on);
+        resolved(value, origin, stored)
+    }
+
+    /// Makes the providers. A client that is there already is used again.
+    fn assemble(mut self) -> Providers {
+        let (switches, origins) = (self.lookups, self.origins);
+        let stored = self.stored.enabled;
+        let mut enabled = resolved(switches.enabled, origins.lookups_enabled, stored);
+        enabled.value &= self.may_ask;
+        let registered = Registration::build(&mut self, enabled.value);
+        let mut providers = Providers {
+            enabled,
+            inventory: registered.inventory,
+            ..Providers::nobody()
+        };
+        let enabled = providers.enabled.value;
+        let is_on = providers.is_on("musicbrainz");
+        providers.catalogue = self.catalogue.clone().filter(|_| is_on);
+        let online = self.online.clone();
+
+        #[cfg(feature = "musicbrainz")]
+        if let Some(reader) = online.as_ref().filter(|_| enabled) {
+            // Even with MusicBrainz off its stored releases can lead to Discogs.
+            let keys = CREDIT_SOURCES.iter().map(|of| of.key);
+            let off = keys.filter(|key| providers.has(key) && !providers.is_on(key));
+            let sources = [Arc::clone(&reader.releases)]
+                .into_iter()
+                .chain(registered.editions);
+            providers.credits = Some(crate::crediting::CreditServices::new(
+                sources.collect(),
+                off.collect(),
+                Arc::clone(&reader.policy),
+            ));
+        }
+        providers.online = online.filter(|_| enabled && is_on);
+        if !registered.picture_error && !registered.pictures.is_empty() {
+            let links = providers
+                .online
+                .as_ref()
+                .map(|reader| Arc::clone(&reader.subjects));
+            providers.artwork = Some(crate::artwork::ArtworkServices::new(
+                registered.pictures,
+                links,
+                self.policies.clone(),
+            ));
+        }
+        providers.setup = Some(self);
+        providers
     }
 }
 
@@ -240,7 +654,7 @@ pub(crate) fn services_over(
 /// constructor disables the whole picture set but leaves every description visible.
 #[derive(Default)]
 struct Registration {
-    lookups: Vec<LookupService>,
+    inventory: Vec<Provider>,
     #[cfg(feature = "musicbrainz")]
     editions: Option<Arc<dyn ritornel_source::CreditSource>>,
     pictures: Vec<Arc<dyn PictureSource>>,
@@ -249,131 +663,140 @@ struct Registration {
 
 impl Registration {
     #[cfg(not(any(feature = "musicbrainz", feature = "itunes")))]
-    fn build(_: &Run, _: bool) -> Self {
+    fn build(_: &mut Setup, _: bool) -> Self {
         Self::default()
     }
 
     #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
-    fn build(run: &Run, enabled: bool) -> Self {
-        let (switches, origins) = (run.lookups, run.origins);
+    fn build(setup: &mut Setup, enabled: bool) -> Self {
+        use ProviderCapability as Can;
+
+        let (switches, origins) = (setup.lookups, setup.origins);
+        let mut clients = std::mem::take(&mut setup.clients);
         let mut registry = Self::default();
         #[cfg(feature = "musicbrainz")]
         {
-            let server = &run.musicbrainz;
-            let mut service = service(
-                (
-                    ritornel_musicbrainz::KEY,
-                    ritornel_musicbrainz::NAME,
-                    server.pace(),
-                ),
-                server.url(),
-                setting(switches.musicbrainz, origins.lookups_musicbrainz),
-            );
-            service.url.set_by = set_by(origins.musicbrainz_url);
-            registry.lookups.push(service);
-        }
+            use ritornel_musicbrainz::{KEY, NAME};
+            let server = &setup.musicbrainz;
+            let on = setup.switch(KEY, switches.musicbrainz, origins.lookups_musicbrainz);
+            let can = [Can::Identification, Can::Credits];
+            let mut provider = provider((KEY, NAME, server.pace()), server.url(), &can, on);
+            provider.url.set_by = set_by(origins.musicbrainz_url);
+            registry.inventory.push(provider);
 
-        #[cfg(feature = "musicbrainz")]
-        registry.add(
-            enabled,
-            CoverArtArchive::DESCRIPTION,
-            CoverArtArchive::BASE_URL,
-            setting(switches.coverartarchive, origins.lookups_coverartarchive),
-            None,
-            || run.artwork.archive(),
-        );
+            let of = CoverArtArchive::DESCRIPTION;
+            let origin = origins.lookups_coverartarchive;
+            let on = setup.switch(of.key, switches.coverartarchive, origin);
+            let provider = described(of, CoverArtArchive::BASE_URL, &[Can::Covers], on);
+            let build = || setup.artwork.archive();
+            registry.add(enabled, provider, &mut clients.coverartarchive, build);
+        }
         #[cfg(feature = "itunes")]
         {
             use ritornel_itunes::ITunes;
-            registry.add(
-                enabled,
-                ITunes::DESCRIPTION,
-                ITunes::BASE_URL,
-                setting(switches.itunes, origins.lookups_itunes),
-                None,
-                || run.artwork.itunes(switches.itunes_names),
+            let of = ITunes::DESCRIPTION;
+            let on = setup.switch(of.key, switches.itunes, origins.lookups_itunes);
+            let stored = setup.stored.providers.get(of.key);
+            let by_names = resolved(
+                switches.itunes_names,
+                origins.lookups_itunes_names,
+                stored.and_then(|of| of.search_by_names),
             );
+            let is_by_names = by_names.value;
+            let mut provider = described(of, ITunes::BASE_URL, &[Can::Covers], on);
+            provider.options.search_by_names = Some(by_names);
+            let build = || setup.artwork.itunes(is_by_names);
+            registry.add(enabled, provider, &mut clients.itunes, build);
+            if let Some(itunes) = &clients.itunes {
+                itunes.search_by_names(is_by_names);
+            }
         }
         #[cfg(feature = "artist-pictures")]
         {
             use ritornel_fanarttv::FanartTv;
             use ritornel_theaudiodb::TheAudioDb;
             use ritornel_wikimedia::Wikimedia;
-            let keys = &run.artist_keys;
-            let fanart = keys.fanarttv.as_ref();
-            let audio = keys.theaudiodb.as_ref();
-            registry.add(
-                enabled,
-                FanartTv::DESCRIPTION,
-                FanartTv::BASE_URL,
-                setting(switches.fanarttv, origins.lookups_fanarttv),
-                Some(token(fanart.is_some(), keys.fanarttv_is_unusable)),
-                || fanart.map_or(Ok(None), |key| run.artwork.fanarttv(key)),
-            );
-            registry.add(
-                enabled,
-                TheAudioDb::DESCRIPTION,
-                TheAudioDb::BASE_URL,
-                setting(switches.theaudiodb, origins.lookups_theaudiodb),
-                Some(token(audio.is_some(), true)),
-                || audio.map_or(Ok(None), |key| run.artwork.theaudiodb(key)),
-            );
-            registry.add(
-                enabled,
-                Wikimedia::DESCRIPTION,
-                Wikimedia::BASE_URL,
-                setting(switches.wikimedia, origins.lookups_wikimedia),
-                None,
-                || run.artwork.wikimedia(),
-            );
+            let keys = &setup.artist_keys;
+            let both = [Can::Portraits, Can::Headers];
+
+            let (of, key) = (FanartTv::DESCRIPTION, keys.fanarttv.as_ref());
+            let on = setup.switch(of.key, switches.fanarttv, origins.lookups_fanarttv);
+            let mut provider = described(of, FanartTv::BASE_URL, &both, on);
+            let state = credential(key.is_some(), keys.fanarttv_is_unusable);
+            provider.credential = Some(setup.credential(of.key, state));
+            let build = || key.map_or(Ok(None), |key| setup.artwork.fanarttv(key));
+            registry.add(enabled, provider, &mut clients.fanarttv, build);
+
+            let (of, key) = (TheAudioDb::DESCRIPTION, keys.theaudiodb.as_ref());
+            let on = setup.switch(of.key, switches.theaudiodb, origins.lookups_theaudiodb);
+            let mut provider = described(of, TheAudioDb::BASE_URL, &both, on);
+            let state = credential(key.is_some(), true);
+            provider.credential = Some(setup.credential(of.key, state));
+            let build = || key.map_or(Ok(None), |key| setup.artwork.theaudiodb(key));
+            registry.add(enabled, provider, &mut clients.theaudiodb, build);
+
+            let of = Wikimedia::DESCRIPTION;
+            let on = setup.switch(of.key, switches.wikimedia, origins.lookups_wikimedia);
+            let provider = described(of, Wikimedia::BASE_URL, &both, on);
+            let build = || setup.artwork.wikimedia();
+            registry.add(enabled, provider, &mut clients.wikimedia, build);
         }
 
         #[cfg(all(feature = "musicbrainz", feature = "discogs"))]
         {
-            use ritornel_discogs as discogs;
+            use ritornel_discogs::{BASE_URL, KEY, NAME, PACE};
 
-            let on = setting(switches.discogs, origins.lookups_discogs);
-            registry.lookups.push(LookupService {
-                token: Some(run.discogs.token_state()),
-                ..service(
-                    (discogs::KEY, discogs::NAME, discogs::PACE),
-                    discogs::BASE_URL,
-                    on,
-                )
+            let on = setup.switch(KEY, switches.discogs, origins.lookups_discogs);
+            let is_asked = enabled && on.value;
+            let mut can = vec![Can::Credits, Can::Covers];
+            if cfg!(feature = "artist-pictures") {
+                can.push(Can::Portraits);
+            }
+            let state = setup.discogs.credential_state();
+            registry.inventory.push(Provider {
+                credential: Some(setup.credential(KEY, state)),
+                ..provider((KEY, NAME, PACE), BASE_URL, &can, on)
             });
-            if let Some(client) = run.discogs.client(enabled && switches.discogs) {
-                registry.pictures.push(client.clone());
-                registry.editions = Some(client);
+            if is_asked {
+                let client = clients.discogs.take().or_else(|| setup.discogs.client());
+                if let Some(client) = client {
+                    clients.discogs = Some(Arc::clone(&client));
+                    registry.pictures.push(client.clone());
+                    registry.editions = Some(client);
+                }
             }
         }
+        setup.clients = clients;
         registry
     }
 
+    /// Lists a provider of pictures, and has it asked if it is switched on. `client` is the
+    /// one there is, or is given the one that is made.
     #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
     fn add<T: PictureSource + 'static>(
         &mut self,
         enabled: bool,
-        description: &ritornel_source::Description,
-        url: &str,
-        on: Setting<bool>,
-        token: Option<LookupToken>,
+        provider: Provider,
+        client: &mut Option<Arc<T>>,
         build: impl FnOnce() -> Result<Option<T>, Error>,
     ) {
-        let active = enabled && on.value;
-        let of = (description.key, description.name, description.pace);
-        self.lookups.push(LookupService {
-            token,
-            ..service(of, url, on)
-        });
-        if active && !self.picture_error {
+        let is_asked = enabled && provider.on.value;
+        self.inventory.push(provider);
+        if !is_asked || self.picture_error {
+            return;
+        }
+        if client.is_none() {
             match build() {
-                Ok(Some(source)) => self.pictures.push(Arc::new(source)),
-                Ok(None) => (),
+                Ok(built) => *client = built.map(Arc::new),
                 Err(error) => {
                     tracing::warn!(%error, "nobody can be asked for pictures");
                     self.picture_error = true;
                 }
             }
+        }
+        if let Some(client) = client {
+            self.pictures
+                .push(Arc::clone(client) as Arc<dyn PictureSource>);
         }
     }
 }
@@ -382,22 +805,35 @@ impl Registration {
     feature = "artist-pictures",
     all(feature = "musicbrainz", feature = "discogs")
 ))]
-fn token(present: bool, unusable: bool) -> LookupToken {
-    match (present, unusable) {
-        (true, _) => LookupToken::Set,
-        (false, true) => LookupToken::Unusable,
-        (false, false) => LookupToken::None,
+impl Setup {
+    fn credential(&self, key: &str, state: CredentialState) -> ProviderCredential {
+        ProviderCredential {
+            state,
+            set_by: self.credential_set_by(key),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "artist-pictures",
+    all(feature = "musicbrainz", feature = "discogs")
+))]
+fn credential(is_there: bool, is_unusable: bool) -> CredentialState {
+    match (is_there, is_unusable) {
+        (true, _) => CredentialState::Set,
+        (false, true) => CredentialState::Unusable,
+        (false, false) => CredentialState::None,
     }
 }
 
 #[cfg(all(feature = "discogs", feature = "musicbrainz"))]
 impl DiscogsRun {
-    pub(crate) fn token_state(&self) -> LookupToken {
-        token(self.token.is_some(), self.token_is_unusable)
+    pub(crate) fn credential_state(&self) -> CredentialState {
+        credential(self.token.is_some(), self.token_is_unusable)
     }
 
-    fn client(&self, enabled: bool) -> Option<Arc<ritornel_discogs::Discogs>> {
-        let token = self.token.as_ref().filter(|_| enabled)?;
+    fn client(&self) -> Option<Arc<ritornel_discogs::Discogs>> {
+        let token = self.token.as_ref()?;
         #[cfg(any(test, feature = "test-hooks"))]
         let url = self.base_url.as_deref();
         #[cfg(not(any(test, feature = "test-hooks")))]
@@ -416,24 +852,51 @@ fn setting(value: bool, origin: Option<crate::Origin>) -> Setting<bool> {
     }
 }
 
-/// Default service details before any credential or address override.
+/// What the server was started with where anything said so, else what a call set, else the
+/// default.
+fn resolved(value: bool, origin: Option<crate::Origin>, stored: Option<bool>) -> Setting<bool> {
+    match stored.filter(|_| origin.is_none()) {
+        Some(value) => Setting {
+            value,
+            set_by: SetBy::Call,
+        },
+        None => setting(value, origin),
+    }
+}
+
 #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
-fn service(
+fn described(
+    of: &ritornel_source::Description,
+    url: &str,
+    can: &[ProviderCapability],
+    on: Setting<bool>,
+) -> Provider {
+    provider((of.key, of.name, of.pace), url, can, on)
+}
+
+/// What is known of a provider before anything is asked of it, without a credential.
+#[cfg(any(feature = "musicbrainz", feature = "itunes", feature = "lastfm"))]
+pub(crate) fn provider(
     (key, name, pace): (&str, &str, std::time::Duration),
     url: &str,
+    can: &[ProviderCapability],
     on: Setting<bool>,
-) -> LookupService {
-    LookupService {
+) -> Provider {
+    Provider {
         key: key.to_owned(),
         name: name.to_owned(),
+        capabilities: can.to_vec(),
         on,
-        token: None,
-        pace_ms: u64::try_from(pace.as_millis()).unwrap_or(u64::MAX),
-        url: ritornel_contract::OptionalSetting {
+        credential: None,
+        url: OptionalSetting {
             value: Some(url.to_owned()),
-            set_by: set_by(None),
+            set_by: SetBy::Default,
         },
-        resting: None,
+        pace_ms: u64::try_from(pace.as_millis()).unwrap_or(u64::MAX),
+        options: ProviderOptions::default(),
+        pause: false,
+        waits: Vec::new(),
+        active: Vec::new(),
     }
 }
 
@@ -526,7 +989,9 @@ mod tests {
 
     fn sources(off: impl Fn(&mut Lookups)) -> Vec<Arc<dyn PictureSource>> {
         let run = configured(off);
-        Registration::build(&run, run.lookups.enabled).pictures
+        let policies = run.artwork.policies().unwrap();
+        let mut setup = Setup::of(&run, None, &policies);
+        Registration::build(&mut setup, run.lookups.enabled).pictures
     }
 
     fn configured(off: impl Fn(&mut Lookups)) -> Run {
@@ -565,12 +1030,12 @@ mod tests {
     fn failed_picture_client_disables_pictures_but_preserves_inventory() {
         let mut run = configured(|_| ());
         let policies = run.artwork.policies().unwrap();
-        let valid = Providers::lookups(&run, true, None, &policies);
+        let valid = Providers::of(&run, true, None, &policies);
         assert!(valid.artwork.is_some());
         run.artwork.itunes_url = Some("not a URL".to_owned());
-        let failed = Providers::lookups(&run, true, None, &policies);
+        let failed = Providers::of(&run, true, None, &policies);
         assert!(failed.artwork.is_none());
-        assert_eq!(failed.lookups, valid.lookups);
+        assert_eq!(failed.inventory, valid.inventory);
     }
 
     #[test]

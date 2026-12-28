@@ -1,6 +1,5 @@
 //! A server's settings: what `server.settings` reports, each value with
-//! what gave it, and what `server.setSettings` changes; and a library's,
-//! through `library.settings` and `library.setSettings`. See "Settings" in
+//! what gave it, and what `server.setSettings` changes. See "Settings" in
 //! docs/internals/server.md.
 
 use serde::{Deserialize, Serialize};
@@ -23,8 +22,8 @@ open_enum! {
         Environment = "environment",
         /// The server's command line.
         Flag = "flag",
-        /// A call, `server.setSettings` or `library.setSettings`, and the
-        /// server or the library keeps it.
+        /// A call, `server.setSettings` or `providers.set`, and the server keeps
+        /// it.
         Call = "call",
     }
 }
@@ -37,7 +36,7 @@ open_enum! {
 #[cfg_attr(test, schemars(rename = "Setting_of_{T}"))]
 #[serde(rename_all = "camelCase")]
 pub struct Setting<T> {
-    /// The value the server, or the library, runs with.
+    /// The value the server runs with.
     pub value: T,
     /// What gave it.
     pub set_by: SetBy,
@@ -203,49 +202,6 @@ pub struct ServerSettingsSet {
     pub receipt: crate::Receipt,
     /// The settings, as `server.settings` now reports them.
     pub settings: ServerSettings,
-}
-
-/// The result of `library.settings`: the library's settings, each with
-/// what gave it. They are kept with the library, on its hub, and a
-/// satellite reads its hub's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct LibrarySettings {
-    /// Whether MusicBrainz may be asked about the library's discs: one album
-    /// or folder at a time, when `curation.lookup` asks. Off by default,
-    /// until a call turns it on. What the hub looks up by itself, to identify
-    /// albums, is apart from it.
-    pub lookups: Setting<bool>,
-}
-
-/// The params of `library.setSettings`: the settings to change, each left
-/// out to keep it as it is. At least one is given.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SetLibrarySettingsParams {
-    /// The command's ID, made by the client.
-    pub command_id: CommandId,
-    /// Whether MusicBrainz may be asked about the library's discs, one album
-    /// or folder at a time, when `curation.lookup` asks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub lookups: Option<bool>,
-}
-
-/// The result of `library.setSettings`: the receipt, and the settings as
-/// this change left them, at the receipt's revision. Sent again, it is
-/// answered as it was; `library.settings` says what they are now.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct LibrarySettingsSet {
-    /// The receipt.
-    #[serde(flatten)]
-    pub receipt: crate::Receipt,
-    /// The settings as this change left them.
-    pub settings: LibrarySettings,
 }
 
 #[cfg(test)]

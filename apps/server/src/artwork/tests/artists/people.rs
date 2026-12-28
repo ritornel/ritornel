@@ -1,6 +1,8 @@
 //! Portraits of the people that an album credits: whom one is looked for, and that
 //! nobody is asked before the credits are read.
 
+use ritornel_engine::artwork::PersonId;
+
 use super::*;
 
 /// Somebody that MusicBrainz credits.
@@ -72,9 +74,9 @@ impl Rig {
         self.call("albums.credits", json!({"ref": self.tile(n)["ref"]}))
     }
 
-    /// The same, once nothing more is to be done about it.
+    /// The same, once a client has it open and nothing more is to be done about it.
     async fn read_through(&self, n: u32) -> Value {
-        self.credits(n);
+        self.focus(n);
         self.settled().await;
         self.credits(n)
     }
@@ -109,7 +111,7 @@ async fn produced_by(fakes: Fakes) -> Rig {
 }
 
 #[tokio::test]
-async fn only_people_of_an_album_that_is_read_are_looked_for() {
+async fn only_people_of_an_album_in_focus_are_looked_for() {
     let fakes = Fakes::start();
     let printed = [("Photography By", "72", "Ada Quill")];
     fakes.credits(1, &[("producer", WREN, "Wren Calloway")], &printed);
@@ -122,9 +124,10 @@ async fn only_people_of_an_album_that_is_read_are_looked_for() {
     fakes.has_at_discogs(73, &[face()]);
     let mut rig = Rig::started(2, fakes);
     rig.settled().await;
-    // Both are matched and have their credits, and their pages were opened.
+    // Both are matched and have their credits, and their pages were read.
     for n in [1, 2] {
         rig.call("albums.get", json!({"ref": rig.tile(n)["ref"]}));
+        rig.credits(n);
     }
     rig.settled().await;
     assert_eq!(rig.fakes.asked_about_people(), (vec![], [0; 3]));
@@ -135,8 +138,7 @@ async fn only_people_of_an_album_that_is_read_are_looked_for() {
         [("Wren Calloway", false), ("Ada Quill", false)]
     );
     assert!(before.get("portraitSources").is_none(), "{before}");
-    rig.settled().await;
-    let after = rig.credits(1);
+    let after = rig.read_through(1).await;
     assert_eq!(
         credited(&after),
         [("Wren Calloway", true), ("Ada Quill", true)]
@@ -448,6 +450,7 @@ async fn portrait_that_is_left_of_nobody_is_not_shown() {
     stored.unwrap().unwrap();
     assert_eq!(rig.shown(), 1);
     assert_eq!(credited(&rig.credits(1)), [("Wren Calloway", false)]);
+    rig.wake();
     until("hidden", || rig.shown() == 0).await;
     rig.stop().await;
 }
@@ -506,63 +509,9 @@ async fn malformed_id_does_not_give_way_to_one_joined_by_name() {
     rig.stop().await;
 }
 
-mod queue {
-    use super::*;
-
-    fn people(numbers: std::ops::Range<u64>) -> Vec<ArtworkOf> {
-        let people = numbers.map(|number| ArtworkOf::Person(PersonId::Discogs(number)));
-        people.collect()
-    }
-
-    /// Has these looked for, and says whether that wakes the reconciler.
-    fn wakes(core: &Core, numbers: std::ops::Range<u64>) -> bool {
-        let woken = core.reconciler().woken();
-        look_for(core, people(numbers));
-        woken.has_changed().unwrap()
-    }
-
-    fn wanted(core: &Core) -> Vec<ArtworkOf> {
-        lock(&core.artwork().people).clone()
-    }
-
-    #[test]
-    fn those_read_again_go_first_and_wake_the_reconciler() {
-        let (core, _scratch) = crate::testing::core();
-        assert!(wakes(&core, 1..4));
-        assert!(wakes(&core, 11..13));
-        assert!(wakes(&core, 1..4));
-        assert_eq!(wanted(&core), [people(1..4), people(11..13)].concat());
-    }
-
-    #[test]
-    fn those_who_are_first_already_wake_nobody() {
-        let (core, _scratch) = crate::testing::core();
-        look_for(&core, people(11..13));
-        look_for(&core, people(1..4));
-        assert!(!wakes(&core, 1..4));
-        // The first has a portrait by now, so the album's answer lacks them.
-        core.artwork().is_done_with(people(1..2)[0]);
-        assert!(!wakes(&core, 2..4));
-    }
-
-    #[test]
-    fn those_read_longest_ago_are_left_out() {
-        let (core, _scratch) = crate::testing::core();
-        let most = MAX_PEOPLE as u64;
-        look_for(&core, people(1000..1010));
-        look_for(&core, people(0..most - 4));
-        let expected = [people(0..most - 4), people(1000..1004)].concat();
-        assert_eq!(wanted(&core), expected);
-        // An album of more people than that is no reason to begin again each time.
-        assert!(wakes(&core, 0..most + 9));
-        assert_eq!(wanted(&core), people(0..most));
-        assert!(!wakes(&core, 0..most + 9));
-    }
-}
-
-/// Discogs is asked about the people of the album that was opened last.
+/// Each of two clients has an album open, and one of them goes.
 #[tokio::test]
-async fn album_that_is_read_again_goes_first() {
+async fn session_that_closes_takes_its_album_out_of_focus() {
     let fakes = Fakes::start();
     fakes.credits(1, &[], &[("Photography By", "72", "Ada Quill")]);
     fakes.credits(2, &[], &[("Photography By", "73", "Tom Reed")]);
@@ -573,24 +522,18 @@ async fn album_that_is_read_again_goes_first() {
     rig.settled().await;
     rig.reopen(ON, "").await;
     rig.start_worker();
-    for n in [1, 2] {
-        rig.credits(n);
-    }
-    let wakes = rig.core.reconciler().woken();
-    rig.credits(2);
-    assert!(!wakes.has_changed().unwrap());
-    rig.credits(1);
-    assert!(wakes.has_changed().unwrap());
+    let grant = crate::session::SessionGrant::OWNER;
+    let other = rig.core.open_session(grant).unwrap();
+    other.greet();
+    rig.focus(1);
+    let own = std::mem::replace(&mut rig.session, Arc::clone(&other));
+    rig.focus(2);
+    rig.session = own;
+    rig.core.close_session(&other);
     rig.start_lookups();
     rig.settled().await;
     let (asked, _) = rig.fakes.asked_about_people();
-    let expected = [
-        "/artists/72",
-        "/pictures/72-0.png",
-        "/artists/73",
-        "/pictures/73-0.png",
-    ];
-    assert_eq!(asked, expected);
+    assert_eq!(asked, ["/artists/72", "/pictures/72-0.png"]);
     rig.stop().await;
 }
 

@@ -19,21 +19,22 @@ use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{
     HealthDismiss, HistorySetTimeZones, HistoryTimeZones, ImagesFolders, ImagesImport, JobsCancel,
     JobsList, LastfmSetScrobbling, LastfmSignInFinish, LastfmSignInStart, LastfmSignOut,
-    LastfmStatusCall, LastfmSync, LibraryCreate, LibraryScan, LookupsStatusCall,
-    ServerStatus as StatusCall, SourcesAdd, SourcesList, SourcesSetWatching,
+    LastfmStatusCall, LastfmSync, LibraryCreate, LibraryScan, ServerStatus as StatusCall,
+    SourcesAdd, SourcesList, SourcesSetWatching,
 };
 use ritornel_contract::{
     DismissParams, ErrorCode, Event, Id, ImageFolders, ImportImagesParams, Job, JobCancelParams,
     JobState, JobTarget, KeyParams, LastfmStatus, LastfmSyncParams, LibraryChange,
-    LibraryCreateParams, LibraryCreated, LookupsStatus, Method, NoParams, OpenValue, ReceiptStatus,
+    LibraryCreateParams, LibraryCreated, Method, NoParams, OpenValue, ReceiptStatus,
     ScanStartParams, ScrobblingParams, SecretUrl, ServerRole, ServerStatus, SetTimeZonesParams,
     SignInFinishParams, Source, SourceAdded, SourcesAddParams, TimeZonePeriod, TimeZonePeriods,
-    Topic, WatchingParams,
+    WatchingParams,
 };
 
 use crate::input::{Field, FieldEvent};
 use crate::link::{CreditsChanged, Link, LinkEvent};
 use crate::net::{Net, no_library};
+use crate::settings::lookups::Lookups;
 use crate::settings::words::{self, folder_name, is_ended};
 
 /// The kind of job a Last.fm import is (apps/server/src/lastfm.rs).
@@ -62,6 +63,8 @@ pub(crate) enum Group {
     Scrobbling,
     Import,
     Zones,
+    Lookups,
+    Coverage,
 }
 
 /// Something being done that the window shows as under way.
@@ -75,6 +78,7 @@ pub(crate) enum Busy {
     Syncing,
     Watching,
     Dismissing,
+    Lookups,
 }
 
 /// The zone being added, while its form is open.
@@ -112,31 +116,6 @@ impl Zones {
     }
 }
 
-/// Settings windows share the app connection. Order topic changes even when
-/// a window reopens before the previous unsubscribe has finished.
-#[derive(Default)]
-struct LookupTopic(Option<tokio::task::JoinHandle<()>>);
-impl gpui::Global for LookupTopic {}
-
-fn follow_lookups(net: &Net, open: bool, cx: &mut gpui::App) -> tokio::sync::oneshot::Receiver<()> {
-    let topic = cx.default_global::<LookupTopic>();
-    let previous = topic.0.take();
-    let client = net.client.clone();
-    let (done, ready) = tokio::sync::oneshot::channel();
-    topic.0 = Some(net.rt().spawn(async move {
-        if let Some(previous) = previous {
-            let _ = previous.await;
-        }
-        if open {
-            let _ = client.subscribe(&[Topic::Lookups]).await;
-        } else {
-            let _ = client.unsubscribe(&[Topic::Lookups]).await;
-        }
-        let _ = done.send(());
-    }));
-    ready
-}
-
 pub(crate) struct Model {
     link: Entity<Link>,
     /// The music folders, or `None` until read.
@@ -144,11 +123,7 @@ pub(crate) struct Model {
     /// The newest scan of each source, by its ID.
     pub scans: HashMap<Id, Job>,
     sources_read: u64,
-    pub lookups: Option<LookupsStatus>,
-    library_open: bool,
-    following: Option<Arc<Net>>,
-    lookup_read: Option<Task<()>>,
-    lookup_again: bool,
+    pub(super) lookups: Lookups,
     _matches: Subscription,
     pub pictures: Option<ImageFolders>,
     pub lastfm: Option<LastfmStatus>,
@@ -205,7 +180,7 @@ const ZONES_CHANGED: &str =
 pub(crate) const BAD_DAY: &str = "Write the date as YYYY-MM-DD, such as 2019-06-01.";
 
 /// What went wrong, in the words the window shows.
-pub(crate) struct Trouble(String);
+pub(crate) struct Trouble(pub(super) String);
 
 impl From<Error> for Trouble {
     fn from(error: Error) -> Self {
@@ -220,7 +195,7 @@ fn conflict(error: &Error) -> bool {
 }
 
 /// A new command's key.
-fn key() -> Result<Id, Error> {
+pub(super) fn key() -> Result<Id, Error> {
     idempotency_key()
 }
 
@@ -272,7 +247,7 @@ where
 }
 
 /// Calls `M` on the connection's runtime with the default call timeout.
-fn ask<M: Method>(
+pub(super) fn ask<M: Method>(
     net: &Arc<Net>,
     params: M::Params,
 ) -> impl Future<Output = Result<M::Result, Error>> + use<M>
@@ -396,7 +371,7 @@ impl Model {
                 model.adding = None;
                 cx.notify();
             }
-            LinkEvent::Server(Event::Lookups) => model.read_lookups(cx),
+            LinkEvent::Server(Event::Providers) => model.read_lookups(cx),
             LinkEvent::Server(Event::Library(event))
                 if event.changed.contains(&LibraryChange::Identification) =>
             {
@@ -429,15 +404,12 @@ impl Model {
             },
         );
         let data_dir = link.read(cx).data_dir();
+        let lookups = Lookups::new(cx);
         let mut model = Self {
             link,
             sources: None,
             scans: HashMap::new(),
-            library_open: false,
-            following: None,
-            lookups: None,
-            lookup_read: None,
-            lookup_again: false,
+            lookups,
             _matches: matches,
             sources_read: 0,
             pictures: None,
@@ -501,7 +473,7 @@ impl Model {
         self.net(cx).is_some()
             && self.sources.is_some()
             && self.lastfm.is_some()
-            && self.lookup_read.is_none()
+            && self.lookups.read.is_none()
     }
 
     pub(crate) fn read_all(&mut self, cx: &mut Context<Self>) {
@@ -510,78 +482,7 @@ impl Model {
         self.read_lastfm(cx);
         self.read_zones(cx);
         self.read_status(cx);
-        if self.library_open {
-            self.read_lookups(cx);
-        }
-    }
-
-    pub(super) fn show_library(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.library_open == open {
-            return;
-        }
-        self.library_open = open;
-        if open {
-            self.read_lookups(cx);
-        } else {
-            self.stop_lookups(cx);
-        }
-    }
-
-    fn stop_lookups(&mut self, cx: &mut gpui::App) {
-        self.lookup_read = None;
-        self.lookup_again = false;
-        if let Some(net) = self.following.take() {
-            drop(follow_lookups(&net, false, cx));
-        }
-    }
-
-    /// Subscribe before the first snapshot. Collapse hints during a read
-    /// into one follow-up, even while the job reports every few files.
-    fn read_lookups(&mut self, cx: &mut Context<Self>) {
-        if !self.library_open {
-            return;
-        }
-        let Some(net) = self.net(cx) else { return };
-        if !net.holds || !net.client.can::<LookupsStatusCall>() {
-            self.lookups = None;
-            self.stop_lookups(cx);
-            return;
-        }
-        if self.lookup_read.is_some() {
-            self.lookup_again = true;
-            return;
-        }
-        self.lookup_again = false;
-        let subscribed = self.following.is_none().then(|| {
-            self.following = Some(net.clone());
-            follow_lookups(&net, true, cx)
-        });
-        let client = net.client.clone();
-        let read = net.rt().spawn(async move {
-            if let Some(ready) = subscribed {
-                let _ = ready.await;
-            }
-            client.call::<LookupsStatusCall>(&NoParams {}).await
-        });
-        self.lookup_read = Some(cx.spawn(async move |model, cx| {
-            let answer = read.await;
-            let _ = model.update(cx, |model, cx| {
-                if model
-                    .net(cx)
-                    .is_none_or(|current| !current.same_session(&net))
-                {
-                    return;
-                }
-                model.lookup_read = None;
-                if let Ok(Ok(status)) = answer {
-                    model.lookups = Some(status);
-                    cx.notify();
-                }
-                if model.lookup_again {
-                    model.read_lookups(cx);
-                }
-            });
-        }));
+        self.read_lookups(cx);
     }
 
     /// Runs `work` against the server, and hands what it found to `then`.
@@ -780,9 +681,7 @@ impl Model {
     /// Forgets what was read through a session that has ended, so none of
     /// it stands for the next server if a read of it fails or is late.
     fn forget_reads(&mut self) {
-        self.lookups = None;
-        self.following = None;
-        self.lookup_read = None;
+        self.lookups.forget();
         self.sources = None;
         self.pictures = None;
         self.lastfm = None;
@@ -817,7 +716,7 @@ impl Model {
 
     /// Does `work`, showing `busy` meanwhile and what went wrong under
     /// `group`, and hands what it found to `then`. `true` once it has done it.
-    fn doing<T: 'static, F>(
+    pub(super) fn doing<T: 'static, F>(
         &mut self,
         busy: Busy,
         group: Group,
@@ -1745,6 +1644,10 @@ mod tests {
             lastfm_configured: Option<bool>,
             /// Overrides `lastfm.status.account` when `lastfm_signed_out` is true.
             lastfm_signed_out: bool,
+            /// The `providers` of each `providers.set`, and the params of each
+            /// `library.coverageSubjects`.
+            set_providers: Vec<Value>,
+            behind: Vec<Value>,
         }
 
         #[derive(Clone)]
@@ -1917,18 +1820,32 @@ mod tests {
                 };
                 let outcome = match request.method.as_str() {
                     "server.status" => Self::status_now(&state),
-                    "server.hello" => Ok(json!(crate::history::tests::descriptor_with_contract(
-                        ServerRole::Hub,
-                        if state.has_library {
-                            CONTRACT_VERSION
-                        } else {
-                            21
-                        },
-                        None,
-                    ))),
-                    "events.subscribe" => Ok(json!({"topics":["lookups"]})),
+                    "server.hello" => {
+                        let mut hub = crate::history::tests::descriptor_with_contract(
+                            ServerRole::Hub,
+                            CONTRACT_VERSION,
+                            None,
+                        );
+                        hub.permissions
+                            .push(ritornel_contract::Permission::ServicesConnect);
+                        Ok(json!(hub))
+                    }
+                    "events.subscribe" => Ok(json!({"topics":["providers"]})),
                     "events.unsubscribe" => Ok(json!({"topics":[]})),
-                    "lookups.status" => Ok(lookup_status()),
+                    "providers.list" => Ok(provider_list(true)),
+                    "library.coverage" => Ok(coverage()),
+                    "library.coverageSubjects" => {
+                        state.behind.extend(request.params.clone());
+                        Ok(json!({"subjects": [], "nextCursor": "next"}))
+                    }
+                    "providers.set" => {
+                        let params = request.params.clone().unwrap_or(Value::Null);
+                        state.set_providers.extend(params.get("providers").cloned());
+                        Ok(
+                            json!({"commandId": params.get("commandId"), "status": "done",
+                            "list": provider_list(false)}),
+                        )
+                    }
                     "sources.setWatching" => {
                         let params = request
                             .params
@@ -2187,128 +2104,202 @@ mod tests {
             }
         }
 
-        fn lookup_status() -> Value {
+        fn provider_list(is_on: bool) -> Value {
             json!({
-                "enabled":{"value":true, "setBy":"default"}, "services":[],
-                "identification":{
-                    "releases":1019, "undecided":3, "outstanding":0,
-                    "decisions":[
-                        {"outcome":"attached","count":1000}, {"outcome":"chosen","count":2},
-                        {"outcome":"suggested","count":4}, {"outcome":"tie","count":3},
-                        {"outcome":"nothing","count":7}
-                    ],
-                    "activity":{"state":"idle"}
-                },
-                "credits":{"albums":0,"services":[],"activity":{"state":"idle"}}
+                "enabled": {"value": is_on, "setBy": "call"}, "globalPause": false,
+                "providers": [{"key": "discogs", "name": "Discogs", "capabilities": ["credits"],
+                    "on": {"value": true, "setBy": "default"}, "url": {"setBy": "default"},
+                    "credential": {"state": "none", "setBy": "default"}, "paceMs": 1100,
+                    "options": {}, "pause": false, "waits": [], "active": []}],
             })
         }
 
-        #[test]
-        fn lookup_lines_count_releases() -> Result<(), serde_json::Error> {
-            use ritornel_contract::LookupState;
-            let mut status: LookupsStatus = serde_json::from_value(lookup_status())?;
-            let line = |status: &LookupsStatus| words::lookups(status, &test_clock());
-            assert_eq!(
-                line(&status),
-                "1,002 matched · 7 need review · 10 unmatched"
-            );
-            status.identification.activity.state = LookupState::Running;
-            status.identification.outstanding = Some(1003);
-            assert_eq!(line(&status), "Looking up albums · 1,003 to go");
-            status.identification.outstanding = Some(0);
-            assert_eq!(line(&status), "Looking up albums…");
-            status.identification.activity.state = LookupState::Waiting;
-            status.identification.outstanding = Some(1);
-            status.identification.activity.next_at_ms = Some(3_660_000);
-            assert_eq!(
-                line(&status),
-                "1,002 matched · 7 need review · 10 unmatched · next try at 1:01"
-            );
-            let mut clock = test_clock();
-            clock.style.hour12 = true;
-            status.identification.decisions = serde_json::from_value(json!([
-                {"outcome":"suggested", "count":1}
-            ]))?;
-            assert_eq!(
-                words::lookups(&status, &clock),
-                "0 matched · 1 needs review · 1,018 unmatched · next try at 1:01 AM"
-            );
-            status.services = serde_json::from_value(json!([{
-                "key":"musicbrainz", "name":"MusicBrainz", "on":{"value":true,"setBy":"default"},
-                "paceMs":1000, "url":{"setBy":"default"}, "resting":{"endsAtMs":3660000}
-            }]))?;
-            assert_eq!(
-                line(&status),
-                "MusicBrainz not answering · next try at 1:01"
-            );
-            status.identification.activity.state = LookupState::Off;
-            assert_eq!(line(&status), "Off");
-            Ok(())
+        fn coverage() -> Value {
+            json!({"provisional": false, "measures": [{"measure": "covers", "unit": "release",
+                "total": 12, "covered": 11, "outstanding": 1, "providers": [],
+                "states": [{"state": "fetched", "count": 11}, {"state": "failed", "count": 1}]}]})
+        }
+
+        /// Settings, open on Lookups, on a server that said hello.
+        fn lookups_open(
+            fake: &FakeServer,
+            cx: &mut gpui::TestAppContext,
+        ) -> (Entity<Link>, Entity<Model>) {
+            cx.executor().allow_parking();
+            let role = if fake.lock().has_library {
+                ServerRole::Hub
+            } else {
+                ServerRole::Unassigned
+            };
+            let (net, events) = fake.connect(role);
+            let hello =
+                crate::net::rt().block_on(net.client.hello(&ritornel_contract::HelloParams {
+                    presence: None,
+                    name: "Test".to_owned(),
+                    kind: ritornel_contract::ClientKind::Desktop,
+                    version: "0.1.0".to_owned(),
+                    contract_version: CONTRACT_VERSION,
+                    min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+                }));
+            assert!(hello.is_ok());
+            let link = cx.update(crate::link::unlinked);
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
+            model.update(cx, |m, cx| m.show_lookups(true, cx));
+            (link, model)
         }
 
         #[gpui::test]
-        fn lookup_events_only_read_in_library_on_supported_hubs(cx: &mut gpui::TestAppContext) {
-            cx.executor().allow_parking();
-            for supported in [false, true] {
-                let fake = FakeServer::new(supported);
-                let (net, events) = fake.connect(ServerRole::Hub);
-                let hello =
-                    crate::net::rt().block_on(net.client.hello(&ritornel_contract::HelloParams {
-                        presence: None,
-                        name: "Test".to_owned(),
-                        kind: ritornel_contract::ClientKind::Desktop,
-                        version: "0.1.0".to_owned(),
-                        contract_version: CONTRACT_VERSION,
-                        min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
-                    }));
-                assert!(hello.is_ok());
-                let link = cx.update(crate::link::unlinked);
-                link.update(cx, |link, cx| link.connect(net, events, cx));
-                let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
-                model.update(cx, |m, cx| m.show_library(true, cx));
-                let settled = |cx: &mut gpui::TestAppContext| {
-                    model.read_with(cx, |m, _| m.lookup_read.is_none())
-                };
-                wait_until(cx, "first lookup status", settled);
-                assert_eq!(fake.asked("lookups.status"), usize::from(supported));
-                assert_eq!(fake.asked("events.subscribe"), usize::from(supported));
-                assert_eq!(model.read_with(cx, |m, _| m.lookups.is_some()), supported);
-                link.update(cx, |_, cx| cx.emit(LinkEvent::Server(Event::Lookups)));
-                wait_until(cx, "lookup hint", settled);
-                link.update(cx, |_, cx| {
-                    cx.emit(CreditsChanged {
-                        identification: Some(2),
+        fn lookups_are_read_while_shown_and_as_the_hub_hints(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            let (link, model) = lookups_open(&fake, cx);
+            let settled = |cx: &mut gpui::TestAppContext| {
+                model.read_with(cx, |m, _| m.lookups.read.is_none())
+            };
+            let hint = |cx: &mut gpui::TestAppContext| {
+                link.update(cx, |_, cx| cx.emit(LinkEvent::Server(Event::Providers)));
+            };
+            wait_until(cx, "first read", settled);
+            assert_eq!(fake.asked("providers.list"), 1);
+            assert_eq!(fake.asked("events.subscribe"), 1);
+            assert!(model.read_with(cx, |m, _| m.lookups.coverage.is_some()));
+            hint(cx);
+            wait_until(cx, "hint", settled);
+            link.update(cx, |_, cx| {
+                cx.emit(CreditsChanged {
+                    identification: Some(2),
+                })
+            });
+            wait_until(cx, "match hint", settled);
+            assert_eq!(fake.asked("library.coverage"), 3);
+            model.update(cx, |m, cx| m.show_lookups(false, cx));
+            hint(cx);
+            wait_until(cx, "closed section", settled);
+            assert_eq!(fake.asked("library.coverage"), 3);
+            model.update(cx, |m, cx| m.show_lookups(true, cx));
+            wait_until(cx, "reopened section", settled);
+            assert_eq!(fake.asked("events.unsubscribe"), 1);
+            assert_eq!(fake.asked("events.subscribe"), 2);
+            assert_eq!(fake.asked("providers.list"), 4);
+            cx.update(|_| drop(model));
+            wait_until(cx, "Settings closed", |_| {
+                fake.asked("events.unsubscribe") == 2
+            });
+        }
+
+        #[gpui::test]
+        fn lookups_of_a_library_not_made_yet_are_not_read(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(false);
+            let (_link, model) = lookups_open(&fake, cx);
+            wait_until(cx, "status", |cx| {
+                model.read_with(cx, |m, _| m.status.is_some())
+            });
+            assert_eq!(fake.asked("providers.list"), 0);
+            assert_eq!(fake.asked("events.subscribe"), 0);
+        }
+
+        #[gpui::test]
+        fn token_is_sent_once_and_leaves_the_field(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            let (_link, model) = lookups_open(&fake, cx);
+            wait_until(cx, "first read", |cx| {
+                model.read_with(cx, |m, _| m.lookups.list.is_some())
+            });
+            let field = model.update(cx, |m, cx| {
+                m.type_token(Some("discogs".to_owned()), cx);
+                m.lookups.token.clone()
+            });
+            field.update(cx, |field, cx| field.fill(" invented ", cx));
+            model.update(cx, |m, cx| {
+                m.save_token(cx);
+                m.save_token(cx);
+            });
+            wait_until(cx, "token saved", |cx| {
+                model.read_with(cx, |m, _| m.lookups.typing.is_none())
+            });
+            let sent = fake.lock().set_providers.clone();
+            let token = json!([{"key": "discogs", "credential": "invented"}]);
+            assert_eq!(sent, [token]);
+            assert_eq!(field.read_with(cx, |field, _| field.text().clone()), "");
+        }
+
+        /// A control in a switch's row lies over the layer that turns the switch.
+        #[gpui::test]
+        fn token_button_opens_the_field_and_turns_no_switch(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            let (_link, model) = lookups_open(&fake, cx);
+            wait_until(cx, "first read", |cx| {
+                model.read_with(cx, |m, _| m.lookups.list.is_some())
+            });
+            let shown = model.clone();
+            let (_, cx) = cx.add_window_view(|_, _| LookupsHost(shown));
+            let button = cx.debug_bounds("control-provider-discogs");
+            let button = button.unwrap_or_else(|| unreachable!("the token button is drawn"));
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(
+                model.read_with(cx, |m, _| m.lookups.typing.clone()),
+                Some("discogs".to_owned())
+            );
+            assert_eq!(fake.asked("providers.set"), 0);
+            let switch = button.center() + gpui::point(button.size.width, gpui::px(0.));
+            cx.simulate_click(switch, gpui::Modifiers::none());
+            wait_until(cx, "the switch turned", |_| {
+                fake.asked("providers.set") == 1
+            });
+            let sent = fake.lock().set_providers.clone();
+            assert_eq!(sent, [json!([{"key": "discogs", "on": false}])]);
+        }
+
+        struct LookupsHost(Entity<Model>);
+
+        impl gpui::Render for LookupsHost {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                use gpui::{ParentElement as _, Styled as _};
+                let model = self.0.read(cx);
+                gpui::div()
+                    .w(gpui::px(640.))
+                    .child(super::super::super::lookups::render(
+                        model,
+                        &self.0,
+                        &test_clock(),
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        #[gpui::test]
+        fn count_opens_a_page_of_what_is_behind_it(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            let (_link, model) = lookups_open(&fake, cx);
+            let asked = |cx: &mut gpui::TestAppContext, cursor: Value| {
+                wait_until(cx, "page", |_| {
+                    let state = fake.lock();
+                    state.behind.last().is_some_and(|params| {
+                        params["cursor"] == cursor && params["state"] == "failed"
                     })
                 });
-                wait_until(cx, "match hint", settled);
-                let job = serde_json::from_value::<Event>(json!({
-                    "topic":"jobs", "job":{
-                        "jobId":JobId::from(Id::from_bytes([4;16])), "kind":"identify",
-                        "state":"running", "createdAtMs":1, "done":1, "failed":0,
-                        "skipped":0, "bytes":0
-                    }
-                }))
-                .unwrap_or_else(|_| unreachable!());
-                link.update(cx, |_, cx| cx.emit(LinkEvent::Server(job)));
-                wait_until(cx, "identification job", settled);
-                model.update(cx, |m, cx| m.show_library(false, cx));
-                link.update(cx, |_, cx| cx.emit(LinkEvent::Server(Event::Lookups)));
-                wait_until(cx, "closed section", settled);
-                assert_eq!(fake.asked("lookups.status"), if supported { 3 } else { 0 });
-                assert_eq!(model.read_with(cx, |m, _| m.lookups.is_some()), supported);
-                model.update(cx, |m, cx| m.show_library(true, cx));
-                wait_until(cx, "reopen Library", settled);
-                assert_eq!(fake.asked("events.unsubscribe"), usize::from(supported));
-                assert_eq!(
-                    fake.asked("events.subscribe"),
-                    if supported { 2 } else { 0 }
-                );
-                assert_eq!(fake.asked("lookups.status"), if supported { 4 } else { 0 });
-                cx.update(|_| drop(model));
-                wait_until(cx, "Settings closed", |_| {
-                    fake.asked("events.unsubscribe") == if supported { 2 } else { 0 }
+                wait_until(cx, "page read", |cx| {
+                    model.read_with(cx, |m, _| {
+                        let behind = m.lookups.behind.as_ref();
+                        behind.is_some_and(|behind| behind.page.is_some())
+                    })
                 });
-            }
+            };
+            model.update(cx, |m, cx| {
+                m.open_measure(Some(ritornel_contract::CoverageMeasure::Covers), cx);
+                m.open_state(ritornel_contract::CoverageState::Failed, cx);
+            });
+            asked(cx, Value::Null);
+            model.update(cx, |m, cx| m.turn_page(true, cx));
+            asked(cx, json!("next"));
+            model.update(cx, |m, cx| m.turn_page(false, cx));
+            asked(cx, Value::Null);
         }
 
         fn period(zone: &str, from: Option<&str>) -> TimeZonePeriod {

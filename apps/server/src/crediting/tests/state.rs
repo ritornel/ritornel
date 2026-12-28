@@ -468,7 +468,7 @@ async fn album_that_is_played_most_comes_first() {
 impl Rig {
     /// The releases that are to be asked about now, in order.
     fn queue(&self) -> Vec<Id> {
-        let services = self.core.services.providers.credits.as_ref().unwrap();
+        let services = self.core.providers().credits.clone().unwrap();
         let attempts = &self.core.reconciler().attempts;
         let (mut queue, mut passed) = (Vec::new(), Vec::new());
         // Each is the first once those before it are not to be asked for now.
@@ -535,14 +535,21 @@ async fn album_without_a_cover_comes_first_at_discogs() {
     assert_eq!(rig.queue(), [artless, small, own, shown, hidden]);
 
     let crediting = rig.core.crediting();
-    look_at(&rig.core, albums[2].to.clone());
+    let focuses = &rig.core.reconciler().focuses;
+    let resolve = || {
+        let resolved = rig.core.with_library(|_, library| focuses.resolve(library));
+        resolved.unwrap().unwrap();
+    };
+    rig.focus(&ritornel_contract::ReleaseId::from(hidden).to_string());
+    resolve();
     assert_eq!(rig.queue(), [hidden, artless, small, own, shown]);
-    *lock(&crediting.looked_at) = None;
+    rig.call("focus", json!({}));
+    resolve();
 
     // What failed comes after all else, whichever of it failed first.
     tokio::time::pause();
     for failed in [0, 3] {
-        let services = rig.core.services.providers.credits.clone().unwrap();
+        let services = rig.core.providers().credits.clone().unwrap();
         let source = services.by_key("discogs").unwrap();
         let need = {
             let there = lock(&crediting.there);
@@ -1065,7 +1072,7 @@ async fn editions_are_chosen_by_the_release_as_it_is_by_then() {
     until("asked", || !rig.asked_discogs().is_empty()).await;
     let named = described(1, &[format!("release/{}", edition(1, 2))]);
     rig.musicbrainz.release(&release_id(1), &named);
-    let services = rig.core.services.providers.credits.clone().unwrap();
+    let services = rig.core.providers().credits.clone().unwrap();
     let to = rig.read().albums.remove(0).to;
     let source = services.of_release(&to).unwrap();
     let asked = external(&to);
@@ -1093,13 +1100,7 @@ async fn pause_during_a_refusal_fails_no_album() {
     });
     rig.start();
     until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
-    let pause = |on| {
-        let paused = rig
-            .core
-            .with_stores(|stores| stores.server().pause_provider(Some("discogs"), on));
-        paused.unwrap().unwrap();
-    };
-    pause(true);
+    crate::testing::pause(&rig.core, Some("discogs"), true);
     drop(held);
     rig.settled(3).await;
     let availability = &rig.core.reconciler().availability;

@@ -56,7 +56,8 @@ async fn nobody_is_asked_about_a_cover_of_300_pixels() {
         rig.assert_own_shows().await;
         assert_eq!(rig.fakes.asked_archive(), [""; 0]);
         assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
-        assert_eq!(rig.status()["kinds"][0]["subjects"], 0);
+        assert_eq!(states(&rig.covers()), "local 1");
+        assert_eq!(rig.covers()["outstanding"], 0);
         rig.stop().await;
     }
 }
@@ -76,8 +77,7 @@ async fn small_cover_stays_where_no_better_one_is_found() {
         assert_eq!(rig.in_force().0, "own");
         // Another may still be found, so picking it is a choice.
         assert_eq!(rig.chooser(1)["tiles"][0]["isAutomatic"], false);
-        let absent = json!([{"state": "absent", "count": 1}]);
-        assert_eq!(rig.status()["kinds"][0]["states"], absent);
+        assert_eq!(states(&rig.covers()), "local 1");
         rig.stop().await;
     }
 }
@@ -115,7 +115,7 @@ async fn small_cover_is_kept_where_no_better_one_is_found() {
     rig.assert_own_shows().await;
     assert_eq!(rig.chooser(1)["decisionId"], chosen);
     assert_eq!(rig.in_force(), ("own".into(), vec![true]));
-    assert_eq!(rig.status()["kinds"][0]["subjects"], 0);
+    assert_eq!(states(&rig.covers()), "chosen 1");
     rig.stop().await;
 }
 
@@ -131,7 +131,7 @@ async fn choice_of_the_small_cover_is_kept_and_undone() {
     assert_eq!(rig.in_force(), ("own".into(), vec![true, false]));
     rig.settled().await;
     rig.assert_own_shows().await;
-    assert_eq!(rig.status()["kinds"][0]["subjects"], 0);
+    assert_eq!(states(&rig.covers()), "chosen 1");
 
     rig.undoes(&chosen).unwrap();
     rig.assert_found_shows().await;
@@ -165,6 +165,6 @@ async fn larger_cover_of_the_files_ends_the_choice_and_the_search() {
     assert!(is_near(rig.colour(1).await, BLUE));
     assert_eq!(rig.page(1).cover_source, None);
     assert_eq!(rig.in_force(), ("own".into(), vec![false; 2]));
-    assert_eq!(rig.status()["kinds"][0]["subjects"], 0);
+    assert_eq!(states(&rig.covers()), "local 1");
     rig.stop().await;
 }

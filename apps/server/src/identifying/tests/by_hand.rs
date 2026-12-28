@@ -4,6 +4,7 @@
 use ritornel_contract::{ErrorCode, ErrorReason, RpcError};
 
 use super::*;
+use crate::testing::states;
 
 /// The release that the invented disc is found to be, and another that the
 /// fake knows when a test gives it a reply.
@@ -241,10 +242,6 @@ async fn choice_keeps_its_album_from_being_asked_about() {
     rig.settled().await;
     // Another policy, so that both are looked up again.
     rig.crash_to("", true).await;
-    // The first commit of a run wakes the job whatever it is.
-    let settings = json!({"lookups": true});
-    let set = rig.send(9, "library.setSettings", settings).await;
-    set.unwrap();
     let ids = numbers.map(release_id);
     let held = ids.each_ref().map(|id| rig.fake.hold(id));
     rig.start();
@@ -616,28 +613,24 @@ async fn page_of_a_hundred_rows_is_light() {
 /// It leaves both counts in the same read, though the task has yet to check the
 /// library again.
 #[tokio::test]
-async fn chosen_release_is_neither_undecided_nor_outstanding() {
+async fn chosen_release_is_covered_and_not_outstanding() {
     let rig = Rig::new("");
     let policy = policy("");
     let checked = rig
         .core
         .with_library(|_, library| check_library(&rig.core, library, &policy).unwrap());
     assert_eq!(checked.flatten().unwrap().pending.len(), 1);
-    let stage = || super::status::status(&rig)["identification"].clone();
+    let before = rig.coverage("identification");
     assert_eq!(
-        (&stage()["undecided"], &stage()["outstanding"]),
-        (&json!(1), &json!(1))
+        (states(&before), &before["outstanding"]),
+        ("waiting 1".into(), &json!(1))
     );
     rig.fake.release(OTHER, &described(OTHER, ALBUM, 3));
     rig.choose(1, OTHER).await.unwrap();
-    let stage = stage();
+    let after = rig.coverage("identification");
     assert_eq!(
-        (&stage["undecided"], &stage["outstanding"]),
-        (&json!(0), &json!(0))
-    );
-    assert_eq!(
-        stage["decisions"],
-        json!([{"outcome": "chosen", "count": 1}])
+        (states(&after), &after["outstanding"]),
+        ("chosen 1".into(), &json!(0))
     );
 }
 
@@ -647,15 +640,12 @@ async fn choice_is_told_with_lookups_off() {
     let mut rig = Rig::started("");
     rig.settled().await;
     rig.restart(false).await;
-    rig.session.subscribe(&[ritornel_contract::Topic::Lookups]);
-    let hints = tokio::spawn(crate::lookup_hints::run(Arc::clone(&rig.core)));
+    rig.session
+        .subscribe(&[ritornel_contract::Topic::Providers]);
+    let hints = tokio::spawn(crate::provider_hints::run(Arc::clone(&rig.core)));
     rig.accept(1, FOUND).await.unwrap();
     until("told", || super::status::told(&rig.session)).await;
-    let stage = super::status::status(&rig)["identification"].clone();
-    assert_eq!(
-        stage["decisions"],
-        json!([{"outcome": "chosen", "count": 1}])
-    );
+    assert_eq!(states(&rig.coverage("identification")), "chosen 1");
     rig.stop().await;
     hints.await.unwrap();
 }

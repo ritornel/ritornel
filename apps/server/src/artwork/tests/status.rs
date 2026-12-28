@@ -1,9 +1,11 @@
-//! What `lookups.status` says of covers, and that it changes nothing.
+//! What `library.coverage` says of covers, and that it changes nothing.
+
+use ritornel_contract::CoverageState;
 
 use super::*;
 
 #[tokio::test]
-async fn stage_counts_each_album_once() {
+async fn each_album_is_counted_once() {
     let fakes = Fakes::start();
     for n in 1..=3 {
         fakes.describes(n, "CD");
@@ -14,34 +16,33 @@ async fn stage_counts_each_album_once() {
     let failing = format!("release/{}", release_id(3));
     fakes.archive.reply(failing, 500, &JSON, "{}");
     let mut rig = matched(3, fakes).await;
-    let kinds = |states: Value, outstanding: u32| {
-        json!({"kind": "cover", "subjects": 3, "states": states,
-            "outstanding": outstanding})
+    let counts = |rig: &Rig| {
+        let covers = rig.covers();
+        let count = |name: &str| covers[name].as_u64().unwrap();
+        (states(&covers), count("covered"), count("outstanding"))
     };
     // Nothing runs yet.
-    let waiting = json!([{"state": "waiting", "count": 3}]);
-    assert_eq!(rig.status()["kinds"][0], kinds(waiting, 3));
-    assert_eq!(rig.status()["activity"], json!({"state": "idle"}));
+    assert_eq!(counts(&rig), ("waiting 3".to_owned(), 0, 3));
     rig.start();
     rig.settled().await;
-    let states = json!([{"state": "fetched", "count": 1}, {"state": "absent", "count": 1},
-        {"state": "failed", "count": 1}]);
-    assert_eq!(rig.status()["kinds"][0], kinds(states, 1));
-    assert_eq!(rig.status()["activity"]["state"], "waiting");
-    assert_eq!(
-        rig.status()["searchByNames"],
-        json!({"value": true, "setBy": "default"})
-    );
+    let settled = "fetched 1, failed 1, absent 1".to_owned();
+    assert_eq!(counts(&rig), (settled, 1, 1));
+    assert!(rig.covers()["earliestRetryAtMs"].is_number());
+    // Its page says why, and for whom.
+    let page = json!({"measure": "covers", "state": "failed"});
+    let page = rig.call("library.coverageSubjects", page);
+    let subject = &page["subjects"][0];
+    assert_eq!(subject["title"], "Album 3");
+    assert_eq!(subject["failure"]["provider"], "coverartarchive");
+    assert!(page.get("nextCursor").is_none());
     // A hub that asks nobody shows what it has.
     rig.reopen(OFF, "").await;
-    let states = json!([{"state": "fetched", "count": 1}, {"state": "lookups_off", "count": 2}]);
-    assert_eq!(rig.status()["kinds"][0], kinds(states, 0));
-    assert_eq!(rig.status()["activity"], json!({"state": "off"}));
+    assert_eq!(counts(&rig), ("fetched 1, off 2".to_owned(), 1, 0));
 }
 
-/// It is said while a service is asked, and clients hear of it.
+/// It is said while a provider is asked, and clients hear of it.
 #[tokio::test]
-async fn stage_is_running_while_a_service_is_asked() {
+async fn request_under_way_is_listed() {
     let fakes = Fakes::start();
     fakes.describes(1, "CD");
     let path = format!("release/{}", release_id(1));
@@ -50,62 +51,66 @@ async fn stage_is_running_while_a_service_is_asked() {
     let mut rig = matched(1, fakes).await;
     rig.start();
     until("asked", || !rig.fakes.asked_archive().is_empty()).await;
-    assert_eq!(rig.status()["activity"], json!({"state": "running"}));
+    let active = rig.provider("coverartarchive")["active"].clone();
+    assert_eq!(active.as_array().unwrap().len(), 1);
+    assert_eq!(active[0]["priority"], "background");
     rig.session.drain();
     drop(held);
     until("covered", || rig.source(1).is_some()).await;
-    until("idle", || {
-        rig.status()["activity"] == json!({"state": "idle"})
-    })
-    .await;
-    let hinted = rig.session.drain().into_iter().any(|frame| {
+    rig.settled().await;
+    assert_eq!(rig.provider("coverartarchive")["active"], json!([]));
+    let is_hint = |frame: Frame| {
         let Frame::Notification(event) = frame else {
             return false;
         };
-        event.params.unwrap()["topic"] == "lookups"
-    });
-    assert!(hinted);
+        event.params.unwrap()["topic"] == "providers"
+    };
+    until("told", || rig.session.drain().into_iter().any(is_hint)).await;
     // It has no job.
     let jobs = rig.rows_of_jobs();
     assert!(!jobs.iter().any(|kind| kind.contains("art")), "{jobs:?}");
     rig.stop().await;
 }
 
-/// Asking how far it is neither wakes the task nor puts an album first.
+/// Neither how far it is nor a page wakes the task or puts an album first. That is for a
+/// client that has it open.
 #[tokio::test]
-async fn status_changes_nothing() {
+async fn only_focus_puts_an_album_first() {
     let fakes = Fakes::start();
     fakes.describes(1, "CD");
     let rig = matched(1, fakes).await;
     let wakes = rig.core.reconciler().woken();
+    let of = rig.tile(1)["ref"].clone();
     for _ in 0..3 {
-        rig.status();
+        rig.covers();
+        rig.call(
+            "library.coverageSubjects",
+            json!({"measure": "covers", "state": "waiting"}),
+        );
+        rig.call("albums.get", json!({ "ref": of }));
+        rig.call("albums.credits", json!({ "ref": of }));
+        rig.call("artists.get", json!({"artistId": rig.artist_of(1)}));
     }
     assert!(!wakes.has_changed().unwrap());
     let shown = rig.core.artwork().shown.subscribe();
-    assert_eq!(*lock(&rig.core.artwork().looked_at), None);
-    assert_eq!(rig.fakes.asked_archive(), [""; 0]);
-    rig.call("albums.get", json!({"ref": rig.tile(1)["ref"]}));
+    rig.focus(1);
     assert!(wakes.has_changed().unwrap());
+    assert_eq!(rig.fakes.asked_archive(), [""; 0]);
     // It is no other cover, so no player is told again what plays.
     assert!(!shown.has_changed().unwrap());
-    assert!(lock(&rig.core.artwork().looked_at).is_some());
 }
 
 #[tokio::test]
-async fn services_are_named_with_their_switches() {
+async fn providers_are_named_with_their_switches() {
     let lookups = Lookups {
         coverartarchive: false,
         itunes_names: false,
         ..OFF
     };
     let rig = Rig::with(1, Fakes::start(), lookups, "");
-    let status = rig.call("lookups.status", json!({}));
-    let services = status["services"].as_array().unwrap();
-    let keys: Vec<_> = services
-        .iter()
-        .map(|of| of["key"].as_str().unwrap())
-        .collect();
+    let list = rig.call("providers.list", json!({}));
+    let providers = list["providers"].as_array().unwrap().iter();
+    let keys: Vec<_> = providers.map(|of| of["key"].as_str().unwrap()).collect();
     assert_eq!(
         keys,
         [
@@ -119,18 +124,20 @@ async fn services_are_named_with_their_switches() {
         ]
     );
     assert_eq!(
-        services[1],
+        rig.provider("coverartarchive"),
         json!({"key": "coverartarchive", "name": "Cover Art Archive",
+            "capabilities": ["covers"],
             "on": {"value": false, "setBy": "default"}, "paceMs": 1_100,
-            "url": {"value": "https://coverartarchive.org/", "setBy": "default"}})
+            "url": {"value": "https://coverartarchive.org/", "setBy": "default"},
+            "options": {}, "pause": false, "waits": [], "active": []})
     );
-    assert_eq!(services[2]["paceMs"], 3_200);
-    assert_eq!(services[2]["url"]["value"], "https://itunes.apple.com/");
-    assert_eq!(status["artwork"]["searchByNames"]["value"], false);
+    let itunes = rig.provider("itunes");
+    assert_eq!(itunes["paceMs"], 3_200);
+    assert_eq!(itunes["url"]["value"], "https://itunes.apple.com/");
+    assert_eq!(itunes["options"]["searchByNames"]["value"], false);
 }
 
-/// Thirty days later a service that had nothing is asked again. Until then the
-/// stage is idle.
+/// Thirty days later a service that had nothing is asked again.
 #[tokio::test]
 async fn nothing_there_is_asked_again_after_its_days() {
     let fakes = Fakes::start();
@@ -138,11 +145,7 @@ async fn nothing_there_is_asked_again_after_its_days() {
     let mut rig = Rig::started(1, fakes);
     until("asked", || !rig.fakes.asked_itunes().is_empty()).await;
     rig.settled().await;
-    assert_eq!(rig.status()["activity"], json!({"state": "idle"}));
-    assert_eq!(
-        rig.status()["kinds"][0]["states"],
-        json!([{"state": "absent", "count": 1}])
-    );
+    assert_eq!(states(&rig.covers()), "absent 1");
     let plan = rig.plan();
     let ahead = plan.looks_at.unwrap() - Instant::now();
     let days = Duration::from_secs(30 * 24 * 60 * 60);
@@ -163,10 +166,34 @@ async fn nothing_there_is_asked_again_after_its_days() {
     rig.stop().await;
 }
 
+/// An album that nothing leads anywhere from is no album that nobody has a cover of.
+#[tokio::test]
+async fn far_tells_absent_from_never_asked() {
+    let fakes = Fakes::start();
+    fakes.musicbrainz.refuse(&release_id(1), 404);
+    let off = Lookups {
+        itunes_names: false,
+        ..ON
+    };
+    let mut rig = Rig::with(1, fakes, off, "");
+    rig.start();
+    rig.settled().await;
+    assert_eq!(
+        rig.covers()["states"][0]["state"],
+        CoverageState::Blocked.as_str()
+    );
+    rig.stop().await;
+}
+
 impl Rig {
     fn rows_of_jobs(&self) -> Vec<String> {
         let jobs = self.core.with_stores(|stores| stores.server().jobs(100));
         let jobs = jobs.unwrap().unwrap();
         jobs.into_iter().map(|job| job.kind).collect()
+    }
+
+    /// The first artist of the library.
+    fn artist_of(&self, _: u32) -> Value {
+        self.call("artists.list", json!({}))["items"][0]["artistId"].clone()
     }
 }
