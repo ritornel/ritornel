@@ -238,7 +238,7 @@ pub struct Identification {
     /// For a `tie`: what fits, one of each album when a disc named them, and
     /// ten at most.
     pub tied: Vec<MatchedRelease>,
-    /// On a miss with a candidate. Track lists for this and ties are served
+    /// Since contract 26, on a miss with a candidate. Track lists for this and ties are served
     /// separately by `identification.compare`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near: Option<RejectedRelease>,
@@ -515,7 +515,7 @@ pub struct MatchComparisons {
     /// a candidate. Left out when they do not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_artist: Option<String>,
-    /// The difference shown for the closest rejected edition, where one was kept.
+    /// Since contract 26, the difference shown for the closest rejected edition, if kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near_delta: Option<String>,
     /// Whether a rip log or CUE sheet shows that files of the release are the

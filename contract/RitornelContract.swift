@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 25
+public let CONTRACT_VERSION = 26
 public let MIN_CONTRACT_VERSION = 25
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
