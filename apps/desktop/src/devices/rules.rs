@@ -45,6 +45,7 @@ pub(super) struct Found {
     text: String,
     /// Whether the first is added once what is typed is answered.
     adds_first: bool,
+    /// The search for what is typed, until it is answered.
     asking: Option<Task<()>>,
 }
 
@@ -616,15 +617,13 @@ impl DevicesPage {
             return;
         }
         let text = text.trim().to_owned();
-        if text.is_empty() {
+        let net = self.devices.read(cx).net().cloned();
+        let Some(net) = net.filter(|_| !text.is_empty()) else {
             self.found = Found::default();
             cx.notify();
             return;
-        }
-        self.found.adds_first = false;
-        let Some(net) = self.devices.read(cx).net().cloned() else {
-            return;
         };
+        self.found.adds_first = false;
         self.found.asking = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             let client = std::sync::Arc::clone(&net.client);
@@ -637,6 +636,7 @@ impl DevicesPage {
                 .spawn(async move { client.call::<LibrarySearch>(&params).await })
                 .await;
             this.update(cx, |page, cx| {
+                page.found.asking = None;
                 page.found.text = text;
                 page.found.hits.clear();
                 page.found.failed = None;
@@ -654,10 +654,18 @@ impl DevicesPage {
         }));
     }
 
+    /// Looks again in a session that has just begun, and forgets what the last one found.
+    pub(super) fn find_again(&mut self, cx: &mut Context<Self>) {
+        let text = self.field.read(cx).text().to_string();
+        self.find(text, cx);
+    }
+
     /// Adds the first of what is found for the text as it is now, once that is known.
     pub(super) fn add_first_found(&mut self, cx: &mut Context<Self>) {
-        self.found.adds_first = self.found.text != self.field.read(cx).text().trim();
+        self.found.adds_first = self.found.asking.is_some();
         if self.found.adds_first {
+            self.found.hits.clear();
+            cx.notify();
             return;
         }
         let (Some(hit), Some((_, Typing::Find(role)))) =
@@ -731,6 +739,7 @@ impl DevicesPage {
             )
         });
         let note = match (&found.failed, none) {
+            _ if found.adds_first => Some(("Searching…".to_owned(), theme::dim())),
             (Some(why), _) => Some((why.clone(), theme::fail_text())),
             (None, true) => Some((format!("Nothing is called “{}”.", found.text), theme::dim())),
             (None, false) => None,

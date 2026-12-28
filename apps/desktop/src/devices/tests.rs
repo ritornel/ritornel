@@ -594,7 +594,7 @@ impl Fake {
             }),
             "library.search" => json!({
                 "artists": [{
-                    "artistId": ArtistId::from(id(params["text"].as_str().map_or(0, str::len) as u8)),
+                    "artistId": artist_called(params["text"].as_str().unwrap_or_default()),
                     "name": params["text"], "albumCount": 1, "trackCount": 1, "portrait": false,
                 }],
                 "albums": [], "tracks": [], "top": "artists",
@@ -7556,20 +7556,24 @@ fn read_only_skip_retags_chip_is_inert_while_filters_stay_active(cx: &mut TestAp
     );
 }
 
-/// Types `text` into the field that finds a rule to add, as a person would.
-fn type_to_find(open: &mut Open, text: &str) {
-    open.page.update_in(open.cx, |page, window, cx| {
-        if page.typing.is_none() {
-            page.type_into(Typing::Find(DeviceRole::InOrder), "", window, cx);
-        }
-        page.field
-            .update(cx, |field, cx| field.fill(text.to_owned(), cx));
-        page.find(text.to_owned(), cx);
-    });
+/// The artist the invented server finds for `text`.
+fn artist_called(text: &str) -> ArtistId {
+    ArtistId::from(id(text.len() as u8))
 }
 
-fn press_enter(open: &mut Open) {
-    open.page.update(open.cx, |page, cx| page.entered(cx));
+/// The rules of a player, with `text` typed to find one and answered.
+fn finding<'a>(text: &str, cx: &'a mut TestAppContext) -> Open<'a> {
+    cx.update(crate::input::bind_keys);
+    let fake = Fake::with(vec![player(1, "Pocket")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.page.update_in(open.cx, |page, window, cx| {
+        page.type_into(Typing::Find(DeviceRole::InOrder), "", window, cx);
+    });
+    open.cx.simulate_input(text);
+    settle_until(&mut open, |open| open.drawn("found-0"));
+    open
 }
 
 /// Settles until `done`: an answer is on its way for a moment after it was sent.
@@ -7584,48 +7588,70 @@ fn settle_until(open: &mut Open, done: impl Fn(&mut Open) -> bool) {
     }
 }
 
-#[gpui::test]
-fn enter_waits_for_the_answer_to_the_text_as_it_is(cx: &mut TestAppContext) {
-    let fake = Fake::with(vec![player(1, "Pocket")]);
-    let net = hub(&fake);
-    let mut open = open(fake, net, cx);
-    open.act(|devices, cx| devices.show(View::Rules, cx));
-    type_to_find(&mut open, "Moss");
-    settle_until(&mut open, |open| open.drawn("found-0"));
-
-    open.fake.hold("library.search", true);
-    type_to_find(&mut open, "Moss Arcade");
-    press_enter(&mut open);
-    open.settle();
+/// Presses Enter while the search is held, and lets it go once nothing was added.
+fn enter_while_held(open: &mut Open) {
+    let asked = open.fake.asked("library.search").len();
+    open.cx.simulate_keystrokes("enter");
+    settle_until(open, |open| open.fake.asked("library.search").len() > asked);
+    assert!(!open.drawn("found-0"), "an earlier result can be added");
     assert!(open.fake.asked("devices.set").is_empty());
-
     open.fake.hold("library.search", false);
-    settle_until(&mut open, |open| !open.fake.asked("devices.set").is_empty());
-    let added = open.fake.last("devices.set")["rules"].to_string();
-    let found = ArtistId::from(id("Moss Arcade".len() as u8)).to_string();
-    assert!(added.contains(&found), "{added}");
-    assert!(!open.drawn("found-0"));
+}
+
+fn rules_sent(open: &mut Open) -> String {
+    settle_until(open, |open| !open.fake.asked("devices.set").is_empty());
+    open.fake.last("devices.set")["rules"].to_string()
 }
 
 #[gpui::test]
-fn enter_adds_nothing_once_a_search_failed_or_more_was_typed(cx: &mut TestAppContext) {
-    let fake = Fake::with(vec![player(1, "Pocket")]);
-    let net = hub(&fake);
-    let mut open = open(fake, net, cx);
-    open.act(|devices, cx| devices.show(View::Rules, cx));
-    type_to_find(&mut open, "Moss");
-    settle_until(&mut open, |open| open.drawn("found-0"));
+fn enter_waits_for_the_answer_to_what_is_typed(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    open.fake.hold("library.search", true);
+    open.cx.simulate_input(" Arcade");
+    enter_while_held(&mut open);
+    let rules = rules_sent(&mut open);
+    assert!(rules.contains(&artist_called("Moss Arcade").to_string()));
+}
 
+#[gpui::test]
+fn enter_waits_for_a_new_answer_to_the_same_text(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
     let refused = refusal(ErrorCode::Unavailable, "");
     open.fake.refuse("library.search", Some(refused));
-    type_to_find(&mut open, "Moss Arcade");
+    open.cx.simulate_input("x");
+    open.cx.simulate_keystrokes("backspace");
     settle_until(&mut open, |open| !open.drawn("found-0"));
-    press_enter(&mut open);
+    // What failed is not added from the results before it.
+    open.cx.simulate_keystrokes("enter");
+    open.settle();
 
     open.fake.refuse("library.search", None);
-    type_to_find(&mut open, "Salt");
-    press_enter(&mut open);
-    type_to_find(&mut open, "Salt Road");
+    open.fake.hold("library.search", true);
+    open.cx.simulate_input("x");
+    open.cx.simulate_keystrokes("backspace");
+    enter_while_held(&mut open);
+    let rules = rules_sent(&mut open);
+    assert!(rules.contains(&artist_called("Moss").to_string()));
+}
+
+#[gpui::test]
+fn typing_on_takes_back_enter(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    open.fake.hold("library.search", true);
+    open.cx.simulate_input(" Arcade");
+    enter_while_held(&mut open);
+    open.cx.simulate_input("s");
+    settle_until(&mut open, |open| open.drawn("found-0"));
+    assert!(open.fake.asked("devices.set").is_empty());
+}
+
+#[gpui::test]
+fn new_session_takes_back_enter_and_looks_again(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    open.fake.hold("library.search", true);
+    open.cx.simulate_input(" Arcade");
+    enter_while_held(&mut open);
+    open.reconnect();
     settle_until(&mut open, |open| open.drawn("found-0"));
     assert!(open.fake.asked("devices.set").is_empty());
 }
