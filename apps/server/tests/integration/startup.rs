@@ -90,8 +90,9 @@ const STALE_FACTS: &str = "UPDATE source_item_facts SET extractor_version = 1
     WHERE revision_id = (SELECT min(revision_id) FROM source_item_facts)";
 const UNREAD_GAIN: &str = "UPDATE source_item_facts SET gain_read = 0
     WHERE revision_id = (SELECT max(revision_id) FROM source_item_facts)";
+/// The second play: a start looks at the first and the last.
 const STALE_PLAY: &str = "UPDATE play_event SET grouper_version = 1
-    WHERE id = (SELECT min(id) + 1 FROM play_event)";
+    WHERE id = (SELECT id FROM play_event ORDER BY id LIMIT 1 OFFSET 1)";
 
 /// Marks that are wrong all the same, so that a start believes them, are
 /// found out after it: each scan looks at every file and play, though no file
@@ -119,7 +120,7 @@ async fn scan_derives_what_start_missed() {
         }
         server.stop().await.unwrap();
 
-        library.execute(STALE_PLAY, []).unwrap();
+        assert_eq!(library.execute(STALE_PLAY, []).unwrap(), 1);
         let (server, client) = start(&data).await;
         assert_eq!(stale(&library), (0, 0, 1), "the start believed the marks");
         scan(&client, source.source_id).await;
