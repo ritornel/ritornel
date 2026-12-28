@@ -366,7 +366,9 @@ impl Server {
         };
         let policy = Arc::new(run.identification.policy()?);
         let policies = run.artwork.policies()?;
-        let providers = Providers::new(&run, Arc::clone(&policy), &policies)
+        let stored = store.provider_settings()?;
+        let root = dir.root().to_owned();
+        let providers = Providers::new(&run, Arc::clone(&policy), &policies, stored, root)
             .with_lastfm(run.lastfm, dir.root());
         #[cfg(feature = "transcode")]
         let transcodes = Arc::new(Transcodes {
@@ -448,12 +450,10 @@ impl Server {
         background.spawn(crate::imports::sweep(Arc::clone(&core)));
         background.spawn(Arc::clone(&core).run_color_fill());
         background.spawn(crate::search_warm::run(Arc::clone(&core)));
-        background.spawn(crate::identifying::run(Arc::clone(&core), policy));
-        background.spawn(crate::crediting::run(Arc::clone(&core)));
-        background.spawn(crate::artwork::run(Arc::clone(&core)));
+        background.spawn(crate::reconciler::run(Arc::clone(&core), policy));
         background.spawn(crate::artwork::looks(Arc::clone(&core)));
         background.spawn(crate::artwork::follow(Arc::clone(&core)));
-        background.spawn(crate::lookup_hints::run(Arc::clone(&core)));
+        background.spawn(crate::provider_hints::run(Arc::clone(&core)));
 
         // The server answers, so a client may be told where it is.
         let server_json = ServerJson::publish(

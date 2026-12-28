@@ -1,6 +1,5 @@
 //! What a catalogue replied about the library's discs, kept as it came,
-//! and the facts read from it; and the switch that lets the library be
-//! asked about at all. See "MusicBrainz lookups" in
+//! and the facts read from it. See "MusicBrainz lookups" in
 //! docs/internals/corrections.md.
 //!
 //! The server asks the catalogue over the network and hands the replies here to keep.
@@ -16,10 +15,6 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::walk::folder_of;
 use crate::{Catalog, Error, Id, WriteRequest, Written};
-
-/// The setting that says whether the library may be asked about. Absent
-/// is off.
-const LOOKUPS_SETTING: &str = "curation.lookups";
 
 /// One reply to keep: what was asked about, its status and its body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,16 +69,6 @@ impl AskedOwned {
             includes: &self.includes,
         }
     }
-}
-
-fn setting(connection: &Connection, key: &str) -> Result<Option<String>, Error> {
-    Ok(connection
-        .query_row(
-            "SELECT value_json FROM library_setting WHERE key = ?1",
-            [key],
-            |row| row.get(0),
-        )
-        .optional()?)
 }
 
 type CurrentReply = (i64, u16, [u8; 32]);
@@ -233,49 +218,7 @@ fn albums(
     Ok(by_key)
 }
 
-pub(crate) fn lookups_enabled_in(connection: &Connection) -> Result<bool, Error> {
-    Ok(setting(connection, LOOKUPS_SETTING)?.is_some_and(|value| value == "true"))
-}
-
 impl Catalog {
-    /// Whether the library may be asked about.
-    pub fn lookups_enabled(&self) -> Result<bool, Error> {
-        Ok(self.lookups_set()? == Some(true))
-    }
-
-    /// Whether the library may be asked about, as a call last set it:
-    /// `None` when none has, and it may not.
-    pub fn lookups_set(&self) -> Result<Option<bool>, Error> {
-        self.read(|connection| {
-            Ok(setting(connection, LOOKUPS_SETTING)?.map(|value| value == "true"))
-        })
-    }
-
-    /// Says whether the library may be asked about. `receipt` is given the
-    /// revision, and returns the result to store and answer with.
-    pub fn set_lookups<R>(
-        &self,
-        request: WriteRequest,
-        enabled: bool,
-        receipt: R,
-    ) -> Result<Written, Error>
-    where
-        R: FnOnce(i64) -> String + Send + 'static,
-    {
-        let scoped = request
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
-            .search_when_marked();
-        self.write(scoped, move |write| {
-            crate::resolver_task::set_setting(
-                write.connection(),
-                LOOKUPS_SETTING,
-                if enabled { "true" } else { "false" },
-                write.rev(),
-            )?;
-            Ok(receipt(write.rev()))
-        })
-    }
-
     /// The disc IDs of one album, each once, in the order of their folders:
     /// those of the folders a release's files are in, or of one folder of
     /// a root, named by its name or else the only root that has it.

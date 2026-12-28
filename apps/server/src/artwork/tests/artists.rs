@@ -5,6 +5,7 @@ use image::{DynamicImage, Rgb, RgbImage};
 
 use super::*;
 use crate::dispatch::corrections::tests::aiff;
+use crate::testing::states as states_of;
 
 mod people;
 
@@ -299,7 +300,7 @@ impl Rig {
                 return false;
             };
             let event = event.params.map(serde_json::from_value);
-            matches!(event, Some(Ok(Event::Lookups)))
+            matches!(event, Some(Ok(Event::Providers)))
         })
     }
 
@@ -587,15 +588,69 @@ mod asking {
         );
         rig.settled().await;
         assert_eq!(rig.fakes.asked_about_artists(), [0; 5]);
-        for kind in &rig.status()["kinds"].as_array().unwrap()[1..] {
-            assert_eq!(kind["subjects"], 0);
+        for measure in ["portraits", "headers"] {
+            assert_eq!(states_of(&rig.coverage(measure)), "blocked 1");
         }
         rig.stop().await;
     }
 
+    /// What failed by the IDs of before holds nothing back, neither once two artists are one
+    /// nor once they are two again.
+    #[tokio::test]
+    async fn joined_artist_is_asked_for_by_all_of_their_ids() {
+        let other = release_id(77);
+        let mut rig = Rig::over(Fakes::start(), ON, "", |music| {
+            write_by(music, "Low Tide", "Wren Calloway", Some(ARTIST));
+            write_by(music, "High Tide", "Wren C.", Some(&other));
+        });
+        let db = rusqlite::Connection::open(rig.scratch.path().join("data/library.db")).unwrap();
+        let artist = |mbid: &str| {
+            let of = "SELECT a.id, a.public_uuid FROM artist a JOIN artist_key k
+                      ON k.artist_id = a.id WHERE k.key_value = ?1";
+            let row =
+                |row: &rusqlite::Row<'_>| Ok((row.get::<_, i64>(0)?, Id::from_bytes(row.get(1)?)));
+            db.query_row(of, [mbid], row).unwrap()
+        };
+        let ((stays, id), (goes, _)) = (artist(ARTIST), artist(&other));
+        let needed = |rig: &Rig| {
+            let of = ArtworkOf::Portrait(id);
+            let record = rig
+                .core
+                .with_library(|_, library| library.artwork_record(of));
+            let wanted = Wanted::new(record.unwrap().unwrap().unwrap());
+            let need = wanted.need("musicbrainz", Operation::Links, &[]);
+            (wanted.record.ids.len(), need)
+        };
+        let waits = |rig: &Rig, need| rig.core.reconciler().attempts.until(need).is_some();
+        let fail = async |rig: &Rig, need: &Need| {
+            let attempts = &rig.core.reconciler().attempts;
+            attempts.failed(&rig.core, need, "timeout".to_owned()).await;
+        };
+        let (ids, alone) = needed(&rig);
+        assert_eq!(ids, 1);
+        fail(&rig, &alone).await;
+        db.execute(
+            "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             VALUES (?1, 'artist', ?2, 1)",
+            [goes, stays],
+        )
+        .unwrap();
+        let (ids, joined) = needed(&rig);
+        assert_eq!(ids, 2);
+        assert_ne!(joined, alone);
+        assert!(!waits(&rig, &joined));
+        fail(&rig, &joined).await;
+        rig.open_again(ON, "");
+        assert!(waits(&rig, &joined));
+        db.execute("DELETE FROM entity_successor WHERE entity_id = ?1", [goes])
+            .unwrap();
+        // It is what failed first, and not what failed by both.
+        assert_eq!(needed(&rig), (1, alone));
+    }
+
     /// What they have stands for nobody, or is none at all.
     #[tokio::test]
-    async fn artist_with_no_id_of_their_own_is_not_counted() {
+    async fn artist_with_no_id_of_their_own_is_asked_about_nowhere() {
         for id in ["89ad4ac3-39f7-470e-963a-56509c546377", "no-id"] {
             let mut rig = by_artist(Fakes::start(), Some(ARTIST));
             // No scan takes the second from a file.
@@ -606,14 +661,13 @@ mod asking {
             drop(db);
             rig.start();
             rig.settled().await;
-            let counted = |rig: &Rig| {
-                let kinds = rig.status()["kinds"].as_array().unwrap()[1..].to_vec();
-                kinds.into_iter().map(|kind| kind["subjects"].clone())
+            let states = |rig: &Rig| {
+                ["portraits", "headers"].map(|measure| states_of(&rig.coverage(measure)))
             };
-            assert!(counted(&rig).all(|subjects| subjects == 0), "{id}");
+            assert_eq!(states(&rig), ["blocked 1"; 2], "{id}");
             assert_eq!(rig.fakes.asked_about_artists(), [0; 5]);
             rig.reopen(OFF, "").await;
-            assert!(counted(&rig).all(|subjects| subjects == 0), "{id}");
+            assert_eq!(states(&rig), ["off 1"; 2], "{id}");
         }
     }
 
@@ -628,18 +682,15 @@ mod asking {
         rig.fakes.is_a(json!("Person"), Some("Q42"), None);
         rig.fakes.has_commons((1300, 900), &square(300, GREEN));
         // On a thread of its own, as one that waits for itself never ends.
-        let (core, services) = (
-            Arc::clone(&rig.core),
-            rig.core.services.providers.artwork.clone(),
-        );
+        let core = Arc::clone(&rig.core);
         let (done, planned) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let plan = plan(&core, &services.unwrap()).unwrap();
-            done.send(plan.now.len())
+            let plan = plan(&core).unwrap();
+            done.send(plan.ready.values().flatten().count())
         });
         let planned = planned.recv_timeout(Duration::from_secs(60));
-        // The portrait and the header.
-        assert_eq!(planned.expect("never planned"), 2);
+        // The portrait, and the header after it.
+        assert_eq!(planned.expect("never planned"), 1);
         rig.start();
         rig.settled().await;
         assert_eq!(rig.fakes.asked_about_artists()[0], 2);
@@ -690,7 +741,7 @@ mod asking {
         rig.settled().await;
         assert!(is_near(rig.middle().await, BLUE));
         std::fs::remove_dir_all(rig.scratch.path().join("pictures").join(ARTIST)).unwrap();
-        let wakes = rig.core.artwork().wakes.subscribe();
+        let wakes = rig.core.reconciler().woken();
         assert_eq!(rig.imports_folder()["dropped"], 1);
         assert!(wakes.has_changed().unwrap());
         until("fetched", || rig.artist().portrait_source.is_some()).await;
@@ -706,14 +757,14 @@ mod asking {
         });
         rig.imports(&square(200, BLUE));
         rig.start();
-        assert_eq!(rig.status()["kinds"][1]["subjects"], 0);
+        assert_eq!(states_of(&rig.coverage("portraits")), "local 1");
         std::fs::remove_dir_all(rig.scratch.path().join("pictures").join(ARTIST)).unwrap();
         // Whatever was to be told before.
         rig.pass_time(Duration::from_secs(60)).await;
         rig.told_of_counts();
         assert_eq!(rig.imports_folder()["dropped"], 1);
         until("told", || rig.told_of_counts()).await;
-        assert_eq!(rig.status()["kinds"][1]["subjects"], 1);
+        assert_eq!(states_of(&rig.coverage("portraits")), "off 1");
         rig.stop().await;
     }
 
@@ -759,10 +810,7 @@ mod asking {
         let offers = rig.artist_offers("artist_portrait");
         assert!(states(&offers).iter().all(|(_, state)| *state == "not_now"));
         assert_eq!(states(&offers).len(), 4);
-        assert_eq!(
-            rig.status()["kinds"][1]["states"],
-            json!([{"state": "failed", "count": 1}])
-        );
+        assert_eq!(states_of(&rig.coverage("portraits")), "failed 1");
         rig.fakes.is_a(json!("Person"), None, None);
         rig.pass_time(HOUR + Duration::from_secs(60)).await;
         rig.settled().await;
@@ -803,32 +851,125 @@ mod asking {
         fakes.has_commons((1300, 900), &square(300, GREEN));
         let mut rig = started(fakes).await;
         assert!(is_near(rig.middle().await, GREEN));
-        let services = rig.call("lookups.status", json!({}))["services"].clone();
-        let mut services = services.as_array().unwrap().iter();
-        let audiodb = services.find(|of| of["key"] == "theaudiodb").unwrap();
-        assert_eq!(audiodb["token"], "refused");
+        let audiodb = rig.provider("theaudiodb");
+        assert_eq!(audiodb["credential"]["state"], "refused");
         rig.looked_at("artist_header").await;
         assert_eq!(rig.fakes.theaudiodb.seen().len(), 1);
         rig.stop().await;
     }
 
+    /// The request goes with the key that it was made with, and is made again with the
+    /// other. It is no failure of the artist's.
     #[tokio::test]
-    async fn status_has_each_kind_and_service() {
+    async fn replaced_key_goes_on_with_what_was_under_way() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        fakes.has_fanart(&[square(300, RED)], &[]);
+        let list = format!("music/{ARTIST}");
+        let held = fakes.fanarttv.hold(&list);
+        let mut rig = by_artist(fakes, Some(ARTIST));
+        rig.start();
+        until("asked", || !rig.fakes.fanarttv.seen().is_empty()).await;
+        rig.sets(json!({"key": "fanarttv", "credential": "SECOND"}));
+        rig.settled().await;
+        assert_eq!(rig.middle().await, Some(RED));
+        let seen = rig.fakes.fanarttv.seen().into_iter();
+        let keys: Vec<_> = seen
+            .filter(|seen| seen.path.contains(&list))
+            .map(|seen| seen.header("api-key").unwrap().to_owned())
+            .collect();
+        assert_eq!(keys, ["SENTINEL", "SECOND"]);
+        assert_eq!(rig.failures(), 0);
+        drop(held);
+        rig.stop().await;
+    }
+
+    /// Nothing more is sent to it, and nobody goes on trying.
+    #[tokio::test]
+    async fn service_switched_off_meanwhile_is_let_go() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        fakes.has_fanart(&[square(300, RED)], &[]);
+        let list = format!("music/{ARTIST}");
+        let held = fakes.fanarttv.hold(&list);
+        let mut rig = by_artist(fakes, Some(ARTIST));
+        rig.start();
+        until("asked", || !rig.fakes.fanarttv.seen().is_empty()).await;
+        rig.sets(json!({"key": "fanarttv", "on": false}));
+        drop(held);
+        rig.settled().await;
+        assert_eq!(rig.fakes.fanarttv.seen().len(), 1);
+        assert_eq!(rig.middle().await, None);
+        rig.stop().await;
+    }
+
+    /// Each kind of picture goes by those that have it, whatever others are asked for.
+    #[tokio::test]
+    async fn kind_that_nobody_is_asked_for_says_why() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        let mut rig = started(fakes).await;
+        let states = |rig: &Rig| {
+            let states = ["covers", "portraits", "headers"];
+            states.map(|measure| states_of(&rig.coverage(measure)))
+        };
+        assert_eq!(states(&rig), ["absent 1", "absent 1", "absent 1"]);
+        for key in ["fanarttv", "theaudiodb", "wikimedia"] {
+            rig.sets(json!({"key": key, "on": false}));
+        }
+        // Discogs has portraits and no headers.
+        rig.settled().await;
+        assert_eq!(states(&rig), ["absent 1", "absent 1", "off 1"]);
+        lock(&rig.core.reconciler().availability)
+            .denied
+            .insert("discogs");
+        assert_eq!(states(&rig), ["absent 1", "credential_refused 1", "off 1"]);
+        // With its key gone Fanart.tv has none, whoever else is off.
+        rig.sets(json!({"key": "fanarttv", "on": true, "credential": null}));
+        assert_eq!(
+            states(&rig),
+            ["absent 1", "credential_refused 1", "no_credential 1"]
+        );
+        for key in ["coverartarchive", "itunes", "discogs"] {
+            rig.sets(json!({"key": key, "on": false}));
+        }
+        assert_eq!(
+            states(&rig),
+            ["off 1", "no_credential 1", "no_credential 1"]
+        );
+        rig.stop().await;
+    }
+
+    /// Their links would be asked for first, which are of no use then.
+    #[tokio::test]
+    async fn unlinked_artist_waits_for_nobody_that_cannot_be_asked() {
+        let rig = by_artist(Fakes::start(), Some(ARTIST));
+        let told = |measure| {
+            let of = rig.coverage(measure);
+            (states_of(&of), of["outstanding"].clone())
+        };
+        assert_eq!(told("portraits"), ("waiting 1".into(), json!(1)));
+        assert_eq!(told("headers"), ("waiting 1".into(), json!(1)));
+        for key in ["theaudiodb", "wikimedia", "discogs"] {
+            rig.sets(json!({"key": key, "on": false}));
+        }
+        rig.sets(json!({"key": "fanarttv", "credential": null}));
+        assert_eq!(told("portraits"), ("no_credential 1".into(), json!(0)));
+        assert_eq!(told("headers"), ("no_credential 1".into(), json!(0)));
+        rig.sets(json!({"key": "fanarttv", "on": false}));
+        assert_eq!(told("portraits"), ("off 1".into(), json!(0)));
+        assert_eq!(told("headers"), ("off 1".into(), json!(0)));
+    }
+
+    #[tokio::test]
+    async fn coverage_has_each_kind_of_picture() {
         let fakes = Fakes::start();
         fakes.is_a(json!("Person"), None, None);
         fakes.has_fanart(&[square(300, RED)], &[]);
         let mut rig = started(fakes).await;
-        let kinds = rig.status()["kinds"].clone();
-        let of = |kind: &str, state: &str| {
-            json!({"kind": kind, "subjects": 1, "outstanding": 0,
-                "states": [{"state": state, "count": 1}]})
-        };
-        let expected = [
-            of("cover", "absent"),
-            of("portrait", "fetched"),
-            of("header", "absent"),
-        ];
-        assert_eq!(kinds, json!(expected));
+        let states = ["covers", "portraits", "headers"];
+        let states = states.map(|measure| states_of(&rig.coverage(measure)));
+        assert_eq!(states, ["absent 1", "fetched 1", "absent 1"]);
         // Without a key of the program's Fanart.tv is not asked.
         rig.stop().await;
         let run = Run {
@@ -836,7 +977,7 @@ mod asking {
             artist_keys: ArtistKeys::find(|_| None, Path::new("")),
             ..Default::default()
         };
-        let lookups = Providers::lookups(
+        let lookups = Providers::of(
             &run,
             run.lookups.enabled,
             None,
@@ -874,8 +1015,7 @@ mod choices {
         let mut rig = choosing().await;
         assert!(is_near(rig.middle().await, BLUE));
         assert_eq!(rig.artist().portrait_source, None);
-        // It is not among those that one is wanted for.
-        assert_eq!(rig.status()["kinds"][1]["subjects"], 0);
+        assert_eq!(states_of(&rig.coverage("portraits")), "local 1");
         assert_eq!(rig.sizes("artist_portrait"), [""; 0]);
         rig.stop().await;
     }
@@ -1085,8 +1225,7 @@ mod choices {
         let mut services = rig.fakes.services(ON, "");
         services.providers.artwork.as_mut().unwrap().cuts_artists = false;
         (rig.core, rig.session) = reopened(&rig.core, &rig.scratch, services);
-        let services = rig.core.services.providers.artwork.clone().unwrap();
-        assert!(plan(&rig.core, &services).unwrap().picks.is_empty());
+        assert!(rig.plan().ready.is_empty());
         let offers = rig.artist_offers(kind);
         assert_eq!(offers["pickState"], "off");
         let command = CommandId::from(rig.core.new_id().unwrap());
@@ -1150,18 +1289,18 @@ async fn release_credits_wake_both_artist_lookups() {
         ["attached"]
     );
     assert_eq!(rig.fakes.asked_about_artists(), [0; 5]);
-    let wakes = rig.core.artwork().wakes.subscribe();
+    let wakes = rig.core.reconciler().woken();
     release["artist-credit"][0]["artist"]["id"] = json!(ARTIST);
     crate::crediting::tests::store_release(&rig.core, release).await;
     assert!(wakes.has_changed().unwrap());
-    rig.core.crediting().wake();
+    rig.core
+        .reconciler()
+        .wake(crate::reconciler::Stage::Credits);
     rig.settled().await;
     assert!(is_near(rig.middle().await, RED));
     assert_eq!(rig.sizes("artist_header"), ["1200 x 400"]);
-    let kinds = rig.status()["kinds"].clone();
-    for kind in &kinds.as_array().unwrap()[1..] {
-        assert_eq!(kind["subjects"], 1);
-        assert_eq!(kind["states"], json!([{"state":"fetched","count":1}]));
+    for measure in ["portraits", "headers"] {
+        assert_eq!(states_of(&rig.coverage(measure)), "fetched 1");
     }
     let kind = "artist_portrait";
     let offers = rig.looked_at(kind).await;
@@ -1202,8 +1341,11 @@ async fn look_retries_a_missing_pick_from_the_second_alias() {
     rig.fakes.has_fanart(&[], &[]);
     rig.lose_pictures_and_offers().await;
     assert!(rig.sizes(kind).is_empty());
-    let services = rig.core.services.providers.artwork.as_ref().unwrap();
-    assert_eq!(plan(&rig.core, services).unwrap().picks.len(), 1);
+    let plan = rig.plan();
+    let picks = plan.ready.values().flatten().filter(
+        |task| matches!(task, Task::Picture(search) if matches!(**search, Search::Pick(_))),
+    );
+    assert_eq!(picks.count(), 1);
 
     // Only the interactive look can recover the picture, now absent from the offers.
     let worker = tokio::spawn(looks(Arc::clone(&rig.core)));

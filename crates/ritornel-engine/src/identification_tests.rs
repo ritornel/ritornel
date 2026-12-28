@@ -294,6 +294,10 @@ struct Fake {
     found: Vec<FoundRelease>,
     /// The editions of each album.
     albums: BTreeMap<String, Vec<DiscRelease>>,
+    /// How many editions of an album it lists before it knows none.
+    ends_after: Option<u32>,
+    /// Whether the first edition of an album is gone once its first page was given.
+    loses_first: bool,
     broken: Option<String>,
     /// Whether it answers with its releases in turn, whatever is asked for, as
     /// a service does that has made one release of several.
@@ -399,6 +403,9 @@ impl AlbumSource for Fake {
             };
             self.ask(&format!("editions of {}{after}", album.value), priority)?;
             let all = self.albums.get(&album.value);
+            let all = all.filter(|_| self.ends_after.is_none_or(|end| offset < end));
+            let gone = usize::from(self.loses_first && offset > 0);
+            let all = all.map(|all| &all[gone..]);
             Ok(all.map(|all| AlbumReleases {
                 releases: all.iter().skip(offset as usize).take(25).cloned().collect(),
                 offset,
@@ -530,8 +537,9 @@ async fn by(policy: &Policy, evidence: &Evidence, fake: &Fake) -> Result<Identif
         releases: &[fake],
         discs: fake,
         albums: fake,
+        priority: &|| Priority::Background,
     };
-    identify(evidence, policy, services, &mut 0, &mut Vec::new()).await
+    identify(evidence, policy, services, &mut Vec::new()).await
 }
 
 async fn found(evidence: &Evidence, fake: &Fake) -> Identified {
@@ -1318,13 +1326,24 @@ async fn incomplete_answer_suggests_and_never_attaches() {
         panic!("{asked_about:?}");
     };
     assert_eq!((asked_about.step, of.complete), (Some("toc"), false));
-    // Two albums are a tie, and one that does not fit is nothing.
+    // Two albums are a tie. That one does not fit says nothing of those that were left out.
     let mut other = pressing("2", "h", 1987, &[&FIRST]);
     let tie = found(&evidence, &cut_off(&[one, other.clone()])).await;
     assert_eq!(tied(tie).0, "toc");
     other.title = "Copper Hours".to_owned();
-    let none = found(&evidence, &cut_off(&[other])).await;
-    assert_eq!(none, nothing(Some("toc"), Misfit::Album));
+    let failed = found_by("", &evidence, &cut_off(&[other])).await;
+    assert_eq!(failed.unwrap_err().step, "toc");
+}
+
+/// Nothing is sent about a disc that there cannot be.
+#[tokio::test]
+async fn impossible_disc_is_no_evidence() {
+    let mut impossible = only(&ripped());
+    impossible.discs[0].tocs[0].lead_out = 0;
+    let silent = Fake::default();
+    let none = found(&impossible, &silent).await;
+    assert_eq!(none, nothing(None, Misfit::NoEvidence));
+    assert!(asked(&silent).is_empty());
 }
 
 /// By the policy file itself, with nothing laid over it.
@@ -1578,87 +1597,6 @@ async fn outcomes_of_the_steps_change_the_label_alone() {
     }
 }
 
-/// Only a usable answer starts the count again, whatever comes of the release.
-#[tokio::test]
-async fn unanswered_lookups_are_counted_in_a_row() {
-    let count_by = async |policy: &str, evidence: &Evidence, fake: &Fake| {
-        let services = Services {
-            releases: &[fake],
-            discs: fake,
-            albums: fake,
-        };
-        let policy = Policy::effective(&policy.parse().unwrap()).unwrap();
-        let mut unanswered = 3;
-        let _ = identify(
-            evidence,
-            &policy,
-            services,
-            &mut unanswered,
-            &mut Vec::new(),
-        )
-        .await;
-        unanswered
-    };
-    let count = async |evidence: &Evidence, fake: &Fake| {
-        count_by("search.on = false", evidence, fake).await
-    };
-    let (named, fake) = tagged(&FIRST);
-    assert_eq!(count(&named, &fake).await, 0);
-    // That it knows no such disc is an answer.
-    let ripped = only(&ripped());
-    assert_eq!(count(&ripped, &Fake::default()).await, 0);
-    // Nothing was looked up.
-    let mut bare = ripped.clone();
-    bare.discs.clear();
-    assert_eq!(count(&bare, &fake).await, 3);
-    let broken = |id: String| Fake {
-        broken: Some(id),
-        ..Fake::default()
-    };
-    let disc = disc_id(&FIRST);
-    assert_eq!(count(&ripped, &broken(disc.clone())).await, 4);
-    // The first lookup was answered, and the second was not.
-    let close_to = format!("close to {disc}");
-    assert_eq!(count(&ripped, &broken(close_to)).await, 1);
-    // An answer that contradicts itself is of no use.
-    let one = pressing("1", "g", 1987, &[&FIRST]);
-    let two = [one.clone(), pressing("1", "h", 1987, &[&FIRST])];
-    assert_eq!(count(&ripped, &known(&two)).await, 4);
-    assert_eq!(count(&ripped, &close(&two)).await, 1);
-    let mut twice = releases(&["c", "c"]);
-    twice.merged = true;
-    twice.releases[1].version_notes.push("Live".to_owned());
-    let both = carrying(&[(MUSICBRAINZ, "a"), (MUSICBRAINZ, "b")]);
-    assert_eq!(count(&both, &twice).await, 1);
-    // The disc has two IDs. An answer about the first is one, whatever comes
-    // of the second.
-    let mut both = ripped.clone();
-    both.discs[0].tocs.push(toc(&FIRST, 30));
-    let only_first = broken(shifted(&FIRST));
-    assert_eq!(count(&both, &only_first).await, 1);
-    let mut contradicts = known(&two[..1]);
-    contradicts.discs.insert(shifted(&FIRST), two[1..].to_vec());
-    assert_eq!(count(&both, &contradicts).await, 1);
-    // No disc can have this, so nothing is sent about it.
-    let mut impossible = ripped.clone();
-    impossible.discs[0].tocs[0].lead_out = 0;
-    let silent = Fake::default();
-    assert_eq!(count(&impossible, &silent).await, 3);
-    assert!(asked(&silent).is_empty());
-    assert_eq!(
-        found(&impossible, &silent).await,
-        nothing(None, Misfit::NoEvidence)
-    );
-    // Nor does it start the count again on the way to a disc that fails.
-    let mut half = only(&set());
-    half.discs[0].tocs[0].lead_out = 0;
-    assert_eq!(count(&half, &broken(disc_id(&SECOND))).await, 4);
-    // By the contents alone.
-    let alone = "disc_id.on = false\nsearch.on = false";
-    assert_eq!(count_by(alone, &ripped, &Fake::default()).await, 0);
-    assert_eq!(count_by(alone, &ripped, &close(&two)).await, 4);
-}
-
 /// What each service is asked for is read by a reader of its own.
 #[test]
 fn decision_is_made_under_the_version_of_every_reader() {
@@ -1667,6 +1605,7 @@ fn decision_is_made_under_the_version_of_every_reader() {
         releases: &[&fake, &fake],
         discs: &fake,
         albums: &fake,
+        priority: &|| Priority::Background,
     };
     let policy = Policy::shipped().unwrap();
     let key = DiscSource::description(&fake).key;

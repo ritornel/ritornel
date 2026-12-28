@@ -1,6 +1,7 @@
 //! The way down the keys to the picture to show, and what the cover of an album has to
 //! look like to end it.
 
+use super::policy::has_several_fronts;
 use super::{ArtworkRole, At, Key, MIN_OWN_COVER_PX, NextStep, Offered, OwnArt, Picture};
 
 /// How many pixels wide and high a picture is.
@@ -12,7 +13,7 @@ const SMALL: u32 = MIN_OWN_COVER_PX;
 /// What a cover has that ends the search for a larger one.
 const LARGE: u32 = 500;
 
-/// How many fronts of the Cover Art Archive are looked at by one key, from the first that
+/// How many fronts of a source that has several are looked at by one key, from the first that
 /// can show. One that was dropped counts too. Some releases have dozens.
 const FRONTS: usize = 4;
 
@@ -141,7 +142,7 @@ impl<F: FnMut(Option<i64>) -> bool> Search<F> {
         offers: &[Offered],
     ) -> Result<(), NextStep> {
         let is_cover = self.role == ArtworkRole::Cover;
-        let of_archive = is_cover && by.kind.is_of_archive();
+        let has_several = is_cover && has_several_fronts(&by.source, by.kind);
         let mut end = offers.len();
         for (offer, is) in offers.iter().enumerate() {
             if offer >= end {
@@ -150,10 +151,10 @@ impl<F: FnMut(Option<i64>) -> bool> Search<F> {
             let Some(mut cover) = self.judged(At { key, offer }, *is)? else {
                 continue;
             };
-            if of_archive {
+            if has_several {
                 end = end.min(offer + FRONTS);
             }
-            if of_archive && cover.is_askew() {
+            if has_several && cover.is_askew() {
                 // One that cannot be had now is not waited for, as there is one to show.
                 let others = offers.iter().enumerate().take(end).skip(offer + 1);
                 for (offer, is) in others {

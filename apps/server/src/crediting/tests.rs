@@ -7,7 +7,7 @@ use std::time::Duration;
 use ritornel_contract::{CommandId, Frame, Request, RequestId, RpcError};
 use ritornel_discogs::fake::FakeDiscogs;
 use ritornel_discogs::{Discogs, Token};
-use ritornel_engine::{Id, JobState, ScanSettings, SystemClock};
+use ritornel_engine::{Id, ScanSettings, SystemClock};
 use ritornel_musicbrainz::MusicBrainz;
 use ritornel_musicbrainz::fake::FakeMusicBrainz;
 use ritornel_source::PictureSource;
@@ -19,7 +19,7 @@ use crate::config::Lookups;
 use crate::dispatch::CoreServices;
 use crate::dispatch::corrections::tests::scanned_with;
 use crate::identifying::tests::{
-    fitting_release, policy, release_id, reopened, until, write_tagged,
+    fitting_release, idle, pass_time, policy, release_id, reopened, until, write_tagged,
 };
 use crate::jobs::Worker;
 use crate::providers::{Providers, services_over};
@@ -122,13 +122,12 @@ fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) ->
         discogs,
         ..Default::default()
     };
+    let policies = run.artwork.policies().unwrap();
+    let mut providers = Providers::of(&run, run.lookups.enabled, Some(source), &policies);
+    // Nobody is asked for pictures here.
+    providers.artwork = None;
     CoreServices {
-        providers: Providers::lookups(
-            &run,
-            run.lookups.enabled,
-            Some(source),
-            &run.artwork.policies().unwrap(),
-        ),
+        providers,
         policy: Some(policy("")),
         ..CoreServices::default()
     }
@@ -167,18 +166,17 @@ impl Rig {
         }
     }
 
-    /// Runs the worker and both tasks, as a server does.
+    /// Runs the worker and the reconciler, as a server does.
     fn start(&mut self) {
         self.boots += 1;
         let boot = Id::from_bytes([self.boots; 16]);
         self.core
             .with_stores(|stores| stores.server().requeue_jobs_of_other_runs(boot).unwrap());
         let worker = Worker::start(Arc::clone(&self.core), boot, ScanSettings::default());
-        let identifying = crate::identifying::run(Arc::clone(&self.core), policy(""));
+        let reconciler = crate::reconciler::run(Arc::clone(&self.core), policy(""));
         let tasks = vec![
-            tokio::spawn(identifying),
-            tokio::spawn(run(Arc::clone(&self.core))),
-            tokio::spawn(crate::lookup_hints::run(Arc::clone(&self.core))),
+            tokio::spawn(reconciler),
+            tokio::spawn(crate::provider_hints::run(Arc::clone(&self.core))),
         ];
         self.running = Some((worker.unwrap(), tasks));
     }
@@ -204,7 +202,12 @@ impl Rig {
         (self.core, self.session) = reopened(&self.core, &self.scratch, services);
     }
 
+    /// Starts it again later, once whatever failed may be asked for again.
     async fn restart(&mut self, with: With) {
+        self.crash(with).await;
+        self.core
+            .with_stores(|stores| stores.server().provider_failures(i64::MAX).unwrap());
+        // It reads what failed as it opens.
         self.crash(with).await;
         self.start();
     }
@@ -225,16 +228,6 @@ impl Rig {
             .unwrap();
     }
 
-    /// The jobs that fetched credits, the last first.
-    fn jobs(&self) -> Vec<Job> {
-        let jobs = self
-            .core
-            .with_stores(|stores| stores.server().jobs(100).unwrap());
-        let mut jobs = jobs.unwrap();
-        jobs.retain(|job| job.kind == JOB);
-        jobs
-    }
-
     fn read(&self) -> Credited {
         let read = self
             .core
@@ -245,18 +238,19 @@ impl Rig {
     /// Waits until every album is matched, and nothing of theirs is left to be
     /// asked now.
     async fn settled(&self, albums: usize) {
-        until("fetched all that there is", || {
-            // Each looked at once the one before holds, as they come about in
-            // this order.
-            if self.read().albums.len() != albums {
-                return false;
-            }
-            let left = self
-                .core
-                .with_library(|_, library| left(&self.core, library).unwrap().0);
-            left.unwrap().now.is_empty() && self.jobs().iter().all(|job| job.state.ended())
-        })
-        .await;
+        until("matched every album", || self.read().albums.len() == albums).await;
+        // Its end wakes the other.
+        idle(&self.core).await;
+        assert_eq!(self.read().albums.len(), albums);
+    }
+
+    /// What there is to do, as it is worked out now.
+    fn plan(&self) -> Plan {
+        plan(&self.core).unwrap()
+    }
+
+    fn wake(&self) {
+        self.core.reconciler().wake(Stage::Credits);
     }
 
     /// The editions that the credits of the album number `n` are taken from.
@@ -338,19 +332,19 @@ impl Rig {
         response.outcome.unwrap()
     }
 
-    /// Lets this much time pass for a task that has nothing to do.
+    /// What `library.coverage` says of the credits.
+    fn coverage(&self) -> Value {
+        crate::testing::measure(&self.call("library.coverage", json!({})), "credits")
+    }
+
+    /// Has a client open the page of this release, and leaves it open.
+    fn focus(&self, release: &str) {
+        let subject = json!({"type": "release", "id": release});
+        self.call("focus", json!({ "subject": subject }));
+    }
+
     async fn pass_time(&self, time: Duration) {
-        let looked = self.core.in_flight_rx();
-        until("rested", || *looked.borrow() == 0).await;
-        tokio::time::pause();
-        // sleep: on the paused clock, which passes only once the tasks wait
-        // for their next turn.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        tokio::time::advance(time).await;
-        // sleep: the same, so that what the time has woken has started its
-        // job, or has none to start.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        tokio::time::resume();
+        pass_time(&self.core, time).await;
     }
 }
 
@@ -393,10 +387,6 @@ async fn album_has_its_release_and_then_its_editions() {
     for id in [first, second, third] {
         let kept = rig.stored("discogs:release", id).unwrap().unwrap();
         assert_eq!(kept.edition.value, id.to_string());
-    }
-    for job in rig.jobs() {
-        assert_eq!(job.state, JobState::Succeeded, "{job:?}");
-        assert_eq!(job.total, Some(job.done));
     }
     rig.stop().await;
 }
@@ -444,10 +434,10 @@ async fn restart_before_the_choice_keeps_the_linked_edition() {
     rig.stop().await;
 }
 
-/// The newest album comes first of those played alike, and no edition is asked
-/// for while a release is left.
+/// The newest album comes first of those played alike. One service does not wait for the
+/// other but for what it is asked by.
 #[tokio::test]
-async fn every_release_is_asked_for_before_any_edition() {
+async fn editions_are_asked_for_once_their_release_is_in() {
     let mut rig = Rig::started(3, With::NoToken);
     rig.settled(3).await;
     let newest: Vec<String> = rig
@@ -462,7 +452,10 @@ async fn every_release_is_asked_for_before_any_edition() {
     rig.start();
     until("asked for the last", || rig.asked().len() == 6).await;
     assert_eq!(rig.asked()[3..], newest);
-    assert_eq!(rig.asked_discogs(), [""; 0]);
+    until("asked for the others' editions", || {
+        rig.asked_discogs().len() == 8
+    })
+    .await;
     drop(held);
     rig.settled(3).await;
     let first_asked: Vec<String> = rig.asked_discogs().into_iter().step_by(4).collect();
@@ -540,7 +533,7 @@ async fn nothing_is_asked_with_lookups_off() {
     let mut rig = Rig::started(1, With::NoToken);
     rig.settled(1).await;
     rig.restart(With::NoLookups).await;
-    rig.core.crediting().wake();
+    rig.wake();
     rig.pass_time(HOUR).await;
     assert_eq!((rig.asked().len(), rig.asked_discogs().len()), (1, 0));
     // What is there stays.
@@ -677,8 +670,8 @@ async fn album_has_no_more_than_eight_editions() {
     rig.stop().await;
 }
 
-/// A failure is no answer: nothing is stored for it, the job says what it was
-/// of, and it is asked again an hour later.
+/// A failure is no answer: nothing is stored for it, and it is asked again an hour
+/// later.
 #[tokio::test]
 async fn failure_is_tried_again_after_an_hour() {
     let mut rig = Rig::new(2, With::Token);
@@ -688,20 +681,8 @@ async fn failure_is_tried_again_after_an_hour() {
     rig.settled(2).await;
     assert_eq!(rig.stored("discogs:release", second), None);
     assert!(rig.stored("discogs:release", edition(2, 3)).is_some());
-    let failed = |rig: &Rig| {
-        let jobs = rig.jobs();
-        jobs.iter().filter(|job| job.failed > 0).count()
-    };
-    assert_eq!(failed(&rig), 1);
-    let job = rig.jobs().into_iter().find(|job| job.failed > 0).unwrap();
-    let listed = rig.call(
-        "jobs.get",
-        json!({"jobId": ritornel_contract::JobId::from(job.public_id)}),
-    );
-    let detail = listed["failedItems"][0]["detail"].as_str().unwrap();
-    assert_eq!(detail, "Album 1: Discogs will not take this request (400)");
     let asked = rig.asked_discogs().len();
-    rig.core.crediting().wake();
+    rig.wake();
     rig.pass_time(HOUR / 2).await;
     assert_eq!(rig.asked_discogs().len(), asked);
 
@@ -735,18 +716,7 @@ async fn refused_with(status: u16) {
     }
     rig.start();
     rig.settled(3).await;
-    let failed: Vec<String> = rig
-        .jobs()
-        .into_iter()
-        .filter(|job| job.state == JobState::Failed)
-        .map(|job| job.error.unwrap())
-        .collect();
-    let why = format!(
-        "Discogs refuses who is asking ({status}): its token is not used again until the server \
-         restarts"
-    );
-    assert_eq!(failed, [why]);
-    rig.core.crediting().wake();
+    rig.wake();
     rig.pass_time(2 * HOUR).await;
     rig.settled(3).await;
     assert_eq!(rig.asked_discogs().len(), 1);
@@ -791,12 +761,6 @@ async fn service_that_is_down_is_left_alone() {
     rig.settled(7).await;
     let asked = rig.asked_discogs();
     assert_eq!(asked.len(), 5, "{asked:?}");
-    let failed = rig
-        .jobs()
-        .into_iter()
-        .find(|job| job.state == JobState::Failed);
-    let error = failed.unwrap().error.unwrap();
-    assert_eq!(error, "Discogs will not take this request (400)");
     rig.pass_time(HOUR).await;
     until("asked again", || rig.asked_discogs().len() > asked.len()).await;
     let next = &rig.asked_discogs()[asked.len()];
@@ -878,37 +842,29 @@ async fn new_reader_has_its_documents_fetched_again() {
     rig.stop().await;
 }
 
-#[tokio::test]
-async fn job_that_is_cancelled_waits_for_the_hour() {
-    let mut rig = Rig::new(1, With::Token);
-    let held = rig.discogs.hold(edition(1, 1));
-    rig.start();
-    until("asked", || !rig.asked_discogs().is_empty()).await;
-    let command = CommandId::from(Id::from_bytes([0xee; 16]));
-    let job = ritornel_contract::JobId::from(rig.jobs()[0].public_id);
-    rig.call("jobs.cancel", json!({"commandId": command, "jobId": job}));
-    until("cancelled", || rig.jobs()[0].state == JobState::Canceled).await;
-    drop(held);
-    rig.core.crediting().wake();
-    rig.pass_time(HOUR / 2).await;
-    assert_eq!(rig.asked_discogs().len(), 1);
-    rig.pass_time(HOUR / 2).await;
-    rig.settled(1).await;
-    assert_eq!(rig.asked_discogs().len(), 5);
-    rig.stop().await;
-}
-
 /// A page of JSON that is nothing a release could be read from.
 const UNREADABLE: &str = r#"{"message": "SENTINEL"}"#;
 
 /// Whether all of the first album's editions are in, with nothing to be asked
 /// later either.
 fn is_complete(rig: &Rig) -> bool {
-    let left = rig
-        .core
-        .with_library(|_, library| left(&rig.core, library).unwrap().0);
-    let left = left.unwrap();
-    rig.editions(1).is_some() && left.now.is_empty() && left.again.is_none()
+    let plan = rig.plan();
+    rig.editions(1).is_some() && plan.ready.is_empty() && plan.asks_at.is_none()
+}
+
+/// Carries out all that can be asked for now, one after another, with no reconciler
+/// running.
+async fn fetch_all(core: &Arc<Core>) {
+    for service in ["musicbrainz", "discogs"] {
+        while let Some(Task::Credit(album)) = {
+            let mut plan = plan(core).unwrap();
+            plan.ready
+                .get_mut(service)
+                .and_then(|lane| lane.pop_front())
+        } {
+            carry(core, *album).await.unwrap();
+        }
+    }
 }
 
 /// The outcome that is stored about this, if any is.
@@ -929,7 +885,7 @@ fn is_unread(rig: &Rig, scheme: &str, value: impl ToString) -> bool {
 }
 
 /// What came and cannot be read is in, and is not asked for again by the same
-/// reader. The job names it.
+/// reader.
 #[tokio::test]
 async fn edition_that_cannot_be_read_is_in() {
     let mut rig = Rig::new(1, With::Token);
@@ -940,18 +896,8 @@ async fn edition_that_cannot_be_read_is_in() {
     assert!(is_complete(&rig));
     assert!(is_unread(&rig, "discogs:release", second));
     assert!(rig.stored("discogs:release", edition(1, 3)).is_some());
-    let job = rig.jobs().into_iter().find(|job| job.failed > 0).unwrap();
-    assert_eq!((job.state, job.failed), (JobState::Succeeded, 1));
-    let id = ritornel_contract::JobId::from(job.public_id);
-    let listed = rig.call("jobs.get", json!({ "jobId": id }));
-    let detail = listed["failedItems"][0]["detail"].as_str().unwrap();
-    let expected = format!(
-        "Album 1: Discogs's release reply is not as expected: line 1, column 23 \
-         (discogs:release {second})"
-    );
-    assert_eq!(detail, expected);
     let asked = rig.asked_discogs().len();
-    rig.core.crediting().wake();
+    rig.wake();
     rig.pass_time(2 * HOUR).await;
     rig.restart(With::Token).await;
     rig.settled(1).await;
@@ -1096,15 +1042,13 @@ async fn service_that_gives_nothing_readable_is_left_alone() {
     assert_eq!(rig.asked_discogs().len(), 5);
     let is_marked = |n: &u32| is_unread(&rig, "discogs:release", edition((*n).into(), 1));
     assert_eq!((1..=7).filter(is_marked).count(), 5);
-    let failed = |job: &Job| job.state == JobState::Failed;
-    assert_eq!(rig.jobs().iter().filter(|job| failed(job)).count(), 1);
     rig.stop().await;
 }
 
-/// Store a fresh reply through the credit worker, without sending a credits event.
+/// Stores a fresh reply as one that was fetched, without sending a credits event.
 #[cfg(all(feature = "artist-pictures", feature = "itunes"))]
 pub(crate) async fn store_release(core: &Arc<Core>, reply: Value) {
-    let services = core.services.providers.credits.clone().unwrap();
+    let services = core.providers().credits.clone().unwrap();
     let release = ritornel_musicbrainz::read_release(&reply.to_string()).unwrap();
     let id = identifier(&release.edition);
     let source = services
@@ -1118,5 +1062,10 @@ pub(crate) async fn store_release(core: &Arc<Core>, reply: Value) {
         &id,
         Some(&release),
     );
-    Pass::new(core, None, services).store(docs).await.unwrap();
+    let fetching = Fetching {
+        wakes: core.reconciler().woken(),
+        core,
+        services: services.clone(),
+    };
+    fetching.store(docs).await.unwrap();
 }

@@ -13,6 +13,8 @@
 //!   (docs/internals/album-credits.md).
 //! - [`artwork`] tells which cover an album without art of its own, or with only a small
 //!   one, shows, and where to look for it next (docs/internals/plugins.md, "Pictures").
+//! - [`needs`](mod@needs) says what is still to be asked of online services
+//!   (docs/internals/plugins.md, "What is still needed").
 //! - [`library`] is what those are given and what they return.
 //! - [`history`] derives plays from listens and judges them by the play
 //!   rule (docs/internals/history.md).
@@ -37,6 +39,7 @@ pub mod identify;
 pub mod key;
 pub mod layout;
 pub mod library;
+pub mod needs;
 pub mod normalize;
 pub mod payload;
 pub mod propose;

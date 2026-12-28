@@ -4,7 +4,7 @@
 use ritornel_contract::{CommandId, ErrorCode, ErrorReason, RpcError};
 
 use super::*;
-use crate::crediting::note_answer;
+use crate::reconciler::note_answer;
 
 const COMPARE: &str = "identification.compare";
 const SEARCH: &str = "identification.search";
@@ -31,7 +31,7 @@ impl Rig {
     /// The only release.
     fn release(&self) -> Value {
         let id = self.read().releases[0].0;
-        json!(ReleaseId::from(id))
+        json!(ritornel_contract::ReleaseId::from(id))
     }
 
     /// The parameters to list the editions of the release group `id`.
@@ -71,7 +71,7 @@ fn found() -> Value {
 #[tokio::test]
 async fn match_is_compared_while_lookups_are_off() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     let asked = rig.asked().len();
     rig.restart(false).await;
     let compared = rig.ask(COMPARE, json!({"releaseId": rig.release()})).await;
@@ -195,7 +195,7 @@ async fn search_is_for_what_the_listener_names() {
 #[tokio::test]
 async fn call_that_cannot_be_answered_asks_nobody() {
     let rig = Rig::new("");
-    let unknown = json!(ReleaseId::from(Id::from_bytes([9; 16])));
+    let unknown = json!(ritornel_contract::ReleaseId::from(Id::from_bytes([9; 16])));
     for (method, mut params) in [
         (COMPARE, json!({"releaseId": null})),
         (SEARCH, json!({"releaseId": null})),
@@ -240,15 +240,14 @@ async fn album_that_musicbrainz_does_not_have_is_not_found() {
 async fn nothing_is_asked_while_lookups_are_off() {
     let mut rig = Rig::new("");
     rig.start();
-    rig.ended(1).await;
+    rig.settled().await;
     let asked = rig.asked().len();
     rig.restart(false).await;
-    for (method, params, why) in [
-        (SEARCH, json!({"releaseId": rig.release()}), "searched for"),
-        (EDITIONS, rig.of_group(GROUP), "editions"),
+    for (method, params) in [
+        (SEARCH, json!({"releaseId": rig.release()})),
+        (EDITIONS, rig.of_group(GROUP)),
     ] {
         let refused = rig.ask(method, params).await.unwrap_err();
-        assert!(refused.message.contains(why), "{refused}");
         assert_eq!(refused.kind(), ErrorCode::Unavailable, "{method}");
         assert_eq!(refused.reason(), Some(ErrorReason::LookupsOff), "{method}");
     }
@@ -320,7 +319,7 @@ async fn album_without_a_log_is_suggested_by_its_name() {
     rig.fake.search(&found());
     rig.fake.album(GROUP, &listed());
     rig.start();
-    rig.ended(1).await;
+    rig.settled().await;
     let decision = rig.only();
     assert_eq!(decision.outcome, DecisionOutcome::Suggested);
     assert_eq!(decision.step.as_deref(), Some("search"));
@@ -348,74 +347,25 @@ async fn list_goes_by_whether_the_hub_looks() {
     }
 }
 
+/// It says nothing of what waits for its hour already.
 #[tokio::test]
-async fn cancelled_pass_keeps_its_hour_after_a_deferred_search() {
-    for is_cooling_before in [true, false] {
-        cancel_after_a_deferred_search(is_cooling_before).await;
-    }
-}
-
-/// The search is refused for a listener before the job starts, or for the job itself.
-async fn cancel_after_a_deferred_search(is_cooling_before: bool) {
-    let mut rig = Rig::with("search.on = true", |music| {
-        write_untagged(music, &["Tin Weather"]);
-        write_all_tagged(music, 1);
-    });
-    // Start with the untagged album, whichever order the scan assigned.
-    let albums = rig.read().releases;
-    let tagged = albums
-        .iter()
-        .find(|(_, e)| e.identifiers.iter().any(|of| !of.is_empty()))
-        .unwrap();
-    *lock(&rig.core.identifying().last_attempted) = Some(tagged.0);
-    rig.fake.refuse_search(429, &[("Retry-After", "120")]);
-    if is_cooling_before {
-        let release = json!({"releaseId": rig.release()});
-        rig.ask(SEARCH, release).await.unwrap_err();
-    }
-    let held = rig.fake.hold(&release_id(1));
+async fn cooldown_does_not_shorten_the_wait_of_what_failed() {
+    let mut rig = Rig::new("");
+    rig.fake.reply(DISC, 400, "bad");
     rig.start();
-    rig.asked_times(2).await;
-    assert_eq!(rig.asked()[0], "release", "the search is refused first");
-    rig.cancel_job();
-    assert_eq!(rig.ended(1).await[0].state, JobState::Canceled);
-    drop(held);
-    let Doing::WaitingUntil(at) = rig.core.identifying().handover.doing() else {
-        panic!("no retry after cancellation");
-    };
-    assert!(at > Instant::now() + Duration::from_secs(3500));
-    rig.pass_time(Duration::from_secs(121)).await;
-    assert_eq!(rig.asked().len(), 2);
-    rig.stop().await;
-}
-
-/// A cooldown puts off new work, and says nothing of what waits for its hour already.
-#[tokio::test]
-async fn cooldown_does_not_shorten_the_hold_of_what_is_left() {
-    let rig = Rig::new("");
-    let policy = policy("");
+    rig.settled().await;
+    let failed = plan(&rig.core, &policy("")).unwrap().asks_at.unwrap();
     let until = Instant::now() + Duration::from_secs(120);
-    lock(&rig.core.crediting().trouble)
-        .provider
-        .insert("musicbrainz", until);
-    let work = |left: &BTreeMap<Id, Left>| {
-        let found = look(&rig.core, &policy, None, left, false).unwrap();
-        found.unwrap().1
+    let waits_with = |until| {
+        lock(&rig.core.reconciler().availability)
+            .provider
+            .insert("musicbrainz", until);
+        plan(&rig.core, &policy("")).unwrap().asks_at
     };
-    let mut left = BTreeMap::new();
-    assert_eq!(work(&left), Work::Blocked(Some(until)));
-    for (release, evidence) in rig.read().releases {
-        let evidence = evidence.hashes().unwrap();
-        left.insert(
-            release,
-            super::Left {
-                evidence,
-                tried: true,
-            },
-        );
-    }
-    assert_eq!(work(&left), Work::Left);
-    assert!(rig.jobs().is_empty());
+    assert_eq!(waits_with(until), Some(failed));
+    let later = failed + Duration::from_secs(120);
+    assert_eq!(waits_with(later), Some(later));
+    rig.stop().await;
 }
 
 #[tokio::test]
@@ -424,8 +374,7 @@ async fn provider_cooldown_leaves_identification_pending_until_reset() {
     rig.fake
         .refuse_once(DISC, 0, 429, &[("Retry-After", "120")]);
     rig.start();
-    let jobs = rig.ended(1).await;
-    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Succeeded, 0));
+    rig.settled().await;
     assert_eq!(rig.asked().len(), 1);
     rig.pass_time(Duration::from_secs(121)).await;
     until("identified after reset", || !rig.stored().is_empty()).await;
@@ -468,20 +417,14 @@ async fn refused_search_waits_for_its_own_deadline() {
             rig.fake.refuse_search(429, &search);
         }
         rig.asked_times(times).await;
-        let jobs = rig.ended(1).await;
-        assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Succeeded, 0));
-        let doing = || rig.core.identifying().handover.doing();
-        until("waited", || matches!(doing(), Doing::WaitingUntil(_))).await;
-        let Doing::WaitingUntil(at) = doing() else {
-            panic!("no retry after the cooldown");
-        };
+        rig.settled().await;
+        let at = rig.waits_until().unwrap();
         let wait = at.saturating_duration_since(Instant::now());
         assert!(wait > Duration::from_secs(60) && wait <= Duration::from_secs(121));
         assert_eq!(rig.asked().len(), times);
         rig.pass_time(Duration::from_secs(121)).await;
     }
     until("searched and decided", || !rig.stored().is_empty()).await;
-    assert_eq!(rig.jobs().len(), 1);
     rig.stop().await;
 }
 
@@ -504,27 +447,17 @@ async fn outage_and_pause_go_before_a_cooldown() {
         }
         rig.start();
         rig.asked_times(1).await;
-        let pause = |on| {
-            let paused = rig
-                .core
-                .with_stores(|stores| stores.server().pause_provider(Some("musicbrainz"), on));
-            paused.unwrap().unwrap();
-        };
+        let pause = |on| crate::testing::pause(&rig.core, Some("musicbrainz"), on);
         pause(is_paused);
         drop(held);
-        let jobs = rig.ended(1).await;
-        assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Failed, 0));
-        let why = jobs[0].error.clone().unwrap();
-        assert_eq!(why.contains("429"), !is_paused, "{why}");
-        let doing = || rig.core.identifying().handover.doing();
-        until("waited", || matches!(doing(), Doing::WaitingUntil(_))).await;
-        let Doing::WaitingUntil(at) = doing() else {
-            panic!("no retry after the outage");
-        };
-        assert!(at > Instant::now() + Duration::from_secs(3500));
+        rig.settled().await;
+        // A pause has no end of its own.
+        let hour = Instant::now() + Duration::from_secs(3500);
+        assert_eq!(rig.waits_until().is_some_and(|at| at > hour), !is_paused);
         rig.pass_time(Duration::from_secs(121)).await;
         assert_eq!(rig.asked().len(), 1);
         pause(false);
+        rig.core.reconciler().wake(Stage::Identification);
         rig.pass_time(RETRY_AFTER).await;
         rig.asked_times(2).await;
         rig.stop().await;
@@ -539,9 +472,8 @@ async fn cooled_search_leaves_unasked_albums_pending() {
     assert_eq!(rig.read().releases.len(), 2);
     rig.fake.refuse_search(429, &[("Retry-After", "120")]);
     rig.start();
-    let jobs = rig.ended(1).await;
+    rig.settled().await;
     assert_eq!(rig.asked().len(), 1);
-    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Succeeded, 0));
     assert!(rig.stored().is_empty());
     rig.pass_time(Duration::from_secs(121)).await;
     until("search resumed", || !rig.stored().is_empty()).await;

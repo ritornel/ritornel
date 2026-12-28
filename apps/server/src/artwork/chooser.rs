@@ -9,10 +9,11 @@ use ritornel_engine::artwork::{
 };
 use ritornel_engine::artwork_tiles::{Tiles, tiles};
 use ritornel_engine::covers::CoverError;
+use ritornel_engine::needs::{Need, Operation};
 use ritornel_engine::{LibraryStore, ServerStore};
 use tokio::time::Instant;
 
-use super::{Wanted, learnt_by, look, one, pick_opens};
+use super::{Wanted, look, one, pick_opens};
 use crate::ArtworkRun;
 use crate::dispatch::{Core, lock};
 
@@ -81,7 +82,8 @@ fn keys(
     policy: &ArtworkPolicy,
 ) -> Vec<(String, KeyKind, ArtworkKeyState)> {
     let input = wanted.input();
-    let services = core.services.providers.artwork.as_ref();
+    let providers = core.providers();
+    let services = providers.artwork.as_ref();
     let sources = services.map(|of| of.sources_for(wanted.of().role()));
     let open = artwork_keys(&*input, policy, sources.unwrap_or_default());
     // Nobody is asked for a picture of an artist before that is known.
@@ -144,8 +146,7 @@ fn state_of(
         }
         _ => {}
     }
-    let tried = lock(&artwork.tried).get(&(wanted.of(), by, None)).copied();
-    let is_waiting = tried.is_some_and(|at| at + super::RETRY_AFTER > Instant::now());
+    let is_waiting = is_waiting(core, &wanted.offers_need(&by));
     match in_the_way(core, (wanted.of().role(), source), is_taken) {
         Some(state) => state,
         None if is_waiting => State::NotNow,
@@ -163,7 +164,8 @@ fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
     if !matches!(wanted.record.of.known_by, KnownBy::Artist(_)) {
         return None;
     }
-    let services = core.services.providers.artwork.as_ref()?;
+    let providers = core.providers();
+    let services = providers.artwork.as_ref()?;
     let source = services.links.as_ref()?.description().key;
     let artwork = core.artwork();
     if artwork.looks.tried(wanted.of(), source).is_some() {
@@ -172,17 +174,20 @@ fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
     if wanted.links.is_some() {
         return None;
     }
-    let (_, id) = wanted.to_learn(services, core.clock_ms())?;
+    wanted.to_learn(services, core.clock_ms())?;
     let now = Instant::now();
-    let opens = lock(&core.crediting().trouble).opens(now, source);
-    let tried = (wanted.of(), learnt_by(source, &id), None);
-    let tried = lock(&artwork.tried).get(&tried).copied();
-    let is_waiting = tried.is_some_and(|at| at + super::RETRY_AFTER > now);
+    let opens = lock(&core.reconciler().availability).opens(now, source);
+    let is_waiting = is_waiting(core, &wanted.need(source, Operation::Links, &[]));
     Some(if opens == Some(now) && !is_waiting {
         State::NotAsked
     } else {
         State::NotNow
     })
+}
+
+/// Whether this failed, and is not tried again by itself yet.
+fn is_waiting(core: &Core, need: &Need) -> bool {
+    core.reconciler().attempts.until(need).is_some()
 }
 
 /// Why a source is not to be asked now, if it is not. `is_taken` says whether it may
@@ -192,9 +197,10 @@ fn in_the_way(
     (role, source): (ArtworkRole, &str),
     is_taken: bool,
 ) -> Option<ArtworkKeyState> {
-    let services = core.services.providers.artwork.as_ref();
+    let providers = core.providers();
+    let services = providers.artwork.as_ref();
     let Some(service) = services.and_then(|services| services.by_key(role, source)) else {
-        let lacks_token = core.services.providers.lacks_token(source);
+        let lacks_token = providers.lacks_token(source);
         return Some(if lacks_token {
             ArtworkKeyState::NoToken
         } else {
@@ -202,9 +208,9 @@ fn in_the_way(
         });
     };
     let now = Instant::now();
-    let trouble = lock(&core.crediting().trouble);
-    match trouble.opens(now, service.description().key) {
-        None if trouble.pauses.contains(source) => Some(ArtworkKeyState::NotNow),
+    let availability = lock(&core.reconciler().availability);
+    match availability.opens(now, service.description().key) {
+        None if availability.pauses.contains(source) => Some(ArtworkKeyState::NotNow),
         None => Some(ArtworkKeyState::TokenRefused),
         Some(_) if !is_taken => Some(ArtworkKeyState::Off),
         Some(at) if at > now => Some(ArtworkKeyState::NotNow),
@@ -215,22 +221,22 @@ fn in_the_way(
 /// Why a picked picture does not show.
 fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     let source = &pick.picked.source;
+    let providers = core.providers();
     // Nothing says where it is, or this version does not know its source at all.
-    if pick.picked.address.is_none() || !core.services.providers.has_service(source) {
+    if pick.picked.address.is_none() || !providers.has(source) {
         return ArtworkKeyState::NotThere;
     }
     let looked_for = core.artwork().looks.tried(pick.of, source);
     if looked_for.is_some_and(|tried| !tried.contains(&look::Tried::pick(pick))) {
         return ArtworkKeyState::Asking;
     }
-    let tried = lock(&core.artwork().picks).get(&pick.decision).copied();
-    if tried.is_some_and(|tried| tried.is_gone) {
+    if lock(&core.artwork().gone).contains(&pick.decision) {
         return ArtworkKeyState::NotThere;
     }
     if let Some(state) = in_the_way(core, (pick.of.role(), source), true) {
         return state;
     }
-    let services = core.services.providers.artwork.as_ref();
+    let services = providers.artwork.as_ref();
     let now = Instant::now();
     match services.and_then(|services| pick_opens(core, services, pick, now)) {
         Some(at) if at > now => ArtworkKeyState::NotNow,

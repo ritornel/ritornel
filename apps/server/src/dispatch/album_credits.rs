@@ -6,20 +6,25 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use ritornel_contract::{
-    AlbumCredits, AlbumGetParams, CreditPage, CreditProvider, Event, LibraryChange, LibraryEvent,
-    RpcError,
+    AlbumCredits, AlbumGetParams, AlbumRef, CreditPage, CreditProvider, Event,
+    IdentificationOutcome, LibraryChange, LibraryEvent, RpcError, TrackId,
 };
 use ritornel_engine::artist_links::may_have_portrait;
-use ritornel_engine::credit_page::{Counted, Words, fill, links_in, people_on};
+use ritornel_engine::artwork::PersonId;
+use ritornel_engine::credit_page::{
+    Counted, CreditEvidence, MatchEvidence, Page, PersonPortraits, Words, fill, links_in, people_on,
+};
 use ritornel_engine::credit_sources::{Matched, external};
 use ritornel_engine::identification::Identifier;
+use ritornel_engine::{Error, LibraryStore};
 
 use super::pages::not_found;
 use super::playback::refused;
 use super::{Core, Stores};
-use crate::artwork::look_for_people;
 use crate::crediting::Glance;
+use crate::identifying::settle;
 use crate::providers::CREDIT_SOURCES;
+use crate::reconciler::Stage;
 
 /// Read once. A test reads the files, so none that is shipped is refused.
 fn words() -> &'static Words {
@@ -41,63 +46,107 @@ pub(super) fn address(release: &Identifier) -> Option<String> {
         .find_map(|known| (known.page)(&release))
 }
 
+/// The credits of an album that is matched, as one read of the library found them.
+struct Read {
+    matched: MatchEvidence,
+    counted: Counted,
+    page: Page,
+    portraits: PersonPortraits,
+}
+
+/// An answer without any credits yet.
+fn answer_of(evidence: CreditEvidence) -> (AlbumCredits, Vec<TrackId>) {
+    let tracks = evidence.tracks.iter().map(|(id, _)| (*id).into());
+    let tracks = tracks.collect();
+    let answer = AlbumCredits {
+        release_id: evidence.release.into(),
+        identification: evidence.identification,
+        providers: Vec::new(),
+        track_ids: Vec::new(),
+        sections: Vec::new(),
+        more_entries: 0,
+        portrait_sources: Vec::new(),
+        library_revision: evidence.library_revision,
+    };
+    (answer, tracks)
+}
+
 impl Core {
-    /// `albums.credits`: who made one album. What is left to ask about it goes
-    /// before all else, and from then on the people in the answer have portraits looked
-    /// for.
-    pub(super) fn album_credits(
+    fn read_credits(
         &self,
-        stores: &Stores,
-        params: &AlbumGetParams,
-    ) -> Result<AlbumCredits, RpcError> {
+        library: &LibraryStore,
+        album: AlbumRef,
+    ) -> Result<Option<(CreditEvidence, Option<Read>)>, Error> {
         let sources: Vec<&str> = CREDIT_SOURCES.iter().map(|known| known.key).collect();
-        let lookups = self.services.providers.online.is_some();
+        let lookups = self.providers().online.is_some();
         // By the service, and not by whether this run may ask it.
         let takes = |source: &str, link: &Identifier| {
             let mut known = CREDIT_SOURCES.iter().filter(|known| known.key == source);
             known.any(|known| (known.takes)(&external(link)))
         };
-        let read = self.library(stores, |library| {
-            let read = library.credits_snapshot(|at| {
-                let Some(mut evidence) = at.evidence(params.album, lookups, &sources, links_in)?
-                else {
-                    return Ok(None);
-                };
-                let Some(matched) = evidence.matched.take() else {
-                    return Ok(Some((evidence, None)));
-                };
-                let counted = Counted::of(&matched, self.services.policy.as_deref(), takes);
-                let titles = evidence.tracks.iter();
-                let titles: Vec<&str> = titles
-                    .map(|(_, title)| title.as_deref().unwrap_or_default())
-                    .collect();
-                let page = counted.page(&titles, words());
-                // Every page counts until it is known which entries fit.
-                let portraits = at.portraits(&people_on(&page), may_have_portrait)?;
-                Ok(Some((evidence, Some((matched, counted, page, portraits)))))
-            });
-            read.map_err(refused)?.ok_or_else(|| not_found("album"))
-        })?;
-        let (evidence, of_match) = read;
-        let mut answer = AlbumCredits {
-            release_id: evidence.release.into(),
-            identification: evidence.identification,
-            providers: Vec::new(),
-            track_ids: Vec::new(),
-            sections: Vec::new(),
-            more_entries: 0,
-            portrait_sources: Vec::new(),
-            library_revision: evidence.library_revision,
+        library.credits_snapshot(|at| {
+            let Some(mut evidence) = at.evidence(album, lookups, &sources, links_in)? else {
+                return Ok(None);
+            };
+            let Some(matched) = evidence.matched.take() else {
+                return Ok(Some((evidence, None)));
+            };
+            let counted = Counted::of(&matched, self.services.policy.as_deref(), takes);
+            let titles = evidence.tracks.iter();
+            let titles: Vec<&str> = titles
+                .map(|(_, title)| title.as_deref().unwrap_or_default())
+                .collect();
+            let page = counted.page(&titles, words());
+            // Every page counts until it is known which entries fit.
+            let portraits = at.portraits(&people_on(&page), may_have_portrait)?;
+            let read = Read {
+                matched,
+                counted,
+                page,
+                portraits,
+            };
+            Ok(Some((evidence, Some(read))))
+        })
+    }
+
+    /// Whoever `albums.credits` names of an album without a portrait, who may have one.
+    pub(crate) fn people_without_portrait(
+        &self,
+        library: &LibraryStore,
+        album: AlbumRef,
+    ) -> Result<Vec<PersonId>, Error> {
+        let Some((evidence, Some(read))) = self.read_credits(library, album)? else {
+            return Ok(Vec::new());
         };
-        let Some((matched, counted, page, portraits)) = of_match else {
+        let (mut answer, tracks) = answer_of(evidence);
+        let filled = fill(&mut answer, tracks, read.page, &read.portraits)?;
+        Ok(filled.without_portrait)
+    }
+
+    /// `albums.credits`: who made one album, by what is stored. It has nothing asked.
+    pub(super) fn album_credits(
+        &self,
+        stores: &Stores,
+        params: &AlbumGetParams,
+    ) -> Result<AlbumCredits, RpcError> {
+        let (evidence, read) = self.library(stores, |library| {
+            let read = || self.read_credits(library, params.album).map_err(refused);
+            let mut found = read()?;
+            // It may have been identified and not be stored yet, or be stored since.
+            if let Some((evidence, _)) = &found
+                && (settle(self, library, evidence.release).map_err(refused)?
+                    || evidence.identification.outcome == IdentificationOutcome::Pending)
+            {
+                found = read()?;
+            }
+            found.ok_or_else(|| not_found("album"))
+        })?;
+        let (mut answer, tracks) = answer_of(evidence);
+        let Some(read) = read else {
             return Ok(answer);
         };
-        answer.providers = self.providers(&matched.album, &counted);
-        let tracks = evidence.tracks.iter().map(|(id, _)| (*id).into());
-        let filled = fill(&mut answer, tracks.collect(), page, &portraits).map_err(refused)?;
-        self.library(stores, |library| {
-            look_for_people(self, library, filled.without_portrait).map_err(refused)
-        })?;
+        answer.providers = self.credit_providers(&read.matched.album, &read.counted);
+        let filled = fill(&mut answer, tracks, read.page, &read.portraits).map_err(refused)?;
         let from: BTreeSet<String> = filled.from.iter().filter_map(address).collect();
         for provider in &mut answer.providers {
             provider.pages.retain(|page| from.contains(&page.url));
@@ -107,16 +156,14 @@ impl Core {
 
     /// The services, for an album that is matched, with the page of each release
     /// that was read.
-    fn providers(&self, album: &Matched, counted: &Counted) -> Vec<CreditProvider> {
+    fn credit_providers(&self, album: &Matched, counted: &Counted) -> Vec<CreditProvider> {
         let editions = CREDIT_SOURCES.get(1..).unwrap_or_default().iter();
         let editions: Vec<&str> = editions.map(|known| known.key).collect();
-        let progress =
-            Glance::new(self, &counted.stored).progress_of(&editions, album, &counted.links());
+        let glance = Glance::new(self, &counted.stored, [album]);
+        let progress = glance.progress_of(&editions, album, &counted.links());
+        drop(glance);
         crate::crediting::are_damaged(self, counted.damaged.clone());
         crate::crediting::are_refuted(self, counted.stored.refuted.clone());
-        if progress.is_due() {
-            self.crediting().look_at(album.to.clone());
-        }
         let read: Vec<Identifier> = counted.releases().collect();
         let known = CREDIT_SOURCES.iter().zip(progress.states());
         let providers = known.map(|(known, state)| {
@@ -134,7 +181,7 @@ impl Core {
     /// Tells every subscribed session that credits changed. In the server covers go
     /// by them, as a release's barcode and the pictures of a linked one do.
     pub(crate) fn credits_changed(&self, library: u64, catalog: u64) {
-        self.artwork().wake();
+        self.reconciler().wake(Stage::Artwork);
         self.publish(&Event::Library(LibraryEvent {
             library_revision: library,
             catalog_revision: catalog,

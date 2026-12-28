@@ -23,7 +23,7 @@ Ritornel is early and incomplete, with no published builds yet—to try it, you 
 - **Desktop app and CLI.** Artists and Albums in grid or list views, a Songs list, and inline filters (listening history everywhere, plus release year, release type, date added, and ratings on Albums and Songs). Artist and album pages with yearly play counts, search, a drag-and-drop Up next queue, star ratings, full-window Now Playing (Lean back), History with On this day, Devices for synced players, and a player picker—following OS light/dark appearance, accent colour, and reduced motion. `ritornelctl` drives the whole server from the terminal.
 - **Listening history.** Records every play locally alongside star ratings, imports Last.fm history/loved tracks and Spotify extended streaming history, scrobbles to Last.fm with your own API key, exports to plain JSON Lines, JSON, and CSV files, and takes local backups without stopping playback.
 - **Portable sync.** Syncs rule-based selections of albums, artists, or songs to Rockbox players (FLAC or MP3, reading back play logs), Microsoft Zune players over USB (MP3, reading back play counters and hearts), and separately chosen plain folders (FLAC, MP3, or Opus by profile), with optional on-demand transcoding.
-- **MusicBrainz curation.** Scans read CUE sheets, rip logs, and AccurateRip reports beside your audio. With lookups turned on (`ritornelctl curation musicbrainz on`), `ritornelctl curation lookup <folder>` (or `--album <release>`) looks up one folder or album at a time, and `ritornelctl curation` previews, confirms, declines, keeps apart, or undoes album and edition fixes without touching your files.
+- **MusicBrainz curation.** Scans read CUE sheets, rip logs, and AccurateRip reports beside your audio. `ritornelctl curation lookup <folder>` (or `--album <release>`) looks up one folder or album at a time, and `ritornelctl curation` previews, confirms, declines, keeps apart, or undoes album and edition fixes without touching your files.
 
 Runs on macOS, Linux (Wayland and X11), and Windows, each with native audio output, media keys, Now Playing, and a background service. Linux also builds a trimmed headless hub (no audio or desktop dependencies) and a headless player for small boards like a Raspberry Pi, and `ritornel-server` builds for iOS as an embedded in-process player. [`docs/internals/platforms.md`](docs/internals/platforms.md) details what runs where.
 
@@ -69,27 +69,22 @@ From its first start, a hub looks its albums up at [MusicBrainz](https://musicbr
 
 For each album that is matched to a release, the hub also asks MusicBrainz who made it, by that release's ID. With a Discogs token of your own it asks [Discogs](https://www.discogs.com) too, by the IDs of the Discogs pages that MusicBrainz links to and of up to eight editions of the album. Discogs is sent those IDs and your token, and nothing about your files. Without a token nothing is sent to it. What was fetched stays in the library, and counts for an album for as long as its match stands, with lookups on or off.
 
-For an album that has no picture in its files or its folder, the hub looks for a cover. It asks the [Cover Art Archive](https://coverartarchive.org) by the album's MusicBrainz IDs, then Apple's iTunes by the release's barcode, and then **iTunes by the album's artist and title**, which is on unless you turn it off. With a Discogs token the picture of the linked Discogs release comes last. A cover that is found shows wherever the album does, and is never written into your files or sent to a portable player. `ritornelctl album cover` lists the covers of one album and lets you choose. Its `look` asks all of these services about that album, whether it has a picture or not. `ritornelctl lookups status` shows how far all of this is. To send no artist or title to Apple, put this in `config.toml`:
+For an album that has no picture in its files or its folder, the hub looks for a cover. It asks the [Cover Art Archive](https://coverartarchive.org) by the album's MusicBrainz IDs, then Apple's iTunes by the release's barcode, and then **iTunes by the album's artist and title**, which is on unless you turn it off. With a Discogs token the picture of the linked Discogs release comes last. A cover that is found shows wherever the album does, and is never written into your files or sent to a portable player. `ritornelctl album cover` lists the covers of one album and lets you choose. Its `look` asks all of these services about that album, whether it has a picture or not. `ritornelctl coverage` shows how far all of this is. To send no artist or title to Apple, run `ritornelctl providers set itunes --search-by-names off`. `ritornelctl providers set itunes --enabled off` turns iTunes off altogether.
 
-```toml
-[lookups]
-itunes_names = false
-```
-
-`itunes = false` and `coverartarchive = false` turn each of the two off altogether.
-
-For an artist the hub looks for a portrait, unless your picture folder has one, and for a wide picture to go across their page. It asks [Fanart.tv](https://fanart.tv), [TheAudioDB](https://www.theaudiodb.com), [Wikimedia Commons](https://commons.wikimedia.org) (through Wikidata) and, with a token, Discogs. **They are asked by ID alone:** the artist's MusicBrainz ID from your tags, and the Wikidata and Discogs IDs that MusicBrainz links to it. An artist's name is never sent, and one without a MusicBrainz ID is not asked about. The hub crops a portrait around the face when it finds exactly one. It finds where a face is and not whose, on your own machine. `ritornelctl artist portrait` and `ritornelctl artist header` list what was found and let you choose another, or none. `fanarttv = false`, `theaudiodb = false` and `wikimedia = false` under `[lookups]` turn each off. Fanart.tv is asked only with a key, in `fanarttv.key` in the data directory or in `RITORNEL_FANARTTV_KEY`, unless your build came with one.
+For an artist the hub looks for a portrait, unless your picture folder has one, and for a wide picture to go across their page. It asks [Fanart.tv](https://fanart.tv), [TheAudioDB](https://www.theaudiodb.com), [Wikimedia Commons](https://commons.wikimedia.org) (through Wikidata) and, with a token, Discogs. **They are asked by ID alone:** the artist's MusicBrainz ID from your tags, and the Wikidata and Discogs IDs that MusicBrainz links to it. An artist's name is never sent, and one without a MusicBrainz ID is not asked about. The hub crops a portrait around the face when it finds exactly one. It finds where a face is and not whose, on your own machine. `ritornelctl artist portrait` and `ritornelctl artist header` list what was found and let you choose another, or none. Fanart.tv is asked only with a key, unless your build came with one.
 
 `ritornelctl identification list` shows what was found. If a match is wrong, `ritornelctl identification refuse <release> <id>`, with the two IDs that the list shows, removes it, and its album is not found for those files again. `replace <release> <musicbrainz-release-id>` names the right release, `accept <release> <id>` keeps a match, and `undo <decision>` takes back any of these.
 
-To stop it, put this in `config.toml` in the data directory and start the server again:
+`ritornelctl providers list` shows every service, whether it is on and what keeps it from being asked. The app has the same under Settings, Lookups. `ritornelctl providers set --enabled off` stops all of them, `ritornelctl providers set discogs --enabled off` stops one, and `--pause on` holds off for a while. A change holds at once.
+
+What `config.toml` in the data directory says goes first, and is read as the server starts:
 
 ```toml
 [lookups]
 enabled = false
 ```
 
-`ritornel-server serve --no-lookups` leaves it off for one run, such as one on a copy of a library. Looking up a folder yourself to correct its album is another setting (`ritornelctl curation musicbrainz on`), and is off until you turn it on. To have MusicBrainz asked nothing at all, whoever asks, put `musicbrainz = false` in the same section.
+`musicbrainz`, `discogs`, `coverartarchive`, `itunes`, `itunes_names`, `fanarttv`, `theaudiodb` and `wikimedia` in the same section are the switches of each. `ritornel-server serve --no-lookups` leaves everything off for one run, such as one on a copy of a library.
 
 A hub can ask your own MusicBrainz mirror instead, for every lookup:
 
@@ -101,11 +96,11 @@ pace_ms = 0
 
 `pace_ms` is the least time between two requests, in milliseconds. It is 1100 unless you set it, and less than 1000 is refused for musicbrainz.org. That service is recognised by its name, so if you reach it by another name or a bare IP address, keeping to its limit is up to you. A mirror may use plain `http`, but anyone on the network between it and the hub can then read and change what is sent, so keep it to a network you trust.
 
-`ritornelctl album credits <release>` shows who made an album, with each service's state and the pages that the credits are from. Only once you open an album's credits does the hub look for portraits of the people in them, at Wikimedia Commons, then Discogs, then TheAudioDB, by their MusicBrainz or Discogs ID and never by name. A studio or a label gets none. The command prints the credits that the portraits require as well.
+`ritornelctl album credits <release>` shows who made an album, with each service's state and the pages that the credits are from. Only while an album is open in the app does the hub look for portraits of the people in its credits, at Wikimedia Commons, then Discogs, then TheAudioDB, by their MusicBrainz or Discogs ID and never by name. A studio or a label gets none. The command prints the credits that the portraits require as well.
 
-### Discogs
+### Tokens and keys
 
-Make a personal access token in [your Discogs settings](https://www.discogs.com/settings/developers). Put it, and nothing else, in `discogs.token` in the data directory, readable only by you (`chmod 600` on Unix), or in the variable `RITORNEL_DISCOGS_TOKEN` in the server's environment. Then restart the server. `enabled = false` under `[lookups]` and `--no-lookups` stop what is sent to Discogs too, and `discogs = false` there stops that alone.
+Make a personal access token in [your Discogs settings](https://www.discogs.com/settings/developers) and set it in the app under Settings, Lookups, or with `ritornelctl providers set discogs --credential-file <file>`, where `-` reads it from the standard input. The server keeps it in `discogs.token` in the data directory, readable only by you, and in no backup. You can also write that file yourself (`chmod 600` on Unix) or set `RITORNEL_DISCOGS_TOKEN` in the server's environment before it starts. The keys of Fanart.tv and TheAudioDB are set the same way, as `fanarttv` and `theaudiodb`.
 
 ## Last.fm
 

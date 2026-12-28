@@ -300,10 +300,7 @@ async fn nothing_is_chosen_without_a_release_to_go_by() {
         let said = outcome(&rig, "musicbrainz:release", release_id(1));
         assert_eq!(said.as_deref(), Some(what));
         assert_eq!(rig.editions(1), None, "{what}");
-        let left = rig
-            .core
-            .with_library(|_, library| left(&rig.core, library).unwrap().0);
-        assert_eq!(left.unwrap().again, None, "{what}");
+        assert_eq!(rig.plan().asks_at, None, "{what}");
         assert_eq!(rig.asked_discogs(), [""; 0], "{what}");
         rig.stop().await;
     }
@@ -471,11 +468,23 @@ async fn album_that_is_played_most_comes_first() {
 impl Rig {
     /// The releases that are to be asked about now, in order.
     fn queue(&self) -> Vec<Id> {
-        let left = self
-            .core
-            .with_library(|_, library| left(&self.core, library).unwrap().0);
-        let queue = left.unwrap().now.into_iter();
-        queue.map(|(_, album)| album.release).collect()
+        let services = self.core.providers().credits.clone().unwrap();
+        let attempts = &self.core.reconciler().attempts;
+        let (mut queue, mut passed) = (Vec::new(), Vec::new());
+        // Each is the first once those before it are not to be asked for now.
+        while let Some(task) = self.plan().ready.into_values().flatten().next() {
+            let Task::Credit(album) = task else {
+                panic!("{task:?}");
+            };
+            let there = lock(&self.core.crediting().there);
+            let need = services.need(&*album.source, &album.matched, &there);
+            attempts.put_off(need.as_ref().unwrap(), Instant::now() + HOUR);
+            passed.extend(need);
+            queue.push(album.matched.release);
+        }
+        let now = Instant::now();
+        passed.iter().for_each(|need| attempts.put_off(need, now));
+        queue
     }
 }
 
@@ -526,15 +535,30 @@ async fn album_without_a_cover_comes_first_at_discogs() {
     assert_eq!(rig.queue(), [artless, small, own, shown, hidden]);
 
     let crediting = rig.core.crediting();
-    *lock(&crediting.looked_at) = Some(albums[2].to.clone());
+    let focuses = &rig.core.reconciler().focuses;
+    let resolve = || {
+        let resolved = rig.core.with_library(|_, library| focuses.resolve(library));
+        resolved.unwrap().unwrap();
+    };
+    rig.focus(&ritornel_contract::ReleaseId::from(hidden).to_string());
+    resolve();
     assert_eq!(rig.queue(), [hidden, artless, small, own, shown]);
-    *lock(&crediting.looked_at) = None;
+    rig.call("focus", json!({}));
+    resolve();
 
     // What failed comes after all else, whichever of it failed first.
     tokio::time::pause();
     for failed in [0, 3] {
-        let key = ("discogs", albums[failed].to.clone());
-        lock(&crediting.trouble).failed.insert(key, Instant::now());
+        let services = rig.core.providers().credits.clone().unwrap();
+        let source = services.by_key("discogs").unwrap();
+        let need = {
+            let there = lock(&crediting.there);
+            services.need(source, &albums[failed], &there).unwrap()
+        };
+        let attempts = &rig.core.reconciler().attempts;
+        attempts
+            .failed(&rig.core, &need, "timeout".to_owned())
+            .await;
         tokio::time::advance(HOUR).await;
     }
     assert_eq!(rig.queue(), [small, shown, hidden, artless, own]);
@@ -909,12 +933,7 @@ async fn provider_cooldown_leaves_credits_pending_until_reset() {
     rig.settled(1).await;
     assert_eq!(rig.asked_discogs(), [release(first)]);
     assert!(
-        rig.jobs()
-            .iter()
-            .all(|job| job.state == JobState::Succeeded)
-    );
-    assert!(
-        !lock(&rig.core.crediting().trouble)
+        !lock(&rig.core.reconciler().availability)
             .rests
             .contains_key("discogs")
     );
@@ -924,10 +943,9 @@ async fn provider_cooldown_leaves_credits_pending_until_reset() {
     rig.stop().await;
 }
 
-/// Discogs asks for a rest, again and again, with an album answered in between. What
-/// the first job left of the albums is no new work.
+/// Discogs asks for a rest, again and again, with an album answered in between.
 #[tokio::test]
-async fn repeated_cooldowns_leave_one_job() {
+async fn repeated_cooldowns_fail_no_album() {
     let mut rig = Rig::new(3, With::Token);
     let headers = [("Retry-After", "120")];
     for n in 1..=3 {
@@ -936,7 +954,6 @@ async fn repeated_cooldowns_leave_one_job() {
     rig.start();
     until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
     rig.settled(3).await;
-    let jobs = rig.jobs().len();
     let mut asked = rig.asked_discogs().len();
     assert_eq!(asked, 1);
     let mut answered = 0;
@@ -962,17 +979,20 @@ async fn repeated_cooldowns_leave_one_job() {
         .await;
         rig.settled(3).await;
         asked = rig.asked_discogs().len();
-        assert_eq!(rig.jobs().len(), jobs, "round {round}");
-        let failed = lock(&rig.core.crediting().trouble).failed.len();
-        assert_eq!(failed, 0);
+        assert_eq!(failures(&rig), 0, "round {round}");
         assert_eq!(is_complete(&rig), all_in);
     }
-    assert!(lock(&rig.core.crediting().trouble).deferred.is_empty());
     rig.stop().await;
 }
 
-/// The refusal that begins a cooldown is the fifth in a row, so it is an outage: the
-/// job says so, and what it left has a job once Discogs answers.
+/// How many albums failed and wait for their hour.
+fn failures(rig: &Rig) -> usize {
+    let failures = |server: &ritornel_engine::ServerStore| server.provider_failures(0).unwrap();
+    let failed = rig.core.with_stores(|stores| failures(stores.server()));
+    failed.unwrap().len()
+}
+
+/// The refusal that begins a cooldown is the fifth in a row, so it is an outage.
 #[tokio::test]
 async fn outage_goes_before_a_cooldown() {
     let mut rig = Rig::new(3, With::Token);
@@ -982,38 +1002,31 @@ async fn outage_goes_before_a_cooldown() {
     }
     let failed = SourceError::source("Discogs failed");
     for _ in 0..4 {
-        note_answer(&rig.core, "discogs", false, Some(&failed));
+        crate::reconciler::note_answer(&rig.core, "discogs", false, Some(&failed));
     }
     rig.start();
     until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
     rig.settled(3).await;
-    let jobs = rig.jobs();
-    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Failed, 0));
-    let why = jobs[0].error.clone().unwrap();
-    assert!(why.contains("429"), "{why}");
-    assert!(lock(&rig.core.crediting().trouble).deferred.is_empty());
+    assert_eq!(failures(&rig), 0);
     rig.pass_time(Duration::from_secs(121)).await;
     assert_eq!(rig.asked_discogs().len(), 1);
     // The first try after the hour begins a cooldown too, and is no recovery yet.
     rig.pass_time(HOUR).await;
     until("tried again", || rig.asked_discogs().len() == 2).await;
     rig.settled(3).await;
-    assert_eq!(rig.jobs().len(), jobs.len());
     for n in 1..=3 {
         let id = edition(n.into(), 1);
         rig.discogs.release(id, &printed(n, id, 3));
     }
     rig.pass_time(Duration::from_secs(121)).await;
     until("recovered", || (1..=3).all(|n| rig.editions(n).is_some())).await;
-    rig.settled(3).await;
-    assert_eq!(rig.jobs().len(), jobs.len() + 1);
     rig.stop().await;
 }
 
 /// The first answer after an outage is the last that Discogs has quota for. What the
-/// outage left still has a job, once the cooldown ends.
+/// outage left is asked for once the cooldown ends.
 #[tokio::test]
-async fn recovery_that_spends_the_quota_still_has_a_job() {
+async fn recovery_that_spends_the_quota_goes_on_after_it() {
     let mut rig = Rig::new(3, With::Token);
     let spent = [
         ("Content-Type", "application/json"),
@@ -1025,34 +1038,60 @@ async fn recovery_that_spends_the_quota_still_has_a_job() {
     }
     let failed = SourceError::source("Discogs failed");
     for _ in 0..5 {
-        note_answer(&rig.core, "discogs", false, Some(&failed));
+        crate::reconciler::note_answer(&rig.core, "discogs", false, Some(&failed));
     }
     rig.start();
     rig.settled(3).await;
-    let jobs = rig.jobs().len();
     assert!(rig.asked_discogs().is_empty());
     rig.pass_time(HOUR + Duration::from_secs(1)).await;
     until("answered", || rig.asked_discogs().len() == 1).await;
     rig.settled(3).await;
-    {
-        let trouble = lock(&rig.core.crediting().trouble);
-        assert!(!trouble.out.contains("discogs") && trouble.deferred.is_empty());
-    }
-    assert_eq!((rig.asked_discogs().len(), rig.jobs().len()), (1, jobs));
+    assert_eq!((rig.asked_discogs().len(), failures(&rig)), (1, 0));
     for n in 1..=3 {
         let id = edition(n.into(), 1);
         rig.discogs.release(id, &printed(n, id, 3));
     }
     rig.pass_time(Duration::from_secs(121)).await;
     until("recovered", || (1..=3).all(|n| rig.editions(n).is_some())).await;
-    rig.settled(3).await;
-    assert_eq!(rig.jobs().len(), jobs + 1);
+    rig.stop().await;
+}
+
+/// MusicBrainz names another edition while the first is asked about.
+#[tokio::test]
+async fn editions_are_chosen_by_the_release_as_it_is_by_then() {
+    let mut rig = Rig::new(1, With::Token);
+    let first = edition(1, 1);
+    let held = rig.discogs.hold(first);
+    // One that is made by the first is never written, not even to be made again.
+    rig.tamper(&format!(
+        r#"CREATE TRIGGER superseded BEFORE INSERT ON credit_album
+           WHEN NEW.documents_json LIKE '%"{first}","linked":true%'
+           BEGIN SELECT RAISE(ABORT, 'superseded'); END"#
+    ));
+    rig.start();
+    until("asked", || !rig.asked_discogs().is_empty()).await;
+    let named = described(1, &[format!("release/{}", edition(1, 2))]);
+    rig.musicbrainz.release(&release_id(1), &named);
+    let services = rig.core.providers().credits.clone().unwrap();
+    let to = rig.read().albums.remove(0).to;
+    let source = services.of_release(&to).unwrap();
+    let asked = external(&to);
+    let said = source.release_credits(&asked, Priority::Background).await;
+    let description = source.credit_description();
+    let said = documents("musicbrainz", description, &to, said.unwrap().as_ref());
+    rig.core
+        .with_library(|_, library| store(library, said).unwrap());
+    drop(held);
+    until("chosen", || rig.editions(1).is_some()).await;
+    assert_eq!(rig.linked_edition(), Some(edition(1, 2)));
+    rig.settled(1).await;
+    assert!(is_complete(&rig));
     rig.stop().await;
 }
 
 /// The operator pauses Discogs while the request that begins a cooldown is under way.
 #[tokio::test]
-async fn pause_during_a_refusal_defers_no_album() {
+async fn pause_during_a_refusal_fails_no_album() {
     let mut rig = Rig::new(3, With::Token);
     let held = [1, 2, 3].map(|n| {
         rig.discogs
@@ -1061,32 +1100,26 @@ async fn pause_during_a_refusal_defers_no_album() {
     });
     rig.start();
     until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
-    let pause = |on| {
-        let paused = rig
-            .core
-            .with_stores(|stores| stores.server().pause_provider(Some("discogs"), on));
-        paused.unwrap().unwrap();
-    };
-    pause(true);
+    crate::testing::pause(&rig.core, Some("discogs"), true);
     drop(held);
     rig.settled(3).await;
-    let trouble = &rig.core.crediting().trouble;
-    assert!(lock(trouble).provider.contains_key("discogs"));
-    assert!(lock(trouble).deferred.is_empty());
+    let availability = &rig.core.reconciler().availability;
+    assert!(lock(availability).provider.contains_key("discogs"));
+    assert_eq!(failures(&rig), 0);
     assert_eq!(rig.asked_discogs().len(), 1);
     rig.stop().await;
 }
 
-/// Failures in a row are counted from one job to the next.
+/// Failures in a row are counted however much time is between them.
 #[tokio::test]
-async fn failures_are_counted_across_jobs() {
+async fn failures_are_counted_across_a_pause() {
     let mut rig = Rig::started(6, With::NoToken);
     rig.settled(6).await;
     rig.crash(With::Token).await;
     for n in 1..=6 {
         rig.discogs.refuse(edition(n, 1), 400, &[]);
     }
-    // Three of them are no match yet, for the job before to end without them.
+    // Three of them are no match yet, so that all ends without them.
     rig.tamper(
         "UPDATE release_identification SET outcome = 'suggested'
          WHERE release_id IN (SELECT release_id FROM release_identification LIMIT 3)",
@@ -1094,17 +1127,15 @@ async fn failures_are_counted_across_jobs() {
     rig.start();
     rig.settled(3).await;
     assert_eq!(rig.asked_discogs().len(), 3);
-    let jobs = rig.jobs().len();
     rig.tamper("UPDATE release_identification SET outcome = 'attached'");
-    rig.core.crediting().wake();
+    rig.wake();
     rig.settled(6).await;
-    assert!(rig.jobs().len() > jobs);
     assert_eq!(rig.asked_discogs().len(), 5);
     rig.stop().await;
 }
 
-/// This many albums whose linked edition Discogs refuses, once a job has given
-/// it up for the hour.
+/// This many albums whose linked edition Discogs refuses, once it is
+/// left alone for the hour.
 async fn with_discogs_down(albums: u32) -> Rig {
     let mut rig = Rig::new(albums, With::Token);
     for n in 1..=albums {
@@ -1125,22 +1156,17 @@ async fn hours_pass(rig: &Rig, albums: usize, hours: usize) {
     }
 }
 
-/// An outage leaves the job that it began in, however long it lasts.
+/// However long it lasts.
 #[tokio::test]
-async fn outage_leaves_one_job() {
+async fn outage_has_five_albums_tried_each_hour() {
     let rig = with_discogs_down(7).await;
-    let jobs = rig.jobs().len();
     hours_pass(&rig, 7, 3).await;
-    assert_eq!(rig.jobs().len(), jobs);
     rig.stop().await;
 }
 
-/// Once the service is back, a job says how far the albums are that it was never
-/// asked about.
 #[tokio::test]
-async fn albums_that_an_outage_left_have_a_job() {
+async fn albums_that_an_outage_left_are_asked_about_once_it_ends() {
     let rig = with_discogs_down(12).await;
-    let jobs = rig.jobs().len();
     hours_pass(&rig, 12, 1).await;
     for n in 1..=12 {
         let first = edition(n.into(), 1);
@@ -1152,21 +1178,16 @@ async fn albums_that_an_outage_left_have_a_job() {
     })
     .await;
     rig.settled(12).await;
-    let after = rig.jobs();
-    assert_eq!(after.len(), jobs + 1);
-    // All but the one that showed that the service is back.
-    assert_eq!((after[0].done, after[0].failed), (11, 0));
     rig.stop().await;
 }
 
-/// One edition that always fails is tried each hour, with no job for it.
+/// One edition that always fails is tried each hour.
 #[tokio::test]
-async fn failure_that_lasts_leaves_one_job() {
+async fn failure_that_lasts_is_tried_each_hour() {
     let mut rig = Rig::new(2, With::Token);
     rig.discogs.refuse(edition(1, 2), 400, &[]);
     rig.start();
     rig.settled(2).await;
-    let jobs = rig.jobs().len();
     let asked = |rig: &Rig| {
         let asked = rig.asked_discogs().into_iter();
         asked.filter(|path| *path == release(edition(1, 2))).count()
@@ -1176,14 +1197,12 @@ async fn failure_that_lasts_leaves_one_job() {
         until("tried again", || asked(&rig) == hour + 1).await;
         rig.settled(2).await;
     }
-    assert_eq!(rig.jobs().len(), jobs);
     rig.stop().await;
 }
 
-/// A match that comes while something is tried again is new work, and has a job
-/// as any other. The try does not take it along.
+/// It goes on beside what is tried again.
 #[tokio::test]
-async fn match_that_comes_during_a_try_has_a_job() {
+async fn match_that_comes_during_a_try_is_asked_about() {
     let mut rig = Rig::new(2, With::Token);
     let second = edition(1, 2);
     rig.discogs.refuse(second, 400, &[]);
@@ -1203,7 +1222,7 @@ async fn match_that_comes_during_a_try_has_a_job() {
          DELETE FROM credit_document WHERE value = '{0}'",
         release_id(2)
     ));
-    let (jobs, asked) = (rig.jobs().len(), rig.asked().len());
+    let asked = rig.asked().len();
     let held = rig.discogs.hold(second);
     let tries = || {
         let asked = rig.asked_discogs().into_iter();
@@ -1212,16 +1231,12 @@ async fn match_that_comes_during_a_try_has_a_job() {
     let before = tries();
     rig.pass_time(HOUR).await;
     until("tried again", || tries() > before).await;
-    assert_eq!(rig.jobs().len(), jobs);
     set("attached");
-    rig.core.crediting().wake();
+    rig.wake();
     drop(held);
     until("chosen for the other", || rig.editions(2).is_some()).await;
     rig.settled(2).await;
-    let after = rig.jobs();
-    assert_eq!((after.len(), rig.asked().len()), (jobs + 1, asked + 1));
-    // Its release and its editions, and not what was tried again.
-    assert_eq!((after[0].done, after[0].failed), (2, 0));
+    assert_eq!(rig.asked().len(), asked + 1);
     rig.stop().await;
 }
 
@@ -1278,12 +1293,6 @@ async fn one_service_goes_on_without_the_other() {
     // Nothing is chosen for an album before its release was asked about.
     let chosen = (1..=8).filter(|n| rig.editions(*n).is_some());
     assert_eq!(chosen.collect::<Vec<_>>(), [1]);
-    let failed = rig
-        .jobs()
-        .into_iter()
-        .find(|job| job.state == JobState::Failed);
-    let error = failed.unwrap().error.unwrap();
-    assert_eq!(error, "MusicBrainz will not take this request (400)");
     rig.stop().await;
 }
 
@@ -1311,63 +1320,34 @@ async fn album_waits_while_its_service_is_left_alone() {
 
 /// Whether all that is left is to be asked later.
 pub(super) fn is_complete_but_for_time(rig: &Rig) -> bool {
-    let left = rig
-        .core
-        .with_library(|_, library| left(&rig.core, library).unwrap().0);
-    let left = left.unwrap();
-    left.now.is_empty() && left.again.is_some()
+    let plan = rig.plan();
+    plan.ready.is_empty() && plan.asks_at.is_some()
 }
 
-/// The hour of one service passes while the job is at work with the other. It
-/// ends all the same, and what is left is asked for when its time comes.
+/// The hour of one service passes while the other is asked. What is left of it goes on
+/// beside that.
 #[tokio::test]
-async fn job_ends_when_a_service_may_be_asked_again_meanwhile() {
+async fn service_may_be_asked_again_while_the_other_is() {
     let mut rig = with_musicbrainz_down().await;
     let asked = rig.asked().len();
     let held = rig.discogs.hold(edition(1, 1));
     rig.start();
     until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
+    until("left MusicBrainz alone", || failures(&rig) == 5).await;
     assert_eq!(rig.asked().len() - asked, 5);
-    lock(&rig.core.crediting().trouble)
+    lock(&rig.core.reconciler().availability)
         .rests
         .insert("musicbrainz", Instant::now());
+    rig.wake();
+    // The two that had not been asked about, and not the five that failed.
+    until("asked the other", || rig.asked().len() - asked == 7).await;
     drop(held);
-    until("ended", || rig.jobs().iter().all(|job| job.state.ended())).await;
     rig.settled(8).await;
     assert_eq!(rig.asked_discogs().len(), 4);
-    // The two that had not been asked about, and not the five that failed.
     assert_eq!(rig.asked().len() - asked, 7);
     rig.pass_time(HOUR).await;
     until("asked again", || rig.asked().len() - asked > 7).await;
     rig.settled(8).await;
-    rig.stop().await;
-}
-
-/// An album whose hour passes while the job is at work with another is tried
-/// again by it. The job lists it once, by what it failed for last.
-#[tokio::test]
-async fn album_that_fails_twice_in_a_job_is_listed_once() {
-    let mut rig = Rig::new(2, With::Token);
-    rig.discogs.refuse(edition(2, 1), 400, &[]);
-    let held = rig.discogs.hold(edition(1, 1));
-    rig.start();
-    until("asked about both", || rig.asked_discogs().len() == 2).await;
-    assert_eq!(rig.asked_discogs()[0], release(edition(2, 1)));
-    rig.discogs.refuse(edition(2, 1), 405, &[]);
-    lock(&rig.core.crediting().trouble).failed.clear();
-    drop(held);
-    rig.settled(2).await;
-    let again = rig.asked_discogs().into_iter();
-    assert_eq!(again.filter(|of| *of == release(edition(2, 1))).count(), 2);
-    let job = rig.jobs().into_iter().find(|job| job.failed > 0).unwrap();
-    assert_eq!(job.failed, 1);
-    let job = ritornel_contract::JobId::from(job.public_id);
-    let detail = rig.call("jobs.get", json!({"jobId": job}));
-    let [failed] = &detail["failedItems"].as_array().unwrap()[..] else {
-        panic!("{detail}");
-    };
-    let detail = failed["detail"].as_str().unwrap();
-    assert!(detail.contains("(405)"), "{detail}");
     rig.stop().await;
 }
 
@@ -1392,22 +1372,18 @@ async fn refused_match_ends_what_is_asked_about_it() {
     rig.stop().await;
 }
 
-/// A server that is stopped in order leaves its job to the next run, which
-/// finishes it.
+/// A server that is stopped in order leaves nothing but what is stored.
 #[tokio::test]
-async fn next_run_finishes_the_job_of_the_one_before() {
+async fn next_run_finishes_what_the_one_before_began() {
     let mut rig = Rig::new(1, With::Token);
     let held = rig.discogs.hold(edition(1, 2));
     rig.start();
     until("asked for the second", || rig.asked_discogs().len() == 3).await;
     rig.halt().await;
-    let job = rig.jobs()[0].public_id;
+    assert_eq!(failures(&rig), 0);
     drop(held);
     rig.restart(With::Token).await;
     rig.settled(1).await;
-    let jobs = rig.jobs();
-    let finished = jobs.iter().find(|of| of.public_id == job).unwrap();
-    assert_eq!(finished.state, JobState::Succeeded);
     assert!(is_complete(&rig));
     rig.stop().await;
 }

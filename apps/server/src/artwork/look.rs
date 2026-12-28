@@ -18,6 +18,7 @@ use tracing::warn;
 
 use super::{ArtworkServices, Asking, Step, Wanted, is_as_told, learnt_by, one};
 use crate::dispatch::{Core, lock, stopped};
+use crate::reconciler::Stage;
 
 /// The key of a source.
 type Source = &'static str;
@@ -146,7 +147,7 @@ impl Drop for Ends<'_> {
             artwork.looks.end(self.lane, |_| true);
         }
         // What was found may be the cover to show.
-        artwork.wake();
+        self.core.reconciler().wake(Stage::Artwork);
     }
 }
 
@@ -170,7 +171,7 @@ pub(super) fn left(
         }
         let asked = Asked {
             key: key.key.clone(),
-            answer: wanted.answer(key, |_| false, now_ms),
+            answer: wanted.answer(key, now_ms),
         };
         // A listener sees what there is, whatever it has of its own.
         if let NextStep::Ask(_) = policy.next_step(&[asked], OwnArt::None, now_ms) {
@@ -238,7 +239,8 @@ pub(crate) fn start_look(
     library: &LibraryStore,
     of: ArtworkOf,
 ) -> Result<bool, Error> {
-    let Some(services) = &core.services.providers.artwork else {
+    let providers = core.providers();
+    let Some(services) = &providers.artwork else {
         return Ok(false);
     };
     if let Some(links) = &services.links {
@@ -288,7 +290,7 @@ fn can_say(
     lane: (ArtworkOf, &str),
 ) -> Result<bool, Error> {
     let now = Instant::now();
-    if lock(&core.crediting().trouble).opens(now, lane.1) != Some(now) {
+    if lock(&core.reconciler().availability).opens(now, lane.1) != Some(now) {
         return Ok(false);
     }
     Ok(ahead(core, library, services, lane, &HashSet::new())?.is_some())
@@ -332,7 +334,7 @@ async fn run_lane(core: Arc<Core>, lane: (ArtworkOf, Source)) {
 /// Asks one source for all that is left, and tells clients of each answer. Says whether
 /// it has ended the lane, as nothing is.
 async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<bool, Error> {
-    let Some(services) = core.services.providers.artwork.clone() else {
+    let Some(services) = core.providers().artwork.clone() else {
         return Ok(false);
     };
     let asking = Asking {
@@ -344,7 +346,9 @@ async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<
     let is_of_links = services.links.as_ref().map(|of| of.description().key) == Some(source);
     loop {
         let now = Instant::now();
-        if core.is_stopping() || lock(&core.crediting().trouble).opens(now, source) != Some(now) {
+        if core.is_stopping()
+            || lock(&core.reconciler().availability).opens(now, source) != Some(now)
+        {
             return Ok(false);
         }
         let Some(tried) = looks.tried(of, source) else {
@@ -352,7 +356,8 @@ async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<
         };
         let had_tried = tried.clone();
         let next = move |core: &Core, _: &_, library: &LibraryStore| {
-            let services = core.services.providers.artwork.as_ref();
+            let providers = core.providers();
+            let services = providers.artwork.as_ref();
             let next =
                 services.map(|services| ahead(core, library, services, (of, source), &tried));
             next.transpose()
@@ -361,7 +366,8 @@ async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<
         if next.is_none() && is_of_links {
             // Before this one ends, so that the look goes on.
             let rest = asking.library(move |core, _, library| {
-                let services = core.services.providers.artwork.as_ref();
+                let providers = core.providers();
+                let services = providers.artwork.as_ref();
                 let rest = services.map(|services| start_rest(core, library, services, of));
                 rest.transpose()
             });

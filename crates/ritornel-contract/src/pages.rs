@@ -50,7 +50,7 @@ pub struct ArtistGetParams {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct ArtworkSource {
-    /// The service, by the `key` of its [`LookupService`](crate::LookupService).
+    /// The service, by the `key` of its [`Provider`](crate::Provider).
     pub source: String,
     /// The line to show with it, where the service asks for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,7 +152,7 @@ pub struct AlbumVersion {
 #[cfg_attr(test, ts(optional_fields))]
 pub struct CoverSource {
     /// The service that has it, by the `key` of its
-    /// [`LookupService`](crate::LookupService).
+    /// [`Provider`](crate::Provider).
     pub source: String,
     /// Whether it may be the cover of another edition: it was found by the album
     /// or by its names, and not by the very release.
