@@ -148,6 +148,13 @@ impl Artwork {
     }
 }
 
+#[cfg(test)]
+impl Artwork {
+    pub(crate) fn shown(&self) -> watch::Receiver<()> {
+        self.shown.subscribe()
+    }
+}
+
 /// The other picture of the same artist, which a source tells of in the same answer.
 fn sibling(of: ArtworkOf) -> Option<ArtworkOf> {
     match of {

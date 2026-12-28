@@ -33,6 +33,10 @@ impl InvalidationSet {
     /// leaves it out. What services offer marks nothing: the server tells of that
     /// itself, while a listener looks at it.
     pub const ARTWORK: Self = Self(1 << 6);
+    /// Which downloaded portrait shows for somebody credited on an album changed.
+    /// Only `albums.credits` shows it and no device is synced by it, so
+    /// [`ALL_VISIBLE`](Self::ALL_VISIBLE) leaves it out.
+    pub const CREDITS: Self = Self(1 << 7);
 
     /// Every user-visible library change (`MEMBERSHIP | METADATA | STATS | RATINGS`).
     pub const ALL_VISIBLE: Self =
@@ -66,6 +70,9 @@ impl InvalidationSet {
         }
         if self.contains(Self::IDENTIFICATION) {
             out.push(LibraryChange::Identification);
+        }
+        if self.contains(Self::CREDITS) {
+            out.push(LibraryChange::Credits);
         }
         if self.contains(Self::ARTWORK) {
             out.push(LibraryChange::Artwork);
@@ -102,13 +109,22 @@ mod tests {
     fn union_preserves_canonical_library_change_order() {
         let mut set = InvalidationSet::RATINGS | InvalidationSet::MEMBERSHIP;
         set |= InvalidationSet::STATS | InvalidationSet::PORTRAITS;
-        set |= InvalidationSet::IDENTIFICATION | InvalidationSet::ARTWORK;
-        // Changed credits and offers are told by whoever fetched them.
-        let fetched = [LibraryChange::Credits, LibraryChange::ArtworkOffers];
+        set |= InvalidationSet::ARTWORK | InvalidationSet::IDENTIFICATION;
+        set |= InvalidationSet::CREDITS;
+        // Changed offers are told by whoever fetched them.
         let all = LibraryChange::ALL.iter();
-        let all = all.filter(|of| !fetched.contains(of)).cloned();
+        let all = all
+            .filter(|of| **of != LibraryChange::ArtworkOffers)
+            .cloned();
         assert_eq!(set.library_changes(), all.collect::<Vec<_>>());
         assert!(set.contains(InvalidationSet::MEMBERSHIP | InvalidationSet::RATINGS));
+    }
+
+    #[test]
+    fn credits_is_a_change_of_its_own() {
+        let told = InvalidationSet::CREDITS.library_changes();
+        assert_eq!(told, [LibraryChange::Credits]);
+        assert!(!InvalidationSet::ALL_VISIBLE.contains(InvalidationSet::CREDITS));
     }
 
     #[test]
