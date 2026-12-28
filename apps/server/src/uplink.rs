@@ -174,6 +174,8 @@ pub(crate) struct Uplink {
     recovered: std::sync::atomic::AtomicBool,
     /// The server's own connection.
     own: Mutex<Option<Arc<Client>>>,
+    /// Asks each socket open to the hub, whoever holds it, to check itself.
+    checks: Mutex<Vec<Weak<tokio::sync::Notify>>>,
     /// The connections kept open for media, beside the sockets.
     media: media::Pool,
     /// Once the server is stopping: when every wait on the hub ends,
@@ -212,6 +214,7 @@ impl Uplink {
             changes: tokio::sync::watch::Sender::new(0),
             recovered: std::sync::atomic::AtomicBool::new(false),
             own: Mutex::default(),
+            checks: Mutex::default(),
             media: media::Pool::default(),
             stop_by: tokio::sync::watch::Sender::new(None),
         }
@@ -514,7 +517,13 @@ impl Uplink {
         true
     }
 
+    /// Records that the hub does not answer, as something that failed suggests.
+    /// That is only a reason to look at the connections there are, and closes
+    /// none: each checks itself, and one that died with the network ends.
     fn lost(&self, why: &str) {
+        for check in lock(&self.checks).iter().filter_map(Weak::upgrade) {
+            check.notify_one();
+        }
         let mut reach = lock(&self.reach);
         let had_info = reach.hub_info.take().is_some();
         let answers_changed = reach.answers != Some(false);
@@ -541,7 +550,12 @@ impl Uplink {
         } else {
             Client::connect_over(stream, address, &credential).await
         }
-        .map(|client| client.with_call_timeout(None))
+        .map(|client| {
+            let mut checks = lock(&self.checks);
+            checks.retain(|check| check.strong_count() > 0);
+            checks.push(client.check());
+            client.with_call_timeout(None)
+        })
         .map_err(|error| match error {
             ritornel_client::Error::Refused { status: 401 } => {
                 "the hub no longer takes this server's link: join it again with a new invite from \

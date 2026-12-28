@@ -64,6 +64,10 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// sending a Ping before closing the connection.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long an idle connection waits for a Pong or other inbound traffic once
+/// [`Client::check`] has asked for it.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How long a connection that ends is given to say so, or to hand over what
 /// had already come.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
@@ -199,6 +203,7 @@ struct Waiting {
     next: i64,
     closed: bool,
     answers: HashMap<i64, PendingAnswer>,
+    check: Arc<Notify>,
 }
 
 fn lock(waiting: &Mutex<Waiting>) -> MutexGuard<'_, Waiting> {
@@ -312,6 +317,15 @@ impl Client {
     pub fn with_call_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.call_timeout = timeout;
         self
+    }
+
+    /// What to notify when this connection may have died without closing: it
+    /// pings the server, and ends unless it hears something within seconds.
+    /// One with a call waiting ignores it, since a server reads nothing, and so
+    /// answers no ping, while it carries out a call. Gone once this has ended.
+    pub fn check(&self) -> Weak<Notify> {
+        let waiting = self.waiting.upgrade();
+        waiting.map_or_else(Weak::new, |waiting| Arc::downgrade(&lock(&waiting).check))
     }
 
     /// Takes the hub's requests from a presence connection.
@@ -864,31 +878,38 @@ async fn run(
             if !supports_ping {
                 return std::future::pending::<Lost>().await;
             }
-            let idle = tokio::time::sleep(HEARTBEAT_INTERVAL);
-            tokio::pin!(idle);
+            let check = Arc::clone(&lock(&waiting).check);
             loop {
                 let seen = *last_seen_rx.borrow_and_update();
-                let deadline = seen + HEARTBEAT_INTERVAL;
-                if tokio::time::Instant::now() < deadline {
-                    idle.as_mut().reset(deadline);
-                    (&mut idle).await;
+                let asked = tokio::select! {
+                    biased;
+                    () = check.notified() => true,
+                    () = tokio::time::sleep_until(seen + HEARTBEAT_INTERVAL) => false,
+                };
+                // The ping goes before any call made from here on, so that the
+                // server reads it first.
+                let idle = lock(&waiting).answers.is_empty();
+                if asked && !idle || !asked && *last_seen_rx.borrow() != seen {
                     continue;
                 }
+                last_seen_rx.mark_unchanged();
                 ping.notify_one();
-                idle.as_mut()
-                    .reset(tokio::time::Instant::now() + HEARTBEAT_TIMEOUT);
+                let mut quiet = if asked {
+                    CHECK_TIMEOUT
+                } else {
+                    HEARTBEAT_TIMEOUT
+                };
                 loop {
-                    if *last_seen_rx.borrow_and_update() != seen {
-                        break;
-                    }
                     tokio::select! {
                         biased;
                         changed = last_seen_rx.changed() => {
                             if changed.is_err() {
                                 return std::future::pending().await;
                             }
+                            break;
                         }
-                        () = &mut idle => {
+                        () = check.notified(), if idle && !asked => quiet = CHECK_TIMEOUT,
+                        () = tokio::time::sleep(quiet) => {
                             return Lost::Transport("the server did not answer ping".to_owned());
                         }
                     }
