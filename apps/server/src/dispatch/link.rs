@@ -1454,6 +1454,7 @@ impl Core {
         let library = uplink.library_id();
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores.as_ref()?;
+        let (reconnects, _) = uplink.metrics();
         let send = |record: &ListenRecord| {
             let stamps = stamps();
             let params = LinkObservationParams {
@@ -1481,6 +1482,16 @@ impl Core {
                 &|| uplink.stopped(),
                 &|listen_id| self.forget_live_resumes(listen_id),
             )
+            .and_then(|mut done| {
+                // The hub came back while one of these waited on it, too soon
+                // for `reschedule_deliveries` to find it backed off.
+                if !done.failed.is_empty() && uplink.metrics().0 != reconnects {
+                    let now = clock.now_ms();
+                    reschedule_transient_deliveries(&stores.server, now)?;
+                    done.next_due_ms = Some(now);
+                }
+                Ok(done)
+            })
             .inspect(|done| {
                 for (listen, reason) in &done.quarantined {
                     let listen_id =

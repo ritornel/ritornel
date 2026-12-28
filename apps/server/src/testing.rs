@@ -181,14 +181,22 @@ impl ritornel_engine::Clock for SetClock {
 
 /// Stages a closed listen, due at `now_ms`, in the `server.db` at `db_path`.
 pub(crate) fn stage_closed(db_path: &Path, listen_id: Id, now_ms: i64) {
+    // Staged directly via SQL, using the real schema.
+    stage_closed_in(
+        &rusqlite::Connection::open(db_path).unwrap(),
+        listen_id,
+        now_ms,
+    );
+}
+
+/// As [`stage_closed`], in a database that is open.
+pub(crate) fn stage_closed_in(db: &rusqlite::Connection, listen_id: Id, now_ms: i64) {
     let server_id = Id::from_bytes([1; 16]);
     let listener = Id::from_bytes([2; 16]);
     let appearance = Id::from_bytes([3; 16]);
     let asset = Id::from_bytes([4; 16]);
     let source_item = Id::from_bytes([5; 16]);
     let boot = Id::from_bytes([6; 16]);
-    // Staged directly via SQL, using the real schema.
-    let db = rusqlite::Connection::open(db_path).unwrap();
     db.execute(
         "INSERT INTO observation_outbox (
             observation_uuid, listener_uuid, played_on_server_uuid, player_uuid, track_uuid,
