@@ -319,9 +319,22 @@ pub(crate) fn plan(core: &Core, policy: &Policy) -> Result<Plan, Error> {
         if online.is_none() && !library.any_decision()? {
             return Ok(None);
         }
-        check_library(core, library, policy)
+        let Some(checked) = check_library(core, library, policy)? else {
+            return Ok(None);
+        };
+        // The order is of no matter where nothing is left, or nobody has a cover for them.
+        let finds_covers = providers
+            .artwork
+            .as_ref()
+            .is_some_and(|of| of.finds_covers());
+        let artless = if finds_covers && !checked.evidence.is_empty() {
+            library.artless()?
+        } else {
+            BTreeSet::new()
+        };
+        Ok::<_, Error>(Some((checked, artless)))
     });
-    let Some((checked, online)) = checked.transpose()?.flatten().zip(online) else {
+    let Some(((checked, artless), online)) = checked.transpose()?.flatten().zip(online) else {
         return Ok(plan);
     };
     let mut needs = needs_of(core, online, &checked);
@@ -341,8 +354,14 @@ pub(crate) fn plan(core: &Core, policy: &Policy) -> Result<Plan, Error> {
             }
             (Some(_), _) => {
                 let evidence = evidence.clone();
+                // Of those that failed, the one that waits longest is next, with a cover or not.
+                let place = (
+                    !view.releases.contains(id),
+                    attempts.failed_at(&need),
+                    !artless.contains(id),
+                );
                 ready.push((
-                    (!view.releases.contains(id), attempts.failed_at(&need)),
+                    place,
                     Release {
                         id: *id,
                         need,

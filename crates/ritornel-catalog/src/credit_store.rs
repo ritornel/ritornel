@@ -306,6 +306,16 @@ fn choice(row: &Row<'_>) -> rusqlite::Result<Option<(String, (Choice, i64))>> {
 /// The columns that `asked` reads.
 const ASKED: &str = "asked_version, outcome, rev";
 
+/// SQL: whether the release `r` is on the wall without a cover, or with only a small one of
+/// its own, where no listener wants it so.
+const IS_ARTLESS: &str = concat!(
+    "(tile_key IS NOT NULL AND (display_image_id IS NULL OR ",
+    small_own_cover!("r"),
+    ") AND NOT EXISTS (
+        SELECT 1 FROM artwork_display d
+        WHERE d.subject_kind = 'album_cover' AND d.entity_id = r.id))"
+);
+
 /// What was asked, by its document.
 fn asked(row: &Row<'_>) -> rusqlite::Result<Asked> {
     let outcome: String = row.get("outcome")?;
@@ -386,6 +396,19 @@ impl CreditsSnapshot<'_> {
 }
 
 impl Catalog {
+    /// The releases that are on the wall without a cover, or with only a small one of their
+    /// own, where no listener wants it so.
+    pub fn artless(&self) -> Result<BTreeSet<Id>, Error> {
+        self.read(|connection| {
+            let artless = rows(
+                connection,
+                &format!("SELECT public_uuid FROM release r WHERE {IS_ARTLESS}"),
+                |row| Ok(Id::from_bytes(row.get("public_uuid")?)),
+            )?;
+            Ok(artless.into_iter().collect())
+        })
+    }
+
     /// The albums that credits are wanted of, and what there is of them.
     pub fn credited(&self) -> Result<Credited, Error> {
         self.read_snapshot(|connection| {
@@ -418,16 +441,10 @@ impl Catalog {
             let sources: BTreeSet<&str> = documents.keys().map(|of| &*of.source).collect();
             let by_plays = rows(
                 connection,
-                concat!(
-                    "SELECT id, public_uuid, display_title,
-                        tile_key IS NOT NULL AND (display_image_id IS NULL OR ",
-                    small_own_cover!("r"),
-                    ") AND NOT EXISTS (
-                          SELECT 1 FROM artwork_display d
-                          WHERE d.subject_kind = 'album_cover' AND d.entity_id = r.id)
-                          AS is_artless
-                 FROM release r
-                 ORDER BY plays DESC, added_at_ms DESC, id DESC"
+                &format!(
+                    "SELECT id, public_uuid, display_title, {IS_ARTLESS} AS is_artless
+                     FROM release r
+                     ORDER BY plays DESC, added_at_ms DESC, id DESC"
                 ),
                 |row| {
                     let of = (Id::from_bytes(row.get(1)?), row.get(2)?);
