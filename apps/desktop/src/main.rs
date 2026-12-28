@@ -672,7 +672,7 @@ mod arg_tests {
     }
 
     #[test]
-    fn opening_a_device_in_a_sandbox_does_not_enable_scripting() {
+    fn opening_a_device_in_a_sandbox_does_not_enable_scripting() -> Result<(), String> {
         let parsed = |list: &[&str]| parse_args(list.iter().map(|&arg| arg.to_owned()));
         assert!(parsed(&["--open-device", "Mini"]).is_err());
         #[cfg(feature = "dev-tools")]
@@ -684,11 +684,11 @@ mod arg_tests {
                 "/invented",
                 "--open-device",
                 "Mini",
-            ])
-            .unwrap();
+            ])?;
             assert!(args.script.is_none());
             assert_eq!(args.open_device.as_deref(), Some("Mini"));
         }
+        Ok(())
     }
 
     #[test]
