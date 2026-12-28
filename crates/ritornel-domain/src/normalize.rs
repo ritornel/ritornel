@@ -473,11 +473,42 @@ pub fn title_key(title: &str) -> String {
     album_key(title)
 }
 
+/// The edit distance of two ASCII keys, the shorter of 1 to 64 letters. Each
+/// column of the usual table is two words, one bit for each letter of the
+/// shorter key: where the count goes up by one from the letter before, and
+/// where down (Myers 1999, as Hyyrö 2003 has it for whole strings).
+fn ascii_edits(shorter: &[u8], longer: &[u8]) -> usize {
+    let mut places = [0_u64; 128];
+    for (at, letter) in shorter.iter().enumerate() {
+        if let Some(places) = places.get_mut(usize::from(*letter)) {
+            *places |= 1 << at;
+        }
+    }
+    let last = shorter.len() - 1;
+    let (mut up, mut down, mut edits) = (u64::MAX, 0_u64, shorter.len());
+    for letter in longer {
+        let same = places.get(usize::from(*letter)).copied().unwrap_or(0) | down;
+        let level = ((same & up).wrapping_add(up) ^ up) | same;
+        let (more, fewer) = (down | !(level | up), up & level);
+        edits = edits + (more >> last & 1) as usize - (fewer >> last & 1) as usize;
+        let more = more << 1 | 1;
+        up = fewer << 1 | !(level | more);
+        down = more & level;
+    }
+    edits
+}
+
 /// How far apart two keys are, from 0 (the same) to 1 (nothing in common):
 /// the edit distance over the length of the longer.
 pub fn difference(a: &str, b: &str) -> f64 {
     if a == b {
         return 0.0;
+    }
+    let (shorter, longer) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    // Most keys are ASCII, and this is asked of every pair a title brings together.
+    if (1..=64).contains(&shorter.len()) && a.is_ascii() && b.is_ascii() {
+        let edits = ascii_edits(shorter.as_bytes(), longer.as_bytes());
+        return edits as f64 / longer.len() as f64;
     }
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let longer = a.len().max(b.len());
@@ -505,6 +536,8 @@ pub fn difference(a: &str, b: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -782,6 +815,40 @@ mod tests {
         assert_eq!(difference("abc", ""), 1.0);
         assert!((difference("kitten", "sitting") - 3.0 / 7.0).abs() < 1e-9);
         assert_eq!(difference("abc", "xyz"), 1.0);
+    }
+
+    /// Pairs near each other and not, on both sides of the 64 letters the
+    /// quick way takes. Letters moved out of ASCII are as far apart as they
+    /// were, and always take the plain way.
+    fn keys() -> impl Strategy<Value = (String, String)> {
+        let key = || {
+            prop_oneof![
+                "[a-c ]{0,12}",
+                "[a-c ]{60,68}",
+                "[a-z0-9 &'.]{0,80}",
+                "[\\x00-\\x7f]{0,130}",
+            ]
+        };
+        prop_oneof![
+            (key(), key()),
+            (key(), "[a-c]{0,3}", 1..7_usize).prop_map(|(a, new, every)| {
+                let kept = a.char_indices().filter(|(at, _)| at % every != 0);
+                let b = new + &kept.map(|(_, letter)| letter).collect::<String>();
+                (a, b)
+            }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn ascii_difference_is_the_plain_one((a, b) in keys()) {
+            let beyond = |key: &str| -> String {
+                key.bytes().map(|byte| char::from(byte | 0x80)).collect()
+            };
+            let plain = difference(&beyond(&a), &beyond(&b)).to_bits();
+            prop_assert_eq!(difference(&a, &b).to_bits(), plain);
+            prop_assert_eq!(difference(&b, &a).to_bits(), plain);
+        }
     }
 
     fn assert_same_key(s: &str) {
