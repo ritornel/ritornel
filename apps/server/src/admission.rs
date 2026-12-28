@@ -9,8 +9,8 @@ use ritornel_source::{BoxFuture, Error};
 use tokio::time::Instant;
 use tracing::warn;
 
-use crate::crediting::note_answer;
 use crate::dispatch::{Core, lock};
+use crate::reconciler::note_answer;
 
 #[derive(Debug)]
 struct Bucket {
@@ -56,8 +56,11 @@ pub(crate) fn bind(core: &Arc<Core>) -> Result<(), ritornel_engine::Error> {
         .map(|of| (of.description().key, of.gate()));
     core.with_stores(|stores| {
         let server = stores.server();
-        let mut state = lock(&core.crediting().trouble);
+        let mut state = lock(&core.reconciler().availability);
         state.pauses = server.provider_pauses();
+        let now_ms = core.clock_ms();
+        let failures = server.provider_failures(now_ms)?;
+        core.reconciler().attempts.load(failures, now_ms);
         let mut bound = std::collections::BTreeSet::new();
         for (service, gate) in catalog.chain(credits).chain(pictures) {
             let Some(gate) = gate else { continue };
@@ -150,7 +153,7 @@ impl Control for Bucket {
             return Err(Error::held(None));
         }
         let now = Instant::now();
-        let state = lock(&core.crediting().trouble);
+        let state = lock(&core.reconciler().availability);
         let opens = state
             .hub_opens(now, self.service)
             .ok_or_else(|| Error::held(None))?;
@@ -165,13 +168,17 @@ impl Control for Bucket {
             && until > Instant::now()
             && let Some(core) = self.core.upgrade()
         {
-            lock(&core.crediting().trouble)
+            lock(&core.reconciler().availability)
                 .provider
                 .entry(self.service)
                 .and_modify(|at| *at = (*at).max(until))
                 .or_insert(until);
             core.lookup_hints().rests_until(until);
             core.lookups_changed();
+            // What each stage has ready may wait by now.
+            if until > Instant::now() + ritornel_source::LISTENER_WAITS {
+                core.reconciler().wake_all();
+            }
         }
         self.save(if search { "search" } else { "provider" }, until)
     }
@@ -185,12 +192,37 @@ impl Control for Bucket {
             if let Some(why) = note_answer(&core, self.service, denied, error) {
                 warn!(service = self.service, %why, "provider requests suspended");
                 if !denied
-                    && let Some(&until) = lock(&core.crediting().trouble).rests.get(self.service)
+                    && let Some(&until) = lock(&core.reconciler().availability)
+                        .rests
+                        .get(self.service)
                 {
                     return self.save("hub", until);
                 }
             }
         }
         Box::pin(async {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What each stage has ready may wait by now. A short wait is the gate's own.
+    #[tokio::test]
+    async fn long_wait_has_every_stage_planned_again() {
+        let (core, _scratch) = crate::testing::core();
+        let bucket = Bucket {
+            core: Arc::downgrade(&core),
+            service: "tin",
+            scope: "tin".to_owned(),
+        };
+        let mut woken = core.reconciler().woken();
+        for (seconds, is_woken) in [(5, false), (120, true)] {
+            woken.borrow_and_update();
+            let until = Instant::now() + Duration::from_secs(seconds);
+            bucket.wait(false, until).await;
+            assert_eq!(woken.has_changed().unwrap(), is_woken, "{seconds} seconds");
+        }
     }
 }

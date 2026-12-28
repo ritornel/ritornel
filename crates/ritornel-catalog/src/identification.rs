@@ -233,6 +233,11 @@ impl Releases {
         releases.filter(|id| !self.incomplete.contains(id))
     }
 
+    /// The others, of which a track has no file that is there.
+    pub fn incomplete(&self) -> impl Iterator<Item = Id> {
+        self.incomplete.iter().copied()
+    }
+
     /// Whether a listener chose the album of this release.
     pub(crate) fn is_chosen(&self, release: Id) -> bool {
         let on = self.by_hand.get(&release);
@@ -273,10 +278,9 @@ impl Releases {
         let identifiers = files.iter().map(|copies| {
             let facts = copies.iter().filter_map(|id| self.facts.get(id));
             let named: BTreeSet<_> = facts.filter_map(|of| of.release_mbid.as_ref()).collect();
-            let named = named.into_iter().map(|value| Identifier {
-                scheme: RELEASE.to_owned(),
-                value: value.clone(),
-            });
+            let named = named
+                .into_iter()
+                .map(|value| Identifier::given(RELEASE, value));
             named.collect()
         });
         Some(Evidence {

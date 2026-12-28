@@ -180,9 +180,7 @@ impl Drop for ScanGuard<'_> {
             && !self.0.is_stopping()
         {
             self.0.wake_color_fill();
-            self.0.identifying.wake();
-            self.0.crediting.wake();
-            self.0.artwork.wake();
+            self.0.reconciler.wake_all();
         }
     }
 }
@@ -478,13 +476,9 @@ pub(crate) struct Core {
     fanout: Arc<Fanout>,
     /// Background keep-warm trigger for the History search index.
     search_warm: Arc<crate::search_warm::SearchWarmer>,
-    /// What tells the identification of albums that something may be due.
-    identifying: Arc<crate::identifying::Identifying>,
-    /// What fetches the credits of albums.
-    crediting: Arc<crate::crediting::Crediting>,
-    /// What fetches covers.
-    artwork: Arc<crate::artwork::Artwork>,
-    /// What tells clients how far they are.
+    /// What has online services asked for what the library needs.
+    reconciler: Arc<crate::reconciler::Reconciler>,
+    /// What tells clients how far that is.
     lookup_hints: Arc<crate::lookup_hints::LookupHints>,
     media_tokens: MediaTokens,
     covers: ritornel_engine::covers::Covers,
@@ -604,17 +598,13 @@ impl Core {
             u64::try_from(started_at_ms).unwrap_or(1),
         );
         let search_warm = Arc::new(crate::search_warm::SearchWarmer::default());
-        let identifying = Arc::new(crate::identifying::Identifying::default());
-        let crediting = Arc::new(crate::crediting::Crediting::default());
-        let artwork = Arc::new(crate::artwork::Artwork::default());
+        let reconciler = Arc::new(crate::reconciler::Reconciler::default());
         let lookup_hints = Arc::new(crate::lookup_hints::LookupHints::default());
         let fanout = Arc::new(Fanout::telling(
             #[cfg(feature = "portable-sync")]
             synced.lines(),
             Arc::clone(&search_warm),
-            Arc::clone(&identifying),
-            Arc::clone(&crediting),
-            Arc::clone(&artwork),
+            Arc::clone(&reconciler),
             Arc::clone(&lookup_hints),
         ));
         let signer = stores
@@ -683,9 +673,7 @@ impl Core {
             disposals: Arc::new(tokio_watch::Sender::new(0)),
             fanout,
             search_warm,
-            identifying,
-            crediting,
-            artwork,
+            reconciler,
             lookup_hints,
             #[cfg(feature = "portable-sync")]
             synced,
@@ -772,26 +760,31 @@ impl Core {
         Ok(core)
     }
 
-    /// What tells the identification of albums that something may be due.
+    /// What has online services asked.
+    pub(crate) fn reconciler(&self) -> &crate::reconciler::Reconciler {
+        &self.reconciler
+    }
+
+    /// What the identification of albums shares.
     pub(crate) fn identifying(&self) -> &crate::identifying::Identifying {
-        &self.identifying
+        &self.reconciler.identifying
     }
 
-    /// What tells the fetching of credits that something may be due.
+    /// What the fetching of credits shares.
     pub(crate) fn crediting(&self) -> &crate::crediting::Crediting {
-        &self.crediting
+        &self.reconciler.crediting
     }
 
-    /// What tells the fetching of covers that something may be due.
+    /// What the fetching of pictures shares.
     pub(crate) fn artwork(&self) -> &crate::artwork::Artwork {
-        &self.artwork
+        &self.reconciler.artwork
     }
 
     pub(crate) fn covers(&self) -> &ritornel_engine::covers::Covers {
         &self.covers
     }
 
-    /// What tells clients how far all three are.
+    /// What tells clients how far the lookups are.
     pub(crate) fn lookup_hints(&self) -> &crate::lookup_hints::LookupHints {
         &self.lookup_hints
     }
@@ -808,6 +801,15 @@ impl Core {
         self.clock.now_ms()
     }
 
+    #[cfg(any(
+        feature = "portable-sync",
+        all(
+            test,
+            feature = "artist-pictures",
+            feature = "itunes",
+            feature = "discogs"
+        )
+    ))]
     pub(crate) fn new_id(&self) -> Result<Id, ritornel_engine::Error> {
         ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
     }

@@ -20,8 +20,17 @@ use crate::Error;
 use crate::session::Session;
 
 /// How many jobs `jobs.list` returns besides the last scan of each folder, and
-/// how many failed items `jobs.get`.
+/// how many failed items `jobs.get` reads at once.
 const LISTED: u32 = 100;
+
+/// How many bytes the answer to `jobs.get` has at most, which leaves room for the frame.
+const MOST_IN_A_DETAIL: usize = ritornel_contract::MAX_MESSAGE_BYTES - 4 * 1024;
+
+fn json_bytes(of: &impl serde::Serialize) -> Result<usize, RpcError> {
+    let text = serde_json::to_vec(of);
+    let text = text.map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))?;
+    Ok(text.len())
+}
 
 /// The longest a root's name may be, in characters.
 const MAX_ROOT_NAME: usize = 100;
@@ -653,22 +662,35 @@ impl Core {
             .job(params.job_id.into())
             .map_err(stored)?
             .ok_or_else(Self::no_job)?;
-        let items = stores
-            .server
-            .failed_job_items(found.id, LISTED)
-            .map_err(stored)?;
-        Ok(JobDetail {
+        let mut detail = JobDetail {
             transcodes: transcodes(&found, show_paths)?,
             job: job_for(&found, show_paths),
-            failed_items: if show_paths {
-                items
-                    .into_iter()
-                    .map(|(item, detail)| JobItem { item, detail })
-                    .collect()
-            } else {
-                Vec::new()
-            },
-        })
+            failed_items: Vec::new(),
+        };
+        if !show_paths {
+            return Ok(detail);
+        }
+        // Each of them, as far as one message has room.
+        let mut left = MOST_IN_A_DETAIL.saturating_sub(json_bytes(&detail)?);
+        let mut after = 0;
+        loop {
+            let items = stores.server.failed_job_items(found.id, after, LISTED);
+            let items = items.map_err(stored)?;
+            let is_last = items.len() < LISTED as usize;
+            for (row, item, why) in items {
+                after = row;
+                let item = JobItem { item, detail: why };
+                let bytes = json_bytes(&item)? + 1;
+                if bytes > left {
+                    return Ok(detail);
+                }
+                left -= bytes;
+                detail.failed_items.push(item);
+            }
+            if is_last {
+                return Ok(detail);
+            }
+        }
     }
 
     /// `jobs.cancel`: a request. A queued job is cancelled at once, and a
@@ -707,12 +729,6 @@ impl Core {
             .map_err(stored)?
             .ok_or_else(Self::no_job)?;
         self.publish_stored_job(stores, &asked);
-        // One that runs is still under way, and its end is told.
-        if asked.state == JobState::Canceled
-            && [crate::identifying::JOB, crate::crediting::JOB].contains(&&*found.kind)
-        {
-            self.lookups_changed();
-        }
         #[cfg(feature = "portable-sync")]
         if found.kind == crate::devices::JOB {
             if asked.state == JobState::Canceled {
@@ -767,6 +783,54 @@ mod tests {
             created_at_ms: 0,
             started_at_ms: None,
             finished_at_ms: None,
+        }
+    }
+
+    /// Each item that failed, as far as one message holds them.
+    #[test]
+    fn detail_has_every_failed_item_that_fits() {
+        let (core, _scratch) = crate::testing::core();
+        for (index, count, length) in [(1, 250, 20), (2, 300, 8_000)] {
+            let id = ritornel_contract::Id::from_bytes([index; 16]);
+            let detail = core.with_stores(|stores| {
+                let command = Command {
+                    id,
+                    fingerprint: ritornel_engine::Fingerprint::of("test.scan", &[]),
+                };
+                let new = NewJob {
+                    kind: "scan",
+                    dedupe_key: index.to_string(),
+                    target: core.server_id(),
+                    target_kind: "server",
+                    params_json: "{}".to_owned(),
+                    session: None,
+                };
+                let (job, _) = stores.server.start_job(command, "test.scan", new).unwrap();
+                let items = (0..count).map(|of| (of.to_string(), "failed", "x".repeat(length)));
+                stores
+                    .server
+                    .add_job_items(job.id, items.collect())
+                    .unwrap();
+                let params = JobGetParams {
+                    job_id: job.public_id.into(),
+                };
+                let hidden = core.jobs_get(stores, &params, false).unwrap();
+                assert!(hidden.failed_items.is_empty());
+                core.jobs_get(stores, &params, true).unwrap()
+            });
+            let detail = detail.unwrap();
+            let items = detail
+                .failed_items
+                .iter()
+                .map(|of| of.item.parse::<usize>());
+            let items: Vec<usize> = items.map(Result::unwrap).collect();
+            assert_eq!(items, (0..items.len()).collect::<Vec<_>>());
+            let bytes = json_bytes(&detail).unwrap();
+            assert!(bytes <= MOST_IN_A_DETAIL);
+            let is_whole = items.len() == count;
+            assert_eq!(is_whole, length == 20);
+            // No more would fit.
+            assert!(is_whole || bytes + length + 50 > MOST_IN_A_DETAIL);
         }
     }
 

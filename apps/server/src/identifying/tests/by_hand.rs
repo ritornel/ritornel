@@ -125,14 +125,14 @@ async fn refused_album_is_not_attached_until_that_is_undone() {
     let none = json!({"releases": [], "release-count": 0, "release-offset": 0});
     let rig = Rig::started("");
     rig.fake.reply("-", 200, &none.to_string());
-    rig.ended(1).await;
+    rig.settled().await;
     let before = rig.only();
     assert_eq!(before.outcome, DecisionOutcome::Attached);
     let refusal = rig.refuse(1, FOUND).await.unwrap();
     assert_eq!(refusal["release"]["title"], ALBUM);
     assert_eq!(refusal["release"]["edition"], edition_of(FOUND));
     // The next job looks it up, and finds nothing else.
-    rig.ended(2).await;
+    rig.settled().await;
     let listed = rig.listed();
     assert_eq!(
         (&listed["outcome"], &listed["reason"]),
@@ -146,7 +146,7 @@ async fn refused_album_is_not_attached_until_that_is_undone() {
     assert_eq!(undone["undoesDecisionId"], refusal["decisionId"]);
     assert_ne!(undone["decisionId"], refusal["decisionId"]);
     assert_eq!(undone["title"], ALBUM);
-    rig.ended(3).await;
+    rig.settled().await;
     assert_eq!(rig.only(), before);
     assert_eq!(rig.listed()["refusals"], json!([]));
     rig.stop().await;
@@ -155,9 +155,9 @@ async fn refused_album_is_not_attached_until_that_is_undone() {
 /// Another release takes the place of an attached match, and no scan, job or
 /// restart takes it away.
 #[tokio::test]
-async fn choice_outlives_the_jobs_after_it() {
+async fn choice_outlives_the_lookups_after_it() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.fake
         .release(OTHER, &described(OTHER, "Copper Hours", 3));
     let chosen = rig.choose(1, OTHER).await.unwrap();
@@ -168,7 +168,7 @@ async fn choice_outlives_the_jobs_after_it() {
     assert_eq!(rig.asked().len(), 2);
     write_tagged(&rig.scratch.path().join("music"), "Album 1", &release_id(1));
     rig.rescan().await;
-    rig.ended(2).await;
+    rig.settled().await;
     rig.restart(true).await;
     rig.look_again().await;
     let list = rig.call("identification.list", json!({"outcome": "chosen"}));
@@ -185,7 +185,7 @@ async fn choice_outlives_the_jobs_after_it() {
 #[tokio::test]
 async fn choice_made_during_a_lookup_stands() {
     let mut rig = Rig::started(ASK);
-    rig.ended(1).await;
+    rig.settled().await;
     // Another policy, so that it is looked up again.
     rig.crash_to("", true).await;
     let held = rig.fake.hold(DISC);
@@ -193,7 +193,7 @@ async fn choice_made_during_a_lookup_stands() {
     rig.asked_times(2).await;
     rig.accept(1, FOUND).await.unwrap();
     drop(held);
-    rig.ended(2).await;
+    rig.settled().await;
     assert_eq!(rig.listed()["outcome"], "chosen");
     assert_eq!(rig.read().decisions, BTreeMap::new());
     rig.stop().await;
@@ -206,7 +206,7 @@ async fn refusal_made_during_a_lookup_stands() {
     let none = json!({"releases": [], "release-count": 0, "release-offset": 0});
     let mut rig = Rig::started(ASK);
     rig.fake.reply("-", 200, &none.to_string());
-    rig.ended(1).await;
+    rig.settled().await;
     // Another policy, so that it is looked up again.
     rig.crash_to("", true).await;
     let held = rig.fake.hold(DISC);
@@ -214,7 +214,7 @@ async fn refusal_made_during_a_lookup_stands() {
     rig.asked_times(2).await;
     rig.refuse(1, FOUND).await.unwrap();
     drop(held);
-    rig.ended(2).await;
+    rig.settled().await;
     let listed = rig.listed();
     assert_eq!(
         (&listed["outcome"], &listed["reason"]),
@@ -225,7 +225,7 @@ async fn refusal_made_during_a_lookup_stands() {
 
 /// A job that has yet to come to the release passes over it.
 #[tokio::test]
-async fn choice_keeps_a_running_job_from_asking() {
+async fn choice_keeps_its_album_from_being_asked_about() {
     let numbers = [1, 2];
     let album = |number: u32| format!("Album {number}");
     let mut rig = Rig::with(ASK, |music| {
@@ -238,7 +238,7 @@ async fn choice_keeps_a_running_job_from_asking() {
         rig.fake.release(&id, &described(&id, &album(number), 3));
     }
     rig.start();
-    rig.ended(1).await;
+    rig.settled().await;
     // Another policy, so that both are looked up again.
     rig.crash_to("", true).await;
     // The first commit of a run wakes the job whatever it is.
@@ -262,7 +262,7 @@ async fn choice_keeps_a_running_job_from_asking() {
         "named": row["matched"]["edition"]});
     rig.send(1, CHOOSE, params).await.unwrap();
     drop(held);
-    rig.ended(2).await;
+    rig.settled().await;
     assert_eq!(rig.asked().len(), 3);
     rig.stop().await;
 }
@@ -272,7 +272,7 @@ async fn choice_keeps_a_running_job_from_asking() {
 #[tokio::test]
 async fn accepting_asks_nobody() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.crash_to("", false).await;
     let refused = rig.choose(1, OTHER).await.unwrap_err();
     assert_eq!(refused.data.code, ErrorCode::Unavailable);
@@ -293,7 +293,7 @@ async fn accepting_asks_nobody() {
 #[tokio::test]
 async fn named_release_is_looked_up_once() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.crash().await;
     rig.fake
         .release(OTHER, &described(OTHER, "Copper Hours", 5));
@@ -316,7 +316,7 @@ async fn named_release_is_looked_up_once() {
 #[tokio::test]
 async fn command_sent_twice_at_once_is_carried_out_once() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.crash().await;
     rig.fake
         .release(OTHER, &described(OTHER, "Copper Hours", 3));
@@ -334,7 +334,7 @@ async fn command_sent_twice_at_once_is_carried_out_once() {
 #[tokio::test]
 async fn merged_release_is_chosen_as_what_it_became() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.crash().await;
     let old = release_id(5);
     rig.fake.merge(&old, OTHER);
@@ -348,7 +348,7 @@ async fn merged_release_is_chosen_as_what_it_became() {
 #[tokio::test]
 async fn what_cannot_be_decided_is_refused_and_writes_nothing() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.crash().await;
     rig.fake.reply(OTHER, 404, NOT_FOUND);
     rig.fake.reply(&release_id(5), 400, "bad");
@@ -406,7 +406,7 @@ async fn what_cannot_be_decided_is_refused_and_writes_nothing() {
 #[tokio::test]
 async fn repeated_lookup_is_answered_from_its_receipt() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.crash().await;
     let old = release_id(5);
     rig.fake.merge(&old, OTHER);
@@ -435,7 +435,7 @@ async fn repeated_lookup_is_answered_from_its_receipt() {
 #[tokio::test]
 async fn choice_that_stands_cannot_be_made_again() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.crash_to("", false).await;
     let chosen = rig.accept(1, FOUND).await.unwrap();
     let again = rig.choice("accept", FOUND);
@@ -459,7 +459,7 @@ async fn choice_that_stands_cannot_be_made_again() {
 #[tokio::test]
 async fn id_of_a_choice_is_no_refusals() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.crash_to("", false).await;
     let command = rig.choice("accept", FOUND);
     let chosen = rig.send(1, CHOOSE, command.clone()).await.unwrap();
@@ -483,7 +483,7 @@ async fn id_of_a_choice_is_no_refusals() {
 #[tokio::test]
 async fn album_with_a_missing_track_is_left_to_the_listener() {
     let rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     let before = rig.row()["matched"].clone();
     std::fs::remove_file(rig.folder().join("03 Track.aiff")).unwrap();
     rig.rescan().await;
@@ -492,7 +492,7 @@ async fn album_with_a_missing_track_is_left_to_the_listener() {
     assert_eq!(row["matched"], before);
     assert_eq!(row["release"]["trackCount"], 3);
     assert_eq!(row["release"]["missingTrackCount"], 1);
-    assert_eq!((rig.jobs().len(), rig.asked().len()), (1, 1));
+    assert_eq!(rig.asked().len(), 1);
     // One that is named is compared with the files that are there.
     rig.fake
         .release(OTHER, &described(OTHER, "Copper Hours", 3));
@@ -501,7 +501,7 @@ async fn album_with_a_missing_track_is_left_to_the_listener() {
     // Without a decision it is not looked up either.
     rig.undo(2, &chosen).await.unwrap();
     rig.look_again().await;
-    assert_eq!((rig.jobs().len(), rig.asked().len()), (1, 2));
+    assert_eq!(rig.asked().len(), 2);
     rig.stop().await;
 }
 
@@ -509,7 +509,7 @@ async fn album_with_a_missing_track_is_left_to_the_listener() {
 #[tokio::test]
 async fn files_that_move_during_a_lookup_spoil_it() {
     let rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.fake
         .release(OTHER, &described(OTHER, "Copper Hours", 3));
     let held = rig.fake.hold(OTHER);
@@ -543,7 +543,7 @@ impl Rig {
 #[tokio::test]
 async fn clients_are_told_of_each_decision() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.crash().await;
     rig.session.subscribe(&[ritornel_contract::Topic::Library]);
     let command = rig.choice("accept", FOUND);
@@ -562,7 +562,7 @@ async fn clients_are_told_what_the_background_changes() {
     let mut rig = Rig::new("");
     rig.session.subscribe(&[ritornel_contract::Topic::Library]);
     rig.start();
-    rig.ended(1).await;
+    rig.settled().await;
     assert_eq!(rig.told(), [json!(["identification"])]);
     // A look that finds nothing to change says nothing.
     rig.look_again().await;
@@ -622,7 +622,7 @@ async fn chosen_release_is_neither_undecided_nor_outstanding() {
     let checked = rig
         .core
         .with_library(|_, library| check_library(&rig.core, library, &policy).unwrap());
-    assert_eq!(checked.flatten().unwrap().1.len(), 1);
+    assert_eq!(checked.flatten().unwrap().pending.len(), 1);
     let stage = || super::status::status(&rig)["identification"].clone();
     assert_eq!(
         (&stage()["undecided"], &stage()["outstanding"]),
@@ -645,7 +645,7 @@ async fn chosen_release_is_neither_undecided_nor_outstanding() {
 #[tokio::test]
 async fn choice_is_told_with_lookups_off() {
     let mut rig = Rig::started("");
-    rig.ended(1).await;
+    rig.settled().await;
     rig.restart(false).await;
     rig.session.subscribe(&[ritornel_contract::Topic::Lookups]);
     let hints = tokio::spawn(crate::lookup_hints::run(Arc::clone(&rig.core)));

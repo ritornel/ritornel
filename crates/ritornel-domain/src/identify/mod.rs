@@ -43,6 +43,28 @@ pub struct Identifier {
     pub value: String,
 }
 
+impl Identifier {
+    /// One that a tag or a listener gives, as its service writes it.
+    pub fn given(scheme: &str, value: &str) -> Self {
+        Self {
+            scheme: scheme.to_owned(),
+            value: as_written(scheme, value),
+        }
+    }
+}
+
+/// An ID as the service of its scheme writes it. Only the schemes here are known to mean
+/// the same in either case, so any other keeps the one it has.
+pub(crate) fn as_written(scheme: &str, value: &str) -> String {
+    let value = value.trim();
+    match scheme.split(':').next() {
+        // UUIDs.
+        Some("musicbrainz" | "acoustid") => value.to_ascii_lowercase(),
+        Some("isrc") => value.to_ascii_uppercase(),
+        _ => value.to_owned(),
+    }
+}
+
 /// What an album's files say.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Album {

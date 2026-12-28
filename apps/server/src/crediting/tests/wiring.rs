@@ -56,21 +56,11 @@ async fn scanned(server: &crate::Server, music: &Path) {
     client.call::<LibraryScan>(&scan).await.unwrap();
 }
 
-/// The states of the jobs that fetched credits, in the `server.db` on `data`.
-fn jobs_on(data: &Path) -> Vec<String> {
-    let db = rusqlite::Connection::open(data.join("server.db")).unwrap();
-    let mut all = db
-        .prepare("SELECT state FROM job WHERE kind = ?1 ORDER BY id")
-        .unwrap();
-    let all = all.query_map([JOB], |row| row.get(0)).unwrap();
-    all.collect::<Result<_, _>>().unwrap()
-}
-
-/// What two fakes were asked by a server, and the states of its jobs.
-struct Asked {
-    musicbrainz: usize,
-    discogs: usize,
-    jobs: Vec<String>,
+/// Waits until a server has nothing left to look up.
+async fn settled(server: &crate::Server) {
+    for stage in [Stage::Identification, Stage::Credits] {
+        idle(server.core(), stage).await;
+    }
 }
 
 /// The release is looked up for credits. Its artist has no pictures to ask for.
@@ -81,9 +71,9 @@ fn describe(musicbrainz: &FakeMusicBrainz, first: u64) {
 }
 
 /// Stops a server while it waits for Discogs, and runs another on the same
-/// data, with `file` in its `config.toml`. Both have a token. It ends once all
-/// that is `wanted` of the two was asked, or once a job was cancelled.
-async fn asked_by_the_next(file: &str, no_lookups: bool, wanted: (usize, usize)) -> Asked {
+/// data, with `file` in its `config.toml`. Both have a token. Gives how often MusicBrainz
+/// and Discogs were asked by the other until nothing was left.
+async fn asked_by_the_next(file: &str, no_lookups: bool) -> (usize, usize) {
     let scratch = Scratch::new();
     let [data, music] = ["data", "music"].map(|name| scratch.path().join(name));
     std::fs::create_dir(&data).unwrap();
@@ -107,7 +97,6 @@ async fn asked_by_the_next(file: &str, no_lookups: bool, wanted: (usize, usize))
     until("asked Discogs", || !discogs.seen().is_empty()).await;
     server.stop().await.unwrap();
     drop(held);
-    assert_eq!(jobs_on(&data).last().unwrap(), "running");
     // The next run has everything to ask.
     let library = rusqlite::Connection::open(data.join("library.db")).unwrap();
     library.execute("DELETE FROM credit_document", []).unwrap();
@@ -125,53 +114,36 @@ async fn asked_by_the_next(file: &str, no_lookups: bool, wanted: (usize, usize))
         let (musicbrainz, discogs) = (musicbrainz.seen().len(), discogs.seen().len());
         (musicbrainz - before.0, discogs - before.1)
     };
-    until("ended every job", || {
-        let jobs = jobs_on(&data);
-        let have_ended = jobs.iter().all(|of| of != "queued" && of != "running");
-        have_ended && (jobs.last().unwrap() == "canceled" || asked() == wanted)
-    })
-    .await;
+    settled(&server).await;
     server.stop().await.unwrap();
-    let (musicbrainz, discogs) = asked();
-    Asked {
-        musicbrainz,
-        discogs,
-        jobs: jobs_on(&data),
-    }
+    asked()
 }
 
 #[tokio::test]
 async fn neither_service_is_asked_once_lookups_are_off() {
     let off = "[lookups]\nenabled = false\n";
     for (file, no_lookups) in [(off, false), ("", true)] {
-        let asked = asked_by_the_next(file, no_lookups, (0, 0)).await;
-        assert_eq!((asked.musicbrainz, asked.discogs), (0, 0), "{file}");
-        assert_eq!(asked.jobs.last().unwrap(), "canceled", "{file}");
+        assert_eq!(asked_by_the_next(file, no_lookups).await, (0, 0), "{file}");
     }
 }
 
 /// The same server asks both with lookups on.
 #[tokio::test]
 async fn both_services_are_asked_with_lookups_on() {
-    let asked = asked_by_the_next("", false, (1, 3)).await;
-    assert_eq!((asked.musicbrainz, asked.discogs), (1, 3));
-    assert_eq!(asked.jobs.last().unwrap(), "succeeded");
+    assert_eq!(asked_by_the_next("", false).await, (1, 3));
 }
 
 /// A switch of its own turns each off. Without what MusicBrainz says, Discogs has
 /// nothing to be asked by.
 #[tokio::test]
 async fn each_service_has_a_switch() {
-    let file = "[lookups]\ndiscogs = false\n";
-    let asked = asked_by_the_next(file, false, (1, 0)).await;
-    assert_eq!((asked.musicbrainz, asked.discogs), (1, 0));
-    assert_eq!(asked.jobs.last().unwrap(), "succeeded");
-    let file = "[lookups]\nmusicbrainz = false\n";
-    let asked = asked_by_the_next(file, false, (0, 0)).await;
-    assert_eq!((asked.musicbrainz, asked.discogs), (0, 0));
+    for (off, asked) in [("discogs", (1, 0)), ("musicbrainz", (0, 0))] {
+        let file = format!("[lookups]\n{off} = false\n");
+        assert_eq!(asked_by_the_next(&file, false).await, asked, "{off}");
+    }
 }
 
-/// Runs a server on `data` until every job has ended, with no token but the one
+/// Runs a server on `data` until nothing is left to look up, with no token but the one
 /// in the file there.
 async fn run_with_file(
     data: &Path,
@@ -181,12 +153,8 @@ async fn run_with_file(
     let url = discogs.base_url();
     let server = served(data, false, &[("RITORNEL_TEST_DISCOGS_URL", &url)]).await;
     before_it_ends(&server).await;
-    until("ended every job", || {
-        let jobs = jobs_on(data);
-        let have_ended = jobs.iter().all(|of| of != "queued" && of != "running");
-        have_ended && !discogs.seen().is_empty()
-    })
-    .await;
+    until("asked Discogs", || !discogs.seen().is_empty()).await;
+    settled(&server).await;
     server.stop().await.unwrap();
 }
 
@@ -221,7 +189,6 @@ async fn token_is_read_from_its_file_at_each_start() {
         seen.map(|seen| seen.authorization).collect()
     };
     assert_eq!(sent(), ["Discogs token=OLD"]);
-    assert_eq!(jobs_on(&data).last().unwrap(), "failed");
 
     write_token("NEW\n");
     discogs.release(first, &printed(1, first, 3));
@@ -231,7 +198,6 @@ async fn token_is_read_from_its_file_at_each_start() {
     })
     .await;
     assert_eq!(sent()[1..], ["Discogs token=NEW", "Discogs token=NEW"]);
-    assert_eq!(jobs_on(&data).last().unwrap(), "succeeded");
 }
 
 fn registry(run: crate::Run) -> Providers {

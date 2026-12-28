@@ -143,8 +143,7 @@ async fn choice_takes_the_place_of_the_one_before() {
             linked: None,
             basis: basis.to_owned(),
         };
-        let stored =
-            library.store_credit_choice(release_of("1"), source.to_owned(), choice.clone());
+        let stored = library.store_credit_choice(&release_of("1"), source, choice.clone(), None);
         stored.unwrap();
         (source.to_owned(), choice)
     };
@@ -173,9 +172,44 @@ async fn choice_takes_the_place_of_the_one_before() {
         linked: None,
         basis: "of 1 December".to_owned(),
     };
-    let stored = library.store_credit_choice(release_of("1"), "press".to_owned(), choice.clone());
+    let stored = library.store_credit_choice(&release_of("1"), "press", choice.clone(), None);
     stored.unwrap();
     assert_eq!(read(), [second, ("press".to_owned(), choice)].into());
+}
+
+/// The release leads elsewhere by now, and says so by its revision.
+#[tokio::test]
+async fn choice_by_a_release_that_was_replaced_is_not_stored() {
+    let (rig, _) = attached_match().await;
+    let library = &rig.library;
+    let ask = |title| {
+        let documents = vec![document("1", 1, found(title))];
+        library.store_credit_documents(documents, |_| true).unwrap();
+        let read = library.credit_document_as_asked(&subject("1")).unwrap();
+        (subject("1"), read.unwrap().1.rev)
+    };
+    let choose = |basis: &str, made_by| {
+        let choice = Choice {
+            documents: vec![release_of("5")],
+            linked: None,
+            basis: basis.to_owned(),
+        };
+        let to = release_of("1");
+        library
+            .store_credit_choice(&to, "discogs", choice, Some(made_by))
+            .unwrap()
+    };
+    let basis = || {
+        let album = library.credited().unwrap().albums.pop().unwrap();
+        album.choices["discogs"].basis.clone()
+    };
+    let first = ask("Tin");
+    assert!(choose("a", first.clone()));
+    let second = ask("Tin Weather");
+    assert!(!choose("b", first));
+    assert_eq!(basis(), "a");
+    assert!(choose("c", second));
+    assert_eq!(basis(), "c");
 }
 
 /// Other versions of the server read what this one wrote, so the text stays as
@@ -191,7 +225,7 @@ async fn documents_of_a_choice_keep_their_stored_form() {
     };
     let to = release_of("1");
     library
-        .store_credit_choice(to, "discogs".to_owned(), choice.clone())
+        .store_credit_choice(&to, "discogs", choice.clone(), None)
         .unwrap();
     let text = library.read(|connection| {
         let text = "SELECT documents_json FROM credit_album";
@@ -227,7 +261,7 @@ async fn credits_that_contradict_themselves_are_refused() {
         basis: "6".to_owned(),
     };
     library
-        .store_credit_choice(release_of("1"), "discogs".to_owned(), choice)
+        .store_credit_choice(&release_of("1"), "discogs", choice, None)
         .unwrap();
     let change = |table: &str, change: &str, row: &str| {
         let change = format!("UPDATE {table} SET {change} WHERE {row}");
@@ -439,7 +473,7 @@ async fn editions_count_once_each() {
         basis: "1".to_owned(),
     };
     library
-        .store_credit_choice(release_of("1"), "discogs".to_owned(), choice)
+        .store_credit_choice(&release_of("1"), "discogs", choice, None)
         .unwrap();
     keep(library, editions.to_vec()).unwrap();
     let album = AlbumRef::Release { id: release.into() };
@@ -450,10 +484,38 @@ async fn editions_count_once_each() {
     let counted = Counted::of(&evidence.matched.unwrap(), None, |_, _| true).editions;
     let ids: Vec<_> = counted.iter().map(|of| &*of.edition.value).collect();
     assert_eq!(ids, ["1", "2"]);
-    // Nothing is made from a source that is not among those that count.
+    // What a source said that is not known any more is there all the same.
     let evidence = library.credit_evidence(album, true, &["musicbrainz"], links_in);
     let matched = evidence.unwrap().unwrap().matched.unwrap();
-    assert!(matched.album.choices.is_empty() && matched.documents.is_empty());
+    assert_eq!(matched.sources, ["musicbrainz", "discogs"]);
+    let counted = Counted::of(&matched, None, |_, _| false).editions;
+    assert_eq!(counted.len(), 2);
+}
+
+/// By the order that is given, and not by their names.
+#[tokio::test]
+async fn first_source_of_a_release_decides() {
+    let (rig, release) = attached_match().await;
+    let of = |source, title: &str| {
+        let mut document = played_by(source, 1, &[title.to_owned()], 1);
+        document.of.id = release_of("1");
+        document
+    };
+    let both = ["atlas", "musicbrainz"].map(|source| of(source, source));
+    keep(&rig.library, both.to_vec()).unwrap();
+    let album = AlbumRef::Release { id: release.into() };
+    for (order, first) in [
+        (&["musicbrainz", "atlas"][..], "musicbrainz"),
+        (&["atlas", "musicbrainz"], "atlas"),
+        // One that is no longer known comes after those that are.
+        (&["musicbrainz"], "musicbrainz"),
+        (&[], "atlas"),
+    ] {
+        let evidence = rig.library.credit_evidence(album, true, order, links_in);
+        let matched = evidence.unwrap().unwrap().matched.unwrap();
+        let counted = Counted::of(&matched, None, |_, _| true).release.unwrap();
+        assert_eq!(counted.tracks[0].title, first, "{order:?}");
+    }
 }
 
 /// Prints what reading a page costs, for an album of 20 tracks with eight
@@ -482,7 +544,7 @@ async fn album_credits_cost() {
         };
         keep(library, documents).unwrap();
         library
-            .store_credit_choice(release_of("1"), "discogs".to_owned(), choice)
+            .store_credit_choice(&release_of("1"), "discogs", choice, None)
             .unwrap();
         for _ in 0..3 {
             let began = Instant::now();

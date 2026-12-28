@@ -514,46 +514,49 @@ mod queue {
         people.collect()
     }
 
-    /// Has these looked for, and says whether that wakes the task.
-    fn wakes(artwork: &Artwork, numbers: std::ops::Range<u64>) -> bool {
-        let wakes = artwork.wakes.subscribe();
-        artwork.look_for(people(numbers));
-        wakes.has_changed().unwrap()
+    /// Has these looked for, and says whether that wakes the reconciler.
+    fn wakes(core: &Core, numbers: std::ops::Range<u64>) -> bool {
+        let woken = core.reconciler().woken();
+        look_for(core, people(numbers));
+        woken.has_changed().unwrap()
+    }
+
+    fn wanted(core: &Core) -> Vec<ArtworkOf> {
+        lock(&core.artwork().people).clone()
     }
 
     #[test]
-    fn those_read_again_go_first_and_wake_the_task() {
-        let artwork = Artwork::default();
-        assert!(wakes(&artwork, 1..4));
-        assert!(wakes(&artwork, 11..13));
-        assert!(wakes(&artwork, 1..4));
-        let expected = [people(1..4), people(11..13)].concat();
-        assert_eq!(*lock(&artwork.people), expected);
+    fn those_read_again_go_first_and_wake_the_reconciler() {
+        let (core, _scratch) = crate::testing::core();
+        assert!(wakes(&core, 1..4));
+        assert!(wakes(&core, 11..13));
+        assert!(wakes(&core, 1..4));
+        assert_eq!(wanted(&core), [people(1..4), people(11..13)].concat());
     }
 
     #[test]
     fn those_who_are_first_already_wake_nobody() {
-        let artwork = Artwork::default();
-        artwork.look_for(people(11..13));
-        artwork.look_for(people(1..4));
-        assert!(!wakes(&artwork, 1..4));
+        let (core, _scratch) = crate::testing::core();
+        look_for(&core, people(11..13));
+        look_for(&core, people(1..4));
+        assert!(!wakes(&core, 1..4));
         // The first has a portrait by now, so the album's answer lacks them.
-        artwork.is_done_with(people(1..2)[0]);
-        assert!(!wakes(&artwork, 2..4));
+        core.artwork().is_done_with(people(1..2)[0]);
+        assert!(!wakes(&core, 2..4));
     }
 
     #[test]
     fn those_read_longest_ago_are_left_out() {
-        let artwork = Artwork::default();
+        let (core, _scratch) = crate::testing::core();
         let most = MAX_PEOPLE as u64;
-        artwork.look_for(people(1000..1010));
-        artwork.look_for(people(0..most - 4));
+        look_for(&core, people(1000..1010));
+        look_for(&core, people(0..most - 4));
         let expected = [people(0..most - 4), people(1000..1004)].concat();
-        assert_eq!(*lock(&artwork.people), expected);
+        assert_eq!(wanted(&core), expected);
         // An album of more people than that is no reason to begin again each time.
-        assert!(wakes(&artwork, 0..most + 9));
-        assert_eq!(*lock(&artwork.people), people(0..most));
-        assert!(!wakes(&artwork, 0..most + 9));
+        assert!(wakes(&core, 0..most + 9));
+        assert_eq!(wanted(&core), people(0..most));
+        assert!(!wakes(&core, 0..most + 9));
     }
 }
 
@@ -569,16 +572,16 @@ async fn album_that_is_read_again_goes_first() {
     let mut rig = Rig::started(2, fakes);
     rig.settled().await;
     rig.reopen(ON, "").await;
-    rig.start_without_covers();
+    rig.start_worker();
     for n in [1, 2] {
         rig.credits(n);
     }
-    let wakes = rig.core.artwork().wakes.subscribe();
+    let wakes = rig.core.reconciler().woken();
     rig.credits(2);
     assert!(!wakes.has_changed().unwrap());
     rig.credits(1);
     assert!(wakes.has_changed().unwrap());
-    rig.start_covers();
+    rig.start_lookups();
     rig.settled().await;
     let (asked, _) = rig.fakes.asked_about_people();
     let expected = [

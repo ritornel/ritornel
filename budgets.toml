@@ -235,7 +235,10 @@
 # stepped test output from going stale adds 1 in playback.
 # Satellite and permission gating in Settings, ratings and Identify prefill
 # add 198 desktop lines.
-max_shipped_loc = 259460
+# Working out online lookups by one pure function and asking for them from one
+# loop in the server adds 591: 451 in the domain, 58 in the engine, 97 in the
+# catalog and 28 in the store, less 43 in the server.
+max_shipped_loc = 260051
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -429,7 +432,9 @@ shipped = true
 # Reporting identification job failures without album names adds 10.
 # Passing the release and its match together removes 1.
 # The provider registry replaces separate client and status setup.
-max_loc = 49239
+# One reconciler in place of the three lookup loops, their jobs and their retry
+# state takes the cap down by 44.
+max_loc = 49195
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -525,7 +530,9 @@ shipped = true
 # files and normalizing artist names for search add 146.
 # Per-disc rejections, direct link lengths and version 7 suggestions add 25.
 # Pairing files with duplicate track numbers removes 4.
-max_loc = 15070
+# Saying what is still to be asked of online services, for identification,
+# credits and pictures alike, adds 451.
+max_loc = 15521
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -560,7 +567,9 @@ shipped = true
 # Recognizing pregap files and rip logs for gapless files adds 68.
 # Reading one release with its layouts, listing pending releases and showing
 # the matching release and its cover on filtered tiles add 289.
-max_loc = 20642
+# All IDs of an artist who was merged, credits in the order of their sources and
+# storing the decision of one album by its own files add 97.
+max_loc = 20739
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -582,7 +591,9 @@ shipped = true
 # Skipping redundant searches and retaining earlier rejections add 11.
 # Reserving room for each edition before its rows, ranking twin pressings
 # and explaining comparisons add 21.
-max_loc = 13405
+# Telling whether every page of an album's editions was read, and giving the
+# reconciler what identification needs, add 58.
+max_loc = 13463
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -733,7 +744,9 @@ shipped = true
 # Set to the count: the replica's covers and the word for their change add 8.
 # The hook at the end of a catalog projection adds 25.
 # The SQL for which cover a release shows, for every crate that reads one, adds 41.
-max_loc = 7490
+# Paging a job's failed items by row, and reading and recording failed lookups,
+# add 28.
+max_loc = 7518
 
 [crates."crates/ritornel-sync"]
 baseline_loc = 0

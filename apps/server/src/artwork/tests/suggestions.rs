@@ -180,10 +180,10 @@ async fn chooser_has_what_the_archive_has_of_a_suggestion() {
     let mut rig = suggested(true, &[("1", RED)], &[("2", BLUE)]);
     let own = rig.scratch.path().join("music/Album 1/cover.png");
     std::fs::write(own, png([10, 90, 90])).unwrap();
-    rig.start_without_covers();
+    rig.start_worker();
     rig.rescan();
     until("scanned", || rig.page(1).tile.image_id.is_some()).await;
-    rig.start_covers();
+    rig.start_lookups();
     rig.settled().await;
     assert_eq!(rig.fakes.asked_archive(), [""; 0]);
     let offers = rig.looked(1).await;

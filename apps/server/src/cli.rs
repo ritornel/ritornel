@@ -166,7 +166,7 @@ For developers, and in no shipped build:
   ritornel-server identify --data-dir <dir>
                      Try to identify every release of the library there at
                      MusicBrainz, and print what came of each as a line of
-                     JSON, decided as the server's background job does by the
+                     JSON, decided as a hub does by itself, by the
                      policy in config.toml there, whether or not online
                      lookups are on. It keeps nothing, so that a test run can
                      score identification. It runs while no server does, and

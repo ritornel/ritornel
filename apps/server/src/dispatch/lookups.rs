@@ -1,5 +1,5 @@
 //! `lookups.status`: how far the online lookups are, and what is in their way.
-//! It reads what is stored and what the three tasks hold in memory, and starts,
+//! It reads what is stored and what the reconciler holds in memory, and starts,
 //! wakes and changes nothing. See "Lookups status" in
 //! docs/internals/contract.md.
 
@@ -14,8 +14,8 @@ use super::playback::refused;
 use super::{Core, Stores};
 use crate::crediting::tally;
 use crate::identifying::Online;
-use crate::lookup_job::{Doing, Handover, has_job};
 use crate::providers::CREDIT_SOURCES;
+use crate::reconciler::{Doing, Stage};
 
 impl Core {
     /// `lookups.status`. The addresses of the services are left out when
@@ -28,7 +28,7 @@ impl Core {
     ) -> Result<LookupsStatus, RpcError> {
         let keys: Vec<&str> = CREDIT_SOURCES.iter().map(|known| known.key).collect();
         let (identification, tally, kinds) = self.library(stores, |library| {
-            let identification = self.identification_stage(stores, library)?;
+            let identification = self.identification_stage(library)?;
             Ok((
                 identification,
                 tally(self, library, &keys).map_err(refused)?,
@@ -50,7 +50,6 @@ impl Core {
         });
         let credits = providers.credits.as_ref();
         let is_on = credits.is_some_and(|credits| !credits.is_off());
-        let handover = &self.crediting().handover;
         Ok(LookupsStatus {
             enabled: providers.enabled.clone(),
             services: services.collect(),
@@ -58,16 +57,11 @@ impl Core {
             credits: CreditsStage {
                 albums: tally.albums,
                 services: tally.services,
-                activity: self.activity(stores, Some(crate::crediting::JOB), is_on, handover)?,
+                activity: self.activity(is_on, Stage::Credits),
             },
             artwork: Some(ArtworkStage {
                 kinds,
-                activity: self.activity(
-                    stores,
-                    None,
-                    providers.artwork.is_some(),
-                    &self.artwork().handover,
-                )?,
+                activity: self.activity(providers.artwork.is_some(), Stage::Artwork),
                 search_by_names: providers.search_by_names.clone(),
             }),
         })
@@ -75,7 +69,6 @@ impl Core {
 
     fn identification_stage(
         &self,
-        stores: &Stores,
         library: &LibraryStore,
     ) -> Result<IdentificationStage, RpcError> {
         let online = self.services.providers.online.as_ref();
@@ -83,7 +76,6 @@ impl Core {
         let pending = pending.as_ref().map(|(_, pending)| &**pending);
         let pending = pending.zip(online.map(Online::versions));
         let counts = library.identification_counts(pending).map_err(refused)?;
-        let handover = &self.identifying().handover;
         Ok(IdentificationStage {
             releases: counts.releases,
             undecided: counts.undecided,
@@ -93,39 +85,22 @@ impl Core {
             } else {
                 Some(0)
             },
-            activity: self.activity(
-                stores,
-                Some(crate::identifying::JOB),
-                online.is_some(),
-                handover,
-            )?,
+            activity: self.activity(online.is_some(), Stage::Identification),
         })
     }
 
-    /// What a stage does now, which may have a job.
-    fn activity(
-        &self,
-        stores: &Stores,
-        job: Option<&str>,
-        is_on: bool,
-        handover: &Handover,
-    ) -> Result<LookupActivity, RpcError> {
-        let has_job = match job {
-            Some(job) => has_job(stores.server(), job).map_err(refused)?,
-            None => false,
-        };
-        let (state, next_at_ms) = match handover.doing() {
+    /// What is done for a stage now.
+    fn activity(&self, is_on: bool, stage: Stage) -> LookupActivity {
+        let (state, next_at_ms) = match self.reconciler().doing(stage) {
             _ if !is_on => (LookupState::Off, None),
-            // Until its job begins, a task has a time to look for one again.
-            _ if has_job => (LookupState::Running, None),
             Doing::Asking => (LookupState::Running, None),
             Doing::WaitingUntil(at) => (LookupState::Waiting, Some(self.unix_ms(at))),
             Doing::Nothing => (LookupState::Idle, None),
         };
-        Ok(LookupActivity { state, next_at_ms })
+        LookupActivity { state, next_at_ms }
     }
 
-    /// A moment of the tasks' timers, by the clock of this run.
+    /// A moment of the reconciler's timers, by the clock of this run.
     fn unix_ms(&self, at: Instant) -> u64 {
         let now = Instant::now();
         let millis = |far: std::time::Duration| i64::try_from(far.as_millis()).unwrap_or(i64::MAX);

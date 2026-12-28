@@ -33,8 +33,9 @@ pub(super) fn told(session: &Session) -> bool {
     session.drain().iter().any(is_event)
 }
 
-/// Checks the library as the task does when it looks.
+/// Checks the library as the reconciler does, also where it is as it was.
 fn check_now(rig: &Rig) {
+    lock(&rig.core.identifying().checked).take();
     let policy = policy(&rig.overrides);
     let checked = rig
         .core
@@ -44,14 +45,13 @@ fn check_now(rig: &Rig) {
 
 #[tokio::test]
 async fn counts_move_together_as_decisions_are_stored() {
-    let rig = Rig::with("", |music| write_all_tagged(music, 3));
+    let mut rig = Rig::with("", |music| write_all_tagged(music, 3));
     let last = rig.read().releases[2].1.identifiers[0][0].value.clone();
     let held = rig.fake.hold(&last);
-    let mut pass = rig.pass();
-    pass.stored_at = Instant::now() - STORE_EVERY;
-    let running = tokio::spawn(pass.run());
+    decided_since(&rig, Instant::now() - STORE_EVERY);
+    rig.start();
     rig.asked_times(3).await;
-    // The first is stored. The second is decided too, and only the job knows.
+    // The first is stored. The second is decided too, and nobody is told.
     let stage = stage(&rig);
     assert_eq!(counts(&stage), (3, 2, Some(2)));
     let nothing = |count: u32| {
@@ -60,10 +60,11 @@ async fn counts_move_together_as_decisions_are_stored() {
     };
     assert_eq!(stage["decisions"], nothing(1));
     drop(held);
-    running.await.unwrap();
+    rig.settled().await;
     let stage = super::status::stage(&rig);
     assert_eq!(counts(&stage), (3, 0, Some(0)));
     assert_eq!(stage["decisions"], nothing(3));
+    rig.stop().await;
 }
 
 #[tokio::test]
@@ -73,7 +74,7 @@ async fn decision_that_is_not_stored_yet_moves_nothing() {
     assert_eq!(counts(&stage), (3, 3, Some(3)));
     assert_eq!(stage["activity"], json!({"state": "running"}));
     drop(held);
-    rig.ended(1).await;
+    rig.settled().await;
     rig.stop().await;
 }
 
@@ -86,7 +87,7 @@ async fn release_that_became_another_is_not_counted() {
     );
     assert_eq!(counts(&stage(&rig)), (2, 2, Some(2)));
     drop(held);
-    rig.ended(1).await;
+    rig.settled().await;
     rig.stop().await;
 }
 
@@ -130,15 +131,15 @@ async fn decisions_are_counted_as_they_are_listed() {
 #[tokio::test]
 async fn call_starts_nothing_before_the_first_check() {
     let mut rig = Rig::new("");
-    let wakes = rig.core.identifying().wakes.load(Ordering::Acquire);
+    let woken = rig.core.reconciler().woken();
     for _ in 0..3 {
         let stage = stage(&rig);
         assert_eq!(counts(&stage), (1, 1, None));
         assert_eq!(stage["activity"], json!({"state": "idle"}));
     }
-    assert_eq!(rig.core.identifying().wakes.load(Ordering::Acquire), wakes);
+    assert!(!woken.has_changed().unwrap());
     assert!(rig.core.identifying().pending().is_none());
-    assert!(rig.jobs().is_empty() && rig.asked().is_empty());
+    assert!(rig.asked().is_empty());
     rig.restart(false).await;
     let stage = stage(&rig);
     assert_eq!(counts(&stage), (1, 1, Some(0)));
@@ -153,68 +154,27 @@ fn waits_an_hour(activity: &Value) -> bool {
     activity["state"] == "waiting" && next.is_some_and(|ms| (3_400_000..=3_600_000).contains(&ms))
 }
 
-/// A job that is queued has a time to look for it again. That is told only once
-/// it is what the task waits for.
-#[tokio::test]
-async fn queued_job_is_running_until_it_is_cancelled() {
-    let rig = Rig::new("");
-    rig.session.subscribe(&[Topic::Lookups]);
-    // Without the worker, nobody hands the job over.
-    let task = tokio::spawn(run(Arc::clone(&rig.core), policy("")));
-    until("queued", || !rig.jobs().is_empty()).await;
-    rig.waiting().await;
-    assert!(told(&rig.session));
-    let activity = || stage(&rig)["activity"].clone();
-    assert_eq!(activity(), json!({"state": "running"}));
-    rig.cancel_job();
-    assert!(told(&rig.session));
-    let now = activity();
-    assert!(waits_an_hour(&now), "{now}");
-    rig.core.begin_shutdown();
-    task.await.unwrap();
-}
-
-/// A job that runs goes on until it notices, and its end is told.
-#[tokio::test]
-async fn cancelling_a_running_job_changes_nothing_yet() {
-    let rig = Rig::new("");
-    start_job(&rig.core, JOB).unwrap();
-    let boot = Id::from_bytes([1; 16]);
-    let worker = Worker::start(Arc::clone(&rig.core), boot, ScanSettings::default());
-    // Nobody takes it from the worker.
-    until("claimed", || rig.jobs()[0].state == JobState::Running).await;
-    rig.session.subscribe(&[Topic::Lookups]);
-    rig.cancel_job();
-    assert!(!told(&rig.session));
-    assert_eq!(stage(&rig)["activity"], json!({"state": "running"}));
-    rig.core.begin_shutdown();
-    tokio::task::spawn_blocking(move || worker.unwrap().stop())
-        .await
-        .unwrap();
-}
-
 /// Nothing is outstanding then, whatever a check finds.
 #[tokio::test]
 async fn check_with_lookups_off_counts_nothing() {
     let mut rig = Rig::new("");
     rig.crash_to("", false).await;
     check_now(&rig);
-    assert!(rig.core.identifying().pending().is_none());
+    assert_eq!(counts(&stage(&rig)), (1, 1, Some(0)));
     assert!(!rig.core.lookup_hints().is_owed());
     rig.crash_to("", true).await;
     check_now(&rig);
     assert!(rig.core.lookup_hints().is_owed());
 }
 
-/// What failed waits an hour, and is then asked with no job to show for it.
+/// What failed waits an hour, and that it is asked then is told.
 #[tokio::test]
-async fn retry_is_running_without_a_job() {
+async fn retry_is_running() {
     let mut rig = Rig::new("");
     rig.fake.reply(DISC, 400, "bad");
     rig.session.subscribe(&[Topic::Lookups]);
     rig.start();
-    rig.ended(1).await;
-    rig.waiting().await;
+    rig.settled().await;
     let stage = |rig: &Rig| super::status::stage(rig);
     assert_eq!(counts(&stage(&rig)), (1, 1, Some(1)));
     let activity = stage(&rig)["activity"].clone();
@@ -226,9 +186,8 @@ async fn retry_is_running_without_a_job() {
     assert!(told(&rig.session));
     assert_eq!(stage(&rig)["activity"], json!({"state": "running"}));
     drop(held);
-    rig.waiting().await;
+    rig.settled().await;
     assert!(told(&rig.session));
-    assert_eq!(rig.jobs().len(), 1);
     rig.stop().await;
 }
 
@@ -277,7 +236,8 @@ async fn next_time_is_by_the_clock_of_the_run() {
     write_tagged(&scratch.path().join("music"), "Album 1", &release_id(1));
     let (core, _scratch, session) = scanned_with(scratch, services(&fake, ""), Arc::new(Still));
     let at = Instant::now() + Duration::from_secs(90);
-    core.identifying().handover.does(&core, Some(at));
+    let doing = Doing::WaitingUntil(at);
+    core.reconciler().does(&core, Stage::Identification, doing);
     let read = || {
         let request = Frame::Request(Request {
             id: RequestId::Number(1),

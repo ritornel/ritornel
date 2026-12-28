@@ -58,7 +58,6 @@ mod listener;
 mod lock;
 mod logs;
 mod lookup_hints;
-mod lookup_job;
 mod masters;
 mod media;
 #[cfg(feature = "media-session")]
@@ -69,12 +68,15 @@ mod platform;
 mod playback;
 mod preparing;
 mod providers;
+mod reconciler;
 mod search_warm;
 mod serve;
 mod server;
 mod server_json;
 mod service;
 mod session;
+#[cfg(feature = "musicbrainz")]
+mod shared_reads;
 #[cfg(test)]
 mod testing;
 mod ticket;

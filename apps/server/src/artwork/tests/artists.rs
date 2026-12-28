@@ -593,6 +593,60 @@ mod asking {
         rig.stop().await;
     }
 
+    /// What failed by the IDs of before holds nothing back, neither once two artists are one
+    /// nor once they are two again.
+    #[tokio::test]
+    async fn joined_artist_is_asked_for_by_all_of_their_ids() {
+        let other = release_id(77);
+        let mut rig = Rig::over(Fakes::start(), ON, "", |music| {
+            write_by(music, "Low Tide", "Wren Calloway", Some(ARTIST));
+            write_by(music, "High Tide", "Wren C.", Some(&other));
+        });
+        let db = rusqlite::Connection::open(rig.scratch.path().join("data/library.db")).unwrap();
+        let artist = |mbid: &str| {
+            let of = "SELECT a.id, a.public_uuid FROM artist a JOIN artist_key k
+                      ON k.artist_id = a.id WHERE k.key_value = ?1";
+            let row =
+                |row: &rusqlite::Row<'_>| Ok((row.get::<_, i64>(0)?, Id::from_bytes(row.get(1)?)));
+            db.query_row(of, [mbid], row).unwrap()
+        };
+        let ((stays, id), (goes, _)) = (artist(ARTIST), artist(&other));
+        let needed = |rig: &Rig| {
+            let of = ArtworkOf::Portrait(id);
+            let record = rig
+                .core
+                .with_library(|_, library| library.artwork_record(of));
+            let wanted = Wanted::new(record.unwrap().unwrap().unwrap());
+            let need = wanted.need("musicbrainz", Operation::Links, &[]);
+            (wanted.record.ids.len(), need)
+        };
+        let waits = |rig: &Rig, need| rig.core.reconciler().attempts.until(need).is_some();
+        let fail = async |rig: &Rig, need: &Need| {
+            let attempts = &rig.core.reconciler().attempts;
+            attempts.failed(&rig.core, need, "timeout".to_owned()).await;
+        };
+        let (ids, alone) = needed(&rig);
+        assert_eq!(ids, 1);
+        fail(&rig, &alone).await;
+        db.execute(
+            "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             VALUES (?1, 'artist', ?2, 1)",
+            [goes, stays],
+        )
+        .unwrap();
+        let (ids, joined) = needed(&rig);
+        assert_eq!(ids, 2);
+        assert_ne!(joined, alone);
+        assert!(!waits(&rig, &joined));
+        fail(&rig, &joined).await;
+        rig.open_again(ON, "");
+        assert!(waits(&rig, &joined));
+        db.execute("DELETE FROM entity_successor WHERE entity_id = ?1", [goes])
+            .unwrap();
+        // It is what failed first, and not what failed by both.
+        assert_eq!(needed(&rig), (1, alone));
+    }
+
     /// What they have stands for nobody, or is none at all.
     #[tokio::test]
     async fn artist_with_no_id_of_their_own_is_not_counted() {
@@ -628,18 +682,15 @@ mod asking {
         rig.fakes.is_a(json!("Person"), Some("Q42"), None);
         rig.fakes.has_commons((1300, 900), &square(300, GREEN));
         // On a thread of its own, as one that waits for itself never ends.
-        let (core, services) = (
-            Arc::clone(&rig.core),
-            rig.core.services.providers.artwork.clone(),
-        );
+        let core = Arc::clone(&rig.core);
         let (done, planned) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let plan = plan(&core, &services.unwrap()).unwrap();
-            done.send(plan.now.len())
+            let plan = plan(&core).unwrap();
+            done.send(plan.ready.values().flatten().count())
         });
         let planned = planned.recv_timeout(Duration::from_secs(60));
-        // The portrait and the header.
-        assert_eq!(planned.expect("never planned"), 2);
+        // The portrait, and the header after it.
+        assert_eq!(planned.expect("never planned"), 1);
         rig.start();
         rig.settled().await;
         assert_eq!(rig.fakes.asked_about_artists()[0], 2);
@@ -690,7 +741,7 @@ mod asking {
         rig.settled().await;
         assert!(is_near(rig.middle().await, BLUE));
         std::fs::remove_dir_all(rig.scratch.path().join("pictures").join(ARTIST)).unwrap();
-        let wakes = rig.core.artwork().wakes.subscribe();
+        let wakes = rig.core.reconciler().woken();
         assert_eq!(rig.imports_folder()["dropped"], 1);
         assert!(wakes.has_changed().unwrap());
         until("fetched", || rig.artist().portrait_source.is_some()).await;
@@ -1085,8 +1136,7 @@ mod choices {
         let mut services = rig.fakes.services(ON, "");
         services.providers.artwork.as_mut().unwrap().cuts_artists = false;
         (rig.core, rig.session) = reopened(&rig.core, &rig.scratch, services);
-        let services = rig.core.services.providers.artwork.clone().unwrap();
-        assert!(plan(&rig.core, &services).unwrap().picks.is_empty());
+        assert!(rig.plan().ready.is_empty());
         let offers = rig.artist_offers(kind);
         assert_eq!(offers["pickState"], "off");
         let command = CommandId::from(rig.core.new_id().unwrap());
@@ -1150,11 +1200,11 @@ async fn release_credits_wake_both_artist_lookups() {
         ["attached"]
     );
     assert_eq!(rig.fakes.asked_about_artists(), [0; 5]);
-    let wakes = rig.core.artwork().wakes.subscribe();
+    let wakes = rig.core.reconciler().woken();
     release["artist-credit"][0]["artist"]["id"] = json!(ARTIST);
     crate::crediting::tests::store_release(&rig.core, release).await;
     assert!(wakes.has_changed().unwrap());
-    rig.core.crediting().wake();
+    rig.core.reconciler().wake(Stage::Credits);
     rig.settled().await;
     assert!(is_near(rig.middle().await, RED));
     assert_eq!(rig.sizes("artist_header"), ["1200 x 400"]);
@@ -1202,8 +1252,11 @@ async fn look_retries_a_missing_pick_from_the_second_alias() {
     rig.fakes.has_fanart(&[], &[]);
     rig.lose_pictures_and_offers().await;
     assert!(rig.sizes(kind).is_empty());
-    let services = rig.core.services.providers.artwork.as_ref().unwrap();
-    assert_eq!(plan(&rig.core, services).unwrap().picks.len(), 1);
+    let plan = rig.plan();
+    let picks = plan.ready.values().flatten().filter(
+        |task| matches!(task, Task::Picture(search) if matches!(**search, Search::Pick(_))),
+    );
+    assert_eq!(picks.count(), 1);
 
     // Only the interactive look can recover the picture, now absent from the offers.
     let worker = tokio::spawn(looks(Arc::clone(&rig.core)));

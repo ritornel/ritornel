@@ -26,6 +26,10 @@ use crate::dispatch::{Core, ENCODE_JOB, PRUNE_JOB};
 /// reads files. Each step's end is saved and sent as well.
 pub(crate) const SAVE_EVERY: Duration = Duration::from_secs(1);
 
+/// The jobs that a server before this one made of its own lookups. One that it left is
+/// ended, as what it was to look up is worked out from the library now.
+const AUTOMATIC_LOOKUPS: [&str; 2] = ["identify", "credits"];
+
 /// How this run does its jobs.
 #[derive(Debug, Clone, Default)]
 pub struct Run {
@@ -232,12 +236,15 @@ fn run(
         // It goes on on a thread of its own, and this one takes the next.
         return crate::devices::start_run(core, job, shutdown);
     }
-    if job.kind == crate::identifying::JOB {
-        // It waits on services, and this one takes the next.
-        return core.identifying().handover.claim(job, shutdown);
-    }
-    if job.kind == crate::crediting::JOB {
-        return core.crediting().handover.claim(job, shutdown);
+    if AUTOMATIC_LOOKUPS.contains(&job.kind.as_str()) {
+        let ended = core.with_stores(|stores| {
+            let server = stores.server();
+            server.finish_job(job.id, JobState::Canceled, None)
+        });
+        if let Some(Ok(job)) = ended {
+            core.publish_job(&job);
+        }
+        return;
     }
     if matches!(job.kind.as_str(), ENCODE_JOB | PRUNE_JOB) {
         return core.run_transcode(job, shutdown);

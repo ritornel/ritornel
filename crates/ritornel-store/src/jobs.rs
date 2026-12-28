@@ -210,6 +210,7 @@ sql_row! {
 
 sql_row! {
     struct FailedJobItemRow {
+        id: i64,
         item_ref: String,
         detail_json: String = "coalesce(detail_json, '')",
     }
@@ -1072,18 +1073,24 @@ impl ServerStore {
         })
     }
 
-    /// The items of a job that failed: what each was and the detail, at
-    /// most `limit` of them.
-    pub fn failed_job_items(&self, job: i64, limit: u32) -> Result<Vec<(String, String)>, Error> {
+    /// The items of a job that failed, in order: the row, what each was and the detail. They
+    /// are those after the row `after`, and at most `limit`.
+    pub fn failed_job_items(
+        &self,
+        job: i64,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<(i64, String, String)>, Error> {
         self.read(|connection| {
             let rows = FailedJobItemRow::query_all(
                 connection,
-                "FROM job_item WHERE job_id = ?1 AND state = 'failed' ORDER BY id LIMIT ?2",
-                (job, limit),
+                "FROM job_item WHERE job_id = ?1 AND state = 'failed' AND id > ?2
+                 ORDER BY id LIMIT ?3",
+                (job, after, limit),
             )?;
             Ok(rows
                 .into_iter()
-                .map(|row| (row.item_ref, row.detail_json))
+                .map(|row| (row.id, row.item_ref, row.detail_json))
                 .collect())
         })
     }
@@ -1747,10 +1754,12 @@ mod tests {
                 ],
             )
             .unwrap();
-        assert_eq!(
-            store.failed_job_items(job.id, 10).unwrap(),
-            [("a/1.flac".to_owned(), "{\"kind\":\"io\"}".to_owned())]
-        );
+        let failed = store.failed_job_items(job.id, 0, 10).unwrap();
+        let [(row, item, why)] = &failed[..] else {
+            panic!("not one item: {failed:?}");
+        };
+        assert_eq!((&**item, &**why), ("a/1.flac", "{\"kind\":\"io\"}"));
+        assert_eq!(store.failed_job_items(job.id, *row, 10).unwrap(), []);
     }
 
     mod receipt_pruning {

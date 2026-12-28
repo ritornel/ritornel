@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::artwork_store::{SubjectRow, settle, settle_artists};
+use crate::curation_store::release_row;
 use crate::identification::{Evidence, EvidenceHashes, Releases};
 use crate::library_store::Write;
 use crate::match_comparison::evidence_there;
@@ -126,6 +127,8 @@ pub struct Identifiable {
     /// The releases with a decision that has nothing to say any more: they were
     /// joined to another or undone, or a listener chose their album.
     pub gone: Vec<Id>,
+    /// What each release became that was joined to another.
+    pub successors: BTreeMap<Id, Id>,
 }
 
 /// The releases of the library by what is decided about them, as one read of it
@@ -539,7 +542,20 @@ impl Catalog {
                 .into_iter()
                 .filter(|id| open.contains(id))
                 .filter_map(|id| Some((id, releases.evidence(id)?)));
+            let successors = rows(
+                connection,
+                "SELECT old.public_uuid AS old, now.public_uuid AS now
+                 FROM entity_successor s
+                 JOIN entity old ON old.id = s.entity_id
+                 JOIN entity now ON now.id = s.successor_id
+                 WHERE s.kind = 'release'",
+                |row| {
+                    let [old, now] = [row.get("old")?, row.get("now")?].map(Id::from_bytes);
+                    Ok((old, now))
+                },
+            )?;
             Ok(Some(Identifiable {
+                successors: successors.into_iter().collect(),
                 mark,
                 releases: with_files.collect(),
                 decisions,
@@ -561,7 +577,7 @@ impl Catalog {
         withdrawn: Vec<Id>,
     ) -> Result<bool, Error> {
         let rules = self.artwork;
-        self.write_decisions(at, move |write| {
+        self.write_decisions(is_at(at), move |write| {
             let (connection, rev) = (write.connection(), write.rev());
             let mut demote = connection.prepare(
                 "UPDATE release_identification
@@ -592,55 +608,33 @@ impl Catalog {
         decisions: Arc<BTreeMap<Id, StoredDecision>>,
     ) -> Result<bool, Error> {
         let rules = self.artwork;
-        self.write_decisions(at, move |write| {
-            let (connection, now_ms, rev) = (write.connection(), write.now_ms(), write.rev());
-            let mut insert = connection.prepare(
-                "INSERT OR REPLACE INTO release_identification
-                   (release_id, outcome, step, reason, album_scheme, album_value,
-                    edition_scheme, edition_value, basis_json, tied_json,
-                    identifying_hash, describing_hash, policy_version, reader_version,
-                    decided_at_ms, rev)
-                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
-                 FROM entity WHERE public_uuid = ?1",
-            )?;
-            for (release, decision) in &*decisions {
-                let matched = decision.matched.as_ref();
-                let [album, edition] = [
-                    matched.and_then(|of| of.album.as_ref()),
-                    matched.and_then(|of| of.edition.as_ref()),
-                ]
-                .map(|id| id.map(|id| (&id.scheme, &id.value)).unzip());
-                let basis = matched.map(|of| serde_json::to_string(&StoredMatch::from(of)));
-                let is_tie = decision.outcome == DecisionOutcome::Tie;
-                let tied = is_tie.then(|| serde_json::to_string(&decision.tied));
-                insert.execute(rusqlite::params![
-                    release.as_bytes(),
-                    decision.outcome.as_str(),
-                    decision.step,
-                    decision.reason,
-                    album.0,
-                    album.1,
-                    edition.0,
-                    edition.1,
-                    basis.transpose()?,
-                    tied.transpose()?,
-                    decision.evidence.identifying,
-                    decision.evidence.describing,
-                    decision.versions.policy,
-                    decision.versions.reader,
-                    now_ms,
-                    rev
-                ])?;
-            }
-            settle_artwork(write, decisions.keys(), rules)
+        self.write_decisions(is_at(at), move |write| {
+            insert_decisions(write, &decisions, rules)
         })
     }
 
-    /// Runs `work` in a transaction that finds the library as it was at `at`, or not
+    /// Stores this decision if its release has the evidence that it was made of, whatever
+    /// else has changed, and also while the catalog has yet to show that. Says whether it
+    /// does: not where a file is missing, or a listener has said what the album is.
+    pub fn store_decision(&self, release: Id, decision: StoredDecision) -> Result<bool, Error> {
+        let rules = self.artwork;
+        let evidence = decision.evidence;
+        let is_same = move |connection: &Connection| {
+            let row = release_row(connection, release)?;
+            let read = Releases::read_of(connection, Some(row))?;
+            let now = read.evidence(release).map(|of| of.hashes()).transpose()?;
+            Ok(now == Some(evidence) && !read.is_chosen(release))
+        };
+        self.write_decisions(is_same, move |write| {
+            insert_decisions(write, &[(release, decision)].into(), rules)
+        })
+    }
+
+    /// Runs `work` in a transaction that finds the library as `is_as_it_was` says, or not
     /// at all.
     fn write_decisions(
         &self,
-        at: Mark,
+        is_as_it_was: impl FnOnce(&Connection) -> Result<bool, Error> + Send + 'static,
         work: impl FnOnce(&Write<'_>) -> Result<(), Error> + Send + 'static,
     ) -> Result<bool, Error> {
         let request = WriteRequest {
@@ -652,7 +646,7 @@ impl Catalog {
             .scoped(WriteScope::NonCatalog, InvalidationSet::IDENTIFICATION)
             .search_when_marked();
         let written = self.write(scoped, move |write| {
-            if mark(write.connection())? != Some(at) {
+            if !is_as_it_was(write.connection())? {
                 return Err(Error::Unchanged);
             }
             work(write)?;
@@ -664,4 +658,56 @@ impl Catalog {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Whether the library is as it was at this mark.
+fn is_at(at: Mark) -> impl FnOnce(&Connection) -> Result<bool, Error> {
+    move |connection| Ok(mark(connection)? == Some(at))
+}
+
+fn insert_decisions(
+    write: &Write<'_>,
+    decisions: &BTreeMap<Id, StoredDecision>,
+    rules: ArtworkRules,
+) -> Result<(), Error> {
+    let (connection, now_ms, rev) = (write.connection(), write.now_ms(), write.rev());
+    let mut insert = connection.prepare(
+        "INSERT OR REPLACE INTO release_identification
+                   (release_id, outcome, step, reason, album_scheme, album_value,
+                    edition_scheme, edition_value, basis_json, tied_json,
+                    identifying_hash, describing_hash, policy_version, reader_version,
+                    decided_at_ms, rev)
+                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+                 FROM entity WHERE public_uuid = ?1",
+    )?;
+    for (release, decision) in decisions {
+        let matched = decision.matched.as_ref();
+        let [album, edition] = [
+            matched.and_then(|of| of.album.as_ref()),
+            matched.and_then(|of| of.edition.as_ref()),
+        ]
+        .map(|id| id.map(|id| (&id.scheme, &id.value)).unzip());
+        let basis = matched.map(|of| serde_json::to_string(&StoredMatch::from(of)));
+        let is_tie = decision.outcome == DecisionOutcome::Tie;
+        let tied = is_tie.then(|| serde_json::to_string(&decision.tied));
+        insert.execute(rusqlite::params![
+            release.as_bytes(),
+            decision.outcome.as_str(),
+            decision.step,
+            decision.reason,
+            album.0,
+            album.1,
+            edition.0,
+            edition.1,
+            basis.transpose()?,
+            tied.transpose()?,
+            decision.evidence.identifying,
+            decision.evidence.describing,
+            decision.versions.policy,
+            decision.versions.reader,
+            now_ms,
+            rev
+        ])?;
+    }
+    settle_artwork(write, decisions.keys(), rules)
 }

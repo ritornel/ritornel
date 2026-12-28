@@ -447,12 +447,22 @@ async fn pick_waits_for_a_service_that_is_down() {
     rig.reopen(ON, "").await;
     rig.start();
     until("tried", || rig.chooser(1)["pickState"] == "not_now").await;
+    // Nor is it asked for sooner by a server that starts again.
+    let asked = rig.asked_for_second();
+    rig.stop().await;
+    rig.open_again(ON, "");
+    rig.start();
+    rig.settled().await;
+    assert_eq!(rig.chooser(1)["pickState"], "not_now");
+    assert_eq!((rig.asked_for_second(), rig.failures()), (asked, 1));
     rig.fakes
         .archive
         .reply("2-1200.jpg".to_owned(), 200, &[], png(GREEN));
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
     until("fetched", || rig.page(1).tile.image_id.is_some()).await;
     assert!(is_near(rig.colour(1).await, GREEN));
+    rig.settled().await;
+    assert_eq!(rig.failures(), 0);
     rig.stop().await;
 }
 
@@ -576,9 +586,8 @@ async fn stands_without_its_picture(change: impl Fn(&mut PickedPicture), key: &s
     rig.start();
     rig.settled().await;
     stands(&rig);
-    let services = rig.core.services.providers.artwork.clone().unwrap();
-    let left = plan(&rig.core, &services).unwrap();
-    assert_eq!((left.picks, left.asks_at), (Vec::new(), None));
+    let left = rig.plan();
+    assert_eq!((left.ready.len(), left.asks_at), (0, None));
     rig.looked(1).await;
     until("over", || *rig.core.artwork().looks.count().borrow() == 0).await;
     rig.settled().await;
