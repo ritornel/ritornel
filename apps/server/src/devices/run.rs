@@ -913,8 +913,8 @@ impl<'a> Run<'a> {
         Ok((root, epoch))
     }
 
-    /// Makes sure of what was written, and says on the device and in the
-    /// library that the run came to its end.
+    /// Makes sure of what was written, says on the device that the run came to
+    /// its end, and returns how it ended. The library is told by `carry_out`.
     fn finish(
         &self,
         open: &mut Open,
