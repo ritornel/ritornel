@@ -242,7 +242,9 @@
 # them and asks first for what a client shows. It adds 2,602: 1,250 in the
 # server, 708 in the desktop app, 170 in the contract, 159 in ritornelctl, 115
 # in the catalog, 103 in the store and 97 in smaller crates.
-max_shipped_loc = 262653
+# Reading the library once for its overview, not for each count, adds 20 in the
+# catalog.
+max_shipped_loc = 262673
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -589,7 +591,9 @@ shipped = true
 # storing the decision of one album by its own files add 97.
 # Reading which match and pictures each release and artist has, for coverage, adds
 # 115 net of the counts it replaces.
-max_loc = 20854
+# Counting the library in one read of its files and one of what they are bound to, and
+# looking for a file to review before reading the library for it, adds 20.
+max_loc = 20874
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
