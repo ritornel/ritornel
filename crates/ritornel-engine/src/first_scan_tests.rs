@@ -228,11 +228,20 @@ fn emptied(rig: &Rig) -> usize {
     rig.one(&format!("SELECT count(*) {gone}")).parse().unwrap()
 }
 
+/// The rows that only one of two libraries has.
+fn differing(one: &[String], other: &[String]) -> Vec<String> {
+    let only = |a: &[String], b: &[String], of: &str| -> Vec<String> {
+        let rows = a.iter().filter(|row| !b.contains(row));
+        rows.map(|row| format!("{of}: {row}")).collect()
+    };
+    [only(one, other, "early"), only(other, one, "once")].concat()
+}
+
 #[test]
 fn library_ends_as_if_shown_once() {
-    let (mut early, mut alike) = (0, 0);
-    for seed in 1..=60 {
-        let mut dice = Dice(seed * 0x9E37_79B9_7F4A_7C15);
+    let (mut early, mut alike, mut wrong) = (0, 0, Vec::new());
+    for seed in 1..=60_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let tree = tree(&mut dice);
         let mut whole = rig_of(&tree);
         scan(&mut whole, AT_ONCE);
@@ -240,14 +249,19 @@ fn library_ends_as_if_shown_once() {
         let mut parts = rig_of(&tree);
         let batch_files = 1 + dice.below(12) as usize;
         scan(&mut parts, settings(batch_files));
-        assert_eq!(catalog(&parts), catalog(&whole), "seed {seed}");
         assert!(parts.library.plan().unwrap().is_none(), "seed {seed}");
         early += shown_early(&parts);
+        let (mut one, mut other) = (catalog(&parts), catalog(&whole));
         if emptied(&parts) == 0 {
             alike += 1;
-            assert_eq!(founders(&parts), founders(&whole), "seed {seed}");
+            one.extend(founders(&parts));
+            other.extend(founders(&whole));
+        }
+        if one != other {
+            wrong.push((seed, batch_files, differing(&one, &other)));
         }
     }
+    assert!(wrong.is_empty(), "{} trees differ: {wrong:#?}", wrong.len());
     assert!(early > 60, "albums were shown early: {early}");
     assert!(alike > 40, "most trees join no two albums: {alike}");
 }
