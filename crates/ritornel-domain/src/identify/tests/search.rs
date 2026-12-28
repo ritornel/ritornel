@@ -78,20 +78,74 @@ const GUESTS: [&str; 3] = [
 #[test]
 fn album_artist_takes_priority_over_track_credits() {
     for tags in [
-        &["Fern Depot"][..],
-        &["Unknown Artist", "Fern Depot", "FERN DEPOT!"],
+        &["Móss Arcade"][..],
+        &["Unknown Artist", "Móss Arcade", "MOSS ARCADE!"],
     ] {
         let album = credited_to(tags, &GUESTS);
-        assert_eq!(terms(&album).0, "Fern Depot");
+        assert_eq!(terms(&album).0, "Móss Arcade");
         let hits = [
             hit("mix", "Various Artists", WEATHER, 3),
-            hit("album", "Fern Depot", WEATHER, 3),
+            hit("album", MOSS, WEATHER, 3),
         ];
         assert_eq!(
             found(&album, &hits),
             [("album".to_owned(), true), ("mix".to_owned(), false)]
         );
     }
+}
+
+#[test]
+fn compilation_tags_guide_search_without_disqualifying_various_artists() {
+    let policy = policy("");
+    let tracks = ["Fern Depot", "Copper Quay", "Glass Vale"];
+    let mut mix = release(3);
+    mix.artist = "Various Artists".to_owned();
+    mix.artists = vec![mix.artist.clone()];
+    let mut drifted = mix.clone();
+    drifted.tracks[0].length_ms = length(0).map(|ms| ms + 5_000);
+    for tag in [
+        "Soundtrack",
+        "Original Soundtrack",
+        "Various Artists - Soundtrack",
+        "Harbour Records",
+        "DJ Kestrel",
+        // A tag from just one track also appears once in the album's evidence.
+        "Fern Depot",
+    ] {
+        let album = credited_to(&[tag], &tracks);
+        assert_eq!(terms(&album).0, tag);
+        for step in policy.steps() {
+            assert_eq!(
+                fit(&album, &mix, step.limits()),
+                Ok(Fit::Exact),
+                "{tag} via {}",
+                step.name()
+            );
+            if matches!(step, Step::FileIdentifier(_) | Step::DiscId(_)) {
+                assert_eq!(
+                    fit(&album, &drifted, step.limits()),
+                    Ok(Fit::Near),
+                    "{tag} via {}",
+                    step.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unrelated_tag_does_not_override_the_compilation_fit() {
+    let album = credited_to(&["Fern Depot"], &GUESTS);
+    assert_eq!(terms(&album).0, "Fern Depot");
+    assert!(found(&album, &[hit("mix", "Various Artists", WEATHER, 3)])[0].1);
+}
+
+#[test]
+fn shared_lead_can_vary_in_accents() {
+    let tracks = ["Élan Vale feat. A", "Elan Vale feat. B", "Élan Vale ft. C"];
+    let album = credited_to(&[], &tracks);
+    assert_eq!(terms(&album).0, "Élan Vale");
+    assert!(found(&album, &[hit("album", "Elan Vale", WEATHER, 3)])[0].1);
 }
 
 #[test]

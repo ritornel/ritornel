@@ -869,9 +869,7 @@ impl Said {
     /// names that these go under.
     fn artist_likeness(&self, artists: &[String]) -> f64 {
         let artists: Vec<String> = artists.iter().map(|name| plain(name)).collect();
-        if matches!(self.artist, search::Artist::Various)
-            && artists.iter().any(|name| is_various(name))
-        {
+        if self.artist.allows_various() && artists.iter().any(|name| is_various(name)) {
             return 1.0;
         }
         alike(&self.artists, &artists)

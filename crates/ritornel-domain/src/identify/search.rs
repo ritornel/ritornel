@@ -28,7 +28,7 @@ impl SearchTerms {
         let title = title.map(|name| tidy(name));
         Self {
             artist: match Said::new(album, limits.fit).artist {
-                Artist::Tagged(name) | Artist::Shared(name) => name,
+                Artist::Tagged { name, .. } | Artist::Shared(name) => name,
                 Artist::Various => "Various Artists".to_owned(),
                 Artist::Unknown => String::new(),
             },
@@ -39,7 +39,7 @@ impl SearchTerms {
 
 /// The album credit used both to search and to compare releases.
 pub(super) enum Artist {
-    Tagged(String),
+    Tagged { name: String, allow_various: bool },
     Shared(String),
     Various,
     Unknown,
@@ -58,12 +58,30 @@ impl Artist {
         if let Some((first, form)) = named.next()
             && (!many || named.all(|(_, other)| other == form))
         {
-            return Self::Tagged(first.to_owned());
+            // A compilation can name a label or DJ in the album tag. Use it
+            // for search, but only rule out a compilation if every lead agrees.
+            let allow_various = many
+                && album
+                    .files
+                    .iter()
+                    .any(|file| key(&artist_spelling(&file.artist)) != form);
+            return Self::Tagged {
+                name: first.to_owned(),
+                allow_various,
+            };
         }
         match one_artist(&album.files) {
             Some(name) => Self::Shared(name),
             None if many => Self::Various,
             None => Self::Unknown,
+        }
+    }
+
+    pub(super) fn allows_various(&self) -> bool {
+        match self {
+            Self::Tagged { allow_various, .. } => *allow_various,
+            Self::Various => true,
+            Self::Shared(_) | Self::Unknown => false,
         }
     }
 }
@@ -77,15 +95,11 @@ fn one_artist(files: &[File]) -> Option<String> {
     })
 }
 
-/// Ignore capitals and spacing. Use the most common spelling, breaking ties
-/// in playing order.
+/// Among equivalent names use the most common spelling, breaking ties in
+/// playing order.
 fn shared_name<'a>(names: impl Iterator<Item = &'a str> + Clone) -> Option<String> {
-    let folded = |name: &str| {
-        let words = name.split_whitespace().map(str::to_lowercase);
-        words.collect::<Vec<_>>().join(" ")
-    };
-    let first = folded(names.clone().next()?);
-    if is_placeholder(&key(&first)) || !names.clone().all(|name| folded(name) == first) {
+    let first = key(names.clone().next()?);
+    if is_placeholder(&first) || !names.clone().all(|name| key(name) == first) {
         return None;
     }
     pick(names).map(str::to_owned)
