@@ -448,6 +448,8 @@ fn records_of_an_artist_take_no_longer_in_a_library_that_has_grown() {
             .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile))
             .unwrap();
         let taken = || {
+            // A statement that is kept counts on from the time before.
+            connection.flush_prepared_statement_cache();
             let records = crate::history_heard::records_of(&connection, 1).unwrap();
             (records.len(), steps.load(Ordering::Relaxed))
         };
