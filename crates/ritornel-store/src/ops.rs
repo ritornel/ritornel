@@ -300,8 +300,7 @@ fn cell_to_json(column: &str, value: SqlValue) -> Value {
         SqlValue::Text(s) => Value::String(truncate_text(s)),
         SqlValue::Blob(bytes) => {
             // `flac_md5` is the one hash that is as long as an ID.
-            if bytes.len() == 16
-                && column != "flac_md5"
+            if column != "flac_md5"
                 && let Some(id) = id_from_blob(&bytes)
             {
                 Value::String(id.to_string())
@@ -1039,6 +1038,16 @@ mod tests {
     use crate::{Command, Fingerprint, HubLink, ScrobblingPlace, ServiceKey, SessionToken};
 
     const T0: i64 = 1_763_000_000_000;
+
+    #[test]
+    fn flac_md5_reads_as_hex_and_an_id_as_one() {
+        let blob = || SqlValue::Blob(vec![0x5a; 16]);
+        assert_eq!(cell_to_json("flac_md5", blob()), "5a".repeat(16));
+        assert_eq!(
+            cell_to_json("public_uuid", blob()),
+            Id::from_bytes([0x5a; 16]).to_string()
+        );
+    }
 
     fn populated_store() -> (ServerStore, SessionToken) {
         let store = ServerStore::open_in_memory(

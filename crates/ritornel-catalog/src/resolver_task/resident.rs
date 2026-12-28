@@ -1006,18 +1006,14 @@ impl ResidentCatalog {
         &mut self,
         store: &Arc<ritornel_store::LibraryStore>,
     ) -> Result<(i64, i64, bool), Error> {
-        let (since, expected_proj) = (self.hydrated_rev, self.projected_catalog_rev);
-        let expected_meta_vers = (
-            self.shown.derived_schema_version,
-            self.shown.normalizer_version,
-        );
+        let since = self.hydrated_rev;
         let synced = store.read_snapshot(|conn| {
             // Pin the SQLite WAL snapshot FIRST, then read `write_revs_since`
             // (recorded before `transaction.commit()` with Release ordering),
             // so any commit visible in this snapshot is guaranteed to be
             // reflected in `check_*`.
             let wm = watermarks(conn)?;
-            if wm.projected_catalog_rev != expected_proj {
+            if wm.projected_catalog_rev != self.projected_catalog_rev {
                 return Ok(SyncDelta::Rehydrate);
             }
             if wm.rev == since {
@@ -1044,7 +1040,12 @@ impl ResidentCatalog {
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                if meta_vers != expected_meta_vers {
+                if meta_vers
+                    != (
+                        self.shown.derived_schema_version,
+                        self.shown.normalizer_version,
+                    )
+                {
                     return Ok(SyncDelta::Rehydrate);
                 }
                 let external_mutation: bool = conn.query_row(

@@ -454,6 +454,9 @@ fn a_colour_is_kept_with_the_covers_whether_a_cover_was_made_first_or_not() {
     let kept = covers
         .cached_color(second)
         .expect("kept when the cover was made");
+    // It is used without the picture, whose files are missing from here on.
+    write(&library, "UPDATE source_item SET missing_since_ms = 1");
+    assert!(library.store.picture_sources(second).unwrap().is_empty());
     assert_eq!(
         covers
             .color(&library.store, &library.servers, second)
