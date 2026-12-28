@@ -355,13 +355,13 @@ fn not_found(message: &str) -> ritornel_client::Error {
 /// Resolves a device argument: a device ID is passed straight through to the server;
 /// otherwise the name is resolved against `devices.list` using ASCII
 /// case-insensitive matching with an exact-case tie-break.
-async fn find(client: &Client, named: &str) -> Result<Id, ritornel_client::Error> {
+async fn find(client: &Client, named: &str) -> Result<DeviceId, ritornel_client::Error> {
     if let Ok(id) = named.parse::<DeviceId>() {
-        return Ok(id.into());
+        return Ok(id);
     }
     let list = client.call::<DevicesList>(&NoParams {}).await?;
     match server::match_name(&list.devices, named, |device| &device.name) {
-        server::NameMatch::One(only) => Ok(only.device_id.into()),
+        server::NameMatch::One(only) => Ok(only.device_id),
         server::NameMatch::Ambiguous => {
             Err(not_found("more than one device has that name: use its ID"))
         }
@@ -384,11 +384,7 @@ pub(crate) fn run(
         DevicesCommand::Get(args) => {
             let detail = server::ask(&args.server, env, async |client| {
                 let device_id = find(client, &args.device).await?;
-                client
-                    .call::<DevicesGet>(&DeviceParams {
-                        device_id: device_id.into(),
-                    })
-                    .await
+                client.call::<DevicesGet>(&DeviceParams { device_id }).await
             })?;
             server::print(&args.server, out, &detail, render)
         }
@@ -396,9 +392,7 @@ pub(crate) fn run(
             let formats = server::ask(&args.server, env, async |client| {
                 let device_id = find(client, &args.device).await?;
                 client
-                    .call::<DevicesFormats>(&DeviceParams {
-                        device_id: device_id.into(),
-                    })
+                    .call::<DevicesFormats>(&DeviceParams { device_id })
                     .await
             })?;
             server::print(&args.server, out, &formats, render_formats)
@@ -450,7 +444,7 @@ async fn command_on(
 ) -> Result<DeviceCommandParams, ritornel_client::Error> {
     Ok(DeviceCommandParams {
         command_id: (ritornel_client::idempotency_key()?).into(),
-        device_id: (find(client, named).await?).into(),
+        device_id: find(client, named).await?,
     })
 }
 
@@ -459,7 +453,7 @@ async fn page(
     args: &PageArgs,
 ) -> Result<DevicePageParams, ritornel_client::Error> {
     Ok(DevicePageParams {
-        device_id: (find(client, &args.device).await?).into(),
+        device_id: find(client, &args.device).await?,
         offset: args.offset.unwrap_or(0),
         limit: args.limit.unwrap_or(PAGE),
     })
@@ -511,9 +505,7 @@ fn actions(args: &ActionsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
     let found = server::ask(&args.server, env, async |client| {
         let device_id = find(client, &args.device).await?;
         let detail = client
-            .call::<DevicesGet>(&DeviceParams {
-                device_id: device_id.into(),
-            })
+            .call::<DevicesGet>(&DeviceParams { device_id })
             .await?;
         let (plan_revision, run_id) = if args.run {
             let run = detail
@@ -528,7 +520,7 @@ fn actions(args: &ActionsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
         };
         client
             .call::<DevicesActions>(&SyncActionsParams {
-                device_id: device_id.into(),
+                device_id,
                 plan_revision,
                 sync_run_id: run_id,
                 kind,
@@ -663,7 +655,7 @@ fn set(args: &SetArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), E
     let mut params = changes(args)?;
     let changed = server::ask(&args.server, env, async |client| {
         params.command_id = (ritornel_client::idempotency_key()?).into();
-        params.device_id = (find(client, &args.device).await?).into();
+        params.device_id = find(client, &args.device).await?;
         if params.rules.is_some() {
             let current = client
                 .call::<DevicesGet>(&DeviceParams {
@@ -687,14 +679,14 @@ fn set(args: &SetArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), E
 /// is on the file as it is shown.
 async fn conflicts(
     client: &Client,
-    device_id: Id,
+    device_id: DeviceId,
     plan: u64,
 ) -> Result<Vec<(SyncActionId, String)>, ritornel_client::Error> {
     let mut all = Vec::new();
     loop {
         let found = client
             .call::<DevicesActions>(&SyncActionsParams {
-                device_id: device_id.into(),
+                device_id,
                 plan_revision: Some(plan),
                 sync_run_id: None,
                 kind: Some(SyncActionKind::Conflict),
@@ -729,9 +721,7 @@ fn resolve(args: &ResolveArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
     let changed = server::ask(&args.server, env, async |client| {
         let device_id = find(client, &args.device).await?;
         let plan = client
-            .call::<DevicesGet>(&DeviceParams {
-                device_id: device_id.into(),
-            })
+            .call::<DevicesGet>(&DeviceParams { device_id })
             .await?
             .plan
             .ok_or_else(|| not_found("what a sync would do is not known yet"))?;
@@ -758,7 +748,7 @@ fn resolve(args: &ResolveArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
         client
             .call::<DevicesResolve>(&ResolveDeviceParams {
                 command_id: (ritornel_client::idempotency_key()?).into(),
-                device_id: device_id.into(),
+                device_id,
                 plan_revision: plan.plan_revision,
                 choices,
                 all: args.all.then_some(choice),
@@ -799,10 +789,10 @@ fn progress(run: &SyncRun) -> String {
 
 /// Draw only new progress from the device and run this command started.
 fn sync_progress(
-    device: Id,
-    run_id: Id,
+    device: DeviceId,
+    run_id: SyncRunId,
     out: &mut dyn Write,
-) -> impl FnMut(Id, u64, Option<&SyncRun>) {
+) -> impl FnMut(DeviceId, u64, Option<&SyncRun>) {
     let mut last_revision = None;
     let mut draw = crate::jobs::progress(out, false, progress);
     move |id, revision, run| {
@@ -810,7 +800,7 @@ fn sync_progress(
             return;
         }
         last_revision = Some(revision);
-        if let Some(run) = run.filter(|run| run.sync_run_id == run_id.into()) {
+        if let Some(run) = run.filter(|run| run.sync_run_id == run_id) {
             draw(run);
         }
     }
@@ -828,9 +818,7 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
                 Some(plan) => plan,
                 None => {
                     client
-                        .call::<DevicesGet>(&DeviceParams {
-                            device_id: device_id.into(),
-                        })
+                        .call::<DevicesGet>(&DeviceParams { device_id })
                         .await?
                         .plan
                         .ok_or_else(|| not_found("what a sync would do is not known yet"))?
@@ -840,7 +828,7 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
             let started = client
                 .call::<DevicesSync>(&DeviceSyncParams {
                     command_id: (ritornel_client::idempotency_key()?).into(),
-                    device_id: device_id.into(),
+                    device_id,
                     plan_revision,
                     begin_again: args.begin_again,
                     accept_cut: args.accept_cut,
@@ -893,12 +881,16 @@ fn planned_skip(row: &DeviceTrackRow) -> bool {
 /// before `devices.get`, by paging through its non-done action rows. Fails
 /// closed to [`RunOutcome::Unknown`] if the action list has expired or the
 /// query fails.
-async fn infer_run_outcome(client: &mut Client, device_id: Id, run_id: SyncRunId) -> RunOutcome {
+async fn infer_run_outcome(
+    client: &mut Client,
+    device_id: DeviceId,
+    run_id: SyncRunId,
+) -> RunOutcome {
     let mut offset = 0u64;
     loop {
         let Ok(page) = client
             .call::<DevicesActions>(&SyncActionsParams {
-                device_id: device_id.into(),
+                device_id,
                 plan_revision: None,
                 sync_run_id: Some(run_id),
                 kind: None,
@@ -939,18 +931,15 @@ async fn infer_run_outcome(client: &mut Client, device_id: Id, run_id: SyncRunId
 
 async fn wait_for_sync(
     client: &mut Client,
-    device_id: Id,
+    device_id: DeviceId,
     started: &DeviceStarted,
     quiet: bool,
     out: &mut dyn Write,
 ) -> Result<SyncReport, ritornel_client::Error> {
     let run_id = started.sync_run_id;
-    let mut show = sync_progress(device_id, run_id.into(), out);
+    let mut show = sync_progress(device_id, run_id, out);
     let mut observed_run: Option<SyncRun> = None;
-    let mut observe = |id: Id, revision: u64, run: Option<&SyncRun>| {
-        if id != device_id {
-            return;
-        }
+    let mut observe = |id: DeviceId, revision: u64, run: Option<&SyncRun>| {
         if let Some(run) = run
             && run.sync_run_id == run_id
             && run.outcome.is_some()
@@ -964,9 +953,7 @@ async fn wait_for_sync(
     client.subscribe(&[Topic::Devices]).await?;
     if !quiet {
         let snapshot = client
-            .call::<DevicesGet>(&DeviceParams {
-                device_id: device_id.into(),
-            })
+            .call::<DevicesGet>(&DeviceParams { device_id })
             .await?;
         observe(
             device_id,
@@ -979,18 +966,12 @@ async fn wait_for_sync(
         started.job.job_id.into(),
         |_| {},
         |event| {
-            observe(
-                event.device_id.into(),
-                event.device_revision,
-                event.run.as_ref(),
-            );
+            observe(event.device_id, event.device_revision, event.run.as_ref());
         },
     )
     .await?;
     let mut detail = client
-        .call::<DevicesGet>(&DeviceParams {
-            device_id: device_id.into(),
-        })
+        .call::<DevicesGet>(&DeviceParams { device_id })
         .await?;
     // Tie both the reported run and the exit code strictly to
     // `started.sync_run_id`, even if another sync began before `devices.get`.
@@ -1068,18 +1049,14 @@ fn line(device: &Device) -> String {
     if let Some(bytes) = device.to_copy_bytes.filter(|bytes| *bytes > 0) {
         parts.push(format!("{} to copy", size(bytes)));
     } else if let Some(counts) = device.counts {
-        let mut pending = Vec::new();
         if counts.remove.tracks > 0 {
-            pending.push(format!("{} to remove", counts.remove.tracks));
+            parts.push(format!("{} to remove", counts.remove.tracks));
         }
         if counts.conflict.tracks > 0 {
-            pending.push(format!("{} in conflict", counts.conflict.tracks));
+            parts.push(format!("{} in conflict", counts.conflict.tracks));
         }
         if counts.blocked.tracks > 0 {
-            pending.push(format!("{} blocked", counts.blocked.tracks));
-        }
-        if !pending.is_empty() {
-            parts.extend(pending);
+            parts.push(format!("{} blocked", counts.blocked.tracks));
         }
     }
     if let Some(retag) = device
@@ -1491,13 +1468,9 @@ mod tests {
             completion(),
         ];
         let (result, _) = {
-            let mut draw = sync_progress(device, run, &mut out);
+            let mut draw = sync_progress(device.into(), run.into(), &mut out);
             scripted_wait(frames, |event| {
-                draw(
-                    event.device_id.into(),
-                    event.device_revision,
-                    event.run.as_ref(),
-                )
+                draw(event.device_id, event.device_revision, event.run.as_ref())
             })
             .await
         };
@@ -1825,7 +1798,8 @@ mod tests {
         };
         let (done, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let run = async {
-                let r = wait_for_sync(&mut client, case.device, &started, true, &mut out).await;
+                let r =
+                    wait_for_sync(&mut client, case.device.into(), &started, true, &mut out).await;
                 drop(client);
                 r
             };

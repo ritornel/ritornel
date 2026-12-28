@@ -59,21 +59,16 @@ impl MtpzKeys {
     /// 4. 128-byte RSA-1024 private exponent (256 big-endian hex chars)
     /// 5. 629-byte Zune certificate chain (1258 hex chars, prefixed with `0x02`)
     fn parse(text: &str) -> Result<Self> {
-        let lines: Vec<&str> = text
+        let lines: Vec<_> = text
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .collect();
-        if lines.len() != 5 {
+        let [exp_hex, enc_hex, mod_hex, priv_hex, cert_hex] = lines[..] else {
             return Err(protocol_err(
                 "MTPZ key data must contain exactly 5 non-empty lines",
             ));
-        }
-        let exp_hex = lines.first().copied().unwrap_or_default();
-        let enc_hex = lines.get(1).copied().unwrap_or_default();
-        let mod_hex = lines.get(2).copied().unwrap_or_default();
-        let priv_hex = lines.get(3).copied().unwrap_or_default();
-        let cert_hex = lines.get(4).copied().unwrap_or_default();
+        };
 
         let e = BigUint::parse_bytes(exp_hex.as_bytes(), 16)
             .ok_or_else(|| protocol_err("invalid MTPZ public exponent hex"))?;
