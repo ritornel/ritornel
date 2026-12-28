@@ -546,13 +546,9 @@ fn later_scan_shows_nothing_early() {
     assert_eq!(shown_early(&rig), 0);
 }
 
-/// A scan that ended before it had read everything is not the first to finish,
-/// nor is one that found no music.
 #[test]
-fn first_scan_is_the_first_that_finishes() {
-    let mut rig = rig_of(&Tree::from([("notes.txt".to_owned(), Vec::new())]));
-    scan(&mut rig, AT_ONCE);
-    write(&mut rig, &five_albums());
+fn scan_after_one_that_failed_is_the_first() {
+    let mut rig = rig_of(&five_albums());
     let (mut run, row) = rig.start(settings(4));
     let stop = AtomicBool::new(false);
     for _ in 0..2 {

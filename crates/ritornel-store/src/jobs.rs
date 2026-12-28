@@ -1050,14 +1050,14 @@ impl ServerStore {
         })
     }
 
-    /// Whether no scan had read a file and succeeded when this one was asked for.
+    /// Whether no scan had succeeded when this one was asked for.
     pub fn is_first_scan(&self, job: i64) -> Result<bool, Error> {
         self.read(|connection| {
             Ok(connection.query_row(
                 "SELECT NOT EXISTS (
                    SELECT 1 FROM job earlier JOIN job this ON this.id = ?1
                    WHERE earlier.kind = 'scan' AND earlier.state = 'succeeded'
-                     AND earlier.done > 0 AND earlier.finished_at_ms <= this.created_at_ms)",
+                     AND earlier.finished_at_ms <= this.created_at_ms)",
                 [job],
                 sql_row::scalar,
             )?)
