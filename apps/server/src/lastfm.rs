@@ -1315,37 +1315,31 @@ mod enabled {
         info!(job_id = %job.public_id, kind = %job.kind, "a job is claimed");
         loop {
             let (row, job_id) = (job.id, job.public_id);
-            let finish = |state: JobState,
-                          failure: Option<String>,
-                          summary: Option<&SyncSummary>| {
-                let finished = core.with_stores(|stores| {
-                    if let Some(summary) = summary {
-                        stores.server().save_progress(row, summed(summary))?;
+            let finish =
+                |state: JobState, failure: Option<String>, summary: Option<&SyncSummary>| {
+                    let finished = crate::jobs::until_saved(core, job_id, || {
+                        core.with_stores(|stores| {
+                            if let Some(summary) = summary {
+                                stores.server().save_progress(row, summed(summary))?;
+                            }
+                            stores.server().finish_job(row, state, failure.clone())
+                        })
+                    });
+                    let Some(job) = finished else { return };
+                    match &job.error {
+                        Some(failure) if job.state == JobState::Failed => warn!(
+                            job_id = %job_id,
+                            error = %failure,
+                            "a Last.fm sync failed: the next import tries again"
+                        ),
+                        _ => info!(
+                            job_id = %job_id,
+                            state = job.state.as_str(),
+                            "a job ended"
+                        ),
                     }
-                    stores.server().finish_job(row, state, failure)
-                });
-                match finished {
-                    Some(Ok(job)) => {
-                        match &job.error {
-                            Some(failure) if job.state == JobState::Failed => warn!(
-                                job_id = %job_id,
-                                error = %failure,
-                                "a Last.fm sync failed: the next import tries again"
-                            ),
-                            _ => info!(
-                                job_id = %job_id,
-                                state = job.state.as_str(),
-                                "a job ended"
-                            ),
-                        }
-                        core.publish_job(&job);
-                    }
-                    Some(Err(failed)) => {
-                        error!(job_id = %job_id, error = %failed, "a job's end could not be saved")
-                    }
-                    None => {}
-                }
-            };
+                    core.publish_job(&job);
+                };
             let cancel = match crate::jobs::cancel_handle(core, row, shutdown) {
                 Some(Ok(cancel)) => cancel,
                 Some(Err(failed)) => {

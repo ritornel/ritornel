@@ -33,14 +33,6 @@ impl Core {
                 Some(DISABLED_TRANSCODE_REASON.to_owned()),
             ),
         };
-        match self.with_stores(|stores| stores.server().finish_job(job.id, state, error)) {
-            Some(Ok(ended)) => self.publish_job(&ended),
-            Some(Err(err)) => tracing::error!(
-                job_id = %job.public_id,
-                error = %err,
-                "stranded transcode job end could not be saved"
-            ),
-            None => {}
-        }
+        crate::jobs::finish(self, (job.id, job.public_id), state, error);
     }
 }

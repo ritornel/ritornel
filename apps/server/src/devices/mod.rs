@@ -1358,6 +1358,18 @@ mod tests {
         ritornel_contract::DeviceId,
         Arc<Device>,
     ) {
+        read_folder_device_with(None)
+    }
+
+    fn read_folder_device_with(
+        hook: Option<RunHook>,
+    ) -> (
+        Arc<Core>,
+        Arc<crate::session::Session>,
+        crate::testing::Scratch,
+        ritornel_contract::DeviceId,
+        Arc<Device>,
+    ) {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         use ritornel_contract::{
@@ -1371,6 +1383,10 @@ mod tests {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 Id::from_bytes([0x66; 16]),
             )),
+            devices: DevicesRun {
+                hook,
+                ..DevicesRun::default()
+            },
             ..crate::dispatch::CoreServices::default()
         };
         let (core, scratch) = crate::testing::core_with(services);
@@ -1700,5 +1716,94 @@ mod tests {
             })
             .unwrap();
         assert!(consumed);
+    }
+
+    /// Neither a run that is stopped nor one that panics stays open, nor does its job, where
+    /// the write that ends it fails once: the device could not be synced again.
+    #[test]
+    fn end_of_a_run_that_was_not_saved_is_written_again() {
+        use ritornel_contract::{CommandId, Frame, JobState, Request, RequestId};
+        use serde_json::json;
+
+        for panics in [false, true] {
+            let hook: RunHook = Arc::new(|point| {
+                assert_ne!(point, RunPoint::EpochBegun, "a test ends the run");
+                true
+            });
+            let (core, session, _scratch, device_id, device) = read_folder_device_with(Some(hook));
+            let dispatch = |method: &str, params: serde_json::Value| {
+                let request = Frame::Request(Request {
+                    id: RequestId::Number(1),
+                    method: method.to_owned(),
+                    params: Some(params),
+                });
+                let Some(Frame::Response(response)) = core.dispatch(&session, request) else {
+                    panic!("request {method} gets a response");
+                };
+                response.outcome.unwrap_or_else(|e| panic!("{method}: {e}"))
+            };
+            assert!(device.claim(DeviceActivity::Reading));
+            let planned = read::read_and_plan(&core, &device).expect("a plan");
+            core.device_done(&device, None);
+            dispatch(
+                "devices.sync",
+                json!({
+                    "commandId": CommandId::from(Id::from_bytes([0x13; 16])),
+                    "deviceId": device_id,
+                    "planRevision": planned.revision,
+                    "beginAgain": true,
+                }),
+            );
+            let job = core
+                .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0x14; 16])))
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let job_id = job.public_id;
+            if !panics {
+                dispatch(
+                    "jobs.cancel",
+                    json!({
+                        "commandId": CommandId::from(Id::from_bytes([0x15; 16])),
+                        "jobId": ritornel_contract::JobId::from(job_id),
+                    }),
+                );
+            }
+            let job_tries = crate::testing::refuse_job_end(&core);
+            let run_tries = core
+                .with_library(|_, library| {
+                    library.run_on_writer_for_test(|connection| {
+                        Ok(crate::testing::refuse_once(
+                            connection,
+                            "UPDATE OF ended_at_ms ON sync_run",
+                        )?)
+                    })
+                })
+                .unwrap()
+                .unwrap();
+
+            run::start_run(&core, job, &Arc::new(AtomicBool::new(false)));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while device.state().activity() != DeviceActivity::Idle {
+                assert!(Instant::now() < deadline, "the device was never let go");
+                // sleep: the run is on a thread of its own, and tells only the state.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let is_open = core
+                .with_library(|_, library| library.has_open_sync_run(device.id).unwrap())
+                .unwrap();
+            assert!(!is_open, "the run is still open");
+            assert_eq!(run_tries.load(Ordering::SeqCst), 2);
+            assert_eq!(job_tries.load(Ordering::SeqCst), 2);
+            let ended = core
+                .with_stores(|stores| stores.server().job(job_id).unwrap().unwrap().state)
+                .unwrap();
+            let expected = if panics {
+                JobState::Failed
+            } else {
+                JobState::Canceled
+            };
+            assert_eq!(ended, expected);
+        }
     }
 }
