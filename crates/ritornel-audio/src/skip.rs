@@ -65,7 +65,7 @@ impl Skipped {
             return None;
         }
         let mono = header & 0xc0 == 0xc0;
-        // The bytes of a second's frames, times the samples in each.
+        // The samples in a frame, and its size times the sample rate.
         let (samples, bytes, side_info) = if header & 0x18_0000 == 0x18_0000 {
             (1152, 144 * 320_000, if mono { 17 } else { 32 })
         } else {
