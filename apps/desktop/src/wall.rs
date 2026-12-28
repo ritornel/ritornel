@@ -6048,6 +6048,7 @@ mod tests {
             w.jump(200);
         });
         draw(&wall, &fake, 1, cx);
+        let epoch = wall.read_with(cx, |w, _| w.epoch);
         wall.update_in(cx, |w, window, cx| {
             w.step(layout::Step::Right, window, cx);
             let top = w.top;
@@ -6055,7 +6056,7 @@ mod tests {
             assert_eq!(w.top, top);
             w.replace(cx);
         });
-        until(&wall, &fake, cx, |w| w.replacing.is_none());
+        until(&wall, &fake, cx, |w| w.epoch > epoch);
         let calls = fake
             .queries
             .lock()
