@@ -262,14 +262,13 @@ fn set_parts(
     stands: impl Fn(&StoredDecision) -> bool,
 ) -> Result<Vec<SetParts>, Error> {
     let library = &resident.library;
-    let mut held = held_parts(connection)?;
-    held.retain(|_, (_, decision)| stands(decision));
-    let held_ids: Vec<_> = held
-        .iter()
-        .map(|(row, (ids, _))| (*row, matched_at(ids.clone())))
-        .collect();
+    // The library may have been read before this, and the decisions stored in between.
+    let is_matched = |row: &i64| library.matched.contains_key(&ReleaseKey::from_raw(*row));
+    let held = held_parts(connection, stands, |_| true)?.into_iter();
+    let held = held.filter(|(row, _)| !is_matched(row));
+    let held: BTreeMap<i64, Matched> = held.map(|(row, ids)| (row, matched_at(ids))).collect();
     let matched = library.matched.iter().map(|(row, of)| (row.raw(), of));
-    let matched = matched.chain(held_ids.iter().map(|(row, of)| (*row, of)));
+    let matched = matched.chain(held.iter().map(|(row, of)| (*row, of)));
     let mut albums: BTreeMap<&str, Vec<(i64, Option<&String>)>> = BTreeMap::new();
     for (release, of) in matched {
         if let Some(album) = &of.album {

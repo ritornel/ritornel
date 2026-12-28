@@ -827,13 +827,13 @@ mod disc_sets {
 
     /// What credits are wanted of: matches, and what discs are only suggested to be of.
     fn wanted(rig: &Rig) -> (usize, Vec<String>) {
-        let read = rig.library.credited().unwrap();
+        let read = rig.library.credited(|_| true).unwrap();
         let set = Identifier {
             scheme: MUSICBRAINZ.to_owned(),
             value: "set".to_owned(),
         };
         // An answer about it is waited for as long.
-        let is_wanted = rig.library.is_matched_to(&set).unwrap();
+        let is_wanted = rig.library.is_matched_to(&set, |_| true).unwrap();
         assert_eq!(is_wanted, read.parts.iter().any(|of| of.to == set));
         let parts = read.parts.into_iter().map(|of| of.to.value);
         (read.albums.len(), parts.collect())
@@ -929,6 +929,112 @@ mod disc_sets {
         let found = decided(&evidence, &fake).await;
         assert_eq!(found.reason.as_deref(), Some("missing_gaps"));
         assert!(!found.is_held_as_part());
+    }
+
+    /// A hub of before said only that its other discs are missing.
+    #[tokio::test]
+    async fn stored_reason_hides_no_missing_gaps() {
+        const SHORT: [Song; 3] = [("Paper Tides", 1_000), ("Low Sun", 1_100), ("Relay", 900)];
+        const LOGGED: [Song; 3] = [("Paper Tides", 1_075), ("Low Sun", 1_210), ("Relay", 900)];
+        for (songs, is_one) in [(&LOGGED, true), (&SHORT, false)] {
+            let mut rig = Rig::new();
+            let tags = [("TALB", "Tin Weather"), ("TPE2", "Moss Arcade")];
+            files(&mut rig, MAIN, songs, 10, &tags);
+            let path = format!("{MAIN}/rip.log");
+            write(&mut rig, &path, log(&LOGGED, 0).as_bytes());
+            rip(&mut rig, BONUS, "Night Side", &SECOND, 20);
+            rig.scan();
+            let both: [&[Song]; 2] = [&LOGGED, &SECOND];
+            for (at, title) in ["Tin Weather", "Night Side"].into_iter().enumerate() {
+                let mut release = on_discs("set", "g", &both, at);
+                release.title = title.to_owned();
+                let fake = Fake {
+                    discs: BTreeMap::from([(disc_id(both[at]), vec![release])]),
+                    ..Fake::default()
+                };
+                let read = rig.library.identifiable().unwrap().unwrap();
+                let mut all = read.releases.iter();
+                let (id, evidence) = all.find(|(_, of)| of.album.names[0] == title).unwrap();
+                let mut decision = decided(evidence, &fake).await;
+                assert_eq!(decision.outcome, DecisionOutcome::Suggested);
+                decision.reason = Some("part_of_set".to_owned());
+                let all = BTreeMap::from([(*id, decision)]).into();
+                assert!(rig.library.store_decisions(read.mark, all).unwrap());
+            }
+            describe(&rig, "set", moss_arcade(), &both, false);
+            assert_eq!(join(&rig), is_one);
+        }
+    }
+
+    /// Policy 10 was of before there were such reasons, and is still the policy.
+    #[tokio::test]
+    async fn suggestions_with_no_reason_are_given_theirs() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        for title in ["Tin Weather", "Night Side"] {
+            amend(&rig, title, |of| of.reason = None);
+        }
+        assert!(!join(&rig));
+        settle(&rig, &attaching(""));
+        let reasons = |rig: &Rig| {
+            let read = rig.library.identifiable().unwrap().unwrap();
+            let all = read.decisions.into_values();
+            all.map(|of| of.reason).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reasons(&rig),
+            [
+                Some("part_of_set".to_owned()),
+                Some("part_of_set".to_owned())
+            ]
+        );
+        // Once is enough, though each is looked up again where that can be done.
+        let again = checked(&rig, &attaching(""), READER);
+        assert_eq!((again.demoted.len(), again.pending.len()), (0, 2));
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+
+        // Not one that is by something else, or is of other files or another policy.
+        let ask = attaching("disc_id.outcome = \"ask\"").recorded_version();
+        let changes: [fn(&mut StoredDecision, &str); 4] = [
+            |of, _| of.step = Some("toc".to_owned()),
+            |of, _| of.matched.as_mut().unwrap().edition_track_count = None,
+            |of, _| of.evidence.describing = [0; 32],
+            |of, ask| of.versions.policy = ask.to_owned(),
+        ];
+        for (at, change) in changes.into_iter().enumerate() {
+            let rig = folders([MAIN, BONUS], "Night Side").await;
+            amend(&rig, "Night Side", |of| {
+                of.reason = None;
+                change(of, &ask);
+            });
+            settle(&rig, &attaching(""));
+            assert!(reasons(&rig).contains(&None), "{at}");
+            assert!(!join(&rig), "{at}");
+        }
+    }
+
+    /// Two lookups that say otherwise of the third medium settle nothing.
+    #[tokio::test]
+    async fn medium_is_no_audio_only_if_every_lookup_says_so() {
+        let three: [&[Song]; 3] = [&FIRST, &SECOND, &super::super::tiers::THIRD];
+        for (formats, is_one) in [
+            (["DVD-Video", "DVD-Video"], true),
+            (["DVD-Video", "CD"], false),
+            (["CD", "DVD-Video"], false),
+        ] {
+            let mut rig = Rig::new();
+            rip(&mut rig, MAIN, "Tin Weather", &FIRST, 10);
+            rip(&mut rig, BONUS, "Night Side", &SECOND, 20);
+            rig.scan();
+            for (at, title) in ["Tin Weather", "Night Side"].into_iter().enumerate() {
+                let mut release = on_discs("set", "g", &three, at);
+                release.title = title.to_owned();
+                release.media[2].format = Some(formats[at].to_owned());
+                attach(&rig, title, three[at], release).await;
+            }
+            describe(&rig, "set", moss_arcade(), &three, false);
+            assert_eq!(join(&rig), is_one, "{formats:?}");
+        }
     }
 
     /// The listener's own policy leaves every match to them, and this one with it.

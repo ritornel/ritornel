@@ -57,6 +57,12 @@ pub struct EvidenceHashes {
 }
 
 impl Evidence {
+    /// Whether the files have each of their discs to the sector. One that lacks its
+    /// gaps may be another disc, so what is found by it is only suggested.
+    pub fn has_exact_discs(&self) -> bool {
+        self.discs.iter().all(|disc| !disc.gapless)
+    }
+
     /// The hashes that a decision is stored with, to tell what has changed
     /// since.
     pub fn hashes(&self) -> Result<EvidenceHashes, Error> {

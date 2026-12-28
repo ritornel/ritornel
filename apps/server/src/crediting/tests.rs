@@ -50,6 +50,17 @@ enum With {
     /// With a token, and the switch of one service off.
     NoDiscogs,
     NoMusicBrainz,
+    /// With a token, and a policy that attaches nothing by a disc's ID.
+    Asking,
+}
+
+impl With {
+    fn policy(self) -> Arc<Policy> {
+        policy(match self {
+            Self::Asking => "disc_id.outcome = \"ask\"",
+            _ => "",
+        })
+    }
 }
 
 struct Rig {
@@ -60,6 +71,7 @@ struct Rig {
     discogs: FakeDiscogs,
     running: Option<(Worker, Vec<JoinHandle<()>>)>,
     boots: u8,
+    with: With,
 }
 
 /// The album number `n` as MusicBrainz describes it, with these links to
@@ -107,7 +119,7 @@ pub(crate) fn versions(all: &[(u64, u32)]) -> String {
 
 fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) -> CoreServices {
     let asked = MusicBrainz::on_loopback(&musicbrainz.base_url()).unwrap();
-    let source = services_over(asked, policy(""));
+    let source = services_over(asked, with.policy());
     let token = Token::find(|_| Some("SENTINEL".to_owned()), Path::new("")).unwrap();
     let discogs = DiscogsRun {
         base_url: Some(discogs.base_url()),
@@ -131,7 +143,7 @@ fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) ->
     providers.artwork = None;
     CoreServices {
         providers,
-        policy: Some(policy("")),
+        policy: Some(with.policy()),
         ..CoreServices::default()
     }
 }
@@ -176,6 +188,7 @@ impl Rig {
             discogs,
             running: None,
             boots: 0,
+            with,
         }
     }
 
@@ -186,7 +199,7 @@ impl Rig {
         self.core
             .with_stores(|stores| stores.server().requeue_jobs_of_other_runs(boot).unwrap());
         let worker = Worker::start(Arc::clone(&self.core), boot, ScanSettings::default());
-        let reconciler = crate::reconciler::run(Arc::clone(&self.core), policy(""));
+        let reconciler = crate::reconciler::run(Arc::clone(&self.core), self.with.policy());
         let tasks = vec![
             tokio::spawn(reconciler),
             tokio::spawn(crate::provider_hints::run(Arc::clone(&self.core))),
@@ -244,7 +257,7 @@ impl Rig {
     fn read(&self) -> Credited {
         let read = self
             .core
-            .with_library(|_, library| library.credited().unwrap());
+            .with_library(|_, library| credited(&self.core, library).unwrap());
         read.unwrap()
     }
 

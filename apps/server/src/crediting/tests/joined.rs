@@ -96,12 +96,12 @@ async fn artists_are_joined_at_the_next_start_with_nothing_left_to_look_up() {
     rig.stop().await;
 }
 
-/// A rip of a disc, whose release has another. It is left to the listener, but what the
-/// release has on each is asked for, and once the other disc is there the two are one.
-#[tokio::test]
-async fn discs_that_are_only_suggested_are_put_together_once_both_are_there() {
+/// How long the tracks of two discs are.
+const DISCS: [[u32; 3]; 2] = [[75, 120, 90], [900, 1200, 1050]];
+
+/// A service that knows a release of both discs, by the ID of either.
+fn two_discs() -> (FakeMusicBrainz, FakeDiscogs) {
     let (musicbrainz, discogs) = (FakeMusicBrainz::start(), FakeDiscogs::start());
-    let lengths = [[75, 120, 90], [900, 1200, 1050]];
     let mut release = described(1, &["release/1".to_owned()]);
     release["title"] = json!("Tin Weather");
     release["release-group"]["title"] = json!("Tin Weather");
@@ -116,7 +116,7 @@ async fn discs_that_are_only_suggested_are_put_together_once_both_are_there() {
     release["release-group"]["artist-credit"] = by;
     // The IDs of discs with tracks of these lengths.
     let ids = [DISC, "8KwI3xNg7ORQqKz3Gyhxs4jCEJA-"];
-    let media = (1..).zip(lengths.iter().zip(&ids)).map(|(at, (of, id))| {
+    let media = (1..).zip(DISCS.iter().zip(&ids)).map(|(at, (of, id))| {
         let tracks = (1..)
             .zip(of)
             .map(|(number, sectors)| track(number, *sectors));
@@ -129,9 +129,59 @@ async fn discs_that_are_only_suggested_are_put_together_once_both_are_there() {
         let reply = json!({"id": id, "releases": [release]});
         musicbrainz.reply(id, 200, &reply.to_string());
     }
+    (musicbrainz, discogs)
+}
+
+/// What is suggested stays so where a listener has all of it left to them, and then
+/// nothing more is asked about it.
+#[tokio::test]
+async fn disc_is_asked_no_more_about_under_a_policy_that_only_asks() {
+    let (musicbrainz, discogs) = two_discs();
     let scratch = Scratch::new();
     let folder = scratch.path().join("music/Tin Weather");
-    write_disc_of(&folder.join("One"), "Tin Weather", "", lengths[0]);
+    write_disc_of(&folder.join("One"), "Tin Weather", "", DISCS[0]);
+    write_disc_of(
+        &folder.join("Two"),
+        "Tin Weather (Bonus Disc)",
+        "",
+        DISCS[1],
+    );
+    let mut rig = Rig::over(musicbrainz, discogs, scratch, With::Asking);
+    rig.start();
+    let decided = |rig: &Rig| {
+        let read = |library: &LibraryStore| library.identifiable().unwrap();
+        let read = rig.core.with_library(|_, library| read(library));
+        let decided = read.flatten().map(|read| read.decisions.into_values());
+        decided.map_or(0, |all| all.filter(|of| of.is_held_as_part()).count())
+    };
+    until("suggested both", || decided(&rig) == 2).await;
+    idle(&rig.core).await;
+    let mut asked: Vec<_> = rig
+        .musicbrainz
+        .seen()
+        .into_iter()
+        .map(|of| of.path)
+        .collect();
+    asked.retain(|path| path.contains("/release/"));
+    assert_eq!(asked, Vec::<String>::new());
+    assert_eq!(
+        rig.call("albums.list", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    rig.stop().await;
+}
+
+/// A rip of a disc, whose release has another. It is left to the listener, but what the
+/// release has on each is asked for, and once the other disc is there the two are one.
+#[tokio::test]
+async fn discs_that_are_only_suggested_are_put_together_once_both_are_there() {
+    let (musicbrainz, discogs) = two_discs();
+    let scratch = Scratch::new();
+    let folder = scratch.path().join("music/Tin Weather");
+    write_disc_of(&folder.join("One"), "Tin Weather", "", DISCS[0]);
     let mut rig = Rig::over(musicbrainz, discogs, scratch, With::Token);
     rig.start();
     let fetched = |rig: &Rig| {
@@ -159,7 +209,7 @@ async fn discs_that_are_only_suggested_are_put_together_once_both_are_there() {
         &folder.join("Two"),
         "Tin Weather (Bonus Disc)",
         "",
-        lengths[1],
+        DISCS[1],
     );
     rescan(&rig.core, |method, params| rig.call(method, params)).await;
     until("one album of two discs", || {

@@ -38,7 +38,8 @@ pub(crate) fn disc_sets(library: &LibraryStore, policy: &Policy) -> Result<Vec<S
 
 /// Whether this policy attaches what is found by a disc's ID, and is the one that this
 /// was decided by, or keeps the matches of that. So nothing but its other discs held it.
-fn would_attach(policy: &Policy, decision: &StoredDecision) -> bool {
+/// Only such a suggestion is a part of a set, or is asked about.
+pub fn would_attach(policy: &Policy, decision: &StoredDecision) -> bool {
     let made_by = &decision.versions.policy;
     let is_in_force = *made_by == policy.recorded_version() || policy.keeps_matches_of(made_by);
     let mut steps = policy.steps();
@@ -223,21 +224,21 @@ fn program(
         return Ok(None);
     };
     let mut release = candidate(&credits, None);
-    // Which media are no audio is said where the disc was looked up.
-    let on = parts.iter().filter_map(|part| part.matched.as_ref());
-    let is_it = |of: &&Candidate| of.edition.as_ref().is_some_and(|id| id.value == edition);
-    release.non_audio = on
-        .filter(is_it)
-        .flat_map(|of| of.non_audio.clone())
-        .collect();
+    let id = Identifier::given(RELEASE, edition);
+    let matched = parts.iter().filter_map(|part| part.matched.as_ref());
+    let mut matched = matched.filter(|of| of.edition.as_ref() == Some(&id));
+    // Which media are no audio is said where a disc was looked up, and counts if every
+    // lookup of the release says so.
+    let mut said = matched.clone().map(|of| of.non_audio.clone());
+    let first = said.next().unwrap_or_default();
+    release.non_audio = said.fold(first, |mut all, of| {
+        all.retain(|medium| of.contains(medium));
+        all
+    });
     if release.media.is_empty() {
         // One stored before its media were. A match that is a part of it has the tracks
         // of that part, and of two media the other has the rest.
-        let matched = parts.iter().filter_map(|part| part.matched.as_ref());
-        let mut matched = matched.filter(|of| {
-            let id = of.edition.as_ref().map(|id| id.value.as_str());
-            id == Some(edition) && of.media.len() > 1
-        });
+        let mut matched = matched.by_ref().filter(|of| of.media.len() > 1);
         let known = matched
             .next()
             .map(|of| of.media.clone())

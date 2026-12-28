@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::artwork_store::{
     CoverMatch, PersonId, PersonPortraits, StoredLinks, hide_person, person_portraits,
 };
+use crate::identification::{Releases, public_id};
 use crate::identification_store::{StoredDecision, decision_about};
 use crate::library_store::Write;
 use crate::list::pages::{group_and_release, tracks_of};
@@ -238,17 +239,27 @@ pub(crate) fn matches(connection: &Connection) -> Result<BTreeMap<i64, MatchIds>
 }
 
 /// What each release is [suggested](StoredDecision::is_held_as_part) to be a disc of,
-/// with the decision, where a listener neither refused it nor chose another.
+/// where that is `wanted`, with what that rests on. A listener has neither refused it nor
+/// chosen another, its files have the disc to the sector whatever was stored as the
+/// reason, and by `stands` it would be attached otherwise.
 pub(crate) fn held_parts(
     connection: &Connection,
-) -> Result<BTreeMap<i64, (MatchIds, StoredDecision)>, Error> {
+    stands: impl Fn(&StoredDecision) -> bool,
+    wanted: impl Fn(&MatchIds) -> bool,
+) -> Result<BTreeMap<i64, MatchIds>, Error> {
     let mut parts = BTreeMap::new();
-    for (release, of) in cover_matches(connection, SuggestedCovers(true))? {
+    for (row, of) in cover_matches(connection, SuggestedCovers(true))? {
         if of.is_suggested
-            && let Some((decision, _)) = decision_about(connection, release)?
+            && wanted(&of.ids)
+            && let Some((decision, _)) = decision_about(connection, row)?
             && decision.is_held_as_part()
+            && stands(&decision)
         {
-            parts.insert(release, (of.ids, decision));
+            let files = Releases::read_of(connection, Some(row))?;
+            let evidence = files.evidence(public_id(connection, row)?);
+            if evidence.is_some_and(|of| of.has_exact_discs()) {
+                parts.insert(row, of.ids);
+            }
         }
     }
     Ok(parts)
@@ -408,11 +419,12 @@ impl CreditsSnapshot<'_> {
 }
 
 impl Catalog {
-    /// The albums that credits are wanted of, and what there is of them.
-    pub fn credited(&self) -> Result<Credited, Error> {
+    /// The albums that credits are wanted of, and what there is of them. `stands` is as for
+    /// [`Catalog::set_parts`].
+    pub fn credited(&self, stands: impl Fn(&StoredDecision) -> bool) -> Result<Credited, Error> {
         self.read_snapshot(|connection| {
             let mut matches = matches(connection)?;
-            let mut held = held_parts(connection)?;
+            let mut held = held_parts(connection, stands, |_| true)?;
             let stored = rows(
                 connection,
                 &format!("SELECT match_scheme, match_value, {CHOICE} FROM credit_album"),
@@ -461,7 +473,7 @@ impl Catalog {
             let (mut known, mut artless) = (BTreeSet::new(), BTreeSet::new());
             let mut parts = Vec::new();
             for (row, of, is_artless) in by_plays {
-                let part = held.remove(&row).and_then(|(ids, _)| ids.to().cloned());
+                let part = held.remove(&row).and_then(|ids| ids.to().cloned());
                 parts.extend(part.map(|to| (to, of.clone())));
                 let Some(to) = matches.remove(&row).and_then(|ids| ids.to().cloned()) else {
                     continue;
@@ -510,12 +522,16 @@ impl Catalog {
     }
 
     /// Whether any release of the library is matched to this one, or suggested to be a
-    /// disc of it.
-    pub fn is_matched_to(&self, to: &Identifier) -> Result<bool, Error> {
+    /// disc of it. `stands` is as for [`Catalog::set_parts`].
+    pub fn is_matched_to(
+        &self,
+        to: &Identifier,
+        stands: impl Fn(&StoredDecision) -> bool,
+    ) -> Result<bool, Error> {
         self.read_snapshot(|connection| {
             let is_it = |of: &MatchIds| of.to() == Some(to);
             Ok(matches(connection)?.values().any(is_it)
-                || held_parts(connection)?.values().any(|(of, _)| is_it(of)))
+                || !held_parts(connection, stands, is_it)?.is_empty())
         })
     }
 

@@ -102,6 +102,16 @@ impl StoredDecision {
             && self.matched.as_ref().is_some_and(Candidate::missing_audio)
     }
 
+    /// Whether it is suggested like that, by a hub that stored no reason yet.
+    pub fn lacks_reason_as_part(&self) -> bool {
+        let reason = Some(PART_OF_SET.to_owned());
+        let of = Self {
+            reason,
+            ..self.clone()
+        };
+        self.reason.is_none() && of.is_held_as_part()
+    }
+
     /// What it names: the match, or those of a tie.
     pub(crate) fn named(&self) -> impl Iterator<Item = Summary> {
         let matched = self.matched.iter().map(Candidate::summary);
@@ -584,11 +594,11 @@ impl Catalog {
     }
 
     /// Withdraws the decisions about the releases `withdrawn`, and makes the
-    /// matches of those `demoted` suggestions, each for its reason. The hash of zeros is of no
-    /// evidence, so such a release is looked up again also when its files or
-    /// the policy are changed back. Changes nothing, and says so with `false`,
-    /// when the library is no longer as it was at `at`. A cover that only such a match
-    /// found shows no longer.
+    /// matches of those `demoted` suggestions, each for its reason, if they are not
+    /// yet. The hash of zeros is of no evidence, so such a release is looked up again
+    /// also when its files or the policy are changed back. Changes nothing, and says so
+    /// with `false`, when the library is no longer as it was at `at`. A cover that only
+    /// such a match found shows no longer.
     pub fn settle_decisions(
         &self,
         at: Mark,

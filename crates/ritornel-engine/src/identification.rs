@@ -217,6 +217,13 @@ pub fn check(
             facts.is_partial = policy.keeps_matches_of(&decision.versions.policy)
                 && lacks_media(&decision, &evidence);
             let stands = facts.is_of_evidence && facts.is_in_force(policy);
+            // Whether only its other discs of audio speak against it.
+            let mut whole = facts.clone();
+            whole.missing_audio = false;
+            let is_part = facts.missing_audio
+                && facts.is_of_evidence
+                && whole.is_in_force(policy)
+                && evidence.has_exact_discs();
             let is_withdrawn = !stands
                 && (decision.outcome == DecisionOutcome::Tie
                     || decision.evidence.identifying != now.identifying
@@ -228,12 +235,11 @@ pub fn check(
             } else if !stands && is_attached(&decision) {
                 facts.is_named = is_named(policy, &decision, &evidence);
                 if !facts.is_named {
-                    let mut whole = facts.clone();
-                    whole.missing_audio = false;
-                    let is_part = facts.is_of_evidence && whole.is_in_force(policy);
                     let reason = is_part.then_some(PART_OF_SET);
                     checked.demoted.insert(release, reason);
                 }
+            } else if is_part && decision.lacks_reason_as_part() {
+                checked.demoted.insert(release, Some(PART_OF_SET));
             }
             answer = Some(facts);
         }
@@ -322,7 +328,7 @@ fn might_find(policy: &Policy, decision: &StoredDecision, files: Option<&Evidenc
 fn still_relaxed(step: Step<'_>, matched: &Candidate, files: &Evidence) -> bool {
     matches!(step, Step::DiscId(_))
         && matched.relaxed
-        && has_exact_discs(files)
+        && files.has_exact_discs()
         && !files.discs.is_empty()
         && files.discs.len() == matched.media.len()
         && files
@@ -676,12 +682,6 @@ fn any_disc(evidence: &Evidence) -> bool {
     tocs.any(|toc| toc.disc_id().is_some())
 }
 
-/// Whether the files have each of their discs to the sector. One that lacks its
-/// gaps may be another disc, so what is found by it is only suggested.
-fn has_exact_discs(evidence: &Evidence) -> bool {
-    evidence.discs.iter().all(|disc| !disc.gapless)
-}
-
 /// Asks about one disc after another, for as long as a release that has them
 /// all may fit, or some of its media may.
 async fn by_disc_id(
@@ -743,7 +743,7 @@ async fn by_disc_id(
         }
     }
     let mut safe = true;
-    let mut complete = has_exact_discs(evidence);
+    let mut complete = evidence.has_exact_discs();
     if matches!(found, Err(Unmatched::Misfit(_))) && complete && search_enabled {
         match search.relaxed() {
             Ok((fit, candidate)) => {
@@ -772,7 +772,7 @@ async fn by_disc_id(
     pool.discs(search);
     Ok(refusals.answer(found.map(|(fit, found)| Match {
         // What may be another disc is no part of a set, either.
-        reason: if !has_exact_discs(evidence) {
+        reason: if !evidence.has_exact_discs() {
             Some("missing_gaps")
         } else if found.missing_audio() {
             Some(PART_OF_SET)
@@ -859,10 +859,10 @@ async fn by_toc(
     Ok(refusals.answer(found.map(|(fit, found)| {
         Match {
             reason: text_hold(evidence, &found, step)
-                .or((!has_exact_discs(evidence)).then_some("missing_gaps")),
+                .or((!evidence.has_exact_discs()).then_some("missing_gaps")),
             found,
             fit,
-            complete: *is_whole && has_exact_discs(evidence),
+            complete: *is_whole && evidence.has_exact_discs(),
         }
     })))
 }

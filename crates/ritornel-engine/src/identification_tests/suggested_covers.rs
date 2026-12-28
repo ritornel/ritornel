@@ -71,7 +71,7 @@ async fn suggestion_counts_only_where_the_settings_say_so() {
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted[0].of, state);
         // Credits are not fetched by it.
-        assert_eq!(rig.library.credited().unwrap().albums, []);
+        assert_eq!(rig.library.credited(|_| true).unwrap().albums, []);
         let answer = ArtworkAnswer {
             of: state,
             by: by(KeyKind::Release),

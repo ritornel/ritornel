@@ -146,7 +146,7 @@ An unknown step or setting, a value of the wrong type or form, or a number out o
 | Earlier decision | What the hub does |
 |---|---|
 | Attached whole album or tie | Keep it with unchanged evidence. A whole multi-disc match without stored media stays attached pending a fresh lookup. |
-| Attached subset of a set | Check the omitted media before retaining it. When audio is missing or the stored row cannot establish what was omitted, demote it even offline and look it up again when possible. If nothing else speaks against it, its reason is `part_of_set`. |
+| Attached subset of a set | Check the omitted media before retaining it. When audio is missing or the stored row cannot establish what was omitted, demote it even offline and look it up again when possible. If nothing else speaks against it, its reason is `part_of_set`. So it is for a suggestion of policy 10 from before there was that reason, which is looked up again too. |
 | Suggestion, including `toc` | Check it again. A complete guarded match can now attach. |
 | Nothing | Try again under the new policy. |
 
