@@ -250,9 +250,7 @@
 # in playback.
 # Reading the library once for its overview, not for each count, adds 20 in the
 # catalog.
-# Running slow library and history reads beside the calls after them adds 61 in the
-# server.
-max_shipped_loc = 266719
+max_shipped_loc = 266658
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -469,8 +467,8 @@ shipped = true
 # and the focus of each session add 1,250.
 # The calls of these, joining while idle and asking what a set has add 45 lines (#1092).
 # Running the slow reads of the library and the history beside a session's ordered calls,
-# one at a time and with a bound on how many wait, adds 61.
-max_loc = 50551
+# one at a time and with a bound on how many wait, adds 55.
+max_loc = 50545
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
