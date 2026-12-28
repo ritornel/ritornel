@@ -987,12 +987,9 @@ impl Devices {
     /// Whether a folder can be added from here: it is on the server called,
     /// and a satellite adds none.
     pub(crate) fn may_add(&self) -> bool {
-        self.net.as_ref().is_some_and(|net| {
-            net.devices
-                && net.changes_library
-                && net.manages_folders
-                && net.role != ritornel_contract::ServerRole::Satellite
-        })
+        self.net
+            .as_ref()
+            .is_some_and(|net| net.devices && net.changes_library && net.can_manage_folders())
     }
 
     pub(crate) fn badge(&self) -> Option<Status> {

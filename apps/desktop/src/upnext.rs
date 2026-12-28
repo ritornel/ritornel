@@ -520,13 +520,15 @@ impl UpNextCard {
         let recording = track.recording_id;
         let said = track.rating;
         let loved = track.loved;
+        let can_rate = self.player.read(cx).can_rate();
+        let shown_stars = stars_of(own, loved);
         let stars = crate::marks::stars(
             format!("entry-{id}").into(),
-            stars_of(own, loved),
+            shown_stars,
             self.star
                 .filter(|(row, _)| *row == index)
                 .map(|(_, star)| star),
-            recording.is_some(),
+            recording.is_some() && can_rate,
             12.,
             cx,
             move |card: &mut Self, star, over, _| {
@@ -556,6 +558,7 @@ impl UpNextCard {
             name: title.clone(),
         };
         let hovered = self.hovered == Some(index);
+        let show_stars = hovered && (can_rate || shown_stars > 0);
         div()
             .id(("entry", index))
             .group(group.clone())
@@ -642,8 +645,8 @@ impl UpNextCard {
                     .when(entry.failed_reason.is_some(), |words| words.opacity(0.5)),
             )
             // The stars take the place of the time while the pointer is on the row.
-            .when(hovered, |row| row.child(div().flex_none().child(stars)))
-            .when(!hovered, |row| {
+            .when(show_stars, |row| row.child(div().flex_none().child(stars)))
+            .when(!show_stars, |row| {
                 row.child(
                     div()
                         .flex_none()

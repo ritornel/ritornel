@@ -19,8 +19,8 @@ use super::controls::{
 };
 use super::model::{Busy, Group, Model};
 use super::words::{
-    Clock, is_ended, last_auto, pictures_found, scan_ended, scan_progress, unbroken_paths,
-    watch_state, when,
+    Clock, is_ended, last_auto, managed_on_hub, pictures_found, scan_ended, scan_progress,
+    unbroken_paths, watch_state, when,
 };
 use crate::marks::{Mark, said};
 use crate::theme::{self, Status};
@@ -96,6 +96,7 @@ fn record(
         );
     }
     let dismissing = model.is_busy(Busy::Dismissing);
+    let can_dismiss = model.server(cx).is_some_and(|net| net.changes_library);
     // The warnings, then the notes: what no one can act on, said quietly.
     let all: Vec<(&HealthProblem, bool)> = record
         .problems
@@ -133,7 +134,7 @@ fn record(
                     row.child(actions().child(push(
                         "dismiss-record",
                         "Dismiss",
-                        !dismissing,
+                        can_dismiss && !dismissing,
                         act(entity, |model, _, cx| model.dismiss_record(cx)),
                     )))
                 }),
@@ -163,6 +164,12 @@ pub(super) fn render(
     active: bool,
     cx: &App,
 ) -> impl IntoElement {
+    let net = model.server(cx);
+    let is_satellite = net.as_ref().is_some_and(|net| net.is_satellite());
+    let hub_name = net.as_ref().map_or("the hub", |net| net.hub_name());
+    let can_manage_folders = net.as_ref().is_some_and(|net| net.can_manage_folders());
+    let can_add_folder = net.as_ref().is_some_and(|net| net.can_add_folder());
+    let can_change_library = net.as_ref().is_some_and(|net| net.changes_library);
     let sources = model.sources.as_deref().unwrap_or_default();
     let here = sources
         .iter()
@@ -215,11 +222,11 @@ pub(super) fn render(
     if model.sources.is_none() {
         rows.push(row().text_color(theme::dim()).child("Reading…"));
     } else if sources.is_empty() {
-        rows.push(
-            row()
-                .text_color(theme::dim())
-                .child("No folders yet. Add the folder your music is in."),
-        );
+        rows.push(row().text_color(theme::dim()).child(if can_add_folder {
+            "No folders yet. Add the folder your music is in."
+        } else {
+            "No folders yet."
+        }));
     }
     for source in sources {
         rows.push(
@@ -278,7 +285,7 @@ pub(super) fn render(
         push(
             "scan",
             "Scan Now",
-            here > 0,
+            can_change_library && here > 0,
             act(entity, |model, _, cx| model.scan_all(cx)),
         )
         .into_any_element()
@@ -286,7 +293,7 @@ pub(super) fn render(
         push(
             "stop",
             "Stop",
-            true,
+            can_change_library,
             act(entity, |model, _, cx| model.stop_scans(cx)),
         )
         .into_any_element()
@@ -297,7 +304,7 @@ pub(super) fn render(
                 .child(push(
                     "add-folder",
                     "Add Folder…",
-                    !busy(Busy::Adding),
+                    can_add_folder && !busy(Busy::Adding),
                     act(entity, |model, window, cx| {
                         model.choose_folder(window.window_handle(), cx);
                     }),
@@ -314,8 +321,19 @@ pub(super) fn render(
             ),
         );
     }
-    if let Some(watch) = watch {
-        let enabled = !busy(Busy::Watching);
+    if is_satellite {
+        rows.push(
+            row()
+                .debug_selector(|| "watch-hub-only".into())
+                .child(grow().child("Watch for changes"))
+                .child(
+                    div()
+                        .text_color(theme::dim())
+                        .child(managed_on_hub(hub_name)),
+                ),
+        );
+    } else if let Some(watch) = watch {
+        let enabled = can_manage_folders && !busy(Busy::Watching);
         let to = !watch.enabled;
         let toggle = act(entity, move |model, _, cx| model.set_watching(to, cx));
         rows.push(switch_row(
@@ -354,16 +372,21 @@ pub(super) fn render(
         ));
 
     // ---- Artist pictures
+    let picture_status = if is_satellite {
+        managed_on_hub(hub_name)
+    } else if !can_manage_folders {
+        "No permission to manage folders".to_owned()
+    } else if pictures.is_none() {
+        "Reading…".to_owned()
+    } else {
+        "No picture folder".to_owned()
+    };
     let mut rows = vec![
         row()
             .child(folder_icon())
             .child(match &picture {
                 Some((name, path)) => grow().child(name.clone()).child(sub(path.clone())),
-                None => grow().child(div().text_color(theme::dim()).child(if pictures.is_none() {
-                    "Reading…"
-                } else {
-                    "No picture folder"
-                })),
+                None => grow().child(div().text_color(theme::dim()).child(picture_status)),
             })
             .children(picture.as_ref().and_then(|(name, _)| {
                 watching(watched(name, WatchedKind::Images), watch_on, clock)
@@ -371,7 +394,7 @@ pub(super) fn render(
             .child(actions().child(push(
                 "choose-pictures",
                 "Choose…",
-                !busy(Busy::Pictures),
+                can_manage_folders && !busy(Busy::Pictures),
                 act(entity, |model, window, cx| {
                     model.choose_pictures(window.window_handle(), cx);
                 }),
@@ -414,7 +437,7 @@ pub(super) fn render(
         rows.push(row().child(grow().child(said)).child(actions().child(push(
             "import-pictures",
             "Import Now",
-            !busy(Busy::Pictures),
+            can_manage_folders && !busy(Busy::Pictures),
             act(entity, |model, _, cx| model.import_pictures(None, cx)),
         ))));
     }

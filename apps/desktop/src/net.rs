@@ -90,16 +90,22 @@ pub(crate) struct Net {
     pub changes_library: bool,
     /// Whether this session may choose folders of the server's.
     pub manages_folders: bool,
+    /// Whether this session may run server-level operations (such as creating a library).
+    pub manages_server: bool,
+    /// Whether this session may connect or configure external services (such as Last.fm).
+    pub connects_services: bool,
 }
 
 /// Whether a session described so may do what `permission` allows, on this
-/// server and, on a satellite, through its link to the hub.
-fn allowed(descriptor: &Descriptor, permission: Permission) -> bool {
+/// server and, on a satellite, through its link to the hub. When a satellite
+/// has not yet received `hub_permissions`, falls back to `default_on_satellite`.
+fn allowed(descriptor: &Descriptor, permission: Permission, default_on_satellite: bool) -> bool {
     descriptor.permissions.contains(&permission)
-        && descriptor
-            .hub_permissions
-            .as_ref()
-            .is_none_or(|hub| hub.contains(&permission))
+        && match (&descriptor.hub_permissions, descriptor.server.role) {
+            (Some(hub), _) => hub.contains(&permission),
+            (None, ServerRole::Satellite) => default_on_satellite,
+            (None, _) => true,
+        }
 }
 
 /// What this session may read, change, and follow, derived from a server's
@@ -111,14 +117,22 @@ struct Capabilities {
     reads_library: bool,
     changes_library: bool,
     manages_folders: bool,
+    manages_server: bool,
+    connects_services: bool,
 }
 
 impl Capabilities {
     fn of(descriptor: &Descriptor) -> Self {
-        let reads_library = allowed(descriptor, Permission::LibraryRead);
-        let changes_library = allowed(descriptor, Permission::LibraryWrite);
-        // A folder is this server's own: the link has nothing to do with it.
+        let reads_library = allowed(descriptor, Permission::LibraryRead, true);
+        // Fail closed for library writes on a cold-start satellite until the
+        // hub explicitly grants `library:write`.
+        let changes_library = allowed(descriptor, Permission::LibraryWrite, false);
+        // Local-only permissions: hub-only calls are refused on satellites regardless.
         let manages_folders = descriptor.permissions.contains(&Permission::FoldersManage);
+        let manages_server = descriptor.permissions.contains(&Permission::ServerManage);
+        let connects_services = descriptor
+            .permissions
+            .contains(&Permission::ServicesConnect);
         let players = descriptor.server.has(capability::PLAYERS);
         // While a satellite's hub is away, `hub_capabilities` is `None` and the
         // satellite retains its last known `devices` flag in `server.capabilities`.
@@ -134,6 +148,8 @@ impl Capabilities {
             reads_library,
             changes_library,
             manages_folders,
+            manages_server,
+            connects_services,
         }
     }
 }
@@ -228,6 +244,8 @@ impl Net {
                 reads_library: caps.reads_library,
                 changes_library: caps.changes_library,
                 manages_folders: caps.manages_folders,
+                manages_server: caps.manages_server,
+                connects_services: caps.connects_services,
             },
             events,
         ))
@@ -242,6 +260,8 @@ impl Net {
                 reads_library: self.reads_library,
                 changes_library: self.changes_library,
                 manages_folders: self.manages_folders,
+                manages_server: self.manages_server,
+                connects_services: self.connects_services,
             },
             |descriptor| {
                 let mut caps = Capabilities::of(&descriptor);
@@ -274,7 +294,45 @@ impl Net {
             reads_library: caps.reads_library,
             changes_library: caps.changes_library,
             manages_folders: caps.manages_folders,
+            manages_server: caps.manages_server,
+            connects_services: caps.connects_services,
         }
+    }
+
+    /// Whether this server is a satellite linked to a hub.
+    pub(crate) fn is_satellite(&self) -> bool {
+        self.role == ServerRole::Satellite
+    }
+
+    /// The hub's name on a satellite, falling back to `"the hub"`.
+    pub(crate) fn hub_name(&self) -> &str {
+        self.hub
+            .as_ref()
+            .map(|hub| hub.name.as_str().trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("the hub")
+    }
+
+    /// Whether this session may manage folders and watching on this server
+    /// (`sources.setWatching`, `images.folders`, `images.import`): requires
+    /// `folders:manage` and is refused on satellites.
+    pub(crate) fn can_manage_folders(&self) -> bool {
+        !self.is_satellite() && self.manages_folders
+    }
+
+    /// Whether this session may add a music folder (`sources.add`, plus
+    /// `library.create` when unassigned, and `library.scan`): refused on satellites.
+    pub(crate) fn can_add_folder(&self) -> bool {
+        self.can_manage_folders()
+            && self.changes_library
+            && (self.role != ServerRole::Unassigned || self.manages_server)
+    }
+
+    /// Whether this session may connect Last.fm or toggle scrobbling
+    /// (`lastfm.signInStart`, `lastfm.signInFinish`, `lastfm.signOut`,
+    /// `lastfm.setScrobbling`): requires `services:connect`, refused on satellites.
+    pub(crate) fn can_manage_lastfm(&self) -> bool {
+        !self.is_satellite() && self.connects_services
     }
 
     /// Whether the server, or the hub behind a satellite, is known to speak a
@@ -319,6 +377,8 @@ impl Net {
             reads_library: true,
             changes_library: true,
             manages_folders: true,
+            manages_server: true,
+            connects_services: true,
         }
     }
 
@@ -353,6 +413,8 @@ impl Net {
             reads_library: true,
             changes_library: true,
             manages_folders: true,
+            manages_server: true,
+            connects_services: true,
         }
     }
 
@@ -999,5 +1061,230 @@ mod tests {
         assert!(library_switched(true, Some(l1), &hub_l2));
         assert!(library_switched(true, Some(l1), &sat_l2));
         assert!(library_switched(true, Some(l1), &unassigned));
+    }
+
+    #[tokio::test]
+    async fn capabilities_and_locality_helpers_match_contract_permissions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ritornel_contract::{
+            Event, Frame, Limits, ListSupport, PublicDescriptor, Response, ServerId, ServerInfo,
+            ServersEvent,
+        };
+        use serde_json::json;
+
+        let server_id = ServerId::from(Id::from_bytes([4; 16]));
+        let descriptor =
+            |role, perms: Vec<Permission>, hub_perms: Option<Vec<Permission>>| Descriptor {
+                server: PublicDescriptor {
+                    server_id,
+                    name: "Server".to_owned(),
+                    role,
+                    revision: 1,
+                    contract_version: CONTRACT_VERSION,
+                    min_contract_version: MIN_CONTRACT_VERSION,
+                    capabilities: Vec::new(),
+                    lists: ListSupport::for_server(role, CONTRACT_VERSION, None),
+                    image_sizes: vec![300],
+                    limits: Limits {
+                        max_message_bytes: 1 << 20,
+                        max_page_rows: 200,
+                    },
+                    public_key: None,
+                    proof: None,
+                },
+                permissions: perms,
+                token_role: None,
+                hub_permissions: hub_perms,
+                hub_contract_version: None,
+                hub_min_contract_version: None,
+                hub_capabilities: None,
+            };
+
+        let status_for = |role: &str| -> Result<ServerStatus, serde_json::Error> {
+            serde_json::from_value(json!({
+                "serverId": server_id,
+                "name": "Server",
+                "role": role,
+                "versions": {
+                    "server": "0.3.0",
+                    "contract": CONTRACT_VERSION,
+                    "sqlite": "3.45.0",
+                    "librarySchema": 1,
+                    "serverSchema": 1
+                },
+                "freeDisk": { "availableBytes": 1000, "totalBytes": 2000 },
+            }))
+        };
+
+        let net_from_descriptor = |desc: Descriptor, role_str: &'static str| async move {
+            let (send, mut calls) = tokio::sync::mpsc::channel::<String>(8);
+            let (answer, receive) = tokio::sync::mpsc::channel::<String>(8);
+            let mut client = Client::over_memory(send, receive);
+            let events = client.take_events();
+            let client = Arc::new(client);
+            let hello_desc = desc.clone();
+            let answer_task = answer.clone();
+            let responder = tokio::spawn(async move {
+                while let Some(text) = calls.recv().await {
+                    if let Ok(Frame::Request(req)) = Frame::decode(&text)
+                        && req.method == "server.hello"
+                    {
+                        let frame = Frame::Response(Response {
+                            id: Some(req.id),
+                            outcome: Ok(json!(hello_desc)),
+                        });
+                        let _ = answer_task.send(frame.encode()).await;
+                    }
+                }
+            });
+            let _ = client
+                .hello(&HelloParams {
+                    presence: None,
+                    name: "ritornel-desktop-gpui".to_owned(),
+                    kind: ClientKind::Desktop,
+                    version: "0.3.0".to_owned(),
+                    contract_version: CONTRACT_VERSION,
+                    min_contract_version: MIN_CONTRACT_VERSION,
+                })
+                .await;
+            let caps = Capabilities::of(&desc);
+            let mut base = Net::test_session(Arc::clone(&client), desc.server.role);
+            base.reads_library = caps.reads_library;
+            base.changes_library = caps.changes_library;
+            base.manages_folders = caps.manages_folders;
+            base.manages_server = caps.manages_server;
+            base.connects_services = caps.connects_services;
+            let status = status_for(role_str).unwrap_or_else(|e| unreachable!("{e}"));
+            (base, status, answer, events, responder)
+        };
+
+        // Cold-start satellite with offline hub (hub_permissions: None) fails closed on writes.
+        let cold_sat = Capabilities::of(&descriptor(
+            ServerRole::Satellite,
+            Permission::ALL.to_vec(),
+            None,
+        ));
+        assert!(cold_sat.reads_library && !cold_sat.changes_library);
+
+        // Once the hub connects and grants LibraryWrite, subsequent temporary hub absence
+        // preserves the last known hub grant; read-only hubs keep writes disabled.
+        let (cold_net, sat_status, answer, mut events, responder) = net_from_descriptor(
+            descriptor(ServerRole::Satellite, Permission::ALL.to_vec(), None),
+            "satellite",
+        )
+        .await;
+        assert!(!cold_net.changes_library);
+        let push_hub_perms = |rev: u64, hub_perms: Option<Vec<Permission>>| {
+            let ev = ServersEvent {
+                server: ServerInfo {
+                    server_id,
+                    name: "Server".to_owned(),
+                    role: ServerRole::Satellite,
+                    is_this_server: true,
+                    reachable: true,
+                    revision: rev,
+                },
+                capabilities: Vec::new(),
+                hub_permissions: hub_perms,
+                hub_contract_version: None,
+                hub_min_contract_version: None,
+                hub_capabilities: None,
+            };
+            Frame::Notification(ritornel_contract::Notification {
+                method: ritornel_contract::EVENT_METHOD.to_owned(),
+                params: Some(serde_json::to_value(Event::Servers(ev)).unwrap_or_default()),
+            })
+            .encode()
+        };
+        // Restated while still cold (hub never answered): remains false.
+        answer.send(push_hub_perms(2, None)).await?;
+        let _ = events.recv().await;
+        let still_cold = cold_net.restated(&sat_status);
+        assert!(!still_cold.changes_library);
+        // Hub connects with LibraryWrite.
+        answer
+            .send(push_hub_perms(
+                3,
+                Some(vec![Permission::LibraryRead, Permission::LibraryWrite]),
+            ))
+            .await?;
+        let _ = events.recv().await;
+        let granted = still_cold.restated(&sat_status);
+        assert!(granted.changes_library && !granted.can_manage_folders());
+        assert!(!granted.can_add_folder() && !granted.can_manage_lastfm());
+        // Hub goes temporarily away: preserves granted LibraryWrite.
+        answer.send(push_hub_perms(4, None)).await?;
+        let _ = events.recv().await;
+        let away = granted.restated(&sat_status);
+        assert!(away.changes_library);
+        responder.abort();
+
+        // Independent ServicesConnect vs FoldersManage on a real Hub descriptor.
+        let (services_only, _, _, _, r1) = net_from_descriptor(
+            descriptor(
+                ServerRole::Hub,
+                vec![
+                    Permission::LibraryRead,
+                    Permission::LibraryWrite,
+                    Permission::ServicesConnect,
+                ],
+                None,
+            ),
+            "hub",
+        )
+        .await;
+        assert!(services_only.can_manage_lastfm() && !services_only.can_manage_folders());
+        assert!(!services_only.can_add_folder());
+        r1.abort();
+
+        let (folders_only, _, _, _, r2) = net_from_descriptor(
+            descriptor(
+                ServerRole::Hub,
+                vec![
+                    Permission::LibraryRead,
+                    Permission::LibraryWrite,
+                    Permission::FoldersManage,
+                ],
+                None,
+            ),
+            "hub",
+        )
+        .await;
+        assert!(folders_only.can_manage_folders() && folders_only.can_add_folder());
+        assert!(!folders_only.can_manage_lastfm());
+        r2.abort();
+
+        // Unassigned without ServerManage can manage folders but cannot create a library.
+        let (unassigned_no_server, _, _, _, r3) = net_from_descriptor(
+            descriptor(
+                ServerRole::Unassigned,
+                vec![
+                    Permission::LibraryRead,
+                    Permission::LibraryWrite,
+                    Permission::FoldersManage,
+                ],
+                None,
+            ),
+            "unassigned",
+        )
+        .await;
+        assert!(unassigned_no_server.can_manage_folders());
+        assert!(!unassigned_no_server.can_add_folder());
+        r3.abort();
+
+        let (unassigned_owner, _, _, _, r4) = net_from_descriptor(
+            descriptor(ServerRole::Unassigned, Permission::ALL.to_vec(), None),
+            "unassigned",
+        )
+        .await;
+        assert!(unassigned_owner.can_add_folder() && unassigned_owner.can_manage_lastfm());
+        r4.abort();
+
+        let (base, _) = crate::places::tests::hub(Vec::new(), Default::default());
+        let mut sat = Net::satellite(Arc::clone(&base.client), true);
+        assert!(sat.is_satellite() && sat.hub_name() == "Studio Mac");
+        sat.hub = None;
+        assert_eq!(sat.hub_name(), "the hub");
+        Ok(())
     }
 }

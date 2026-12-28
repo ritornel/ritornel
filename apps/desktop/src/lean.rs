@@ -1824,12 +1824,13 @@ impl Render for LeanBack {
             let recording = track.recording_id;
             let said = track.rating;
             let loved = track.loved;
+            let can_rate = self.player.read(cx).can_rate();
             let stars = ritornel_ui::within_modal(&self.focus, || {
                 crate::marks::stars(
                     "lean".into(),
                     stars_of(own, loved),
                     self.star,
-                    recording.is_some(),
+                    recording.is_some() && can_rate,
                     16.,
                     cx,
                     |lean: &mut Self, star, over, _| {

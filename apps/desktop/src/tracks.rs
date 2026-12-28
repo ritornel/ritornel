@@ -265,6 +265,7 @@ impl Tracks {
         song: &TrackRow,
         playing_id: Option<Id>,
         stars: u32,
+        can_rate: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let by = song
@@ -327,37 +328,42 @@ impl Tracks {
                 )
         };
         let appearance = song.track_id;
-        let star_row = crate::marks::stars(
-            format!("track-{appearance}").into(),
-            stars,
-            self.star
-                .filter(|(row, _)| *row == at)
-                .map(|(_, star)| star),
-            true,
-            13.,
-            cx,
-            move |list: &mut Self, star, over, _| {
-                if over {
-                    list.star = Some((at, star));
-                } else if list.star == Some((at, star)) {
-                    list.star = None;
-                }
-            },
-            move |list: &mut Self, action, cx| list.rate_song(appearance.into(), action, cx),
-        );
-        let stars_cell = div()
-            .w(px(80.))
-            .h_full()
-            .flex()
-            .items_center()
-            .child(if stars > 0 {
-                star_row
-            } else {
-                star_row
-                    .opacity(0.)
-                    .group_hover(group.clone(), |style| style.opacity(1.))
-                    .focus_visible(|s| focus_ring(theme::focus_ring(), s).opacity(1.))
-            });
+        let stars_cell =
+            div()
+                .w(px(80.))
+                .h_full()
+                .flex()
+                .items_center()
+                .when(stars > 0 || can_rate, |cell| {
+                    let star_row = crate::marks::stars(
+                        format!("track-{appearance}").into(),
+                        stars,
+                        self.star
+                            .filter(|(row, _)| *row == at)
+                            .map(|(_, star)| star),
+                        can_rate,
+                        13.,
+                        cx,
+                        move |list: &mut Self, star, over, _| {
+                            if over {
+                                list.star = Some((at, star));
+                            } else if list.star == Some((at, star)) {
+                                list.star = None;
+                            }
+                        },
+                        move |list: &mut Self, action, cx| {
+                            list.rate_song(appearance.into(), action, cx)
+                        },
+                    );
+                    cell.child(if stars > 0 {
+                        star_row
+                    } else {
+                        star_row
+                            .opacity(0.)
+                            .group_hover(group.clone(), |style| style.opacity(1.))
+                            .focus_visible(|s| focus_ring(theme::focus_ring(), s).opacity(1.))
+                    })
+                });
         // The + takes the place of the song's time while the pointer is on
         // the row, and says it worked for a moment.
         let mut plus = icon_button(
@@ -541,6 +547,7 @@ impl Render for Tracks {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let player = self.player.read(cx);
         let playing_id = player.appearance();
+        let can_rate = player.can_rate();
         let stars: Vec<u32> = self
             .songs
             .iter()
@@ -573,6 +580,7 @@ impl Render for Tracks {
                             song,
                             playing_id,
                             stars.get(at).copied().unwrap_or(0),
+                            can_rate,
                             cx,
                         );
                         each = each.child(row);
@@ -610,6 +618,7 @@ impl Render for Tracks {
                         song,
                         playing_id,
                         stars.get(at).copied().unwrap_or(0),
+                        can_rate,
                         cx,
                     );
                     list = list.child(row);
@@ -773,5 +782,104 @@ mod tests {
             calls.try_recv().is_err(),
             "stale appearance rating must not write to replacement song at index 0"
         );
+    }
+
+    #[gpui::test]
+    fn read_only_session_disables_track_star_rating(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let _runtime = crate::net::rt().enter();
+        let (send, mut calls) = mpsc::channel::<String>(8);
+        let (_answers, receive) = mpsc::channel::<String>(8);
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let mut net = Net::satellite(client, true);
+        net.changes_library = false;
+        let link = cx.update(crate::link::unlinked);
+        let notices = AppContext::new(cx, |_| Notices::default());
+        let player = AppContext::new(cx, |cx| Player::new(&link, notices, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(Arc::new(net))));
+
+        let song = Id::from_bytes([9; 16]);
+        let row = serde_json::from_value(serde_json::json!({
+            "trackId": TrackId::from(song), "recordingId": RecordingId::from(song),
+            "title": "Read Only Song", "rating": 60,
+            "playCount": 0, "copies": [], "loved": false
+        }))
+        .unwrap_or_else(|e| unreachable!("row parses: {e}"));
+        let tracks = AppContext::new(cx, |cx| Tracks::new(player, cx));
+        tracks.update(cx, |t, cx| {
+            t.width = 500.;
+            t.set(
+                vec![row],
+                1,
+                None,
+                PlayContext::of(ContextKind::Album, None),
+                cx,
+            );
+        });
+
+        struct Host {
+            focus: FocusHandle,
+            tracks: Entity<Tracks>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("tracks-ro-host")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(self.tracks.clone())
+            }
+        }
+        let tracks_ref = tracks.clone();
+        let (_host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Host { focus, tracks }
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(600.), px(200.)));
+        assert!(cx.refresh().is_ok());
+
+        let press = |cx: &mut gpui::VisualTestContext, spec: &'static str| {
+            let keystroke =
+                Keystroke::parse(spec).unwrap_or_else(|e| unreachable!("bad key {spec}: {e}"));
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            assert!(cx.refresh().is_ok());
+            cx.run_until_parked();
+        };
+
+        // Tab #1: track row, Tab #2: skips disabled Rating slider straight to Play next!
+        press(cx, "tab");
+        press(cx, "tab");
+        press(cx, "enter");
+        let queued = crate::net::rt()
+            .block_on(tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                calls.recv(),
+            ))
+            .unwrap_or_else(|_| unreachable!("timed out waiting for queue.edit"))
+            .unwrap_or_else(|| unreachable!("RPC channel closed"));
+        assert!(queued.contains("queue.edit"), "got {queued}");
+
+        // Direct rate_song call also sends nothing without library:write.
+        tracks_ref.update(cx, |t, cx| {
+            t.rate_song(song, crate::marks::StarAction::Click(5), cx);
+        });
+        cx.run_until_parked();
+        assert!(calls.try_recv().is_err());
     }
 }

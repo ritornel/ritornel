@@ -865,11 +865,12 @@ impl Render for PlayerBar {
                 let recording = track.recording_id;
                 let said = track.rating;
                 let loved = track.loved;
+                let can_rate = self.player.read(cx).can_rate();
                 let stars = crate::marks::stars(
                     "bar".into(),
                     stars_of(own.flatten(), loved),
                     self.star,
-                    recording.is_some(),
+                    recording.is_some() && can_rate,
                     14.,
                     cx,
                     |bar: &mut Self, star, over, _| {

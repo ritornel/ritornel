@@ -45,6 +45,7 @@ pub(super) struct Sheet {
     focus: FocusHandle,
     artist: Entity<Field>,
     title: Entity<Field>,
+    prefill: (String, String),
     _fields: [Subscription; 2],
     view: View,
     albums: Option<AlbumCandidates>,
@@ -63,6 +64,11 @@ impl Sheet {
     #[cfg(test)]
     pub(super) fn artist(&self) -> Entity<Field> {
         self.artist.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn title(&self) -> Entity<Field> {
+        self.title.clone()
     }
 
     fn selected(&self) -> Option<&Comparison> {
@@ -199,14 +205,14 @@ impl Album {
                 field
             })
         };
-        let artist = input("Artist", name);
-        let title = input("Album", album);
+        let artist = input("Artist", name.clone());
+        let title = input("Album", album.clone());
         let fields = [&artist, &title].map(|field| {
             cx.subscribe_in(
                 field,
                 window,
                 |page, _, event: &FieldEvent, window, cx| match event {
-                    FieldEvent::Entered => page.search_albums(true, cx),
+                    FieldEvent::Entered => page.search_albums(cx),
                     FieldEvent::Escaped => page.close_identify(window, cx),
                     _ => {}
                 },
@@ -242,6 +248,7 @@ impl Album {
             focus,
             artist,
             title,
+            prefill: (name, album),
             _fields: fields,
             view,
             albums: None,
@@ -275,19 +282,21 @@ impl Album {
         cx.notify();
     }
 
-    fn search_albums(&mut self, edited: bool, cx: &mut Context<Self>) {
+    fn search_albums(&mut self, cx: &mut Context<Self>) {
         let Some(sheet) = &mut self.identify else {
             return;
         };
         if sheet.view != View::Albums || !self.net.changes_library {
             return;
         }
-        let text =
-            |field: &Entity<Field>| edited.then(|| field.read(cx).committed_text().to_string());
+        let edited = |field: &Entity<Field>, initial: &str| {
+            let value = field.read(cx).committed_text();
+            (value.as_ref() != initial).then(|| value.to_string())
+        };
         let params = IdentificationSearchParams {
             release_id: sheet.release,
-            artist: text(&sheet.artist),
-            title: text(&sheet.title),
+            artist: edited(&sheet.artist, &sheet.prefill.0),
+            title: edited(&sheet.title, &sheet.prefill.1),
         };
         sheet.albums = None;
         sheet.read::<IdentificationSearch>(
@@ -309,7 +318,7 @@ impl Album {
                 sheet
                     .artist
                     .update(cx, |field, cx| field.focus_all(window, cx));
-                self.search_albums(false, cx);
+                self.search_albums(cx);
             }
             View::Review => {
                 let params = IdentificationCompareParams { release_id };
@@ -486,7 +495,7 @@ impl Sheet {
                 .child(input("Album", &self.title))
                 .child(
                     Button::new("search-albums", "Search", Role::Primary)
-                        .on_click(cx.listener(|page, _, _, cx| page.search_albums(true, cx))),
+                        .on_click(cx.listener(|page, _, _, cx| page.search_albums(cx))),
                 ),
         )
     }
