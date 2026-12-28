@@ -103,8 +103,8 @@ async fn cover_shows_before_albums_that_have_one_are_identified() {
     rig.start();
     until("asked about album 1", || rig.identified().contains(&1)).await;
     assert_eq!(rig.identified(), [4, 5, 1]);
-    // What is decided is stored each half minute.
-    rig.pass_time(Duration::from_secs(31)).await;
+    // Reading its credits stores what is decided, which otherwise takes half a minute.
+    rig.call("albums.credits", json!({"ref": rig.tile(4)["ref"]}));
     until("covered", || rig.source(4).is_some()).await;
     assert_eq!(rig.identified(), [4, 5, 1]);
     drop(held);
