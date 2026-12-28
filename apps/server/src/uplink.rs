@@ -38,7 +38,7 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use tracing::{info, warn};
 
-use crate::dispatch::{is_slow_call, lock};
+use crate::dispatch::lock;
 use crate::link;
 use crate::session::Session;
 
@@ -119,10 +119,6 @@ fn wait_for(method: &str, call_wait: std::time::Duration) -> Option<std::time::D
         "history.rebuild" => None,
         _ => Some(call_wait),
     }
-}
-
-fn session_closed() -> RpcError {
-    RpcError::new(ErrorCode::Unavailable, "the session has closed")
 }
 
 /// Subscriptions to send on an existing connection. A new connection always restores all.
@@ -823,21 +819,6 @@ impl Uplink {
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
         let params = params.unwrap_or(Value::Object(serde_json::Map::new()));
-        // An older hub answers a session's calls in turn, and the wait for an
-        // answer begins as the call is sent, so they are sent one at a time. A
-        // slow call runs beside others there and holds up none after it, but for
-        // two that a hub may answer in turn before contract 20.
-        let turn = session.hub_turn.lock().await;
-        if session.is_closed() {
-            return Err(session_closed());
-        }
-        let beside = match method {
-            "history.rebuild" | "playback.move" => {
-                (self.snapshot().1).is_some_and(|hub| hub.contract_version >= 20)
-            }
-            _ => is_slow_call(method),
-        };
-        let _turn = (!beside).then_some(turn);
         // A connection that was lost is found out by using it. The call
         // is sent once more on a new one: a command carries its
         // idempotency key, so the hub never carries it out twice, and a
@@ -902,7 +883,6 @@ impl Uplink {
     /// not an error here: the next call says so, and the session is
     /// subscribed once the hub answers.
     pub(crate) async fn subscribe_async(&self, session: &Arc<Session>, player: Option<Id>) {
-        let _turn = session.hub_turn.lock().await;
         if self
             .session_client_async(session, Subscribe::Player(player))
             .await
@@ -939,7 +919,10 @@ impl Uplink {
                         return Err(self.stopping());
                     }
                     if session.is_closed() {
-                        return Err(session_closed());
+                        return Err(RpcError::new(
+                            ErrorCode::Unavailable,
+                            "the session has closed",
+                        ));
                     }
                     sessions.insert(session.id(), Arc::clone(&client));
                 }
@@ -1074,7 +1057,6 @@ impl Uplink {
         player: Option<Id>,
         topics: &[Topic],
     ) {
-        let _turn = session.hub_turn.lock().await;
         let _updating = session.upstream.lock().await;
         let mut topics: Vec<_> = topics
             .iter()
@@ -1875,17 +1857,6 @@ mod relay_tests {
     use super::{Cut, relay};
     use crate::session::SessionGrant;
 
-    /// What a hub of this contract version says of itself.
-    fn hub_of(contract_version: u32) -> super::HubInfo {
-        super::HubInfo {
-            contract_version,
-            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
-            capabilities: Vec::new(),
-            permissions: Vec::new(),
-            image_sizes: Vec::new(),
-        }
-    }
-
     fn server_event_frame(revision: u64) -> String {
         Frame::Notification(Notification {
             method: EVENT_METHOD.to_owned(),
@@ -2249,101 +2220,6 @@ mod relay_tests {
             vec!["library.stats", "events.subscribe", "events.unsubscribe"]
         );
         assert_eq!(own_hub.await.unwrap(), vec!["players.list"]);
-    }
-
-    /// A hub from before heavy reads ran beside other calls answers in turn.
-    /// Each answer is inside its own wait, and the last is well past the first.
-    #[tokio::test(start_paused = true)]
-    async fn calls_to_a_hub_that_answers_in_turn_each_have_their_whole_wait() {
-        use ritornel_contract::{Response, Topic};
-
-        use crate::bounds::HUB_CALL_WAIT;
-        use crate::session::Session;
-
-        let (to_hub, mut asked) = mpsc::channel::<String>(8);
-        let (answers, from_hub) = mpsc::channel::<String>(8);
-        tokio::spawn(async move {
-            while let Some(raw) = asked.recv().await {
-                let Ok(Frame::Request(request)) = Frame::decode(&raw) else {
-                    panic!("expected a request");
-                };
-                // sleep: on the paused clock, most of what one call may wait.
-                tokio::time::sleep(HUB_CALL_WAIT.mul_f64(0.7)).await;
-                let reply = Frame::Response(Response {
-                    id: Some(request.id),
-                    outcome: Ok(json!({ "topics": [] })),
-                });
-                answers.send(reply.encode()).await.unwrap();
-            }
-        });
-        let uplink = super::wait_tests::uplink();
-        let session = Arc::new(Session::new(7, SessionGrant::OWNER));
-        session.subscribe(&[Topic::Library]);
-        super::lock(&uplink.sessions).insert(
-            session.id(),
-            Arc::new(Client::over_memory(to_hub, from_hub)),
-        );
-        uplink.answered_for_test(hub_of(18));
-        let ask = |method| uplink.forward_async(&session, method, None);
-        let (moved, stats, songs, albums, (), compare) = tokio::join!(
-            // A slow call that this hub answers in turn.
-            ask("playback.move"),
-            ask("library.stats"),
-            ask("history.songs"),
-            ask("albums.list"),
-            uplink.subscribe_async(&session, None),
-            // A slow call, with the usual wait, that must not go ahead of its turn.
-            ask("identification.compare"),
-        );
-        for answer in [moved, stats, songs, albums, compare] {
-            answer.unwrap();
-        }
-        assert!(!uplink.away());
-        assert!(super::lock(&uplink.cut.sessions).is_empty());
-        assert!(super::lock(&uplink.sessions).contains_key(&session.id()));
-    }
-
-    #[tokio::test]
-    async fn slow_call_under_way_at_the_hub_holds_up_no_other() {
-        use crate::session::Session;
-
-        for (slow, version) in [
-            ("curation.lookup", 18),
-            ("playback.move", 20),
-            ("history.rebuild", 20),
-        ] {
-            let (to_hub, mut asked) = mpsc::channel::<String>(8);
-            let (_answers, from_hub) = mpsc::channel::<String>(8);
-            let uplink = super::wait_tests::uplink();
-            uplink.answered_for_test(hub_of(version));
-            let session = Arc::new(Session::new(7, SessionGrant::OWNER));
-            super::lock(&uplink.sessions).insert(
-                session.id(),
-                Arc::new(Client::over_memory(to_hub, from_hub)),
-            );
-            let both = async {
-                asked.recv().await.unwrap();
-                asked.recv().await.unwrap();
-            };
-            tokio::select! {
-                // In this order, so that the slow call goes first.
-                biased;
-                asked = tokio::time::timeout(Duration::from_secs(60), both) => asked.expect(slow),
-                _ = uplink.forward_async(&session, slow, None) => panic!("answered"),
-                _ = uplink.forward_async(&session, "albums.list", None) => panic!("answered"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn call_of_a_closed_session_does_not_dial_the_hub() {
-        let uplink = super::wait_tests::uplink();
-        let session = Arc::new(crate::session::Session::new(7, SessionGrant::OWNER));
-        session.close();
-        let answer = uplink.forward_async(&session, "library.stats", None).await;
-        assert_eq!(answer.unwrap_err().message, "the session has closed");
-        // No route leads to this hub, so a dial would have found it away.
-        assert!(!uplink.away());
     }
 
     #[tokio::test]

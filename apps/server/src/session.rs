@@ -80,9 +80,6 @@ pub(crate) struct Session {
     last_heard: watch::Sender<Option<tokio::time::Instant>>,
     /// Only the uplink takes this lock, to order connection and subscription changes for this session.
     pub(crate) upstream: tokio::sync::Mutex<()>,
-    /// On a satellite, held while the hub answers one of this session's calls,
-    /// slow calls aside.
-    pub(crate) hub_turn: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Default)]
@@ -225,7 +222,6 @@ impl Session {
             wake: Notify::new(),
             shut: watch::Sender::new(false),
             upstream: tokio::sync::Mutex::new(()),
-            hub_turn: tokio::sync::Mutex::new(()),
         }
     }
 

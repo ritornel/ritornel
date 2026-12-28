@@ -224,11 +224,9 @@ pub(crate) fn is_heavy_read(method: &str) -> bool {
             | methods::LookupsStatusCall::NAME
             | methods::HistoryAlbums::NAME
             | methods::HistoryArtists::NAME
-            | methods::HistoryOnThisDay::NAME
             | methods::HistorySearch::NAME
             | methods::HistorySongs::NAME
             | methods::HistorySpanCall::NAME
-            | methods::HistoryStreamCall::NAME
             | methods::OpsIdentityReview::NAME
     )
 }
@@ -1354,6 +1352,13 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn hold_player(&self) -> MutexGuard<'_, Option<ritornel_playback::Player>> {
         lock(&self.own.player)
+    }
+
+    /// Links this server to a hub that is not there.
+    #[cfg(test)]
+    pub(crate) fn link_for_test(&self) {
+        let uplink = Arc::new(crate::uplink::wait_tests::uplink());
+        lock(&self.topology).topology = Topology::Satellite(uplink);
     }
 
     #[cfg(test)]
@@ -3647,7 +3652,7 @@ mod tests {
             .iter()
             .filter(|row| is_heavy_read(row.name))
             .collect();
-        assert_eq!(heavy.len(), 11);
+        assert_eq!(heavy.len(), 9);
         for row in heavy {
             assert_eq!(row.kind, MethodKind::Query, "{}", row.name);
             assert_ne!(row.on_satellite, OnSatellite::Local, "{}", row.name);
