@@ -325,15 +325,16 @@ fn folder_places_track_at_its_first_file_by_path() {
             shelf.file(track, track, path);
         }
         shelf.file(60, 21, "F/a.flac");
-    });
-    for analyzed in [false, true] {
-        if analyzed {
-            write(&library, |shelf| shelf.sql("ANALYZE"));
+        // Files not bound yet, so that by its statistics SQLite would rather
+        // start from the bindings, which are not in the order of their paths.
+        for row in 100..130 {
+            shelf.file(row, 20, &format!("new/{row}.flac"));
         }
-        let tracks = folder_tracks(&library, "music", "F", identity.server_id).unwrap();
-        let order = rows(tracks.into_iter().map(|track| track.appearance));
-        assert_eq!(order, [21, 20], "analyzed {analyzed}");
-    }
+        shelf.sql("DELETE FROM placement WHERE source_item_id >= 100; ANALYZE");
+    });
+    let tracks = folder_tracks(&library, "music", "F", identity.server_id).unwrap();
+    let order = rows(tracks.into_iter().map(|track| track.appearance));
+    assert_eq!(order, [21, 20]);
 }
 
 /// The steps SQLite takes to answer `sql` in full.
