@@ -1,7 +1,7 @@
 //! Materializes denormalized list-index columns on `artist`, `release`,
 //! `track`, and `artist_tile_shelf` inside a catalog projection commit.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ritornel_domain::key::EntityKey;
 use ritornel_domain::library::{Kind, Ref, Resolution};
@@ -18,6 +18,9 @@ pub(super) struct ProjectedRows<'a> {
     pub(super) groups: &'a [i64],
     pub(super) releases: &'a [i64],
     pub(super) appearances: &'a [i64],
+    /// This commit's `entity_successor` rows, by entity. An artist with one is on no
+    /// list: what credits them is their successor's.
+    pub(super) successors: &'a BTreeMap<i64, (&'static str, i64)>,
     pub(super) full_sync: bool,
     pub(super) departed_artists: &'a [i64],
     pub(super) departed_releases: &'a [i64],
@@ -66,11 +69,13 @@ pub(super) fn project(
     after_live: &EntityMembers,
     progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<(), Error> {
-    let artist_sort: HashMap<i64, &str> = res
+    let survivor = |id: i64| rows.successors.get(&id).map_or(id, |&(_, to)| to);
+    let artist_filed: HashMap<i64, String> = res
         .artists
         .iter()
         .zip(rows.artists)
-        .map(|(a, &id)| (id, a.sort_name.as_str()))
+        .filter(|&(_, &id)| survivor(id) == id)
+        .map(|(a, &id)| (id, fold::filed_text(&a.name, Some(&a.sort_name))))
         .collect();
 
     let mut credit_filed: HashMap<i64, String> = HashMap::with_capacity(res.credits.len());
@@ -78,18 +83,19 @@ pub(super) fn project(
     for (c, &cid) in res.credits.iter().zip(rows.credits) {
         let mut ids = Vec::with_capacity(c.names.len());
         for &(a_idx, ..) in &c.names {
-            if let Some(&aid) = rows.artists.get(a_idx)
+            if let Some(aid) = rows.artists.get(a_idx).map(|&id| survivor(id))
                 && !ids.contains(&aid)
             {
                 ids.push(aid);
             }
         }
-        let sort = if c.names.len() == 1 {
-            ids.first().and_then(|aid| artist_sort.get(aid).copied())
-        } else {
-            None
-        };
-        credit_filed.insert(cid, fold::filed_text(&c.text, sort));
+        // What one artist is credited on is filed where they are.
+        let filed = match ids.as_slice() {
+            [one] if c.names.len() == 1 => artist_filed.get(one).cloned(),
+            _ => None,
+        }
+        .unwrap_or_else(|| fold::filed_text(&c.text, None));
+        credit_filed.insert(cid, filed);
         credit_artists.insert(cid, ids);
     }
 
@@ -286,19 +292,19 @@ pub(super) fn project(
         }
     }
 
-    let departed_rel_artists: HashSet<i64> =
-        if !rows.full_sync && !rows.departed_releases.is_empty() {
-            let json = serde_json::to_string(rows.departed_releases)?;
-            conn.prepare_cached(
-                "SELECT DISTINCT acn.artist_id FROM release r
+    let mut dirty_artists: HashSet<i64> =
+        rows.dirty_artists.iter().map(|&id| survivor(id)).collect();
+    if !rows.full_sync && !rows.departed_releases.is_empty() {
+        let json = serde_json::to_string(rows.departed_releases)?;
+        let mut credited = conn.prepare_cached(
+            "SELECT DISTINCT acn.artist_id FROM release r
              JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
              WHERE r.id IN (SELECT value FROM json_each(?1))",
-            )?
-            .query_map([json], |r| r.get(0))?
-            .collect::<Result<_, _>>()?
-        } else {
-            HashSet::new()
-        };
+        )?;
+        for id in credited.query_map([json], |r| r.get(0))? {
+            dirty_artists.insert(survivor(id?));
+        }
+    }
 
     clear_stale(
         conn,
@@ -316,17 +322,13 @@ pub(super) fn project(
         "UPDATE artist SET listed = ?2, filed_name = ?3, rev = ?4
          WHERE id = ?1 AND (listed IS NOT ?2 OR filed_name IS NOT ?3)",
     )?;
-    for (o, &aid) in res.artists.iter().zip(rows.artists) {
+    for (&aid, filed_name) in &artist_filed {
         live_artist_ids.insert(aid);
-        if !rows.full_sync
-            && !rows.dirty_artists.contains(&aid)
-            && !departed_rel_artists.contains(&aid)
-        {
+        if !rows.full_sync && !dirty_artists.contains(&aid) {
             continue;
         }
         let listed = i64::from(listed_artists.contains(&aid));
-        let filed_name = fold::filed_text(&o.name, Some(&o.sort_name));
-        update_artist.execute((aid, listed, &filed_name, rev))?;
+        update_artist.execute((aid, listed, filed_name, rev))?;
     }
     clear_stale(
         conn,

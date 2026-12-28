@@ -24,7 +24,7 @@ const CLOSEST: usize = 25;
 
 /// Raised when [`read_disc`] or [`read_close`] would read the same reply
 /// differently.
-const READER_VERSION: u32 = 1;
+const READER_VERSION: u32 = 2;
 
 /// The parts of the reply that are read. A field that always comes with
 /// [`DISC_INCLUDES`](crate::DISC_INCLUDES) is required, so that a reply
@@ -48,6 +48,8 @@ struct Close {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct Release {
+    #[serde(default, deserialize_with = "crate::release::text")]
+    pub barcode: Option<String>,
     pub id: String,
     pub title: String,
     /// What tells it from others of its title, or empty.
@@ -143,6 +145,7 @@ impl Release {
         };
         let group = self.release_group;
         Ok(DiscRelease {
+            barcode: self.barcode.filter(|code| !code.is_empty()),
             edition: known(RELEASE, &self.id)?,
             album: known(RELEASE_GROUP, &group.id)?,
             album_title: Some(group.title).filter(|title| *title != self.title),
@@ -150,6 +153,16 @@ impl Release {
             disambiguation: Some(self.disambiguation).filter(|note| !note.is_empty()),
             title: self.title,
             artists: contributors(&self.artist_credit),
+            composer_count: self
+                .artist_credit
+                .iter()
+                .position(|credit| {
+                    credit
+                        .joinphrase
+                        .as_ref()
+                        .is_some_and(|join| join.contains(';'))
+                })
+                .map(|i| i + 1),
             album_artists: contributors(&group.artist_credit),
             pressing: Pressing::new(
                 self.media.iter().filter_map(|of| of.medium.format.clone()),
@@ -165,6 +178,8 @@ impl DiscMedium {
     fn read(&self, disc_id: Option<&str>) -> ritornel_source::Medium {
         ritornel_source::Medium {
             is_disc: disc_id.is_some_and(|id| self.discs.iter().any(|disc| disc.id == id)),
+            format: self.medium.format.clone(),
+            track_artists: self.medium.track_artists(),
             tracks: self.medium.read(),
         }
     }
@@ -351,6 +366,29 @@ mod tests {
                 ],
             }],
         })
+    }
+
+    #[test]
+    fn classical_credit_can_name_more_than_one_composer() {
+        let mut disc = boxed();
+        let artist = |name: &str, join: &str| {
+            json!({
+                "name": name, "joinphrase": join,
+                "artist": {"id": "a", "name": name}
+            })
+        };
+        disc["releases"][0]["artist-credit"] = json!([
+            artist("Ida Lute", ", "),
+            artist("Orla Finch", "; "),
+            artist("Harbour Strings", "")
+        ]);
+        assert_eq!(read(&disc)[0].composer_count, Some(2));
+        assert_eq!(read(&boxed())[0].composer_count, None);
+        disc["releases"][0]["barcode"] = json!([]);
+        disc["releases"][0]["artist-credit"][1]["joinphrase"] = Value::Null;
+        let read = read(&disc);
+        assert_eq!(read[0].composer_count, None);
+        assert_eq!(read[0].barcode, None);
     }
 
     #[test]

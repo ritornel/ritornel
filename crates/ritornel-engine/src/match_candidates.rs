@@ -110,7 +110,11 @@ fn answer(
     answer.more = u32::MAX;
     let mut room = MOST_BYTES.saturating_sub(size(&answer));
     for beside in all {
-        let listed = beside.listed();
+        let mut listed = beside.listed();
+        // A saved rejection may come from a guard outside the track fit.
+        if answer.near_delta.is_some() {
+            listed.misfit.clone_from(&answer.reason);
+        }
         // With the comma after it.
         let Some(left) = room.checked_sub(size(&listed) + 1) else {
             break;
@@ -156,7 +160,10 @@ pub fn held(
     let refusals = Refusals::of(&of.evidence);
     for held in of.found {
         match held {
-            HeldRelease::Match(release) => {
+            HeldRelease::Match(mut release) => {
+                if release.link.is_none() {
+                    release.link = release.id().and_then(&page);
+                }
                 all.push(Beside::one(
                     release.summary(),
                     Some(beside(release, limits)),
@@ -198,6 +205,7 @@ pub fn held(
         library_revision: of.library_revision,
         step: of.step,
         reason: of.reason,
+        near_delta: of.near_delta,
         local_artist: Some(shortened(artist)).filter(|artist| !artist.is_empty()),
         local_has_disc_layout: Some(!of.evidence.discs.is_empty()),
         ..Default::default()
@@ -233,8 +241,8 @@ pub async fn search(
     if terms.artist.trim().is_empty() && terms.title.trim().is_empty() {
         return Ok(None);
     }
-    let hits = source.search_releases(&terms.artist, &terms.title, Priority::Interactive);
-    let hits: Vec<_> = hits.await?.iter().map(search_hit).collect();
+    let hits = source.search_releases(&terms.artist, &terms.title, 0, Priority::Interactive);
+    let hits: Vec<_> = hits.await?.hits.iter().map(search_hit).collect();
     let found = albums_found(&album, &hits, policy.limits()).into_iter();
     let albums = found.map(|of| AlbumCandidate {
         album: ExternalId {

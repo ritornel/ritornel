@@ -74,7 +74,7 @@ impl FakeMusicBrainz {
     /// Starts serving, with no replies yet.
     pub fn start() -> Self {
         let fake = Self(Fake::start("/ws/2/", keys));
-        fake.search(&json!({"releases": []}));
+        fake.search(&json!({"releases": [], "count": 0, "offset": 0}));
         fake
     }
 
