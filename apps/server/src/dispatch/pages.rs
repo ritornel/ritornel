@@ -92,9 +92,6 @@ impl Core {
                 .ok_or_else(|| not_found("artist"))?;
             page.dominant_color =
                 self.dominant_color(stores, library, page.artist.image_id.map(Into::into));
-            if !page.artist.portrait || page.header_image_id.is_none() {
-                self.artwork().look_at(page.artist.artist_id.into());
-            }
             Ok(page)
         })
     }
@@ -136,9 +133,6 @@ impl Core {
                 .ok_or_else(|| not_found("album"))?;
             page.dominant_color =
                 self.dominant_color(stores, library, page.tile.image_id.map(Into::into));
-            if page.tile.image_id.is_none() {
-                self.artwork().look_at(page.release_id.into());
-            }
             Ok(page)
         })
     }

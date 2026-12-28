@@ -70,8 +70,7 @@ async fn cover_of_the_suggested_release_may_be_of_another_edition() {
     assert_eq!(rig.shows(), archive(true));
     assert!(is_near(rig.colour(1).await, RED));
     assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
-    let fetched = json!([{"state": "fetched", "count": 1}]);
-    assert_eq!(rig.status()["kinds"][0]["states"], fetched);
+    assert_eq!(crate::testing::states(&rig.covers()), "fetched 1");
     rig.stop().await;
 }
 
@@ -156,8 +155,7 @@ async fn cover_goes_once_the_setting_is_off() {
     rig.reopen(OFF, "").await;
     assert_eq!(rig.page(1).tile.image_id, None);
     assert_eq!(rig.keys(), ["names"]);
-    let off = json!([{"state": "lookups_off", "count": 1}]);
-    assert_eq!(rig.status()["kinds"][0]["states"], off);
+    assert_eq!(crate::testing::states(&rig.covers()), "off 1");
 }
 
 #[tokio::test]
@@ -180,10 +178,10 @@ async fn chooser_has_what_the_archive_has_of_a_suggestion() {
     let mut rig = suggested(true, &[("1", RED)], &[("2", BLUE)]);
     let own = rig.scratch.path().join("music/Album 1/cover.png");
     std::fs::write(own, png([10, 90, 90])).unwrap();
-    rig.start_without_covers();
+    rig.start_worker();
     rig.rescan();
     until("scanned", || rig.page(1).tile.image_id.is_some()).await;
-    rig.start_covers();
+    rig.start_lookups();
     rig.settled().await;
     assert_eq!(rig.fakes.asked_archive(), [""; 0]);
     let offers = rig.looked(1).await;

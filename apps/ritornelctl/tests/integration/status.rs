@@ -472,15 +472,36 @@ fn identification_is_shown_in_a_terminal() {
     let shown = ok(&["identification", "lookups", "--json"]);
     let shown: Value = serde_json::from_str(&shown).unwrap();
     assert_eq!(shown, json!({ "automaticLookups": true }));
-    let shown = ok(&["lookups", "status"]);
+    let shown = ok(&["providers", "list"]);
     assert!(
         shown.starts_with("Online lookups    on (default)\n"),
         "{shown}"
     );
     assert!(shown.contains("http://127.0.0.1:9/ws/2"), "{shown}");
-    let shown = ok(&["lookups", "status", "--json"]);
+    let shown = ok(&["coverage", "--json"]);
     let shown: Value = serde_json::from_str(&shown).unwrap();
-    assert_eq!(shown["identification"]["releases"], json!(0));
+    assert_eq!(shown["measures"][0]["total"], json!(0));
+    let none = ok(&["coverage", "--measure", "covers", "--state", "failed"]);
+    assert_eq!(none, "There are none.\n");
+
+    // A change holds at once, and a credential stays out of what is printed.
+    let token = data_dir.join("token");
+    std::fs::write(&token, "invented-token\n").unwrap();
+    let token = token.to_str().unwrap();
+    let shown = ok(&["providers", "set", "discogs", "--credential-file", token]);
+    assert!(shown.contains("credential set (by call)"), "{shown}");
+    assert!(!shown.contains("invented-token"), "{shown}");
+    let shown = ok(&["providers", "set", "--enabled", "off"]);
+    assert!(
+        shown.starts_with("Online lookups    off (set by a call)\n"),
+        "{shown}"
+    );
+    let shown = ok(&["identification", "lookups"]);
+    assert!(
+        shown.starts_with("Identification lookups: off\n"),
+        "{shown}"
+    );
+    ok(&["providers", "set", "--enabled", "on"]);
 
     let list = ok(&["identification", "list", "--outcome", "suggested"]);
     assert_eq!(list, "Nothing is decided about any of these.\n");

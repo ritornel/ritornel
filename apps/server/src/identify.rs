@@ -7,7 +7,7 @@
 //! ritornel-server identify --data-dir <dir>
 //! ```
 //!
-//! It decides as the server's background job does (`identifying.rs`), by the
+//! It decides as a hub does by itself (`identifying.rs`), by the
 //! policy in the directory's `config.toml`, whether or not online lookups are
 //! on there. It takes the data directory's lock, as `serve` does, so it runs
 //! while no server does. It changes nothing in the library. What it writes
@@ -17,7 +17,7 @@
 //! contents, the release IDs that files are tagged with, and the names of albums
 //! and their artists.
 //!
-//! Each release with files gives one line of JSON:
+//! Each release of the library gives one line of JSON, so that none is missing unseen:
 //!
 //! ```json
 //! {"release":"…","step":"disc_id","outcome":"attached","reason":null,
@@ -26,8 +26,9 @@
 //! ```
 //!
 //! `outcome` is `attached`, `suggested` (a match that is left to the
-//! listener), `tie`, `nothing`, or `failed` when MusicBrainz gave no answer,
-//! and `reason` is why for the last two. A match is `suggested` for the reason
+//! listener), `tie`, `nothing`, `failed` when MusicBrainz gave no answer, or `skipped`
+//! where a track has no file that is there (`missing_files`), as nothing is looked up
+//! then. `reason` is why for the last three. A match is `suggested` for the reason
 //! `incomplete_answer` when another that may be as good was not looked at, and
 //! without a reason when the policy says to. Of `nothing`, `no_candidate` means
 //! that MusicBrainz was asked and named no release, and `no_evidence` that
@@ -88,7 +89,9 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
         let Some(evidence) = releases.evidence(release) else {
             continue;
         };
-        let line = match runtime.block_on(online.identify(&evidence, &mut 0, &mut Vec::new())) {
+        let line = match runtime.block_on(online.identify(&evidence, &mut Vec::new(), &|| {
+            ritornel_source::Priority::Background
+        })) {
             Ok(Ok(decision)) => Line::of(release.into(), decision),
             Err(error) => return Err(Error::Library(error)),
             Ok(Err(Failed { step, error })) => Line {
@@ -100,13 +103,28 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
                 edition: None,
             },
         };
-        let text = serde_json::to_string(&line).map_err(|error| other(&error))?;
-        writeln!(out, "{text}").map_err(Error::Output)?;
+        line.write(out)?;
+    }
+    for release in releases.incomplete() {
+        let line = Line {
+            release: release.into(),
+            step: None,
+            outcome: "skipped",
+            reason: Some("missing_files".to_owned()),
+            album: None,
+            edition: None,
+        };
+        line.write(out)?;
     }
     Ok(())
 }
 
 impl Line {
+    fn write(&self, out: &mut dyn Write) -> Result<(), Error> {
+        let text = serde_json::to_string(self).map_err(|error| other(&error))?;
+        writeln!(out, "{text}").map_err(Error::Output)
+    }
+
     fn of(release: ReleaseId, decision: StoredDecision) -> Self {
         let ids = decision.matched.map(|of| (of.album, of.edition));
         let (album, edition) = ids.unwrap_or_default();
@@ -228,6 +246,27 @@ mod tests {
             .map(|line| line["release"].to_string())
             .collect();
         assert_eq!(releases.len(), 3);
+    }
+
+    /// Nothing is looked up for it, and a run that counts its lines sees that.
+    #[test]
+    fn release_that_misses_a_file_has_its_line() {
+        let (_scratch, data) = library(&["Tin Weather", "Copper Hours"]);
+        let db = rusqlite::Connection::open(data.join("library.db")).unwrap();
+        let missing = "UPDATE source_item SET missing_since_ms = 1
+             WHERE id = (SELECT min(source_item_id) FROM placement)";
+        assert_eq!(db.execute(missing, []).unwrap(), 1);
+        drop(db);
+        let fake = FakeMusicBrainz::start();
+        fake.reply(DISC, 200, &reply().to_string());
+        let lines = identified(&data, &fake);
+        let said: Vec<_> = lines
+            .iter()
+            .map(|line| (line["outcome"] == "skipped", &line["reason"]))
+            .collect();
+        assert_eq!(said.len(), 2);
+        assert!(!said[0].0);
+        assert_eq!(said[1], (true, &json!("missing_files")));
     }
 
     #[test]

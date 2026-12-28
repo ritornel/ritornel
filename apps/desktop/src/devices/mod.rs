@@ -177,8 +177,10 @@ impl DevicesPage {
             |page: &mut Self, _, event: &LinkEvent, cx| match event {
                 LinkEvent::Connected(_) => {
                     page.thumbs.reset_session();
+                    page.find_again(cx);
                     cx.notify();
                 }
+                LinkEvent::Away => page.find_again(cx),
                 LinkEvent::Restated(_) => {
                     page.thumbs.reset_retries();
                     cx.notify();

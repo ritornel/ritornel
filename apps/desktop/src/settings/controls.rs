@@ -9,8 +9,8 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, ClickEvent, Div, ElementId, Entity, Focusable, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Rgba, SharedString,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Div, ElementId, Entity, Focusable,
+    FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Rgba, SharedString,
     StatefulInteractiveElement, Styled, Transformation, Window, div, percentage,
     prelude::FluentBuilder, px, rgba,
 };
@@ -302,16 +302,40 @@ pub(crate) fn switch_row(
     window_active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let row = row().child(label).child(switch(on, enabled, window_active));
-    if enabled {
-        row.relative().child(
-            row_overlay(id, on_click)
-                .role(gpui::Role::Switch)
-                .aria_toggled(on.into()),
-        )
-    } else {
-        row
-    }
+    switch_row_with(id, label, None, on, enabled, window_active, on_click)
+}
+
+/// The same, with a control of its own before the switch.
+pub(crate) fn switch_row_with(
+    id: impl Into<ElementId>,
+    label: Div,
+    control: Option<AnyElement>,
+    on: bool,
+    enabled: bool,
+    window_active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let id = id.into();
+    let selector = format!("control-{id}");
+    let overlay = enabled.then(|| {
+        row_overlay(id, on_click)
+            .role(gpui::Role::Switch)
+            .aria_toggled(on.into())
+    });
+    // Over the layer, so that a click on it does not turn the switch.
+    let control = control.map(|control| {
+        div()
+            .debug_selector(|| selector)
+            .flex_none()
+            .occlude()
+            .child(control)
+    });
+    row()
+        .relative()
+        .child(label)
+        .children(overlay)
+        .children(control)
+        .child(switch(on, enabled, window_active))
 }
 
 /// A switch, as AppKit draws one on macOS 26: a capsule 41 points by 18
@@ -471,18 +495,21 @@ pub(crate) fn pop_up(
         .on_click(on_click)
 }
 
-/// A date field, as WebKit draws `<input type="date">`, holding the app's
-/// own text field (`input::Field`): the day is typed as the server takes
-/// it, `YYYY-MM-DD`, and the field is ringed in the accent while it has the
-/// keys.
+/// A date field, as WebKit draws `<input type="date">`: the day is typed as
+/// the server takes it, `YYYY-MM-DD`.
 pub(crate) fn date_field(field: &Entity<Field>, focused: bool) -> impl IntoElement {
+    text_field(field, 112., focused).debug_selector(|| "zone-date".into())
+}
+
+/// The app's own text field (`input::Field`), `width` points across, ringed in
+/// the accent while it has the keys.
+pub(crate) fn text_field(field: &Entity<Field>, width: f32, focused: bool) -> Div {
     let pressed = field.clone();
     div()
-        .debug_selector(|| "zone-date".into())
         .flex()
         .flex_none()
         .items_center()
-        .w(px(112.))
+        .w(px(width))
         .h(px(21.))
         .px(px(5.))
         .rounded(px(5.))

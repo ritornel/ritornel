@@ -1,7 +1,10 @@
 //! Portraits of the people that an album credits: whom one is looked for, and that
 //! nobody is asked before the credits are read.
 
+use ritornel_engine::artwork::PersonId;
+
 use super::*;
+use crate::session::SessionGrant;
 
 /// Somebody that MusicBrainz credits.
 const WREN: &str = "0000000b-0000-4000-8000-000000000000";
@@ -72,9 +75,9 @@ impl Rig {
         self.call("albums.credits", json!({"ref": self.tile(n)["ref"]}))
     }
 
-    /// The same, once nothing more is to be done about it.
+    /// The same, once a client has it open and nothing more is to be done about it.
     async fn read_through(&self, n: u32) -> Value {
-        self.credits(n);
+        self.focus(n);
         self.settled().await;
         self.credits(n)
     }
@@ -109,7 +112,7 @@ async fn produced_by(fakes: Fakes) -> Rig {
 }
 
 #[tokio::test]
-async fn only_people_of_an_album_that_is_read_are_looked_for() {
+async fn only_people_of_an_album_in_focus_are_looked_for() {
     let fakes = Fakes::start();
     let printed = [("Photography By", "72", "Ada Quill")];
     fakes.credits(1, &[("producer", WREN, "Wren Calloway")], &printed);
@@ -122,9 +125,10 @@ async fn only_people_of_an_album_that_is_read_are_looked_for() {
     fakes.has_at_discogs(73, &[face()]);
     let mut rig = Rig::started(2, fakes);
     rig.settled().await;
-    // Both are matched and have their credits, and their pages were opened.
+    // Both are matched and have their credits, and their pages were read.
     for n in [1, 2] {
         rig.call("albums.get", json!({"ref": rig.tile(n)["ref"]}));
+        rig.credits(n);
     }
     rig.settled().await;
     assert_eq!(rig.fakes.asked_about_people(), (vec![], [0; 3]));
@@ -135,8 +139,7 @@ async fn only_people_of_an_album_that_is_read_are_looked_for() {
         [("Wren Calloway", false), ("Ada Quill", false)]
     );
     assert!(before.get("portraitSources").is_none(), "{before}");
-    rig.settled().await;
-    let after = rig.credits(1);
+    let after = rig.read_through(1).await;
     assert_eq!(
         credited(&after),
         [("Wren Calloway", true), ("Ada Quill", true)]
@@ -160,6 +163,50 @@ async fn only_people_of_an_album_that_is_read_are_looked_for() {
     assert_eq!(credited(&rig.credits(1)), credited(&after));
     rig.settled().await;
     assert_eq!(rig.fakes.asked_about_people(), (at_discogs, others));
+    rig.stop().await;
+}
+
+/// Each client has a session of its own. What only the one that goes had on screen is let go
+/// of before anything more is sent for it, and what the other has goes on.
+#[tokio::test]
+async fn portraits_end_with_the_last_focus_on_their_album() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[("producer", WREN, "Wren Calloway")], &[]);
+    fakes.credits(2, &[("producer", BRAM, "Bram Holt")], &[]);
+    fakes.knows(WREN, json!("Person"), Some("Q42"), None);
+    fakes.knows(BRAM, json!("Person"), Some("Q43"), None);
+    fakes.has_commons((1500, 900), &face());
+    let mut rig = Rig::started(2, fakes);
+    rig.settled().await;
+    let held = rig.fakes.wikimedia.hold("claims");
+    rig.focus(1);
+    let about = |id: &str| {
+        let seen = rig.fakes.musicbrainz.seen();
+        seen.iter().any(|seen| seen.path.contains(id))
+    };
+    until("asked about her", || !rig.fakes.wikimedia.seen().is_empty()).await;
+    let other = rig.core.open_session(SessionGrant::OWNER).unwrap();
+    other.greet();
+    let subject = json!({"subject": {"type": "album", "id": rig.tile(2)["ref"]["id"]}});
+    let request = Frame::Request(Request {
+        id: RequestId::Number(1),
+        method: "focus".to_owned(),
+        params: Some(subject),
+    });
+    rig.core.dispatch(&other, request).unwrap();
+    // Closing it ends its focus as saying so does.
+    let mut woken = rig.core.reconciler().woken();
+    woken.borrow_and_update();
+    rig.core.close_session(&rig.session);
+    assert!(woken.has_changed().unwrap());
+    drop(held);
+    until("found his", || rig.shown() == 1).await;
+    idle(&rig.core).await;
+    assert!(about(BRAM));
+    // Her item came, and neither the file that it names nor that picture was asked for.
+    assert!(about(WREN));
+    assert_eq!(rig.fakes.wikimedia.seen().len(), 1 + 3);
+    rig.core.close_session(&other);
     rig.stop().await;
 }
 
@@ -448,6 +495,7 @@ async fn portrait_that_is_left_of_nobody_is_not_shown() {
     stored.unwrap().unwrap();
     assert_eq!(rig.shown(), 1);
     assert_eq!(credited(&rig.credits(1)), [("Wren Calloway", false)]);
+    rig.wake();
     until("hidden", || rig.shown() == 0).await;
     rig.stop().await;
 }
@@ -506,60 +554,9 @@ async fn malformed_id_does_not_give_way_to_one_joined_by_name() {
     rig.stop().await;
 }
 
-mod queue {
-    use super::*;
-
-    fn people(numbers: std::ops::Range<u64>) -> Vec<ArtworkOf> {
-        let people = numbers.map(|number| ArtworkOf::Person(PersonId::Discogs(number)));
-        people.collect()
-    }
-
-    /// Has these looked for, and says whether that wakes the task.
-    fn wakes(artwork: &Artwork, numbers: std::ops::Range<u64>) -> bool {
-        let wakes = artwork.wakes.subscribe();
-        artwork.look_for(people(numbers));
-        wakes.has_changed().unwrap()
-    }
-
-    #[test]
-    fn those_read_again_go_first_and_wake_the_task() {
-        let artwork = Artwork::default();
-        assert!(wakes(&artwork, 1..4));
-        assert!(wakes(&artwork, 11..13));
-        assert!(wakes(&artwork, 1..4));
-        let expected = [people(1..4), people(11..13)].concat();
-        assert_eq!(*lock(&artwork.people), expected);
-    }
-
-    #[test]
-    fn those_who_are_first_already_wake_nobody() {
-        let artwork = Artwork::default();
-        artwork.look_for(people(11..13));
-        artwork.look_for(people(1..4));
-        assert!(!wakes(&artwork, 1..4));
-        // The first has a portrait by now, so the album's answer lacks them.
-        artwork.is_done_with(people(1..2)[0]);
-        assert!(!wakes(&artwork, 2..4));
-    }
-
-    #[test]
-    fn those_read_longest_ago_are_left_out() {
-        let artwork = Artwork::default();
-        let most = MAX_PEOPLE as u64;
-        artwork.look_for(people(1000..1010));
-        artwork.look_for(people(0..most - 4));
-        let expected = [people(0..most - 4), people(1000..1004)].concat();
-        assert_eq!(*lock(&artwork.people), expected);
-        // An album of more people than that is no reason to begin again each time.
-        assert!(wakes(&artwork, 0..most + 9));
-        assert_eq!(*lock(&artwork.people), people(0..most));
-        assert!(!wakes(&artwork, 0..most + 9));
-    }
-}
-
-/// Discogs is asked about the people of the album that was opened last.
+/// Each of two clients has an album open, and one of them goes.
 #[tokio::test]
-async fn album_that_is_read_again_goes_first() {
+async fn session_that_closes_takes_its_album_out_of_focus() {
     let fakes = Fakes::start();
     fakes.credits(1, &[], &[("Photography By", "72", "Ada Quill")]);
     fakes.credits(2, &[], &[("Photography By", "73", "Tom Reed")]);
@@ -569,25 +566,19 @@ async fn album_that_is_read_again_goes_first() {
     let mut rig = Rig::started(2, fakes);
     rig.settled().await;
     rig.reopen(ON, "").await;
-    rig.start_without_covers();
-    for n in [1, 2] {
-        rig.credits(n);
-    }
-    let wakes = rig.core.artwork().wakes.subscribe();
-    rig.credits(2);
-    assert!(!wakes.has_changed().unwrap());
-    rig.credits(1);
-    assert!(wakes.has_changed().unwrap());
-    rig.start_covers();
+    rig.start_worker();
+    let grant = crate::session::SessionGrant::OWNER;
+    let other = rig.core.open_session(grant).unwrap();
+    other.greet();
+    rig.focus(1);
+    let own = std::mem::replace(&mut rig.session, Arc::clone(&other));
+    rig.focus(2);
+    rig.session = own;
+    rig.core.close_session(&other);
+    rig.start_lookups();
     rig.settled().await;
     let (asked, _) = rig.fakes.asked_about_people();
-    let expected = [
-        "/artists/72",
-        "/pictures/72-0.png",
-        "/artists/73",
-        "/pictures/73-0.png",
-    ];
-    assert_eq!(asked, expected);
+    assert_eq!(asked, ["/artists/72", "/pictures/72-0.png"]);
     rig.stop().await;
 }
 

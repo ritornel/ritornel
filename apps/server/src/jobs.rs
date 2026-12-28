@@ -26,6 +26,10 @@ use crate::dispatch::{Core, ENCODE_JOB, PRUNE_JOB};
 /// reads files. Each step's end is saved and sent as well.
 pub(crate) const SAVE_EVERY: Duration = Duration::from_secs(1);
 
+/// The jobs that a server before this one made of its own lookups. One that it left is
+/// ended, as what it was to look up is worked out from the library now.
+const AUTOMATIC_LOOKUPS: [&str; 2] = ["identify", "credits"];
+
 /// How this run does its jobs.
 #[derive(Debug, Clone, Default)]
 pub struct Run {
@@ -70,6 +74,8 @@ pub struct Run {
     pub artwork: crate::ArtworkRun,
     /// What it asks for pictures of artists with.
     pub artist_keys: crate::ArtistKeys,
+    /// The credentials of providers that its environment has.
+    pub credential_variables: crate::CredentialVariables,
     /// For the tests alone: how long the audio route waits before each
     /// chunk of a master it sends, so that a satellite's pull can be held
     /// open.
@@ -232,12 +238,15 @@ fn run(
         // It goes on on a thread of its own, and this one takes the next.
         return crate::devices::start_run(core, job, shutdown);
     }
-    if job.kind == crate::identifying::JOB {
-        // It waits on services, and this one takes the next.
-        return core.identifying().handover.claim(job, shutdown);
-    }
-    if job.kind == crate::crediting::JOB {
-        return core.crediting().handover.claim(job, shutdown);
+    if AUTOMATIC_LOOKUPS.contains(&job.kind.as_str()) {
+        let ended = core.with_stores(|stores| {
+            let server = stores.server();
+            server.finish_job(job.id, JobState::Canceled, None)
+        });
+        if let Some(Ok(job)) = ended {
+            core.publish_job(&job);
+        }
+        return;
     }
     if matches!(job.kind.as_str(), ENCODE_JOB | PRUNE_JOB) {
         return core.run_transcode(job, shutdown);
@@ -531,6 +540,30 @@ mod tests {
         );
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
         (session, job_id)
+    }
+
+    /// `library.coverage` is provisional until then, and nothing else tells.
+    #[test]
+    fn scan_that_changes_nothing_has_coverage_read_again() {
+        let (core, scratch) = crate::testing::core();
+        let root = scratch.path().join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let (session, _) = start_scan(&core, &root);
+        let is_provisional =
+            || call(&core, &session, "library.coverage", json!({}))["provisional"] == true;
+        let claimed = core.with_stores(|stores| stores.server().claim_job(id(5)).unwrap());
+        core.provider_hints().take_owed();
+        assert!(is_provisional());
+        let stop = Arc::new(AtomicBool::new(false));
+        scan_with(
+            &core,
+            claimed.flatten().unwrap(),
+            ScanSettings::default(),
+            &stop,
+            |_| {},
+        );
+        assert!(!is_provisional());
+        assert!(core.provider_hints().take_owed());
     }
 
     #[test]

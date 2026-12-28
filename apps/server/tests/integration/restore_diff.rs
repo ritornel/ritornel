@@ -176,8 +176,8 @@ fn decide(data_dir: &Path, shows: Cover) {
         linked: None,
         basis: "invented".to_owned(),
     };
-    let source = "invented".to_owned();
-    library.store_credit_choice(to, source, choice).unwrap();
+    let stored = library.store_credit_choice(&to, "invented", choice, None);
+    assert!(stored.unwrap());
 }
 
 const ARTIST_ID: &str = "00000000-0000-4000-8000-000000000073";

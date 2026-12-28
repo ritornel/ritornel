@@ -2,10 +2,8 @@
 //! sidecars give, and the disc ID each would be asked about by. See "Disc
 //! layouts" in docs/internals/corrections.md.
 //!
-//! `ritornelctl curation musicbrainz` and `lookup`: the switch that
-//! lets the library be asked about at MusicBrainz, and asking about one
-//! album or folder, which is the only way it is asked. See "MusicBrainz
-//! lookups" there.
+//! `ritornelctl curation lookup`: asking MusicBrainz about the discs of one
+//! album or folder. See "MusicBrainz lookups" there.
 //!
 //! `ritornelctl curation list`, `show` and `preview`: what the replies
 //! propose each disc is, and what a yes would change. See "Album
@@ -19,21 +17,21 @@ use std::io::Write;
 
 use ritornel_client::contract::methods::{
     CurationAnswer, CurationAnswers, CurationApply, CurationDiscs, CurationGet, CurationListCall,
-    CurationLookup, CurationPreview, LibrarySetSettings,
+    CurationLookup, CurationPreview,
 };
 use ritornel_client::contract::{
     AlbumShape, Answer, AnswerGot, AnswerList, AnswerParams, AnswerVerb, Answered, AnswersParams,
     Choice, ConfirmParams, Confirmation, CurationApplyParams, CurationList, DecisionId,
     DeclineParams, Disc, DiscList, DiscsParams, ErrorCode, FileValue, Id, KeepApartParams,
-    LayoutMethod, LibrarySettingsSet, LookupDone, LookupOutcome, LookupParams, NoParams,
-    PreviewParams, PreviewShown, Proposal, ProposalCandidate, ProposalChange, ProposalGetParams,
-    ProposalGot, ProposalId, ReleaseId, RpcError, SetLibrarySettingsParams, UndoParams,
+    LayoutMethod, LookupDone, LookupOutcome, LookupParams, NoParams, PreviewParams, PreviewShown,
+    Proposal, ProposalCandidate, ProposalChange, ProposalGetParams, ProposalGot, ProposalId,
+    ReleaseId, RpcError, UndoParams,
 };
 use ritornel_client::local;
 
 use crate::cli::{
     AnswerArgs, AnswersArgs, ApartArgs, ConfirmArgs, DeclineArgs, DiscsArgs, Error, LookupArgs,
-    PreviewArgs, ProposalArgs, ServerArgs, SwitchArgs, UndoArgs,
+    PreviewArgs, ProposalArgs, ServerArgs, UndoArgs,
 };
 use crate::server;
 
@@ -50,42 +48,6 @@ pub(crate) fn discs(
     })?;
     server::print(&args.server, out, &list, render)
 }
-
-pub(crate) fn musicbrainz(
-    args: &SwitchArgs,
-    env: local::Env<'_>,
-    out: &mut dyn Write,
-) -> Result<(), Error> {
-    let enabled = match args.state.as_str() {
-        "on" => true,
-        "off" => false,
-        _ => return Err(Error::Usage("musicbrainz is `on` or `off`")),
-    };
-    let set = server::ask(&args.server, env, async |client| {
-        client
-            .call::<LibrarySetSettings>(&SetLibrarySettingsParams {
-                command_id: (ritornel_client::idempotency_key()?).into(),
-                lookups: Some(enabled),
-            })
-            .await
-    })?;
-    server::print(&args.server, out, &set, |set: &LibrarySettingsSet| {
-        disc_lookups(set.settings.lookups.value)
-    })
-}
-
-/// What the switch is about, which is not what the hub looks up by itself.
-fn disc_lookups(on: bool) -> String {
-    let what = if on {
-        "On: `ritornelctl curation lookup` asks MusicBrainz about one album or folder at a time."
-    } else {
-        "Off: `ritornelctl curation lookup` asks MusicBrainz nothing."
-    };
-    format!("{what}\n{HUB_LOOKUPS}\n")
-}
-
-const HUB_LOOKUPS: &str = "The hub looks albums up by itself as its config.toml says, whatever \
-                           this is: see `ritornelctl identification lookups`.";
 
 pub(crate) fn lookup(
     args: &LookupArgs,
@@ -954,17 +916,6 @@ mod tests {
     use ritornel_client::contract::DiscFile;
 
     use super::*;
-
-    /// Neither way says that nothing at all is asked about the library.
-    #[test]
-    fn disc_lookup_switch_says_that_the_hub_looks_albums_up_apart_from_it() {
-        assert!(disc_lookups(true).starts_with("On: `ritornelctl curation lookup` asks"));
-        assert!(disc_lookups(false).starts_with("Off: `ritornelctl curation lookup` asks"));
-        for on in [true, false] {
-            let text = disc_lookups(on);
-            assert!(text.contains("The hub looks albums up by itself as its config.toml says"));
-        }
-    }
 
     #[test]
     fn unknown_verb_and_method_are_shown_escaped() {

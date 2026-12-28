@@ -100,6 +100,7 @@ mod testing;
 #[cfg(feature = "transcode")]
 pub(crate) use ritornel_transcode as transcode;
 
+pub use ritornel_catalog::coverage;
 pub use ritornel_catalog::covers;
 #[cfg(test)]
 pub(crate) use ritornel_catalog::media;
@@ -142,6 +143,7 @@ pub use ritornel_domain::history::GROUPER_VERSION;
 /// The wall clock in a zone at an instant: what a local date is read with.
 pub use ritornel_domain::history::{LocalTime, known_zone, local_time, start_of_day_ms};
 pub use ritornel_domain::library::Kind as EntityKind;
+pub use ritornel_domain::needs;
 pub use ritornel_domain::{
     CATALOG_VERSION, EXTRACTOR_VERSION, NORMALIZER_VERSION, RESOLVER_VERSION,
 };

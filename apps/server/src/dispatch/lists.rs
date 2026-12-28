@@ -11,6 +11,7 @@ use ritornel_engine::{Committed, InvalidationSet, LibraryStore, ListError, MAX_P
 use tracing::{debug, error};
 
 use super::{Core, Stores, revision};
+use crate::reconciler::{Reconciler, Stage};
 use crate::session::Session;
 
 /// The largest cover a satellite takes from its hub.
@@ -48,14 +49,10 @@ pub(crate) struct Fanout {
     devices: Arc<crate::devices::Lines>,
     /// Background History search index keep-warm trigger.
     search_warm: Arc<crate::search_warm::SearchWarmer>,
-    /// What looks at whether an album is to be identified.
-    identifying: Arc<crate::identifying::Identifying>,
-    /// What looks at whether an album's credits are to be fetched.
-    crediting: Arc<crate::crediting::Crediting>,
-    /// What looks at whether a cover is to be fetched.
-    artwork: Arc<crate::artwork::Artwork>,
-    /// What tells clients that the counts of the online lookups changed.
-    lookup_hints: Arc<crate::lookup_hints::LookupHints>,
+    /// What looks at whether anything is to be asked of online services.
+    reconciler: Arc<Reconciler>,
+    /// What tells clients that the coverage of the library changed.
+    provider_hints: Arc<crate::provider_hints::ProviderHints>,
 }
 
 impl Fanout {
@@ -63,19 +60,15 @@ impl Fanout {
     pub(super) fn telling(
         #[cfg(feature = "portable-sync")] devices: Arc<crate::devices::Lines>,
         search_warm: Arc<crate::search_warm::SearchWarmer>,
-        identifying: Arc<crate::identifying::Identifying>,
-        crediting: Arc<crate::crediting::Crediting>,
-        artwork: Arc<crate::artwork::Artwork>,
-        lookup_hints: Arc<crate::lookup_hints::LookupHints>,
+        reconciler: Arc<Reconciler>,
+        provider_hints: Arc<crate::provider_hints::ProviderHints>,
     ) -> Self {
         Self {
             #[cfg(feature = "portable-sync")]
             devices,
             search_warm,
-            identifying,
-            crediting,
-            artwork,
-            lookup_hints,
+            reconciler,
+            provider_hints,
             ..Self::default()
         }
     }
@@ -99,12 +92,12 @@ impl Fanout {
         if committed.search_invalidated {
             self.search_warm.invalidated();
         }
-        self.identifying
+        self.reconciler
             .committed(committed.projected_catalog_revision);
         let touches = |of| committed.touched.contains(of);
         // What an album is matched to is all that this goes by.
         if touches(InvalidationSet::IDENTIFICATION) {
-            self.crediting.wake();
+            self.reconciler.wake(Stage::Credits);
         }
         // An album came, went or got its own art, its names or its match are others,
         // the cache has lost a picture, or a picture folder has other portraits.
@@ -116,12 +109,12 @@ impl Fanout {
             InvalidationSet::PORTRAITS,
         ];
         if of_pictures.into_iter().any(touches) {
-            self.artwork.wake();
+            self.reconciler.wake(Stage::Artwork);
             // Also while lookups are off, when nothing else looks at the library.
-            self.lookup_hints.counted();
+            self.provider_hints.changed();
         }
         if touches(InvalidationSet::ARTWORK) {
-            self.artwork.shows_another();
+            self.reconciler.artwork.shows_another();
         }
         let changed = committed.touched.library_changes();
         if changed.is_empty() {

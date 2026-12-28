@@ -4,7 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ritornel_catalog::artwork_store::{ARTIST, DISCOGS_ARTIST, PersonId, PersonPortraits};
+pub use ritornel_catalog::artwork_store::PersonPortraits;
+use ritornel_catalog::artwork_store::{ARTIST, DISCOGS_ARTIST, PersonId};
 pub use ritornel_catalog::credit_store::{CreditEvidence, MatchEvidence};
 use ritornel_contract::{
     AlbumCredits, CreditEntry, CreditHeading, CreditRole, CreditSection, ImageId,
@@ -59,7 +60,8 @@ impl Counted {
     }
 
     /// Reads what is stored. The editions are those of the choices that are
-    /// usable. `policy` tells whether one that the release links to is the same
+    /// usable. Where sources differ, the order of `evidence.sources` decides. `policy` tells
+    /// whether one that the release links to is the same
     /// album, as it does when it is chosen. Without one nothing is tested.
     /// `takes` tells whether a source is asked about a link as a release.
     pub fn of(
@@ -79,11 +81,10 @@ impl Counted {
             counted.stored.asked.insert(of.clone(), *asked);
             read.extend(credits.map(|credits| (of, credits)));
         }
-        // One source is asked about it.
-        let of_release = read.keys().copied().find(|of| of.id == album.to);
-        counted.release = of_release.and_then(|of| read.remove(of));
+        let mut of_release = evidence.sources.iter();
+        counted.release = of_release.find_map(|source| read.remove(&subject(source, &album.to)));
         let mut known = BTreeSet::new();
-        for source in album.choices.keys() {
+        for source in &evidence.sources {
             let links = counted.links().into_iter();
             let links: Vec<_> = links.filter(|link| takes(source, link)).collect();
             if policy.is_some_and(|of| counted.is_refuted(album, source, &links, &read, of)) {

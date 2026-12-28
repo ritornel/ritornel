@@ -7,11 +7,11 @@
 use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeSet;
+use std::fmt;
 
 pub use ritornel_catalog::identification::{Evidence, EvidenceHashes, Releases};
 pub use ritornel_catalog::identification_store::{
-    DecisionOutcome, Identifiable, IdentificationCounts, Mark, PendingEvidence, StoredDecision,
-    Versions, matched,
+    DecisionOutcome, Identifiable, Mark, PendingEvidence, StoredDecision, Versions, matched,
 };
 pub use ritornel_catalog::match_decisions::{Decided, Undone};
 use ritornel_domain::identify::{
@@ -22,6 +22,7 @@ pub use ritornel_domain::identify::{
     Candidate, Fit, Identifier, Misfit, Policy, PolicyError, Summary,
 };
 use ritornel_domain::layout;
+use ritornel_domain::needs::{DecisionFacts, LibraryFacts, ReleaseFacts};
 use ritornel_source::{
     AlbumSource, Contributor, CreditSource, Description, DiscRelease, DiscSource, Error,
     ExternalId, FoundRelease, Priority, ReleaseCredits, Toc, Track, TrackKind,
@@ -32,7 +33,7 @@ use crate::album_credits::identifier;
 use crate::credit_sources::{Document, documents, external};
 
 /// The services to ask.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Services<'a> {
     /// Those that know a release by its identifier.
     pub releases: &'a [&'a dyn CreditSource],
@@ -40,6 +41,14 @@ pub struct Services<'a> {
     pub discs: &'a dyn DiscSource,
     /// The one that finds a release by its names.
     pub albums: &'a dyn AlbumSource,
+    /// Who waits for the answers, asked before each request, as that may be another by then.
+    pub priority: &'a (dyn Fn() -> Priority + Sync),
+}
+
+impl fmt::Debug for Services<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reader_version())
+    }
 }
 
 impl Services<'_> {
@@ -156,6 +165,8 @@ pub struct Checked {
     /// a decision, and those whose decision was made of other evidence, by
     /// another policy or by another reader.
     pub pending: Vec<(Id, Evidence)>,
+    /// What there is to go by of each release that can be looked up.
+    pub facts: LibraryFacts,
 }
 
 /// Checks each stored decision against what the library says now and the
@@ -176,52 +187,61 @@ pub fn check(
     policy: &Policy,
     reader: Option<&str>,
 ) -> Result<Checked, crate::Error> {
-    let in_force = policy.recorded_version();
-    let is_in_force = |of: &StoredDecision| {
-        let recorded = &of.versions.policy;
-        let settled = matches!(of.outcome, DecisionOutcome::Attached | DecisionOutcome::Tie);
-        let suggested_toc =
-            of.outcome == DecisionOutcome::Suggested && of.step.as_deref() == Some("toc");
-        *recorded == in_force
-            || settled && policy.keeps_matches_of(recorded)
-            || suggested_toc && policy.keeps_toc_suggestion_of(recorded)
-    };
     let is_attached = |of: &StoredDecision| of.outcome == DecisionOutcome::Attached;
     read.decisions
         .retain(|release, _| !read.gone.contains(release));
     let mut checked = Checked {
         withdrawn: read.gone,
+        facts: LibraryFacts {
+            successors: read.successors,
+            ..LibraryFacts::default()
+        },
         ..Checked::default()
     };
     for (release, evidence) in read.releases {
+        let mut answer = None;
         if let Some(decision) = read.decisions.remove(&release) {
             let now = evidence.hashes_for(&decision.versions.policy)?;
-            let is_read = reader.is_none_or(|reader| reader == decision.versions.reader)
-                && !(policy.keeps_matches_of(&decision.versions.policy)
-                    && lacks_media(&decision, &evidence));
-            if decision.evidence == now && is_in_force(&decision) {
-                if is_read {
-                    continue;
-                }
-            } else if decision.outcome == DecisionOutcome::Tie
-                || decision.evidence.identifying != now.identifying
-                || decision.matched.is_none() && decision.evidence.describing != now.describing
-                || !might_find(policy, &decision, Some(&evidence))
-            {
+            let mut facts = facts_of(&decision);
+            facts.is_of_evidence = decision.evidence == now;
+            facts.is_partial = policy.keeps_matches_of(&decision.versions.policy)
+                && lacks_media(&decision, &evidence);
+            let stands = facts.is_of_evidence && facts.is_in_force(policy);
+            let is_withdrawn = !stands
+                && (decision.outcome == DecisionOutcome::Tie
+                    || decision.evidence.identifying != now.identifying
+                    || decision.matched.is_none()
+                        && decision.evidence.describing != now.describing
+                    || !might_find(policy, &decision, Some(&evidence)));
+            if is_withdrawn {
                 checked.withdrawn.push(release);
-            } else if is_attached(&decision) {
-                if !is_named(policy, &decision, &evidence) {
+            } else if !stands && is_attached(&decision) {
+                facts.is_named = is_named(policy, &decision, &evidence);
+                if !facts.is_named {
                     checked.demoted.push(release);
-                } else if is_read {
-                    continue;
                 }
             }
+            answer = Some(facts);
         }
-        checked.pending.push((release, evidence));
+        let EvidenceHashes {
+            identifying,
+            describing,
+        } = evidence.hashes()?;
+        let is_pending = answer
+            .as_ref()
+            .is_none_or(|of| !of.is_answer(policy, reader));
+        checked.facts.releases.push(ReleaseFacts {
+            id: release,
+            evidence: [identifying, describing].concat(),
+            decision: answer,
+        });
+        if is_pending {
+            checked.pending.push((release, evidence));
+        }
     }
     // Those of releases that miss a file, which there is nothing to look up by.
     for (release, decision) in read.decisions {
-        let is_changed = !is_in_force(&decision);
+        let is_changed = !facts_of(&decision).is_in_force(policy);
         let is_tie = decision.outcome == DecisionOutcome::Tie;
         if is_changed && is_tie || !might_find(policy, &decision, None) {
             checked.withdrawn.push(release);
@@ -230,6 +250,21 @@ pub fn check(
         }
     }
     Ok(checked)
+}
+
+/// What a decision says by itself of whether it stands.
+fn facts_of(decision: &StoredDecision) -> DecisionFacts {
+    let outcome = decision.outcome;
+    DecisionFacts {
+        policy: decision.versions.policy.clone(),
+        reader: decision.versions.reader.clone(),
+        step: decision.step.clone(),
+        is_settled: matches!(outcome, DecisionOutcome::Attached | DecisionOutcome::Tie),
+        is_suggested: outcome == DecisionOutcome::Suggested,
+        is_of_evidence: false,
+        is_named: false,
+        is_partial: false,
+    }
 }
 
 /// Whether a match was stored before the media of a release were, and may be of
@@ -390,16 +425,15 @@ fn is_one_album(a: &Summary, b: &Summary) -> bool {
 /// better. Names alone are searched for only while nothing fits. A
 /// step that has nothing to look up is passed over. A service that fails is an
 /// error, and never an answer: a later step might otherwise find what an earlier
-/// one would have ruled out.
+/// one would have ruled out. Nor is it an answer that nothing fits what a service
+/// listed, where that was not all it has.
 ///
-/// `unanswered` counts the lookups in a row, over any number of calls, that
-/// the service gave no usable answer to. What was said of any release goes into
-/// `said`, whatever comes of it: it says who made it too.
+/// What was said of any release goes into `said`, whatever comes of it: it says who
+/// made it too.
 pub async fn identify(
     evidence: &Evidence,
     policy: &Policy,
     services: Services<'_>,
-    unanswered: &mut u32,
     said: &mut Vec<Document>,
 ) -> Result<Identified, Failed> {
     let mut nearest = Standing {
@@ -411,7 +445,10 @@ pub async fn identify(
     };
     // Whether a service named any release to test.
     let mut seen = false;
+    // The last step whose service did not give all it has.
+    let mut cut_short = None;
     for step in policy.steps() {
+        let mut is_whole = true;
         let found = match step {
             Step::Toc {
                 only_without_candidate: true,
@@ -419,26 +456,35 @@ pub async fn identify(
             } if seen => continue,
             Step::Search { .. } if nearest.fit.is_some() => continue,
             Step::FileIdentifier(step) => {
-                by_file_identifier(evidence, step, services, &mut seen, unanswered, said).await
+                by_file_identifier(evidence, step, services, &mut seen, said).await
             }
-            Step::DiscId(step) => by_disc_id(evidence, step, services, &mut seen, unanswered).await,
-            Step::Toc { discs, .. } => by_toc(evidence, discs, services, unanswered).await,
+            Step::DiscId(step) => by_disc_id(evidence, step, services, &mut seen).await,
+            Step::Toc { discs, .. } => by_toc(evidence, discs, services, &mut is_whole).await,
             Step::Search { discs, max_albums } => {
-                by_search(evidence, (discs, max_albums), services, unanswered).await
+                by_search(evidence, (discs, max_albums), services, &mut is_whole).await
             }
         };
         let found = found.map_err(|error| {
-            *unanswered += 1;
             let step = step.name();
             Failed { step, error }
         })?;
+        if !is_whole {
+            cut_short = Some(step.name());
+        }
         let Some(found) = found else { continue };
         nearest = nearest.or_later(Standing::new(step, found));
         if nearest.fit == Some(Reverse(Fit::Exact)) && nearest.is_settled() {
             break;
         }
     }
-    Ok(nearest.found)
+    match cut_short {
+        // What fits may be in the rest, so this is no answer.
+        Some(step) if nearest.fit.is_none() => Err(Failed {
+            step,
+            error: Error::source("the service did not list every release"),
+        }),
+        _ => Ok(nearest.found),
+    }
 }
 
 /// What a step found, or `None` when it had nothing to go by.
@@ -487,7 +533,6 @@ async fn by_file_identifier(
     step: FileIdentifier<'_>,
     services: Services<'_>,
     seen: &mut bool,
-    unanswered: &mut u32,
     said: &mut Vec<Document>,
 ) -> Result<Tried, Error> {
     let id_of = |of: &Identifier| ExternalId::new(&of.scheme, &of.value);
@@ -509,7 +554,7 @@ async fn by_file_identifier(
     for asked in &to_try {
         let id = id_of(asked);
         let Some(service) = taker(&id) else { continue };
-        let release = service.release_credits(&id, Priority::Background).await?;
+        let release = service.release_credits(&id, (services.priority)()).await?;
         said.extend(documents(
             service.description().key,
             service.credit_description(),
@@ -528,7 +573,6 @@ async fn by_file_identifier(
             }
             candidates.push(told);
         }
-        *unanswered = 0;
     }
     *seen |= !candidates.is_empty();
     let found = identify::identify(&evidence.album, &candidates, step);
@@ -565,7 +609,6 @@ async fn by_disc_id(
     step: Discs<'_>,
     services: Services<'_>,
     seen: &mut bool,
-    unanswered: &mut u32,
 ) -> Result<Tried, Error> {
     if !any_disc(evidence) {
         return Ok(None);
@@ -580,7 +623,7 @@ async fn by_disc_id(
     for disc in &evidence.discs {
         let mut releases = Vec::new();
         for id in disc.tocs.iter().filter_map(layout::Toc::disc_id) {
-            let known = services.discs.disc_releases(&id, Priority::Background);
+            let known = services.discs.disc_releases(&id, (services.priority)());
             let known = known.await?;
             let mut known: Vec<_> = known.iter().map(|of| on_disc(of, services.discs)).collect();
             known.retain(|(of, _)| refusals.allow_release(of));
@@ -589,7 +632,6 @@ async fn by_disc_id(
             alone
                 .add(&disc.files, known.iter().cloned())
                 .map_err(contradicts)?;
-            *unanswered = 0;
             releases.extend(known);
         }
         *seen |= !releases.is_empty();
@@ -618,7 +660,7 @@ async fn by_toc(
     evidence: &Evidence,
     step: Discs<'_>,
     services: Services<'_>,
-    unanswered: &mut u32,
+    is_whole: &mut bool,
 ) -> Result<Tried, Error> {
     if !any_disc(evidence) {
         return Ok(None);
@@ -641,9 +683,10 @@ async fn by_toc(
             starts: toc.starts.clone(),
             lead_out: toc.lead_out,
         };
-        let close = services.discs.close_releases(&toc, Priority::Background);
+        let close = services.discs.close_releases(&toc, (services.priority)());
         let close = close.await?;
         complete = close.complete;
+        *is_whole &= complete;
         let close = close.releases.iter();
         let close = close.map(|of| disc_candidate(of, services.discs.page(&of.edition)));
         releases.extend(close.filter(|of| refusals.allow_release(of)));
@@ -653,7 +696,6 @@ async fn by_toc(
             let added = search.add(&disc.files, named);
             added.map_err(|_| unusable(services.discs.description()))?;
         }
-        *unanswered = 0;
         found = search.found();
         if matches!(found, Ok(_) | Err(Unmatched::Tie(..))) {
             break;
@@ -674,7 +716,7 @@ async fn by_search(
     evidence: &Evidence,
     (step, max_albums): (Discs<'_>, usize),
     services: Services<'_>,
-    unanswered: &mut u32,
+    is_whole: &mut bool,
 ) -> Result<Tried, Error> {
     let album = &evidence.album;
     let terms = SearchTerms::of(album, step.limits());
@@ -686,9 +728,8 @@ async fn by_search(
     }
     let source = services.albums;
     let refusals = Refusals::of(evidence);
-    let hits = source.search_releases(&terms.artist, &terms.title, Priority::Background);
+    let hits = source.search_releases(&terms.artist, &terms.title, (services.priority)());
     let hits = hits.await?;
-    *unanswered = 0;
     let hits = hits.iter().map(search_hit);
     let hits: Vec<_> = hits
         .filter(|of| refusals.allow(&of.edition) && refusals.allow(&of.album))
@@ -698,9 +739,8 @@ async fn by_search(
     let mut releases: Vec<Candidate> = Vec::new();
     for found in likely {
         let album = external(&found.album);
-        let listed = source.album_releases(&album, 0, Priority::Background);
-        let listed = listed.await?.map(|of| of.releases).unwrap_or_default();
-        *unanswered = 0;
+        let (listed, is_all) = editions_of(services, &album).await?;
+        *is_whole &= is_all;
         let listed = listed
             .iter()
             .map(|of| disc_candidate(of, source.page(&of.edition)));
@@ -721,6 +761,40 @@ async fn by_search(
         fit,
         complete: false,
     })))
+}
+
+/// How many editions of an album a search by its names looks at, or a page more.
+const MOST_LISTED: u32 = 100;
+
+/// The editions of an album, page by page, and whether those are all that it has. An album
+/// that is gone has none. A list that ends early, that skips or repeats an edition, or whose
+/// length changes from page to page, is not all.
+async fn editions_of(
+    services: Services<'_>,
+    album: &ExternalId,
+) -> Result<(Vec<DiscRelease>, bool), Error> {
+    let (mut listed, mut seen) = (Vec::new(), BTreeSet::new());
+    let (mut offset, mut is_all, mut total) = (0, true, None);
+    loop {
+        let source = services.albums;
+        let page = source.album_releases(album, offset, (services.priority)());
+        let Some(page) = page.await? else {
+            return Ok((listed, offset == 0));
+        };
+        is_all &= page.offset == offset && *total.get_or_insert(page.count) == page.count;
+        let given = u32::try_from(page.releases.len()).unwrap_or(u32::MAX);
+        offset = offset.saturating_add(given);
+        for release in page.releases {
+            if seen.insert(release.edition.clone()) {
+                listed.push(release);
+            } else {
+                is_all = false;
+            }
+        }
+        if offset >= page.count || given == 0 || offset >= MOST_LISTED {
+            return Ok((listed, is_all && offset == page.count));
+        }
+    }
 }
 
 /// An edition as a search tells of it.
