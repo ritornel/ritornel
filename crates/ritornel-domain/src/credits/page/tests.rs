@@ -817,7 +817,8 @@ fn performers(printed: &[Said], recorded: &[Said], is_group: bool) -> Vec<String
     let act = release(PRINT, "0", &[], &[("player", "Moss Arcade#5", "", WHOLE)]);
     let act = act.credits[0].person.clone();
     let known = Verified {
-        ids: act.id.iter().cloned().collect(),
+        id: act.id.clone().unwrap(),
+        links: Vec::new(),
         is_group,
     };
     editions[0].acts.push(act);
@@ -861,6 +862,43 @@ fn band_is_no_performer_beside_those_who_perform() {
         assert!(found.contains(&"Moss Arcade".to_owned()), "{found:?}");
     }
     assert_eq!(performers(&[band("Performer")], &[], true), ["Moss Arcade"]);
+    // It stays where most of what it is on is nobody's, as beside a guest.
+    let on_some = |tracks: &[usize]| ("player", "Ida#1", "Lute", on(tracks));
+    assert_eq!(
+        performers(&[band("Performer"), on_some(&[2])], &[], true).len(),
+        2
+    );
+    assert_eq!(
+        performers(&[band("Performer"), on_some(&[])], &[], true).len(),
+        2
+    );
+    // Half of it is enough, by any number of people.
+    assert_eq!(
+        performers(&[band("Performer"), on_some(&[0, 3])], &[], true),
+        ["Ida"]
+    );
+    let two = [
+        band("Performer"),
+        on_some(&[0]),
+        ("player", "Una#2", "Lute", on(&[3])),
+    ];
+    assert_eq!(performers(&two, &[], true), ["Ida", "Una"]);
+    // Of its own tracks, as on an album that two bands share.
+    let its = |tracks: &[usize]| ("player", "Moss Arcade#5", "Performer", on(tracks));
+    assert_eq!(
+        performers(&[its(&[2, 3]), on_some(&[0, 1])], &[], true).len(),
+        2
+    );
+    assert_eq!(
+        performers(&[its(&[2, 3]), on_some(&[0, 2])], &[], true),
+        ["Ida"]
+    );
+    // And of the album where those are not known.
+    assert_eq!(performers(&[its(&[]), on_some(&[1])], &[], true).len(), 2);
+    assert_eq!(
+        performers(&[its(&[]), on_some(&[1, 2])], &[], true),
+        ["Ida"]
+    );
     // One person is no band.
     assert_eq!(performers(&[band("Performer")], &[ida], false), both);
 }

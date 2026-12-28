@@ -170,7 +170,7 @@ fn titles_match_by_spelling_and_then_by_place() {
     let matched = |ours: &[&str], stored: &[&str]| -> Vec<(String, usize)> {
         let list = |titles: &[&str]| titles.iter().map(|of| Title::new(of)).collect::<Vec<_>>();
         let stored = list(stored);
-        let lines = stored.iter().zip(match_titles(&list(ours), &stored));
+        let lines = stored.iter().zip(match_titles(&list(ours), &stored).0);
         let mut found: Vec<_> = lines
             .flat_map(|(title, on)| on.into_iter().map(|at| (title.plain.clone(), at)))
             .collect();
@@ -250,12 +250,11 @@ fn titles_are_compared_by_the_published_rules() {
             };
             titles.iter().map(title).collect()
         };
-        let matches = match_titles(&list(&ours), &list(&stored));
+        let (matches, all) = match_titles(&list(&ours), &list(&stored));
         let lines = stored.iter().zip(matches);
         let named: BTreeMap<String, String> = lines
             .flat_map(|(title, on)| on.into_iter().map(|at| (title.clone(), ours[at].clone())))
             .collect();
-        let all = named.len() == ours.len() && named.len() == stored.len();
         assert_eq!((named, all), (expected, compatible), "{ours:?} {stored:?}");
     }
 }
@@ -343,13 +342,36 @@ fn person_on_unknown_tracks_counts_without_them() {
 #[test]
 fn credit_is_on_every_track_of_its_title() {
     let titles = ["Interlude", "Relay", "Interlude (Remastered)"];
-    let edition = release(
-        "print",
-        &["Interlude", "Relay"],
-        &[("player", "Bram#1", on(&[0]))],
-    );
-    let merged = merged_for(&titles, &[edition]);
+    let stored = ["Interlude", "Relay"];
+    let bram = [("player", "Bram#1", on(&[0]))];
+    let merged = merged_for(&titles, &[release("tape", &stored, &bram)]);
     assert_eq!(merged["player"][0].scope, on(&[0, 2]));
+}
+
+/// Though every title of either list is in the other.
+#[test]
+fn edition_with_a_title_more_or_less_often_does_not_match() {
+    for (titles, stored) in [
+        (
+            &["Low Sun", "Relay"][..],
+            &["Relay", "Low Sun", "Relay"][..],
+        ),
+        (&["Relay", "Low Sun", "Relay"], &["Low Sun", "Relay"]),
+        (&["Relay"], &["Relay (Part 1)", "Relay (Part 2)"]),
+        (
+            &["Relay", "Relay", "Low Sun"],
+            &["Relay", "Low Sun", "Low Sun"],
+        ),
+    ] {
+        let credits = [("artwork", "Lena#4", WHOLE), ("producer", "Ivo#2", WHOLE)];
+        let print = release("print", stored, &credits);
+        let merged = merged_for(titles, std::slice::from_ref(&print));
+        assert_eq!(merged, Credits::new(), "{titles:?} {stored:?}");
+        // Two of them have a say in the studio alone, as others that do not match.
+        let merged = merged_for(titles, &[print.clone(), print]);
+        assert_eq!(merged.keys().collect::<Vec<_>>(), ["producer"]);
+        assert_eq!(merged["producer"][0].basis, Basis::Editions);
+    }
 }
 
 /// The two of a title are two recordings, told apart by which comes first.
@@ -370,7 +392,8 @@ fn credit_on_a_title_that_comes_twice_is_on_its_own_track() {
             people.collect::<BTreeMap<_, _>>()
         });
         // An edition with other tracks has no say alone.
-        assert!(titles.len() < stored.len() || print == tape, "{print:?}");
+        let printed = (titles.len() == stored.len()).then_some(&tape);
+        assert_eq!(print, printed.cloned().unwrap_or_default());
         ["Bram", "Lena"].map(|name| tape.get(name).cloned())
     };
     let each = [Some(on(&[0])), Some(on(&[2]))];
@@ -381,7 +404,11 @@ fn credit_on_a_title_that_comes_twice_is_on_its_own_track() {
         players(&titles, &["Relay", "Low Sun", "Relay (Slowly)"]),
         each
     );
-    // The whole title goes before the order.
+    // Nor does a note on the first turn them round, in either list.
+    let noted = ["Relay (Part 1)", "Low Sun", "Relay"];
+    assert_eq!(players(&titles, &noted), each);
+    assert_eq!(players(&noted, &titles), each);
+    // A whole title that each list has once goes before the order.
     let notes = ["Relay (Part 1)", "Low Sun", "Relay (Part 2)"];
     let turned = ["Relay (Part 2)", "Low Sun", "Relay (Part 1)"];
     assert_eq!(players(&notes, &notes), each);
@@ -529,8 +556,18 @@ fn writers_of_recordings_join_those_of_editions() {
     check(&[print, same], "writer", &[("Wren", WHOLE)]);
 }
 
+/// The same for the act with the number 5 as a group.
+fn check_band([print, tape]: &[Release; 2], class: &str, expected: &[(&str, Scope)]) {
+    let merged = merge_verified(print, tape, &[verified(&[("print", "5")], true)]);
+    let people = merged[class].iter();
+    let mut people: Vec<_> = people.map(|of| (&*of.name, of.scope.clone())).collect();
+    people.sort();
+    assert_eq!(people, expected);
+}
+
 #[test]
 fn act_gives_up_the_titles_that_recordings_name_writers_for() {
+    let check = check_band;
     let band = |scope: Scope| {
         act(
             edition(&[("writer", "Moss Arcade#5", scope)]),
@@ -586,11 +623,12 @@ fn act_gives_up_the_titles_that_recordings_name_writers_for() {
 
 /// What is verified of an artist with these numbers at the two services.
 fn verified(ids: &[(&str, &str)], is_group: bool) -> Verified {
-    let ids = ids
+    let mut ids = ids
         .iter()
         .map(|(service, number)| id(&format!("{service}:artist"), number));
     Verified {
-        ids: ids.collect(),
+        id: ids.next().unwrap(),
+        links: ids.collect(),
         is_group,
     }
 }
@@ -660,6 +698,25 @@ fn band_is_no_writer_beside_those_who_wrote_it_all() {
     assert_eq!(writers(band(WHOLE), alone, &group), "Moss Arcade");
 }
 
+/// Nothing says that they are no group, or something says that they are.
+#[test]
+fn act_that_is_no_band_stays_beside_the_writers_of_recordings() {
+    let print = |scope| act(edition(&[("writer", "Ada Quill#5", scope)]), "Ada Quill#5");
+    let tape = |scope| recorded(&[("writer", "Odile#7", scope)]);
+    let writers = |print, tape, verified: &[Verified]| {
+        names_in(&merge_verified(&print, &tape, verified), "writer").join(", ")
+    };
+    let person = [verified(&[("print", "5")], false)];
+    let group = [verified(&[("print", "5")], true)];
+    let both = "Ada Quill, Odile";
+    for known in [&person[..], &[]] {
+        assert_eq!(writers(print(WHOLE), tape(WHOLE), known), both);
+    }
+    // A band on tracks that are not known goes only where all of them are written.
+    assert_eq!(writers(print(on(&[])), tape(on(&[1])), &group), both);
+    assert_eq!(writers(print(on(&[])), tape(WHOLE), &group), "Odile");
+}
+
 #[test]
 fn band_keeps_its_other_work() {
     let print = act(
@@ -688,7 +745,7 @@ fn nobody_in_particular_fills_no_gap_and_covers_no_title() {
         "Moss Arcade#5",
     );
     let kept = [("Moss Arcade", WHOLE), ("[traditional]", on(&[1]))];
-    check(&[band, trad.clone()], "writer", &kept);
+    check_band(&[band, trad.clone()], "writer", &kept);
     // Other editions still fill the class, and it stays beside them.
     let other = longer(&[("writer", "Ivo#2", WHOLE)]);
     let releases = [other.clone(), other, trad.clone()];
@@ -721,7 +778,7 @@ fn nobody_in_particular_fills_no_gap_and_covers_no_title() {
         ("Odile", on(&[2])),
         ("[traditional]", on(&[1])),
     ];
-    check(&[band, tape], "writer", &kept);
+    check_band(&[band, tape], "writer", &kept);
     // And recordings fill a class that editions leave to nobody.
     // They are on what either says.
     let print = edition(&[("player", nobody, on(&[2]))]);
@@ -1004,6 +1061,11 @@ fn name_is_that_of_the_editions_with_the_tracks_of_the_album() {
     let other = printing(longer(&[("player", "Dove#1", WHOLE)]), &["Addie Q."]);
     let releases = [other.clone(), print, other];
     check(&releases, "player", &[("Ada Quill", WHOLE)]);
+    // Their own name there is the one that is shown in full, too.
+    let print = printing(edition(&[("player", "Ada Quill#1", WHOLE)]), &["Quill"]);
+    let other = printing(longer(&[("player", "Addie Quill#1", WHOLE)]), &["Quill"]);
+    let own = [other.clone(), print, other];
+    check(&own, "player", &[("Ada Quill", WHOLE)]);
     // Without one, they name whom they credit.
     let others = [releases[0].clone(), releases[2].clone()];
     check(&others, "player", &[("Addie Q.", WHOLE)]);
@@ -1490,6 +1552,87 @@ fn verified_identifier_of_another_profile_parts_nobody() {
         ];
         assert_eq!(only(&merged, "player").keys, keys);
         print.credits.truncate(1);
+    }
+}
+
+/// Two of three editions have another artist of the name.
+#[test]
+fn verified_identifier_goes_before_the_name_of_most_editions() {
+    let reed = |class, number: &str| edition(&[(class, &format!("Alex Reed#{number}"), WHOLE)]);
+    let mut releases = vec![
+        reed("mixing", "1"),
+        reed("mixing", "1"),
+        reed("player", "2"),
+    ];
+    for (number, release) in (1..).zip(&mut releases) {
+        release.id.value = format!("{number}");
+    }
+    let tape = recorded(&[("player", "Alex Reed#7", WHOLE)]);
+    let keys = |verified: &[Verified]| {
+        let merged = merge(&TITLES, &releases, Some(&tape), verified);
+        let of = |class| {
+            merged[class]
+                .iter()
+                .map(|of| of.keys.len())
+                .collect::<Vec<_>>()
+        };
+        let mut players = of("player");
+        players.sort_unstable();
+        (of("mixing"), players)
+    };
+    let same = [verified(&[("tape", "7"), ("print", "2")], false)];
+    assert_eq!(keys(&same), (vec![1], vec![2]));
+    // Without it the odd one is taken for a mistake.
+    assert_eq!(keys(&[]), (vec![2], vec![1, 2]));
+}
+
+/// Whichever service comes first by name.
+#[test]
+fn verified_identifiers_of_one_service_are_never_joined() {
+    for (one, two) in [("a", "z"), ("z", "a")] {
+        let from = |service, credits: &[(&str, &str, Scope)]| {
+            let mut release = release(service, &TITLES, credits);
+            release.id.value = "1".to_owned();
+            release
+        };
+        let two_of = from(
+            two,
+            &[("player", "Wills#10", WHOLE), ("mixing", "Vale#20", WHOLE)],
+        );
+        let one_of = from(one, &[("writer", "P-Vane#7", WHOLE)]);
+        let third = from("m", &[("artwork", "Dove#3", WHOLE)]);
+        let editions = [two_of, third];
+        let ids = [(one, "7"), (two, "10"), (two, "20"), ("m", "3")];
+        for turn in 0..ids.len() {
+            let mut ids = ids;
+            ids.rotate_left(turn);
+            let same = [verified(&ids, false)];
+            let merged = merge(&TITLES, &editions, Some(&one_of), &same);
+            let keys = |class| only(&merged, class).keys.len();
+            // The two that are alone at their service are one all the same.
+            let found = ["player", "mixing", "writer", "artwork"].map(keys);
+            assert_eq!(found, [1, 1, 2, 2], "{one} {turn}");
+        }
+        let same = [verified(&[(one, "7"), (two, "10"), (two, "20")], false)];
+        let merged = merge(&TITLES, &editions, Some(&one_of), &same);
+        assert!(merged.values().flatten().all(|of| of.keys.len() == 1));
+    }
+}
+
+/// One person has the identifier by name, and a group leads to it too.
+#[test]
+fn link_that_is_not_followed_makes_nobody_a_band() {
+    let print = act(edition(&[("artwork", "Ada Quill#1", WHOLE)]), "Ada Quill#1");
+    let tape = recorded(&[
+        ("writer", "Ada Quill#7", WHOLE),
+        ("player", "Moss Arcade#9", WHOLE),
+    ]);
+    let group = verified(&[("tape", "9"), ("print", "1")], true);
+    let person = verified(&[("tape", "7"), ("print", "1")], false);
+    for verified in [&[group.clone()][..], &[group, person]] {
+        let merged = merge_verified(&print, &tape, verified);
+        assert!(!only(&merged, "artwork").is_band && !only(&merged, "writer").is_band);
+        assert_eq!(only(&merged, "writer").keys.len(), 2);
     }
 }
 

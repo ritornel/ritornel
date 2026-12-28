@@ -99,9 +99,11 @@ pub enum Scope {
 /// person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
-    /// Their identifiers, each at another service.
-    pub ids: Vec<Identifier>,
-    /// Whether they are known to be a group, and not one person.
+    /// The identifier that this is known of.
+    pub id: Identifier,
+    /// Those that they have at other services.
+    pub links: Vec<Identifier>,
+    /// Whether `id` is known to be of a group, and not of one person.
     pub is_group: bool,
 }
 
@@ -206,8 +208,6 @@ pub fn merge(
     verified: &[Verified],
 ) -> Credits {
     let sources = Sources::new(titles, editions, recordings);
-    let compatible = sources.editions.iter().filter(|(_, lines)| lines.all);
-    let compatible: BTreeSet<&Identifier> = compatible.map(|(of, _)| &of.id).collect();
     let editions: Vec<&Release> = sources.editions.iter().map(|(of, _)| *of).collect();
     let recordings = sources.recordings.as_ref().map(|(of, _)| *of);
     let identities = Identities::new(&editions, recordings, verified);
@@ -232,7 +232,6 @@ pub fn merge(
     let groups = identities.groups(verified);
     let album = Album {
         bands: acts.intersection(&groups).cloned().collect(),
-        acts,
         placeholders: identities.placeholders(&editions, recordings),
         tracks: titles.len(),
     };
@@ -249,7 +248,8 @@ pub fn merge(
     // One who is on no page is not somebody else of the name there.
     let shown = merged.iter().filter(|(class, _)| page::is_shown(class));
     let shown: BTreeSet<Key> = shown.flat_map(|(_, of)| of.keys().cloned()).collect();
-    let mentions = Mentions::new(&credited, &identities, &editions, &compatible, recordings);
+    let printed = sources.editions.iter().map(|(of, lines)| (*of, lines.all));
+    let mentions = Mentions::new(&credited, &identities, printed, recordings);
     let names = mentions.names(&shown);
     let is_shared = |key: &Key| {
         let others = names.get(mentions.name(key)).copied().unwrap_or_default();
@@ -351,9 +351,7 @@ impl Lines {
     fn new(release: &Release, ours: &[Title]) -> Self {
         let tracks = release.tracks.iter().filter(|of| !of.heading);
         let list: Vec<Title> = tracks.map(|of| Title::new(&of.title)).collect();
-        let matches = match_titles(ours, &list);
-        let matched: BTreeSet<usize> = matches.iter().flatten().copied().collect();
-        let all = matched.len() == ours.len() && matches.iter().all(|on| !on.is_empty());
+        let (matches, all) = match_titles(ours, &list);
         let mut lines = matches.iter();
         let on = release.tracks.iter().map(|track| {
             if !track.heading {

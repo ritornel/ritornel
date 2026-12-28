@@ -12,17 +12,23 @@ use crate::identify::names::letters;
 type Printed<'a> = BTreeMap<&'a str, usize>;
 
 /// The name that is printed most, or of several the first by alphabet.
-fn most_printed<'a>(names: &Printed<'a>) -> Option<&'a str> {
-    let most = names
-        .iter()
-        .min_by_key(|(name, times)| (Reverse(**times), **name));
+fn most_printed<'a, 'n>(
+    names: impl IntoIterator<Item = (&'n &'a str, &'n usize)>,
+) -> Option<&'a str>
+where
+    'a: 'n,
+{
+    let names = names.into_iter();
+    let most = names.min_by_key(|(name, times)| (Reverse(**times), **name));
     most.map(|(name, _)| *name)
 }
 
 /// Which names of somebody are compared between sources.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Names {
-    /// The one that a source prints most.
+    /// The one that a source prints most, when only the two have it.
+    Sole,
+    /// The same, also when an odd edition has it for a third ([`is_outvoted`]).
     MostPrinted,
     /// Every one that a source prints, and their own name there.
     All,
@@ -48,56 +54,68 @@ impl<'a> Identities<'a> {
             linked: linked_names(editions),
             joined: BTreeMap::new(),
         };
-        // The name that is printed most is the surer sign, so a pair by any other
-        // is only of people who have none by that. What is verified goes between
-        // the two: it may be of another profile of somebody than the one whose
-        // name says who they are here.
-        let pairs = identities.pairs(editions, recordings, Names::MostPrinted);
+        // From the surest sign to the least, each only for those who have nobody
+        // yet. What is verified may be of another profile of somebody than the
+        // one that is here, so it goes after a name that only the two have.
+        let pairs = identities.pairs(editions, recordings, Names::Sole);
         identities.joined.extend(pairs);
         let linked = identities.verified_pairs(editions, recordings, verified);
         identities.joined.extend(linked);
-        let pairs = identities.pairs(editions, recordings, Names::All);
-        identities.joined.extend(pairs);
+        for by in [Names::MostPrinted, Names::All] {
+            let pairs = identities.pairs(editions, recordings, by);
+            identities.joined.extend(pairs);
+        }
         identities
     }
 
-    /// The keys to join by what is verified: those of one artist that are both
-    /// on the album, unless one of them is joined already, or is also verified
-    /// to be of another artist here.
+    /// The keys to join by what is verified: those of one artist that are on the
+    /// album, unless one of them is joined already, or is also verified to be of
+    /// another artist here. Of two at one service neither is joined, as nothing
+    /// says which is meant.
     fn verified_pairs(
         &self,
         editions: &[&'a Release],
         recordings: Option<&'a Release>,
         verified: &[Verified],
     ) -> BTreeMap<Key, Key> {
+        if verified.is_empty() {
+            return BTreeMap::new();
+        }
         let releases = editions.iter().copied().chain(recordings);
         let here = releases.flat_map(|of| people(of).filter_map(|person| person.id.as_ref()));
         let here: BTreeSet<&Identifier> = here.collect();
-        let settled: BTreeSet<&Key> = self.joined.iter().flat_map(|(a, b)| [a, b]).collect();
         let artists = verified.iter().map(|of| {
-            let ids = of.ids.iter().filter(|id| here.contains(id)).cloned();
-            ids.map(Key::Id).collect::<BTreeSet<Key>>()
+            let ids = of.links.iter().chain([&of.id]);
+            ids.filter(|id| here.contains(id)).collect()
         });
-        let artists: BTreeSet<BTreeSet<Key>> = artists.filter(|ids| ids.len() > 1).collect();
-        let is_open = |key: &Key| {
-            let of = artists.iter().filter(|ids| ids.contains(key));
-            !settled.contains(key) && of.count() == 1
-        };
+        let artists: BTreeSet<BTreeSet<&Identifier>> =
+            artists.filter(|ids: &BTreeSet<_>| ids.len() > 1).collect();
+        let settled: BTreeSet<&Key> = self.joined.iter().flat_map(|(a, b)| [a, b]).collect();
         let mut pairs = BTreeMap::new();
-        for ids in artists.iter().filter(|ids| ids.iter().all(is_open)) {
-            let mut others = ids.iter();
-            let Some(first) = others.next() else { continue };
-            let others = others.filter(|other| may_be_one(first, other));
-            pairs.extend(others.map(|other| (other.clone(), first.clone())));
+        for ids in &artists {
+            let is_sole = |id: &&&Identifier| {
+                let at_its_service = ids.iter().filter(|of| of.scheme == id.scheme);
+                at_its_service.count() == 1
+            };
+            let claims = |id| artists.iter().filter(|ids| ids.contains(id)).count();
+            let is_claimed_once = ids.iter().filter(is_sole).all(|id| claims(id) == 1);
+            let keys = ids.iter().filter(is_sole).map(|id| Key::Id((*id).clone()));
+            let mut keys: Vec<Key> = keys.collect();
+            if keys.is_empty() || !is_claimed_once || keys.iter().any(|key| settled.contains(key)) {
+                continue;
+            }
+            let first = keys.remove(0);
+            pairs.extend(keys.into_iter().map(|other| (other, first.clone())));
         }
         pairs
     }
 
-    /// Those that are verified to be a group.
+    /// Those who are verified to be a group. A link that was not followed says
+    /// nothing of whoever it leads to.
     pub(super) fn groups(&self, verified: &[Verified]) -> BTreeSet<Key> {
         let groups = verified.iter().filter(|of| of.is_group);
-        let ids = groups.flat_map(|of| of.ids.iter().cloned().map(Key::Id));
-        ids.map(|key| self.joined.get(&key).cloned().unwrap_or(key))
+        let keys = groups.map(|of| Key::Id(of.id.clone()));
+        keys.map(|key| self.joined.get(&key).cloned().unwrap_or(key))
             .collect()
     }
 
@@ -144,13 +162,12 @@ impl<'a> Identities<'a> {
     }
 
     /// The keys to join: two that have one of these names, when no third has it,
-    /// neither source names both, and nothing else tells them apart. A third that
-    /// is only an odd edition's word for one of them does not count
-    /// ([`is_outvoted`]). Names are compared in plain form, as services write the
-    /// same one with another accent, hyphen or space.
+    /// neither source names both, and nothing else tells them apart. Names are
+    /// compared in plain form, as services write the same one with another
+    /// accent, hyphen or space.
     ///
-    /// By [`Names::All`] nobody is joined who is already, and nobody in
-    /// particular is: a source may print anybody's name for those. Their names
+    /// Nobody is joined who is already. By [`Names::All`] nobody in particular
+    /// is either: a source may print anybody's name for those. The names of both
     /// still count as a third's.
     ///
     /// **It holds for this album alone.** A shared name is no proof that the two
@@ -163,14 +180,10 @@ impl<'a> Identities<'a> {
         recordings: Option<&'a Release>,
         by: Names,
     ) -> BTreeMap<Key, Key> {
-        let settled = match by {
-            Names::MostPrinted => BTreeSet::new(),
-            Names::All => {
-                let mut settled = self.placeholders(editions, recordings);
-                settled.extend(self.joined.values().cloned());
-                settled
-            }
-        };
+        let mut settled: BTreeSet<Key> = self.joined.values().cloned().collect();
+        if by == Names::All {
+            settled.extend(self.placeholders(editions, recordings));
+        }
         let mut printed: BTreeMap<(Key, &str), Printed> = BTreeMap::new();
         let mut named_by: BTreeMap<Key, BTreeSet<&Identifier>> = BTreeMap::new();
         for release in editions.iter().copied().chain(recordings) {
@@ -196,8 +209,10 @@ impl<'a> Identities<'a> {
         }
         let mut pairs: BTreeMap<&Key, BTreeSet<&Key>> = BTreeMap::new();
         for keys in by_name.values_mut() {
-            let all = keys.clone();
-            keys.retain(|key| !all.iter().any(|other| is_outvoted(key, other, &named_by)));
+            if by != Names::Sole {
+                let all = keys.clone();
+                keys.retain(|key| !all.iter().any(|other| is_outvoted(key, other, &named_by)));
+            }
             if keys.len() != 2 {
                 continue;
             }
@@ -315,16 +330,22 @@ fn is_short_for(short: &str, name: &str) -> bool {
             .all(|(word, of)| word.starts_with(of.as_str()))
 }
 
+/// What some releases call somebody.
+#[derive(Default)]
+struct Spelled<'a> {
+    printed: Printed<'a>,
+    /// Their own names, where the source has an identifier for them.
+    own: Printed<'a>,
+}
+
 /// What the credits of one person are, and what they print.
 #[derive(Default)]
 struct Mentioned<'a> {
-    recordings: Printed<'a>,
+    recordings: Spelled<'a>,
     /// By the editions with the album's track list.
-    compatible: Printed<'a>,
+    compatible: Spelled<'a>,
     /// By the others.
-    others: Printed<'a>,
-    /// Their own names, where a source has an identifier for them.
-    own: Printed<'a>,
+    others: Spelled<'a>,
     /// Whether evidence of recordings credits them with studio work.
     in_studio: bool,
     credits: Vec<SourceCredit>,
@@ -333,21 +354,21 @@ struct Mentioned<'a> {
 impl<'a> Mentioned<'a> {
     /// The name to print. Evidence of recordings goes first, as it has one
     /// spelling for each recording, where editions repeat each other's. A sleeve's
-    /// short form of their own name gives way to that.
+    /// short form of their own name gives way to that, of the first that have one.
     fn name(&self) -> &'a str {
         let first = self.in_studio.then_some(&self.recordings);
         let editions = [&self.compatible, &self.others, &self.recordings];
-        let mut printed = first.into_iter().chain(editions);
-        let printed = printed.find_map(most_printed).unwrap_or_default();
-        if self.own.contains_key(printed) {
+        let mut by = first.into_iter().chain(editions);
+        let printed = by.clone().find_map(|of| most_printed(&of.printed));
+        let printed = printed.unwrap_or_default();
+        if by.clone().any(|of| of.own.contains_key(printed)) {
             return printed;
         }
-        let whole = self
-            .own
-            .iter()
-            .filter(|(own, _)| is_short_for(printed, own));
-        let whole = whole.map(|(own, times)| (*own, *times)).collect();
-        most_printed(&whole).unwrap_or(printed)
+        let whole = by.find_map(|of| {
+            let own = of.own.iter();
+            most_printed(own.filter(|(own, _)| is_short_for(printed, own)))
+        });
+        whole.unwrap_or(printed)
     }
 }
 
@@ -355,18 +376,17 @@ impl<'a> Mentioned<'a> {
 pub(super) struct Mentions<'a>(BTreeMap<Key, Mentioned<'a>>);
 
 impl<'a> Mentions<'a> {
-    /// `compatible` are the editions with the album's track list.
+    /// Each edition is given with whether it has the album's track list.
     pub(super) fn new(
         credited: &BTreeSet<Key>,
         identities: &Identities<'a>,
-        editions: &[&'a Release],
-        compatible: &BTreeSet<&Identifier>,
+        editions: impl Iterator<Item = (&'a Release, bool)>,
         recordings: Option<&'a Release>,
     ) -> Self {
         let mut mentions: BTreeMap<Key, Mentioned> = BTreeMap::new();
-        let editions = editions.iter().map(|release| (*release, Evidence::Edition));
-        let recordings = recordings.map(|release| (release, Evidence::Recordings));
-        for (release, evidence) in editions.chain(recordings) {
+        let editions = editions.map(|(release, all)| (release, Evidence::Edition, all));
+        let recordings = recordings.map(|release| (release, Evidence::Recordings, true));
+        for (release, evidence, is_compatible) in editions.chain(recordings) {
             for (place, credit) in release.credits.iter().enumerate() {
                 let person = &credit.person;
                 let key = identities.key(release, person);
@@ -379,18 +399,18 @@ impl<'a> Mentions<'a> {
                     release: release.id.clone(),
                     place,
                 });
-                if person.id.is_some() {
-                    *of.own.entry(&person.name).or_default() += 1;
-                }
-                let printed = match evidence {
-                    Evidence::Edition if compatible.contains(&release.id) => &mut of.compatible,
+                let spelled = match evidence {
+                    Evidence::Edition if is_compatible => &mut of.compatible,
                     Evidence::Edition => &mut of.others,
                     Evidence::Recordings => {
                         of.in_studio |= STUDIO.contains(&credit.class.as_str());
                         &mut of.recordings
                     }
                 };
-                *printed.entry(&person.printed).or_default() += 1;
+                *spelled.printed.entry(&person.printed).or_default() += 1;
+                if person.id.is_some() {
+                    *spelled.own.entry(&person.name).or_default() += 1;
+                }
             }
         }
         Self(mentions)

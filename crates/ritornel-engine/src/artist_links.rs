@@ -55,21 +55,21 @@ pub fn may_have_portrait(stored: &StoredLinks) -> bool {
     links_in(stored).is_none_or(|links| links.kind != SubjectKind::Other)
 }
 
-/// The same as an album's credits go by it, for artists by their MusicBrainz ID.
+/// The same as an album's credits go by it, for artists by their MusicBrainz ID. Those of
+/// whom it says nothing that they go by are left out.
 pub fn verified_in(stored: &BTreeMap<String, StoredLinks>) -> Vec<Verified> {
     let verified = stored.iter().filter_map(|(mbid, stored)| {
         let links = links_in(stored)?;
+        let is_group = links.kind == SubjectKind::Group;
         let id = |scheme: &str, value: String| Identifier {
             scheme: scheme.to_owned(),
             value,
         };
         let at_discogs = links.discogs.map(|number| id(DISCOGS_ARTIST, number));
-        Some(Verified {
-            ids: [id(ARTIST, mbid.clone())]
-                .into_iter()
-                .chain(at_discogs)
-                .collect(),
-            is_group: links.kind == SubjectKind::Group,
+        (is_group || at_discogs.is_some()).then(|| Verified {
+            id: id(ARTIST, mbid.clone()),
+            links: at_discogs.into_iter().collect(),
+            is_group,
         })
     });
     verified.collect()

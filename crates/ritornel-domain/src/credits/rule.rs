@@ -25,7 +25,6 @@ pub(super) type People = BTreeMap<Key, On>;
 pub(super) type Decided = BTreeMap<Key, Credit>;
 
 /// How a class credits somebody in the end.
-#[derive(Clone)]
 pub(super) struct Credit {
     pub(super) on: On,
     /// On what by the editions alone, if they credit them.
@@ -36,6 +35,14 @@ pub(super) struct Credit {
 /// The people credited in each class.
 pub(super) type Sheet = BTreeMap<String, People>;
 
+impl Credit {
+    /// One that nothing else adds to.
+    fn by(on: On, basis: Basis) -> Self {
+        let printed = on.clone();
+        Self { on, printed, basis }
+    }
+}
+
 /// One edition's credits, on the listener's tracks.
 pub(super) struct Edition {
     pub(super) sheet: Sheet,
@@ -45,9 +52,8 @@ pub(super) struct Edition {
 
 /// What the rule goes by, besides credits.
 pub(super) struct Album {
-    /// The artists that it is credited to, by identifier.
-    pub(super) acts: BTreeSet<Key>,
-    /// Those of them that are a group, and not one person.
+    /// The artists that it is credited to, by identifier, who are known to be a
+    /// group, and not one person.
     pub(super) bands: BTreeSet<Key>,
     /// Those that stand for nobody in particular.
     pub(super) placeholders: BTreeSet<Key>,
@@ -94,7 +100,7 @@ pub(super) fn class_credits(
     let compatible = editions.iter().filter(|edition| edition.compatible);
     let mut voted = vote(compatible, class, 1);
     if is_recorded {
-        narrow_acts(&mut voted, &recorded, album);
+        narrow_bands(&mut voted, &recorded, album);
     }
     let mut people = decided(voted, Basis::Compatible);
     if !STUDIO.contains(&class) {
@@ -105,12 +111,12 @@ pub(super) fn class_credits(
         let voted = vote(editions.iter(), class, 2);
         people.extend(decided(voted, Basis::Editions));
     }
-    for (key, of) in decided(recorded, Basis::Recordings) {
+    for (key, on) in recorded {
         match people.entry(key) {
             Entry::Vacant(entry) => {
-                entry.insert(of);
+                entry.insert(Credit::by(on, Basis::Recordings));
             }
-            Entry::Occupied(mut entry) => widen(&mut entry.get_mut().on, of.on),
+            Entry::Occupied(mut entry) => widen(&mut entry.get_mut().on, on),
         }
     }
     if is_writer {
@@ -154,26 +160,29 @@ fn vote<'a>(editions: impl Iterator<Item = &'a Edition>, class: &str, least: usi
         .filter(|(_, votes)| votes.editions >= least && 2 * votes.editions >= filled)
         .map(|(key, votes)| {
             let is_half = |count: usize| 2 * count >= votes.whole + votes.with_tracks;
+            if votes.whole > 0 && is_half(votes.whole) {
+                return (key.clone(), None);
+            }
             let named = votes.tracks.iter();
             let kept = named.filter(|(_, count)| is_half(**count + votes.whole));
-            let tracks = kept.map(|(track, _)| *track).collect();
-            let is_whole = votes.whole > 0 && is_half(votes.whole);
-            (key.clone(), (!is_whole).then_some(tracks))
+            (key.clone(), Some(kept.map(|(track, _)| *track).collect()))
         })
         .collect()
 }
 
-/// Takes from the album's own acts the tracks that `writers` cover. An
+/// Takes from the album's own bands the tracks that `writers` cover. An
 /// edition often credits a song to the band, where the evidence of its
-/// recording names the members who wrote it. An act among `writers`, or that
-/// other tracks are left to, stays.
-fn narrow_acts(people: &mut People, writers: &People, album: &Album) {
+/// recording names the members who wrote it. A band among `writers`, or that
+/// other tracks are left to, stays, and so does one on tracks that are not
+/// known: [`leave_out_bands`] decides on that.
+fn narrow_bands(people: &mut People, writers: &People, album: &Album) {
     let named = writers
         .iter()
         .filter(|(key, _)| !album.placeholders.contains(key));
     let covered: BTreeSet<usize> = named.flat_map(|(_, on)| album.places(on)).collect();
     people.retain(|key, on| {
-        if !album.acts.contains(key) || writers.contains_key(key) {
+        let is_known = on.as_ref().is_none_or(|on| !on.is_empty());
+        if !is_known || !album.bands.contains(key) || writers.contains_key(key) {
             return true;
         }
         let mut left = album.places(on);
@@ -202,9 +211,8 @@ fn leave_out_bands(writers: &mut Decided, album: &Album) {
 }
 
 fn decided(people: People, basis: Basis) -> Decided {
-    let people = people.into_iter().map(|(key, on)| {
-        let printed = on.clone();
-        (key, Credit { on, printed, basis })
-    });
-    people.collect()
+    let people = people.into_iter();
+    people
+        .map(|(key, on)| (key, Credit::by(on, basis)))
+        .collect()
 }

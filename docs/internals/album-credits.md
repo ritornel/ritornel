@@ -18,9 +18,9 @@ Editions spell titles differently, so titles are compared in a plain form (`norm
 
 `match_titles` pairs the listener's tracks with the lines of a list: first the same titles, then spellings at least 0.8 alike, and then, in lists of one length, titles in the same place. The likeness is Ratcliff and Obershelp's, by shared blocks of characters. It is not the likeness that identification uses, which has lengths to go by as well.
 
-**A title that comes twice is two tracks.** Each track is paired with one line. Of several with one plain form, those whose whole title is the same, notes included, are paired first, and the rest in order: the second `Relay` here is the second there. So a credit on one is not shown on the other. Only when the lists have a title in different numbers can it be unclear which line a track is. Then a track is every line with its whole title, or, when there is none, every line that shares its plain form.
+**A title that comes twice is two tracks.** Each track is paired with one line. Of several with one plain form, a whole title that each list has once, notes included, is paired first, and the rest go in order: the second `Relay` here is the second there, also when the first has a note in one of the lists. So a credit on one is not shown on the other. Only when the lists have a title in different numbers can it be unclear which line a track is. Then a track is every line with its whole title, or, when there is none, every line that shares its plain form.
 
-An edition is *compatible* when every track of the listener's and every line of its own is paired.
+An edition is *compatible* when every track of the listener's is one line of it and every line is one track. An edition that has a title more or less often is not.
 
 These are the rules that [ritornel/atlas](https://github.com/ritornel/atlas) publishes for its credits, and a test runs that repository's cases of them (`fixtures/credits/`).
 
@@ -29,14 +29,14 @@ These are the rules that [ritornel/atlas](https://github.com/ritornel/atlas) pub
 A person is known by a `Key`: their identifier, or the plain form of their own name when the source gives none. A name without a letter or digit as it is written, such as `_` or `&`, names nobody: it joins no keys, and a credit with such a name and no identifier is left out. Two people with one name stay two. `Identities` settles which keys are one person before anything is counted, so the rule treats them as it treats one identifier. It joins keys in three cases:
 
 - **A name within one source of editions.** Editions leave the identifier out of some credits. Such a credit is given to the person of that source who has the name, when exactly one person with an identifier has it. Their own name and the names printed for them count, in every credit that the source's releases give, whatever its class.
-- **Identifiers that are verified to be of one artist.** `Verified` says which identifiers an artist has at several services, and whether they are a group. The merge does not ask who says so. Today the server reads it from what MusicBrainz said of an artist when a picture of them was looked for (`verified_in` in `crates/ritornel-engine/src/artist_links.rs`). Nothing is asked for the merge. Only identifiers that the album's releases give are joined, so a link to a profile that the album does not name changes nothing. Neither does one between two identifiers of one service, or one that would give two artists the same identifier.
+- **Identifiers that are verified to be of one artist.** `Verified` says which identifiers an artist has at several services, and whether they are a group. The merge does not ask who says so. Today the server reads it from what MusicBrainz said of an artist when a picture of them was looked for (`verified_in` in `crates/ritornel-engine/src/artist_links.rs`). Nothing is asked for the merge. Only identifiers that the album's releases give are joined, so a link to a profile that the album does not name changes nothing. Neither does a link that would give two artists the same identifier. When an artist has two identifiers at one service, and the album gives both, neither of them is joined, as nothing says which is meant.
 - **A person that two sources name.** Sources seldom give each other's identifiers. Two keys are joined when exactly those two have a name, they come from different sources, and at least one is an identifier. Names are the same when their plain form is, so "Ada Quill-Farrow" is "Áda Quíll Farrow", and "A. Quill" is not "Ada Quill". The artists that a release is credited to count as well as the people in its credits. Two identifiers of one service are never joined. The person keeps both keys. Which names are compared goes in two passes (`Names`):
   1. The one that each source prints most for a key. That is the surer sign.
   2. For those who have nobody by that, every name that a source prints for the key, and the person's own name there. A sleeve may have "Quill" throughout for somebody whom Discogs knows as "Ada Quill". The own name is compared and is not counted as printed, so it changes neither which name is printed most nor the one that is shown.
 
-  Verified identifiers are joined between the two passes. A link may lead to another profile of somebody than the one that an edition credits, so it does not undo a pair by the surer sign. It goes before the weaker one.
+  Verified identifiers are joined after the pairs whose most printed name nobody else has, and before all others. A link may lead to another profile of somebody than the one that an edition credits, so it does not undo a clear pair.
 
-  A third key with the name keeps two apart, with one exception (`is_outvoted`). An odd pressing may be credited to another artist of the name. Such an identifier does not count when another one of the same service is on at least twice as many releases, and no release has both.
+  A third key with the name keeps two apart, with one exception (`is_outvoted`). An odd pressing may be credited to another artist of the name. Such an identifier does not count when another one of the same service is on at least twice as many releases, and no release has both. That is only a majority, so verified identifiers go before it.
 
   Nobody whom the first pass joined is joined again in the second, by a third source either, and nobody in particular, such as "Traditional", is joined there: a sleeve may have a real name where the source has them. The names of both still count, so one that two others share with them joins nobody.
 
@@ -49,15 +49,15 @@ The studio classes are producer, writer, player, recording and mixing. Any other
 1. The compatible editions vote. Whoever at least half of those that fill the class credit is kept.
 2. A studio class that names nobody is filled by a vote of every edition, where at least two must agree. Writers from evidence of recordings go before that: when it names any, the class is not filled this way.
 3. Whoever the evidence of recordings credits in a studio class is added. For somebody who is there already, it adds tracks (see "Scope").
-4. An act may give way to the writers (see below).
+4. A band may give way to the writers (see below).
 
 Classes outside the studio stop after the first step.
 
-An *act* is an artist that a release credits the album to by identifier. One with only a name may be somebody else, and takes no part in what follows. Editions often credit a song to the band, where evidence of its recording names the members who wrote it. An act gives up the titles that those writers cover, and is left out if it has no title left. An act that the evidence of recordings credits as a writer too keeps its titles, unless it is a band.
+An *act* is an artist that a release credits the album to by identifier. One with only a name may be somebody else, and takes no part in what follows. Editions often credit a song to the band, where evidence of its recording names the members who wrote it. A *band* is an act that is verified to be a group (`Credited::is_band`). It gives up the titles that those writers cover, unless the evidence of recordings credits it as a writer too, and is left out if it has no title left.
 
-A *band* is an act that is verified to be a group (`Credited::is_band`). It is left out of the writers when others wrote every track that it is credited on, whichever source credits it or them. When its tracks are not known, they must have written the whole album. An act that is one person, or of whom nothing is known, may have written with the others and stays. A band keeps its credits in every other class, such as producer and artwork.
+A band is also left out of the writers when others wrote every track that it is credited on, whichever source credits it or them. When its tracks are not known, they must have written the whole album. An act that is one person, or of whom nothing is known, may have written with the others and stays. A band keeps its credits in every other class, such as producer and artwork.
 
-Some artists stand for nobody in particular, such as MusicBrainz's "[traditional]". The reader of a source marks its own (`Contributor::placeholder`). They are credited like anybody, and are marked `placeholder`. They never count as naming somebody, so they do not keep a class from being filled, and an act does not give way to them.
+Some artists stand for nobody in particular, such as MusicBrainz's "[traditional]". The reader of a source marks its own (`Contributor::placeholder`). They are credited like anybody, and are marked `placeholder`. They never count as naming somebody, so they do not keep a class from being filled, and a band does not give way to them.
 
 ### Scope
 
@@ -77,7 +77,7 @@ Scopes are given as the listener's tracks.
 
 The name to print is the one printed most often, or the first by alphabet of several. Evidence of recordings that credits the person with studio work names them before editions do, and the compatible editions before the others.
 
-A sleeve often prints a short form of a name. Where the source knows the person by an identifier, their own name there is shown in its place (`is_short_for`). A short form is the first or the last word of the own name, initials before its last words, such as `A. Quill` for "Ada Quill", or all of its initials in capitals, such as `AQ`. Anything else that is printed is a name that somebody chose, and stays: a stage name, a real name in place of one, or another full name. A name that is somebody's own at any source stays too, however short.
+A sleeve often prints a short form of a name. Where the source knows the person by an identifier, their own name there is shown in its place (`is_short_for`), in the same order of sources. A short form is the first or the last word of the own name, initials before its last words, such as `A. Quill` for "Ada Quill", or all of its initials in capitals, such as `AQ`. Anything else that is printed is a name that somebody chose, and stays: a stage name, a real name in place of one, or another full name. A name that is somebody's own at any source stays too, however short.
 
 ### Where a credit came from
 
@@ -104,7 +104,7 @@ No other class is shown. That includes `other`, which is what a source has no cl
 
 **One entry for each person.** Somebody has one entry under a heading, whatever the number of classes. Whoever assisted on the recording and also mixed is under Assistants for the first and under Production and sound for the second. An assistant in a class that is not split, such as artwork, stays there. Two people of one name have an entry each, marked `same_name`. An entry also keeps the mark `placeholder`.
 
-**A band and its members.** A band has no entry under Performers when all that is known is that it performed, and somebody else with a name is there who is neither a band nor a company. It stays when it has a role of its own there, or nobody else is named.
+**A band and its members.** A band has no entry under Performers when all that is known is that it performed, and others with a name, who are neither a band nor a company, are on at least half of its tracks. When its tracks are not known, that is half of the album. It stays when it has a role of its own there, or when only a guest or another band's members are named.
 
 **Roles.** An entry has each role once, by class in the order of the table, and in a class by most tracks, then as editions print them, then by alphabet. Roles on the same tracks stay together. A role goes before each one that more editions print after it than before it, and the role that goes before most others comes first. Three editions can disagree in a circle, where each role goes before one other, and then the alphabet decides. When nobody says what somebody did, the class gives a word, such as "Performer", and the role is marked `implied`.
 
@@ -273,7 +273,7 @@ The merge follows the rules in [`docs/HUB-SPEC.md`](https://github.com/ritornel/
 - **MusicBrainz's people are added** to every studio class, and not only to one that has nobody else.
 - **The whole album counts** in the vote on tracks, and what both services say of a person is put together.
 - **A title that comes twice** is two tracks, where the published rules compare lists without repeats (5).
-- **A band** gives way to its writers and performers when it is known to be a group.
+- **A band** gives way to its writers and performers only when it is known to be a group.
 
 **Tracks of a Discogs edition:**
 
@@ -338,7 +338,8 @@ Two identifiers that were joined by name are not given to clients as a pair.
 - A number in brackets after a name is left out only in ASCII digits.
 - Evidence of recordings from a second release or a second source is not used.
 - An edition that credits somebody on tracks the provider could not make out has no say in which tracks they are on.
-- A band whose members nobody names has no entry under Performers once a guest has one, however few tracks the guest is on.
+- A band whose members nobody names has no entry under Performers once guests are on half of its tracks.
+- An act that is not known to be a group stays among the writers beside its members, until MusicBrainz was asked what it is.
 - What MusicBrainz says of an artist may come after a client has read the page. The entries change the next time that the credits are read, and no `credits` event tells of it.
 - The two services may word one role differently, as "Writer" and "Composer". Somebody whom both credit has both.
 - The page does not single out the line-up, as nothing says who was a member when. Nor does it order people by how much of the library they are on.

@@ -211,15 +211,23 @@ pub fn arrange(
         }
     }
 
-    // Nobody needs to be told that a band performs beside those who do.
+    // Nobody needs to be told that a band performs where most of it is somebody's.
     if let Some(people) = headings.get_mut(&Heading::Performers) {
-        let is_somebody =
-            |keys: &[Key], of: &Entry| !bands.contains(keys) && !of.placeholder && !of.is_company;
-        if people.iter().any(|(keys, (_, of))| is_somebody(keys, of)) {
-            people.retain(|keys, (_, of)| {
-                !bands.contains(keys) || of.roles.iter().any(|role| !role.implied)
-            });
-        }
+        let named = people
+            .iter()
+            .filter(|(keys, (_, of))| !bands.contains(*keys) && !of.placeholder && !of.is_company);
+        let named: Tracks = named.flat_map(|(_, (_, of))| of.tracks.clone()).collect();
+        people.retain(|keys, (_, of)| {
+            let all = sources.on(&Scope::Album);
+            let on = if of.tracks.is_empty() {
+                &all
+            } else {
+                &of.tracks
+            };
+            let is_redundant = 2 * on.intersection(&named).count() >= on.len()
+                && of.roles.iter().all(|role| role.implied);
+            !bands.contains(keys) || !is_redundant
+        });
     }
 
     let sections = headings.into_iter().map(|(heading, people)| {
