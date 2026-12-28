@@ -121,21 +121,22 @@ mod tests {
     #[test]
     fn unusable_file_is_named_and_not_quoted() {
         let dir = tempfile::tempdir().unwrap();
-        let most = "S".repeat(1024);
+        // `$` is in no random folder name, which the error holds too.
+        let most = "$".repeat(1024);
         write_secret(dir.path(), most.as_bytes());
         assert_eq!(in_file(dir.path()), Ok(Secret::new(&most)));
         for (text, why) in [
             (
-                "S".repeat(1025).into_bytes(),
+                "$".repeat(1025).into_bytes(),
                 "is too large to be a credential",
             ),
-            (b"SSS\xff".to_vec(), "is not text"),
+            (b"$$$\xff".to_vec(), "is not text"),
         ] {
             write_secret(dir.path(), &text);
             let refused = in_file(dir.path()).unwrap_err().to_string();
             assert!(refused.ends_with(why), "{refused}");
             assert!(refused.contains(FILE), "{refused}");
-            assert!(!refused.contains("SS"), "{refused}");
+            assert!(!refused.contains("$$"), "{refused}");
         }
         std::fs::remove_file(dir.path().join(FILE)).unwrap();
         std::fs::create_dir(dir.path().join(FILE)).unwrap();
