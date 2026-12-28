@@ -13,7 +13,8 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{
-    CoverMatch, PersonId, PersonPortraits, StoredLinks, hide_person, person_portraits,
+    ARTIST, CoverMatch, PersonId, PersonPortraits, StoredLinks, artist_links, hide_person,
+    person_portraits,
 };
 use crate::identification::{Releases, public_id};
 use crate::identification_store::{StoredDecision, decision_about};
@@ -405,6 +406,12 @@ impl CreditsSnapshot<'_> {
             matched,
             library_revision,
         }))
+    }
+
+    /// What MusicBrainz said of these artists, each by their MusicBrainz ID. Those that
+    /// it was not asked about are left out.
+    pub fn artist_links(&self, mbids: &[&str]) -> Result<BTreeMap<String, StoredLinks>, Error> {
+        artist_links(self.connection, ARTIST, mbids)
     }
 
     /// The portraits that show for these people. `may_have` says by what MusicBrainz

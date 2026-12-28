@@ -1095,7 +1095,7 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
 }
 
 /// The links of one or many artists, once per distinct ID.
-fn artist_links(
+pub(crate) fn artist_links(
     connection: &Connection,
     scheme: &str,
     ids: &[&str],

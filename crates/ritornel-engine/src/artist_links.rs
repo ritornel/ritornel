@@ -1,7 +1,10 @@
 //! What MusicBrainz says that an artist is and links to, as `library.db` stores it: a
 //! document about their ID, beside those about releases.
 
-use ritornel_catalog::artwork_store::{ARTIST, PersonId, StoredLinks};
+use std::collections::BTreeMap;
+
+use ritornel_catalog::artwork_store::{ARTIST, DISCOGS_ARTIST, PersonId, StoredLinks};
+use ritornel_domain::credits::Verified;
 use ritornel_domain::identify::Identifier;
 use ritornel_source::{SubjectKind, SubjectLinks};
 use serde::{Deserialize, Serialize};
@@ -50,6 +53,26 @@ pub fn links_in(stored: &StoredLinks) -> Option<SubjectLinks> {
 /// is neither a person nor a group.
 pub fn may_have_portrait(stored: &StoredLinks) -> bool {
     links_in(stored).is_none_or(|links| links.kind != SubjectKind::Other)
+}
+
+/// The same as an album's credits go by it, for artists by their MusicBrainz ID.
+pub fn verified_in(stored: &BTreeMap<String, StoredLinks>) -> Vec<Verified> {
+    let verified = stored.iter().filter_map(|(mbid, stored)| {
+        let links = links_in(stored)?;
+        let id = |scheme: &str, value: String| Identifier {
+            scheme: scheme.to_owned(),
+            value,
+        };
+        let at_discogs = links.discogs.map(|number| id(DISCOGS_ARTIST, number));
+        Some(Verified {
+            ids: [id(ARTIST, mbid.clone())]
+                .into_iter()
+                .chain(at_discogs)
+                .collect(),
+            is_group: links.kind == SubjectKind::Group,
+        })
+    });
+    verified.collect()
 }
 
 /// Stores what `source` said of an artist, in place of what it said before. One that it

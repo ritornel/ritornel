@@ -11,7 +11,9 @@ use ritornel_contract::{
     AlbumCredits, CreditEntry, CreditHeading, CreditRole, CreditSection, ImageId,
     MAX_CREDITS_BYTES, MAX_ENTRY_ROLES, TrackId, TrackSpan,
 };
-use ritornel_domain::credits::{Entry, EntryRole, Heading, Key, Release, Section, arrange, merge};
+use ritornel_domain::credits::{
+    Entry, EntryRole, Heading, Key, Release, Section, Verified, arrange, merge,
+};
 pub use ritornel_domain::credits::{Page, Words};
 use ritornel_domain::identify::{Identifier, Policy, shortened};
 use ritornel_source::{ReleaseCredits, is_placeholder};
@@ -139,13 +141,26 @@ impl Counted {
         all.map(|of| identifier(&of.edition))
     }
 
-    /// The page for tracks with these titles. For an album without editions the
-    /// release that it is matched to stands alone.
-    pub fn page(&self, titles: &[&str], words: &Words) -> Page {
+    /// The MusicBrainz ID of everybody whom a release that was read credits, or is
+    /// credited to.
+    pub fn artists(&self) -> BTreeSet<&str> {
+        let releases = self.release.iter().chain(&self.editions);
+        let people = releases.flat_map(|of| {
+            let credited = of.credits.iter().map(|credit| &credit.contributor);
+            credited.chain(&of.album_artists)
+        });
+        let ids = people.filter_map(|of| of.ids.first());
+        let ids = ids.filter(|id| id.scheme == ARTIST);
+        ids.map(|id| id.value.as_str()).collect()
+    }
+
+    /// The page for tracks with these titles, with what is verified of the artists.
+    /// For an album without editions the release that it is matched to stands alone.
+    pub fn page(&self, titles: &[&str], verified: &[Verified], words: &Words) -> Page {
         let recordings = self.release.as_ref().map(release);
         let recordings = recordings.as_ref();
         let editions: Vec<Release> = self.editions.iter().map(release).collect();
-        let credits = merge(titles, &editions, recordings);
+        let credits = merge(titles, &editions, recordings, verified);
         arrange(&credits, titles, &editions, recordings, words)
     }
 }
@@ -154,7 +169,7 @@ impl Counted {
 /// is not only credited as a company is.
 ///
 /// Where a source has them at MusicBrainz and another at Discogs, it is the MusicBrainz
-/// ID alone. That both are one person is only taken from their name, for this album
+/// ID alone. That both are one person may only be taken from their name, for this album
 /// ([`Credited::keys`](ritornel_domain::credits::Credited::keys)), and a picture is kept
 /// for all albums. Their ID at Discogs is then the one that MusicBrainz links to. That
 /// holds where the MusicBrainz ID is none that can be used as well: they get none then.
