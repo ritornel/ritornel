@@ -32,7 +32,9 @@ fn wait_for(
         if done(cx) {
             return;
         }
-        std::thread::yield_now();
+        // GPUI unparks this thread when a task is ready, and the sweep's hub
+        // when it holds a request. Anything else is looked for again soon.
+        std::thread::park_timeout(Duration::from_millis(1));
     }
 }
 

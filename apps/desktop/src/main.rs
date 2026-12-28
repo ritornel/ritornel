@@ -958,6 +958,8 @@ mod reopen_tests {
 
         // Close MainWindow without quitting; shift the anchored album to index 28.
         close_window(main1, cx);
+        // Or this handle would keep the closed window's wall reading.
+        drop(wall1);
         assert!(cx.update(|cx| cx.windows().is_empty()));
         let wall_opens = || {
             fake.asked

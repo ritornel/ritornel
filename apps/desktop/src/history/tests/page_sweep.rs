@@ -659,6 +659,7 @@ impl Wire {
         let client = ritornel_client::Client::over_memory(send, receive).with_call_timeout(None);
         let client = Arc::new(client);
         let (hub, now) = (Arc::clone(hub), answers.clone());
+        let sweep = std::thread::current();
         crate::net::rt().spawn(async move {
             while let Some(text) = calls.recv().await {
                 let Ok(Frame::Request(req)) = Frame::decode(&text) else {
@@ -670,6 +671,7 @@ impl Wire {
                     let arrival = hub.arrive(req).arrival;
                     search.then(|| hub.release(arrival, false))
                 };
+                sweep.unpark();
                 for frame in frames.into_iter().flatten() {
                     let _ = now.send(frame).await;
                 }
