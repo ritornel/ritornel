@@ -246,9 +246,11 @@
 # Automatic disc and name matching adds 823 lines, using 15 below the cap (#1090).
 # Review suggestions, saved comparisons and client explanations add 697 lines (#1091).
 # Joining artists, copies and disc sets, reversibly, adds 2,431 lines (#1092).
+# Looking up what to play from the IDs asked for, not by reading every file, adds 6
+# in playback.
 # Reading the library once for its overview, not for each count, adds 20 in the
 # catalog.
-max_shipped_loc = 266652
+max_shipped_loc = 266658
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -762,7 +764,8 @@ shipped = true
 # Set to the count, 4 fewer now that one place reads the playing song again.
 # Set to the count: three reads that take the shared SQL for a shown cover add 5.
 # Keeping a stepped test output from going stale adds 1.
-max_loc = 11248
+# Looking tracks and files up from the IDs asked for, with those merged into them, adds 6.
+max_loc = 11254
 
 [crates."crates/ritornel-playback-alloc-test"]
 baseline_loc = 0
