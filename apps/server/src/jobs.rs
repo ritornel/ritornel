@@ -208,6 +208,9 @@ pub(crate) fn caught(
     let failure = format!("the job stopped on an error it did not expect: {why}");
     error!(job_id = %job_key.1, error = %failure, "a job panicked");
     finish(core, job_key, JobState::Failed, Some(failure));
+    // Changes that waited for this job to end may go now.
+    core.wake_watch();
+    core.wake_search_warm();
 }
 
 /// Ends a job that this run claimed, by its row and its ID.
@@ -217,15 +220,12 @@ pub(crate) fn finish(
     state: JobState,
     failure: Option<String>,
 ) {
-    let ended = until_saved(core, job_id, || {
+    let ended = until_saved(core, job_id, "a job's end", || {
         core.with_stores(|stores| stores.server().finish_job(row, state, failure.clone()))
     });
     if let Some(job) = ended {
         info!(job_id = %job_id, state = job.state.as_str(), "a job ended");
         core.publish_job(&job);
-        // Changes that waited for this job to end may go now.
-        core.wake_watch();
-        core.wake_search_warm();
     }
 }
 
@@ -234,11 +234,12 @@ const WRITE_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 /// Writes the end of a job or of its run, again and again until it is saved
 /// or the server stops: nothing else ends what this run claimed, and until
-/// it has ended no other like it can start. `None` where it was not saved,
-/// or had ended already.
+/// it has ended no other like it can start. `what` it is goes in the log.
+/// `None` where it was not saved, or had ended already.
 pub(crate) fn until_saved<T>(
     core: &Core,
     job_id: Id,
+    what: &str,
     write: impl Fn() -> Option<Result<T, Error>>,
 ) -> Option<T> {
     let mut is_logged = false;
@@ -247,13 +248,16 @@ pub(crate) fn until_saved<T>(
             Ok(saved) => return Some(saved),
             Err(Error::Invalid(_)) => return None,
             Err(failed) if !is_logged => {
-                error!(job_id = %job_id, error = %failed, "a job's end could not be saved yet");
+                error!(job_id = %job_id, error = %failed, "{what} could not be saved yet");
                 is_logged = true;
             }
             Err(_) => {}
         }
-        std::thread::sleep(WRITE_AGAIN_AFTER);
-        // The next server on this folder may have taken the job up by now.
+        if !core.is_stopping() {
+            std::thread::sleep(WRITE_AGAIN_AFTER);
+        }
+        // What a stop leaves is the next run's, which may have begun by now
+        // where this server was only dropped.
         if core.is_stopping() {
             return None;
         }
@@ -347,7 +351,12 @@ fn scan_with(
     let (row, job_id) = (job.id, job.public_id);
     let _scanning = core.enter_scan();
     info!(job_id = %job_id, kind = %job.kind, step = job.step, "a job is claimed");
-    let finish = |state, failure| finish(core, (row, job_id), state, failure);
+    let finish = |state, failure| {
+        finish(core, (row, job_id), state, failure);
+        // Changes that waited for this scan to end may go now.
+        core.wake_watch();
+        core.wake_search_warm();
+    };
     let cancel = match cancel_handle(core, row, shutdown) {
         Some(Ok(cancel)) => cancel,
         Some(Err(failed)) => return finish(JobState::Failed, Some(failed.to_string())),

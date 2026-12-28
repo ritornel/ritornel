@@ -1351,17 +1351,7 @@ mod tests {
         assert_eq!(lines.wait(Duration::ZERO, far), None);
     }
 
-    fn read_folder_device() -> (
-        Arc<Core>,
-        Arc<crate::session::Session>,
-        crate::testing::Scratch,
-        ritornel_contract::DeviceId,
-        Arc<Device>,
-    ) {
-        read_folder_device_with(None)
-    }
-
-    fn read_folder_device_with(
+    fn read_folder_device(
         hook: Option<RunHook>,
     ) -> (
         Arc<Core>,
@@ -1447,7 +1437,7 @@ mod tests {
 
     #[test]
     fn device_done_replans_unplanned_change_before_going_idle() {
-        let (core, _session, _scratch, _device_id, device) = read_folder_device();
+        let (core, _session, _scratch, _device_id, device) = read_folder_device(None);
         assert!(device.claim(DeviceActivity::Reading));
         assert!(read::read_and_plan(&core, &device).is_some());
         core.device_done(&device, None);
@@ -1546,7 +1536,7 @@ mod tests {
         use ritornel_contract::{CommandId, DeviceOnLibraryChange, Frame, Request, RequestId};
         use serde_json::json;
 
-        let (core, session, _scratch, device_id, device) = read_folder_device();
+        let (core, session, _scratch, device_id, device) = read_folder_device(None);
         assert!(device.claim(DeviceActivity::Reading));
         let initial = read::read_and_plan(&core, &device).expect("initial plan");
         assert_eq!(
@@ -1591,7 +1581,7 @@ mod tests {
         };
         use serde_json::json;
 
-        let (core, session, scratch, device_id, device) = read_folder_device();
+        let (core, session, scratch, device_id, device) = read_folder_device(None);
         let dispatch = |method: &str, params: serde_json::Value| {
             let request = Frame::Request(Request {
                 id: RequestId::Number(1),
@@ -1718,19 +1708,24 @@ mod tests {
         assert!(consumed);
     }
 
-    /// Neither a run that is stopped nor one that panics stays open, nor does its job, where
-    /// the write that ends it fails once: the device could not be synced again.
-    #[test]
-    fn end_of_a_run_that_was_not_saved_is_written_again() {
+    /// A run that is done, one that is stopped and one that panics each end as what they were,
+    /// and so do their jobs, where the write that ends them fails once.
+    #[tokio::test]
+    async fn end_of_a_run_that_was_not_saved_is_written_again() {
         use ritornel_contract::{CommandId, Frame, JobState, Request, RequestId};
         use serde_json::json;
 
-        for panics in [false, true] {
-            let hook: RunHook = Arc::new(|point| {
-                assert_ne!(point, RunPoint::EpochBegun, "a test ends the run");
+        for (outcome, state) in [
+            ("complete", JobState::Succeeded),
+            ("stopped", JobState::Canceled),
+            ("cut_off", JobState::Failed),
+        ] {
+            let hook: RunHook = Arc::new(move |point| {
+                let panics = outcome == "cut_off" && point == RunPoint::EpochBegun;
+                assert!(!panics, "a test ends the run");
                 true
             });
-            let (core, session, _scratch, device_id, device) = read_folder_device_with(Some(hook));
+            let (core, session, _scratch, device_id, device) = read_folder_device(Some(hook));
             let dispatch = |method: &str, params: serde_json::Value| {
                 let request = Frame::Request(Request {
                     id: RequestId::Number(1),
@@ -1760,7 +1755,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let job_id = job.public_id;
-            if !panics {
+            if outcome == "stopped" {
                 dispatch(
                     "jobs.cancel",
                     json!({
@@ -1789,21 +1784,22 @@ mod tests {
                 // sleep: the run is on a thread of its own, and tells only the state.
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let is_open = core
-                .with_library(|_, library| library.has_open_sync_run(device.id).unwrap())
+            let stored: Option<String> = core
+                .with_library(|_, library| {
+                    library.run_on_writer_for_test(|connection| {
+                        let sql = "SELECT outcome FROM sync_run";
+                        Ok(connection.query_row(sql, [], |row| row.get(0))?)
+                    })
+                })
+                .unwrap()
                 .unwrap();
-            assert!(!is_open, "the run is still open");
+            assert_eq!(stored.as_deref(), Some(outcome));
             assert_eq!(run_tries.load(Ordering::SeqCst), 2);
             assert_eq!(job_tries.load(Ordering::SeqCst), 2);
             let ended = core
                 .with_stores(|stores| stores.server().job(job_id).unwrap().unwrap().state)
                 .unwrap();
-            let expected = if panics {
-                JobState::Failed
-            } else {
-                JobState::Canceled
-            };
-            assert_eq!(ended, expected);
+            assert_eq!(ended, state);
         }
     }
 }

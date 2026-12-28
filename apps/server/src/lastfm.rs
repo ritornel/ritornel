@@ -1317,7 +1317,7 @@ mod enabled {
             let (row, job_id) = (job.id, job.public_id);
             let finish =
                 |state: JobState, failure: Option<String>, summary: Option<&SyncSummary>| {
-                    let finished = crate::jobs::until_saved(core, job_id, || {
+                    let finished = crate::jobs::until_saved(core, job_id, "a job's end", || {
                         core.with_stores(|stores| {
                             if let Some(summary) = summary {
                                 stores.server().save_progress(row, summed(summary))?;
@@ -1532,12 +1532,13 @@ mod enabled {
                             );
                             // A full sync asked for while this one ran: the job
                             // reads the whole history again rather than end.
-                            let ended = crate::jobs::until_saved(core, job_id, || {
-                                core.with_stores(|stores| {
-                                    stores.server().save_progress(row, summed(&summary))?;
-                                    stores.server().finish_succeeded_job(row, &job.params_json)
-                                })
-                            });
+                            let ended =
+                                crate::jobs::until_saved(core, job_id, "a job's end", || {
+                                    core.with_stores(|stores| {
+                                        stores.server().save_progress(row, summed(&summary))?;
+                                        stores.server().finish_succeeded_job(row, &job.params_json)
+                                    })
+                                });
                             match ended {
                                 Some(Ok(job)) => {
                                     info!(job_id = %job_id, state = job.state.as_str(), "a job ended");

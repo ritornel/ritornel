@@ -311,7 +311,7 @@ fn let_go(core: &Core, device: &Device, job: Id) {
     state.run = None;
     state.read = None;
     drop(state);
-    crate::jobs::until_saved(core, job, || {
+    crate::jobs::until_saved(core, job, "a run's end", || {
         core.with_library(|_, library| {
             library.close_sync_run(
                 run_of(job),
@@ -577,23 +577,21 @@ impl<'a> Run<'a> {
             self.device.state().read = None;
         }
         let why = run_error.as_ref().map(run_error_text);
-        match outcome {
-            // Recorded with the last of what it did.
-            DeviceOutcome::Complete | DeviceOutcome::FailedInPart => {}
-            _ => {
-                crate::jobs::until_saved(self.core, self.job.public_id, || {
-                    self.core.with_library(|_, library| {
-                        library.close_sync_run(
-                            self.run,
-                            outcome,
-                            run_error.clone(),
-                            self.last_step.clone(),
-                            self.write_bps,
-                        )
-                    })
-                });
-            }
-        }
+        crate::jobs::until_saved(self.core, self.job.public_id, "a run's end", || {
+            self.core.with_library(|server, library| {
+                library.close_sync_run(
+                    self.run,
+                    outcome,
+                    run_error.clone(),
+                    self.last_step.clone(),
+                    self.write_bps,
+                )?;
+                if outcome == DeviceOutcome::Complete {
+                    server.choices_carried_out(self.device.id);
+                }
+                Ok(())
+            })
+        });
         info!(device = %self.device.id, run = %self.run, ?outcome, why, "a sync has ended");
         Some((outcome, why))
     }
@@ -950,25 +948,11 @@ impl<'a> Run<'a> {
             .write_marker(authority, Marker::Root, &marker)?;
         #[cfg(any(test, feature = "test-hooks"))]
         self.at(RunPoint::MarkerWritten)?;
-        let outcome = if done.in_part {
+        Ok(if done.in_part {
             DeviceOutcome::FailedInPart
         } else {
             DeviceOutcome::Complete
-        };
-        self.library(|server, library| {
-            library.close_sync_run(
-                self.run,
-                outcome,
-                None,
-                Some(SyncStepName::Finish),
-                self.write_bps,
-            )?;
-            if outcome == DeviceOutcome::Complete {
-                server.choices_carried_out(self.device.id);
-            }
-            Ok(())
-        })?;
-        Ok(outcome)
+        })
     }
 
     /// Saves the job's counters, about once a second.
