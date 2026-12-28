@@ -52,17 +52,12 @@ pub(crate) enum RiverArtistKey {
     Nobody,
 }
 
-/// Stored display name for one river artist.
-#[derive(Default)]
-pub(crate) struct RiverArtistEntry {
-    pub(crate) name: String,
-}
-
 /// Shared artist registration state built in deterministic `heard_artist.id`
 /// order, used by both `history.stream` and `history.span(layers: artist_first_played_year)`.
 pub(crate) struct RiverArtistRegistry {
     pub(crate) index_by_key: FastHashMap<RiverArtistKey, u32>,
-    pub(crate) entries: Vec<RiverArtistEntry>,
+    /// Each artist's name as it is shown.
+    pub(crate) names: Vec<String>,
     pub(crate) first_month: Vec<i64>,
     pub(crate) ha_to_idx: IdMap<u32>,
     pub(crate) idx_to_hids: Vec<Vec<i64>>,
@@ -76,7 +71,7 @@ pub(crate) fn register_river_artists(
 ) -> RiverArtistRegistry {
     let mut index_by_key: FastHashMap<RiverArtistKey, u32> =
         FastHashMap::with_capacity_and_hasher(heard_artists.len(), Default::default());
-    let mut entries: Vec<RiverArtistEntry> = Vec::with_capacity(heard_artists.len());
+    let mut names: Vec<String> = Vec::with_capacity(heard_artists.len());
     let mut first_month: Vec<i64> = Vec::with_capacity(heard_artists.len());
     let mut idx_to_hids: Vec<Vec<i64>> = Vec::with_capacity(heard_artists.len());
     let mut ha_pairs: Vec<(i64, u32)> = Vec::with_capacity(heard_artists.len());
@@ -93,10 +88,8 @@ pub(crate) fn register_river_artists(
         let idx = match index_by_key.get(&key) {
             Some(&idx) => idx,
             None => {
-                let idx = u32::try_from(entries.len()).unwrap_or(u32::MAX - 1);
-                entries.push(RiverArtistEntry {
-                    name: info.name.clone(),
-                });
+                let idx = u32::try_from(names.len()).unwrap_or(u32::MAX - 1);
+                names.push(info.name.clone());
                 first_month.push(i64::MAX);
                 idx_to_hids.push(Vec::new());
                 index_by_key.insert(key, idx);
@@ -110,7 +103,7 @@ pub(crate) fn register_river_artists(
     }
     RiverArtistRegistry {
         index_by_key,
-        entries,
+        names,
         first_month,
         ha_to_idx: IdMap::from_pairs(ha_pairs, NO_ARTIST),
         idx_to_hids,
@@ -127,31 +120,26 @@ pub(crate) fn month_of(date: i64) -> i64 {
     (date / 10_000) * 12 + (date / 100 % 100 - 1)
 }
 
-/// Registers a canonical river artist (used by the rare unlinked fallback and
-/// Nobody paths), returning its index.
-fn intern_artist(
-    index_by_key: &mut FastHashMap<RiverArtistKey, u32>,
-    entries: &mut Vec<RiverArtistEntry>,
-    first_month: &mut Vec<i64>,
-    key: RiverArtistKey,
-    entry: RiverArtistEntry,
-    month: i64,
-) -> u32 {
-    match index_by_key.get(&key) {
-        Some(&idx) => {
-            if let Some(slot) = first_month.get_mut(idx as usize)
-                && month < *slot
-            {
-                *slot = month;
+impl RiverArtistRegistry {
+    /// Registers a canonical river artist (used by the rare unlinked fallback
+    /// and Nobody paths), returning its index.
+    fn intern(&mut self, key: RiverArtistKey, name: String, month: i64) -> u32 {
+        match self.index_by_key.get(&key) {
+            Some(&idx) => {
+                if let Some(slot) = self.first_month.get_mut(idx as usize)
+                    && month < *slot
+                {
+                    *slot = month;
+                }
+                idx
             }
-            idx
-        }
-        None => {
-            let idx = u32::try_from(entries.len()).unwrap_or(u32::MAX - 1);
-            entries.push(entry);
-            first_month.push(month);
-            index_by_key.insert(key, idx);
-            idx
+            None => {
+                let idx = u32::try_from(self.names.len()).unwrap_or(u32::MAX - 1);
+                self.names.push(name);
+                self.first_month.push(month);
+                self.index_by_key.insert(key, idx);
+                idx
+            }
         }
     }
 }
@@ -198,9 +186,7 @@ pub(crate) fn fallback_unlinked_plays(
     connection: &Connection,
     unlinked: &[(i64, i64)],
     heard_artists: &HashMap<i64, ResolvedHeardArtist>,
-    index_by_key: &mut FastHashMap<RiverArtistKey, u32>,
-    entries: &mut Vec<RiverArtistEntry>,
-    first_month: &mut Vec<i64>,
+    registry: &mut RiverArtistRegistry,
 ) -> Result<Vec<(i64, u32)>, Error> {
     let ids: Vec<i64> = unlinked.iter().map(|&(pe_id, _)| pe_id).collect();
     let json = serde_json::to_string(&ids)?;
@@ -268,14 +254,7 @@ pub(crate) fn fallback_unlinked_plays(
         if !library_artists.is_empty() {
             let mut chosen = None;
             for (cid, name) in library_artists {
-                let idx = intern_artist(
-                    index_by_key,
-                    entries,
-                    first_month,
-                    RiverArtistKey::Library(cid),
-                    RiverArtistEntry { name },
-                    month,
-                );
+                let idx = registry.intern(RiverArtistKey::Library(cid), name, month);
                 if chosen.is_none() {
                     chosen = Some(idx);
                 }
@@ -299,7 +278,7 @@ pub(crate) fn fallback_unlinked_plays(
                 .prepare_cached("SELECT id FROM heard_artist WHERE name_key = ?1")?
                 .query_row([&key], |r| r.get(0))
                 .optional()?;
-            let (artist_key_id, entry) = match existing
+            let (artist_key_id, name) = match existing
                 .and_then(|ha_id| heard_artists.get(&ha_id).map(|info| (ha_id, info)))
             {
                 Some((ha_id, info)) => {
@@ -307,41 +286,18 @@ pub(crate) fn fallback_unlinked_plays(
                         Some(cid) => RiverArtistKey::Library(cid),
                         None => RiverArtistKey::Named(ha_id),
                     };
-                    (
-                        key_id,
-                        RiverArtistEntry {
-                            name: info.name.clone(),
-                        },
-                    )
+                    (key_id, info.name.clone())
                 }
-                None => (
-                    RiverArtistKey::Fallback(key),
-                    RiverArtistEntry { name: spelling },
-                ),
+                None => (RiverArtistKey::Fallback(key), spelling),
             };
-            let idx = intern_artist(
-                index_by_key,
-                entries,
-                first_month,
-                artist_key_id,
-                entry,
-                month,
-            );
-            resolved.insert(pe_id, idx);
+            resolved.insert(pe_id, registry.intern(artist_key_id, name, month));
         }
     }
     let mut out = Vec::with_capacity(unlinked.len());
     for &(pe_id, month) in unlinked {
         let idx = match resolved.get(&pe_id) {
             Some(&idx) => idx,
-            None => intern_artist(
-                index_by_key,
-                entries,
-                first_month,
-                RiverArtistKey::Nobody,
-                RiverArtistEntry::default(),
-                month,
-            ),
+            None => registry.intern(RiverArtistKey::Nobody, String::new(), month),
         };
         out.push((month, idx));
     }
@@ -354,13 +310,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     let listener = crate::history_pages::listener_key(connection, listener)?;
 
     let heard_artists = load_heard_artists(connection)?;
-    let RiverArtistRegistry {
-        mut index_by_key,
-        mut entries,
-        mut first_month,
-        ha_to_idx,
-        idx_to_hids: _,
-    } = register_river_artists(&heard_artists);
+    let mut registry = register_river_artists(&heard_artists);
 
     let mut played: Vec<(i64, u32)> = Vec::new();
     let mut unlinked: Vec<(i64, i64)> = Vec::new();
@@ -413,9 +363,9 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
             if let (Some(link_id), Some(ha_id)) = (
                 row.get::<_, Option<i64>>(c_link)?,
                 row.get::<_, Option<i64>>(c_ha)?,
-            ) && let Some(artist_idx) = ha_to_idx.get(ha_id, NO_ARTIST)
+            ) && let Some(artist_idx) = registry.ha_to_idx.get(ha_id, NO_ARTIST)
             {
-                if let Some(slot) = first_month.get_mut(artist_idx as usize)
+                if let Some(slot) = registry.first_month.get_mut(artist_idx as usize)
                     && cur_month < *slot
                 {
                     *slot = cur_month;
@@ -448,38 +398,21 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     };
 
     if !unlinked.is_empty() {
-        let extra = fallback_unlinked_plays(
-            connection,
-            &unlinked,
-            &heard_artists,
-            &mut index_by_key,
-            &mut entries,
-            &mut first_month,
-        )?;
+        let extra = fallback_unlinked_plays(connection, &unlinked, &heard_artists, &mut registry)?;
         played.extend(extra);
     }
 
     let end =
         (i64::from(today.year) * 12 + i64::from(today.month) - 1).max(latest.unwrap_or(start));
     let months = usize::try_from(end - start + 1).unwrap_or(0);
-    let at = |month: i64| {
-        usize::try_from(month - start)
-            .ok()
-            .filter(|&at| at < months)
-    };
 
     let mut total = vec![0_u64; months];
     let mut layers: BTreeMap<i64, Layering> = BTreeMap::new();
     for (month, artist) in played {
-        let Some(slot) = at(month) else {
+        let slot = usize::try_from(month - start).unwrap_or(months);
+        let Some(&found) = registry.first_month.get(artist as usize) else {
             continue;
         };
-        let Some(&found) = first_month.get(artist as usize) else {
-            continue;
-        };
-        if found == i64::MAX {
-            continue;
-        }
         let (sums, most) = layers
             .entry(found.div_euclid(12))
             .or_insert_with(|| (vec![0; months], vec![FastHashMap::default(); months]));
@@ -508,10 +441,10 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
                     ranked.sort_unstable_by(|a, b| {
                         b.0.cmp(&a.0)
                             .then_with(|| {
-                                entries
+                                registry
+                                    .names
                                     .get(a.1 as usize)
-                                    .map(|e| e.name.as_str())
-                                    .cmp(&entries.get(b.1 as usize).map(|e| e.name.as_str()))
+                                    .cmp(&registry.names.get(b.1 as usize))
                             })
                             .then(a.1.cmp(&b.1))
                     });
@@ -520,11 +453,8 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
                         .take(NAMED)
                         .map(|(_, artist)| {
                             *sent.entry(artist).or_insert_with(|| {
-                                let name = entries
-                                    .get(artist as usize)
-                                    .map(|e| e.name.clone())
-                                    .unwrap_or_default();
-                                artists.push(name);
+                                let name = registry.names.get(artist as usize).cloned();
+                                artists.push(name.unwrap_or_default());
                                 u32::try_from(artists.len() - 1).unwrap_or(0)
                             })
                         })
