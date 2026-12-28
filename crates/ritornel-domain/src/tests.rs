@@ -5514,6 +5514,55 @@ mod artist_redirects {
     }
 
     #[test]
+    fn credit_of_its_album_gives_a_file_no_vote() {
+        let mut world = World::default();
+        world.add(by(11, "Iris Vane", None, None));
+        world.settle();
+        // An album of ten with no album artist, one file of it with an ID: the album is
+        // by that ID, and nine of its files say nothing of one.
+        for number in 1..=10 {
+            let id = (number == 1).then_some(IRIS);
+            let song = by(number, "Iris Vane", id, None).on("Low Field", None, number);
+            world.add(File {
+                path: "A/1.flac",
+                ..song
+            });
+        }
+        for number in [12, 13] {
+            world.add(by(number, "Iris Vane", Some("art-other"), None));
+        }
+        let resolution = world.settle();
+        let album = resolution
+            .releases
+            .iter()
+            .find(|of| of.title.as_deref() == Some("Low Field"));
+        let credit = &resolution.credits[album.unwrap().credit.unwrap()];
+        assert_eq!(
+            resolution.artists[credit.names[0].0].mbid.as_deref(),
+            Some(IRIS)
+        );
+        let to = Ref::Row(row(&world, "art-other"));
+        assert_eq!(redirects(&world.settle()), [(row(&world, "iris vane"), to)]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn id_that_no_credit_has_names_nobody() {
+        let mut world = World::default();
+        // Not on an album, so its album artist is nobody's credit.
+        world.add(
+            file("A/1.flac", 1)
+                .song("Song 1", "Iris Vane", 200)
+                .by("Iris Vane")
+                .with(|facts| facts.album_artist_mbids = vec![IRIS.to_owned()]),
+        );
+        let resolution = world.settle();
+        assert_eq!(resolution.artists.len(), 1);
+        assert_eq!(resolution.artists[0].mbid, None);
+        world.assert_settled();
+    }
+
+    #[test]
     fn row_with_an_id_is_not_moved_by_its_name() {
         let mut world = World::default();
         world.add(by(1, "Iris Vane", None, None));

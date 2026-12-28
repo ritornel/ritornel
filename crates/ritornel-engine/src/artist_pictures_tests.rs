@@ -496,7 +496,7 @@ fn collide(rig: &Rig) {
 }
 
 /// A manifest for `by-name/<dir>` that names its artist.
-fn named_portrait(folder: &Path, dir: &str, name: Option<&str>) {
+pub(crate) fn named_portrait(folder: &Path, dir: &str, name: Option<&str>) {
     portrait(folder, dir, "me.jpg", &jpeg(8, 8, [9, 9, 9]));
     let manifest = serde_json::json!({
         "format": 1,

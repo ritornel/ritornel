@@ -9,7 +9,7 @@ use ritornel_domain::artwork::{ArtworkRole, OwnArt};
 use ritornel_domain::library::Kind;
 use ritornel_store::{InvalidationSet, WriteScope};
 
-use crate::artist_pictures_tests::{import, jpeg, portrait};
+use crate::artist_pictures_tests::{import, jpeg, named_portrait, portrait};
 use crate::credit_tests::mp3;
 use crate::resolver_task_tests::projected_catalog_dump;
 use crate::scan_tests::Rig;
@@ -304,20 +304,23 @@ fn folder_portrait(rig: &Rig) -> Id {
     shown
 }
 
+/// An empty picture folder that is a root of the server.
+fn picture_folder(rig: &Rig) -> crate::testing::Scratch {
+    let folder = crate::testing::Scratch::new();
+    let index = r#"{"format": 1, "artists": []}"#;
+    std::fs::write(folder.path().join("index.json"), index).unwrap();
+    let path = folder.path().to_str().unwrap();
+    rig.server.add_root("artists", path).unwrap();
+    folder
+}
+
 #[test]
 fn portrait_of_a_redirected_row_is_the_survivors() {
     let mut rig = Rig::new();
     write(&mut rig, "Low Field", "Iris Vane", "Iris Vane", None);
     write(&mut rig, "Tin Weather", "Iris Vane", "Iris Vane", None);
     rig.scan();
-    let folder = crate::testing::Scratch::new();
-    std::fs::write(
-        folder.path().join("index.json"),
-        r#"{"format": 1, "artists": []}"#,
-    )
-    .unwrap();
-    let path = folder.path().to_str().unwrap();
-    rig.server.add_root("artists", path).unwrap();
+    let folder = picture_folder(&rig);
     portrait(
         folder.path(),
         "by-name/Iris Vane",
@@ -345,11 +348,130 @@ fn portrait_of_a_redirected_row_is_the_survivors() {
     // One of the artist's own goes first, for as long as there is one.
     portrait(folder.path(), IRIS, "me.jpg", &jpeg(20, 20, [200, 40, 40]));
     let counts = import(&rig, folder.path(), 0xc3).unwrap();
-    assert_eq!((counts.artists, counts.by_mbid, counts.without), (1, 1, 0));
+    assert_eq!((counts.artists, counts.by_mbid), (1, 1));
+    assert_eq!((counts.by_name, counts.without), (0, 0));
     assert_ne!(folder_portrait(&rig), by_name);
     std::fs::remove_dir_all(folder.path().join(IRIS)).unwrap();
     import(&rig, folder.path(), 0xc4).unwrap();
     assert_eq!(folder_portrait(&rig), by_name);
+}
+
+#[test]
+fn survivor_with_no_id_keeps_the_portrait_of_their_name() {
+    let mut rig = Rig::new();
+    write(&mut rig, "Low Field", "Iris Vane", "Iris Vane", None);
+    write(
+        &mut rig,
+        "Tin Weather",
+        "Moss Trio",
+        "Moss Trio",
+        Some(IRIS),
+    );
+    rig.scan();
+    let folder = picture_folder(&rig);
+    let blue = jpeg(20, 20, [40, 40, 200]);
+    portrait(folder.path(), "by-name/Iris Vane", "me.jpg", &blue);
+    merge(
+        &rig,
+        artist(&rig, "Moss Trio").0,
+        artist(&rig, "Iris Vane").0,
+    );
+    let counts = import(&rig, folder.path(), 0xc1).unwrap();
+    assert_eq!((counts.by_mbid, counts.by_name), (0, 1));
+    let by_name = folder_portrait(&rig);
+
+    // One found by the merged artist's ID is theirs, and shows where the survivor has
+    // none.
+    let red = jpeg(20, 20, [200, 40, 40]);
+    portrait(folder.path(), IRIS, "me.jpg", &red);
+    let counts = import(&rig, folder.path(), 0xc2).unwrap();
+    assert_eq!((counts.by_mbid, counts.by_name), (0, 1));
+    assert_eq!((counts.artists, counts.without), (1, 0));
+    assert_eq!(folder_portrait(&rig), by_name);
+    std::fs::remove_dir_all(folder.path().join("by-name")).unwrap();
+    let counts = import(&rig, folder.path(), 0xc3).unwrap();
+    assert_eq!((counts.by_mbid, counts.by_name), (1, 0));
+    assert_eq!((counts.dropped, counts.without), (1, 0));
+    assert_ne!(folder_portrait(&rig), by_name);
+}
+
+#[test]
+fn unreadable_portrait_counts_only_for_an_artist_with_none() {
+    let mut rig = Rig::new();
+    write(&mut rig, "Low Field", "Iris Vane", "Iris Vane", None);
+    write(&mut rig, "Tin Weather", "Moss Trio", "Moss Trio", None);
+    rig.scan();
+    let folder = picture_folder(&rig);
+    let blue = jpeg(20, 20, [40, 40, 200]);
+    portrait(folder.path(), "by-name/Iris Vane", "me.jpg", &blue);
+    portrait(folder.path(), "by-name/Moss Trio", "me.jpg", b"no picture");
+    merge(
+        &rig,
+        artist(&rig, "Moss Trio").0,
+        artist(&rig, "Iris Vane").0,
+    );
+    let counts = import(&rig, folder.path(), 0xc1).unwrap();
+    assert_eq!(
+        (counts.by_name, counts.without, counts.unreadable),
+        (1, 0, 0)
+    );
+    std::fs::remove_dir_all(folder.path().join("by-name/Iris Vane")).unwrap();
+    let counts = import(&rig, folder.path(), 0xc2).unwrap();
+    assert_eq!(
+        (counts.by_name, counts.without, counts.unreadable),
+        (0, 1, 1)
+    );
+}
+
+/// Two names that the folder makes the same are no two artists once merged, but are
+/// beside a third.
+#[test]
+fn names_of_one_artist_do_not_collide() {
+    let mut rig = Rig::new();
+    write(&mut rig, "Low Field", "Moss/Trio<", "Moss/Trio<", None);
+    write(&mut rig, "Tin Weather", "Moss?Trio<", "Moss?Trio<", None);
+    rig.scan();
+    let folder = picture_folder(&rig);
+    named_portrait(folder.path(), "by-name/Moss_Trio_", None);
+    let counts = import(&rig, folder.path(), 0xc1).unwrap();
+    assert_eq!((counts.by_name, counts.ambiguous), (0, 2));
+
+    merge(
+        &rig,
+        artist(&rig, "Moss?Trio<").0,
+        artist(&rig, "Moss/Trio<").0,
+    );
+    let counts = import(&rig, folder.path(), 0xc2).unwrap();
+    assert_eq!((counts.artists, counts.by_name), (1, 1));
+    assert_eq!((counts.without, counts.ambiguous), (0, 0));
+
+    write(&mut rig, "Salt Road", "Moss/Trio>", "Moss/Trio>", None);
+    rig.scan();
+    let counts = import(&rig, folder.path(), 0xc3).unwrap();
+    assert_eq!((counts.artists, counts.by_name), (2, 0));
+    assert_eq!((counts.without, counts.ambiguous), (2, 2));
+    // The manifest names one of the merged artist's names, and nobody else's.
+    named_portrait(folder.path(), "by-name/Moss_Trio_", Some("Moss?Trio<"));
+    let counts = import(&rig, folder.path(), 0xc4).unwrap();
+    assert_eq!((counts.artists, counts.by_name), (2, 1));
+    assert_eq!((counts.without, counts.ambiguous), (1, 1));
+
+    // It names both artists, and then only the merged one, by the name of either row.
+    let rename = |of: Id, name: &str| {
+        let request = request("library.editMetadata");
+        let edit = rig
+            .library
+            .set_metadata_edit(request, Kind::Artist, of, "name", name);
+        assert!(edit.unwrap().projected);
+    };
+    let other = artist(&rig, "Moss/Trio>").1;
+    rename(other, "Moss?Trio<");
+    let counts = import(&rig, folder.path(), 0xc5).unwrap();
+    assert_eq!((counts.by_name, counts.ambiguous), (0, 2));
+    rename(other, "Moss:Trio>");
+    rename(artist(&rig, "Moss/Trio<").1, "Moss?Trio<");
+    let counts = import(&rig, folder.path(), 0xc6).unwrap();
+    assert_eq!((counts.by_name, counts.ambiguous), (1, 1));
 }
 
 /// Catalog version 10 left a merged artist's albums on the merged row, and made two

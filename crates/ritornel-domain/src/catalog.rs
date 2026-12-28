@@ -793,23 +793,23 @@ fn track_credit(facts: &Facts) -> Option<CreditSpec> {
     )
 }
 
+/// The credit of a file's album artist, as its own tags give it.
+fn album_credit(facts: &Facts) -> Option<CreditSpec> {
+    credit(
+        &facts.album_artist,
+        &facts.album_artists,
+        &facts.album_artist_mbids,
+        facts.album_artist_sort.as_ref(),
+    )
+}
+
 /// The album artist credit of each item that has an album: its album
 /// artist tags, or else those of the rest of the album in its folder
 /// ([`adopt_credits`]), or else the track credit its folder's files of that
 /// album share ([`shared_credit`]), or else various.
 fn release_credits(items: &[&Item]) -> Vec<Option<CreditSpec>> {
-    let mut own: Vec<Option<CreditSpec>> = items
-        .iter()
-        .map(|item| {
-            let facts = &item.facts;
-            credit(
-                &facts.album_artist,
-                &facts.album_artists,
-                &facts.album_artist_mbids,
-                facts.album_artist_sort.as_ref(),
-            )
-        })
-        .collect();
+    let mut own: Vec<Option<CreditSpec>> =
+        items.iter().map(|item| album_credit(&item.facts)).collect();
     adopt_credits(items, &mut own);
     type Shared = Option<(String, Vec<CreditSpec>)>;
     let mut shared: HashMap<(&str, String), Shared> = HashMap::new();
@@ -1710,18 +1710,23 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 && to.map(artist_canon) != Some(row))
     };
 
-    // How many files give each name with each ID.
-    let mut under: HashMap<String, BTreeMap<&str, usize>> = HashMap::new();
+    // How many files give each name with the ID of a credited artist in their own
+    // tags, and not by the credit of the album they are on.
+    let mut under: HashMap<String, BTreeMap<String, usize>> = HashMap::new();
     for active in &actives {
-        let given: HashSet<(String, &str)> = [&active.track_credit, &active.release_credit]
-            .into_iter()
-            .flatten()
-            .flat_map(|spec| &spec.names)
-            .filter_map(|(key, name, _)| match key {
-                ArtistKey::Mbid(mbid) => Some((normalize(name), mbid.as_str())),
-                ArtistKey::Name(_) => None,
-            })
-            .collect();
+        let given: HashSet<(String, String)> = [
+            active.track_credit.clone(),
+            album_credit(&active.item.facts),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|spec| spec.names)
+        .filter(|(key, ..)| seen.contains_key(key))
+        .filter_map(|(key, name, _)| match key {
+            ArtistKey::Mbid(mbid) => Some((normalize(&name), mbid)),
+            ArtistKey::Name(_) => None,
+        })
+        .collect();
         for (name, mbid) in given {
             *under.entry(name).or_default().entry(mbid).or_default() += 1;
         }
@@ -1731,7 +1736,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             && let Some(ids) = under.get(name)
             && let Some((mbid, _)) = ids.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
         {
-            let target = ArtistKey::Mbid((*mbid).to_owned());
+            let target = ArtistKey::Mbid(mbid.clone());
             return may_stand_for(key, &target).then_some(target);
         }
         None
