@@ -233,8 +233,8 @@ pub async fn search(
     if terms.artist.trim().is_empty() && terms.title.trim().is_empty() {
         return Ok(None);
     }
-    let hits = source.search_releases(&terms.artist, &terms.title, Priority::Interactive);
-    let hits: Vec<_> = hits.await?.iter().map(search_hit).collect();
+    let hits = source.search_releases(&terms.artist, &terms.title, 0, Priority::Interactive);
+    let hits: Vec<_> = hits.await?.hits.iter().map(search_hit).collect();
     let found = albums_found(&album, &hits, policy.limits()).into_iter();
     let albums = found.map(|of| AlbumCandidate {
         album: ExternalId {

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use ritornel_contract::{
     AlbumRef, AlbumTile, ArtistRow, CopyRole, Credit, Format, Id, Quality, TrackCopy, TrackRow,
 };
-use ritornel_store::shown_cover;
+use ritornel_store::{folder_portrait, shown_cover};
 use rusqlite::Connection;
 
 use super::{discography, for_each_in};
@@ -134,12 +134,15 @@ pub(super) fn artists(
     let mut portraits: HashMap<i64, Option<Id>> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT a.id, p.public_uuid FROM artist a
+        concat!(
+            "SELECT a.id, p.public_uuid FROM artist a
          LEFT JOIN artwork_display ad ON ad.subject_kind = 'artist_portrait' AND ad.entity_id = a.id
-         LEFT JOIN artist_image ap ON ap.artist_id = a.id AND ap.kind = 'portrait'
          LEFT JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
-           ELSE coalesce(ap.image_id, ad.image_id) END
-         WHERE a.id IN ({}) AND (p.id IS NOT NULL OR ad.override_own = 1)",
+           ELSE coalesce(",
+            folder_portrait!("a.id"),
+            ", ad.image_id) END
+         WHERE a.id IN ({}) AND (p.id IS NOT NULL OR ad.override_own = 1)"
+        ),
         &live,
         |row| {
             portraits.insert(row.get(0)?, row.get::<_, Option<_>>(1)?.map(id));

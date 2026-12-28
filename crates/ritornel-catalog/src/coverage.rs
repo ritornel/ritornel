@@ -169,16 +169,18 @@ fn releases(connection: &Connection) -> Result<Vec<CoveredRelease>, Error> {
 fn artists(connection: &Connection) -> Result<Vec<CoveredArtist>, Error> {
     rows(
         connection,
-        "SELECT a.id, a.public_uuid, a.display_name AS name,
-                EXISTS (SELECT 1 FROM artist_image i
-                        WHERE i.artist_id = a.id AND i.kind = 'portrait') AS is_local,
+        concat!(
+            "SELECT a.id, a.public_uuid, a.display_name AS name, ",
+            ritornel_store::folder_portrait!("a.id"),
+            " IS NOT NULL AS is_local,
                 coalesce(p.override_own, 0) AS chose_portrait,
                 coalesce(h.override_own, 0) AS chose_header
          FROM artist a
          LEFT JOIN artwork_display p ON p.subject_kind = 'artist_portrait' AND p.entity_id = a.id
          LEFT JOIN artwork_display h ON h.subject_kind = 'artist_header' AND h.entity_id = a.id
          WHERE a.listed = 1
-         ORDER BY a.id DESC",
+         ORDER BY a.id DESC"
+        ),
         |row| {
             Ok(CoveredArtist {
                 row: row.get("id")?,
