@@ -294,7 +294,7 @@ Portraits, headers and the portraits of people that an album credits have a poli
 - **Without a credential.** No picture request carries one, wherever it goes. Nor does any other request that is redirected to one of these hosts.
 - **At the source's pace.** It takes its turns from the same gate as the source's other requests, rests when they do, and is sent again as they are. Discogs has one gate for credits and pictures.
 - **Of 20 MiB at most.** One whose `Content-Length` is larger is refused before any of it is read, and one without that header as soon as more has come.
-- **What came is not taken for a picture.** A `Download` does not give its bytes. `Download::decode` does, once they have decoded as a JPEG or a PNG of no more than 8,192 pixels a side and 64 MiB in memory, which is what the library's own covers may have. Its width and height are those of the picture as it is shown, turned as its EXIF says. Decoding takes a while, so it is left to the caller, who can do it off the async workers.
+- **What came is not taken for a picture.** A `Download` does not give its bytes. `Download::decode` does, once they have decoded as a JPEG or a PNG of no more than 8,192 pixels a side and 64 MiB in memory, which is what the library's own covers may have. Decoding takes a while, so it is left to the caller, who can do it off the async workers.
 
 #### Switches
 
