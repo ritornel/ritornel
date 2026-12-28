@@ -139,6 +139,14 @@ impl Plan {
         lane.push_back(task);
     }
 
+    /// The same for a stage that is planned again after each task, so that no more than the
+    /// first of a lane is ever carried out.
+    pub(crate) fn push_first(&mut self, service: &str, task: impl FnOnce() -> Task) {
+        if !self.ready.contains_key(service) {
+            self.push(service, task());
+        }
+    }
+
     pub(crate) fn waits_until(&mut self, at: Instant) {
         self.asks_at = Some(self.asks_at.map_or(at, |of| of.min(at)));
     }
@@ -212,7 +220,6 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     let mut plans: BTreeMap<Stage, Plan> = BTreeMap::new();
     let mut running = JoinSet::new();
     let mut lanes: HashMap<tokio::task::Id, Lane> = HashMap::new();
-    reconciler.attempts.load(&core).await;
     while !*stop.borrow() {
         // A listener who looks at pictures goes first.
         let is_looking = *looks.borrow_and_update() > 0;
@@ -226,6 +233,17 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             }
         }
         for (&stage, plan) in &mut plans {
+            let is_idle = plan.is_empty() && !lanes.values().any(|(of, _)| *of == stage);
+            let stores_at = core.identifying().stores_at();
+            let is_due = stores_at.is_some_and(|at| at <= Instant::now());
+            // What was decided is not kept back once nothing more is on its way.
+            if stage == Stage::Identification
+                && (is_idle || is_due)
+                && let Err(error) = identifying::store_decided(&core).await
+            {
+                warn!(%error, "what albums were identified as could not be stored yet");
+                *plan = Plan::on_hold();
+            }
             for (service, tasks) in &mut plan.ready {
                 let lane = (stage, service.clone());
                 let waits = stage == Stage::Artwork && is_looking;
@@ -238,10 +256,6 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
                 }
             }
             let is_busy = lanes.values().any(|(of, _)| *of == stage) || !plan.is_empty();
-            if stage == Stage::Identification && !is_busy {
-                // What was decided is not kept back once nothing more is on its way.
-                identifying::store_decided(&core).await;
-            }
             let doing = match plan.asks_at {
                 _ if is_busy || stage == Stage::Artwork && is_looking => Doing::Asking,
                 Some(at) => Doing::WaitingUntil(at),
@@ -249,7 +263,8 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             };
             reconciler.does(&core, stage, doing);
         }
-        let again = plans.values().filter_map(Plan::again).min();
+        let again = plans.values().filter_map(Plan::again);
+        let again = again.chain(core.identifying().stores_at()).min();
         tokio::select! {
             biased;
             () = stopped(&mut stop) => break,
@@ -276,5 +291,7 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     }
     // Each ends by itself, as nothing more is sent.
     while running.join_next().await.is_some() {}
-    identifying::store_decided(&core).await;
+    if let Err(error) = identifying::store_decided(&core).await {
+        warn!(%error, "what albums were identified as could not be stored");
+    }
 }

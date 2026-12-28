@@ -28,6 +28,8 @@ pub enum SubjectId {
     Match(Identifier),
     /// Somebody that an album credits, by their ID at a service.
     Person(String),
+    /// A listener's choice of a picture.
+    Choice(Id),
 }
 
 impl fmt::Display for SubjectId {
@@ -37,6 +39,7 @@ impl fmt::Display for SubjectId {
             Self::Artist(id) => write!(f, "artist/{id}"),
             Self::Match(of) => write!(f, "match/{}/{}", of.scheme, of.value),
             Self::Person(key) => write!(f, "person/{key}"),
+            Self::Choice(id) => write!(f, "choice/{id}"),
         }
     }
 }
@@ -56,6 +59,8 @@ pub enum Operation {
     Offers(ArtworkRole, KeyKind),
     /// One of those pictures.
     Download(ArtworkRole, KeyKind),
+    /// The picture that a listener picked.
+    Pick,
 }
 
 impl fmt::Display for Operation {
@@ -67,6 +72,7 @@ impl fmt::Display for Operation {
             Self::Links => f.write_str("links"),
             Self::Offers(role, kind) => write!(f, "offers/{}/{}", role.name(), kind.name()),
             Self::Download(role, kind) => write!(f, "download/{}/{}", role.name(), kind.name()),
+            Self::Pick => f.write_str("pick"),
         }
     }
 }
@@ -274,38 +280,63 @@ pub struct KeyFacts {
     pub references: Vec<String>,
 }
 
-/// What there is to do for a picture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PictureStep {
-    /// The album is identified first.
-    Identify,
-    /// Ask what the artist links to.
-    Learn,
-    /// Ask by the key at this place.
-    Ask(usize),
-    /// Download this picture.
-    Download(At),
-    /// Nothing. This is the picture, if there is one.
-    Done(Option<At>),
+/// What this source is asked for a picture of a subject that goes by these IDs, and by what.
+pub fn picture_need(
+    (subject, ids): (SubjectId, &BTreeSet<Identifier>),
+    provider: &str,
+    operation: Operation,
+    by: &[&str],
+) -> Need {
+    let ids = ids.iter().flat_map(|id| [&*id.scheme, &*id.value]);
+    let parts = ids.chain(by.iter().copied()).map(str::as_bytes);
+    Need {
+        subject,
+        provider: provider.to_owned(),
+        operation,
+        input_version: InputVersion::of(parts),
+    }
 }
 
 impl PictureFacts {
-    /// What is next, by what is stored alone.
-    pub fn step(&self, policy: &ArtworkPolicy, now_ms: i64) -> PictureStep {
+    /// What is next. There is one need at most, as each goes by the answer to the one before.
+    fn need(
+        &self,
+        policy: &ArtworkPolicy,
+        now_ms: i64,
+        providers: &[ProviderFacts],
+    ) -> Option<Need> {
         if self.is_unidentified {
-            return PictureStep::Identify;
+            return None;
         }
-        let learns = self.links.is_due(policy, now_ms);
-        // Who can be asked, and what is a portrait, goes by it.
-        if learns && self.links.asked_at_ms.is_none() {
-            return PictureStep::Learn;
-        }
-        let mut asked: Vec<_> = self.keys.iter().map(|key| key.asked.clone()).collect();
-        let mut step = if self.links.is_nobody {
-            NextStep::Done(None)
-        } else {
-            policy.next_step(&asked, self.own, now_ms)
+        let need = |provider: &str, operation, by: &[&str]| {
+            let of = (self.subject.clone(), &self.ids);
+            Some(picture_need(of, provider, operation, by))
         };
+        let links = self.links.provider.as_deref().filter(|key| {
+            let mut asked = providers.iter();
+            asked.any(|of| of.key == *key && of.links) && self.links.is_due(policy, now_ms)
+        });
+        let learn = || need(links?, Operation::Links, &[]);
+        // Who can be asked, and what is a portrait, goes by it.
+        if links.is_some() && self.links.asked_at_ms.is_none() {
+            return learn();
+        }
+        if self.links.is_nobody {
+            return learn();
+        }
+        let has_pictures = |key: &str| {
+            let mut asked = providers.iter();
+            asked.any(|of| of.key == key && of.pictures.contains(&self.role))
+        };
+        let asked = self.keys.iter().map(|of| match &of.asked {
+            asked if has_pictures(&asked.key.source) => asked.clone(),
+            asked => artwork::Asked {
+                key: asked.key.clone(),
+                answer: asked.answer.kept(),
+            },
+        });
+        let mut asked: Vec<_> = asked.collect();
+        let mut step = policy.next_step(&asked, self.own, now_ms);
         if step == NextStep::Wait {
             // What is waited for is still needed.
             let answers = asked.iter_mut().filter_map(|of| match &mut of.answer {
@@ -320,40 +351,21 @@ impl PictureFacts {
             step = policy.next_step(&asked, self.own, now_ms);
         }
         match step {
-            NextStep::Ask(key) => PictureStep::Ask(key),
-            NextStep::Download(at) => PictureStep::Download(at),
-            // They may be linked by now to who has a picture of them.
-            NextStep::Done(None) if learns => PictureStep::Learn,
-            NextStep::Done(at) => PictureStep::Done(at),
-            // Only for a source that could not say, of which nothing is stored to go by.
-            NextStep::Wait => PictureStep::Done(None),
-        }
-    }
-
-    /// Whom a step asks for what.
-    pub fn need(&self, step: PictureStep) -> Option<Need> {
-        let (provider, operation, by) = match step {
-            PictureStep::Learn => (self.links.provider.as_ref()?, Operation::Links, vec![]),
-            PictureStep::Ask(at) => {
+            NextStep::Ask(at) => {
                 let KeyFacts { asked, value, .. } = self.keys.get(at)?;
                 let operation = Operation::Offers(self.role, asked.key.kind);
-                (&asked.key.source, operation, vec![value])
+                need(&asked.key.source, operation, &[value])
             }
-            PictureStep::Download(At { key, offer }) => {
+            NextStep::Download(At { key, offer }) => {
                 let of = self.keys.get(key)?;
                 let operation = Operation::Download(self.role, of.asked.key.kind);
-                let by = vec![&of.value, of.references.get(offer)?];
-                (&of.asked.key.source, operation, by)
+                let by = [&*of.value, of.references.get(offer)?];
+                need(&of.asked.key.source, operation, &by)
             }
-            PictureStep::Identify | PictureStep::Done(_) => return None,
-        };
-        let ids = self.ids.iter().flat_map(|id| [&id.scheme, &id.value]);
-        Some(Need {
-            subject: self.subject.clone(),
-            provider: provider.clone(),
-            operation,
-            input_version: InputVersion::of(ids.chain(by).map(|part| part.as_bytes())),
-        })
+            // They may be linked by now to who has a picture of them.
+            NextStep::Done(None) => learn(),
+            NextStep::Done(Some(_)) | NextStep::Wait => None,
+        }
     }
 }
 
@@ -370,7 +382,7 @@ pub struct Policy<'a> {
 }
 
 /// Somebody who can be asked, and is not switched off.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderFacts {
     /// Their key.
     pub key: String,
@@ -378,6 +390,10 @@ pub struct ProviderFacts {
     pub identifies: Option<String>,
     /// What they say of who made an album.
     pub credits: Option<CreditFacts>,
+    /// Whether they say what an artist is and links to.
+    pub links: bool,
+    /// What they are asked for pictures for.
+    pub pictures: BTreeSet<ArtworkRole>,
 }
 
 /// What a service says of who made an album.
@@ -406,8 +422,7 @@ pub fn needs(
     for of in &library.pictures {
         let mut artwork = policy.artwork.iter();
         let artwork = artwork.find(|artwork| artwork.role() == of.role);
-        let step = artwork.map(|artwork| of.step(artwork, policy.now_ms));
-        let need = step.and_then(|step| of.need(step));
+        let need = artwork.and_then(|artwork| of.need(artwork, policy.now_ms, providers));
         needs.extend(need.map(|need| Need {
             subject: library.subject(need.subject),
             ..need
@@ -463,20 +478,12 @@ impl LibraryFacts {
         match of {
             SubjectId::Release(id) => SubjectId::Release(self.resolved(id)),
             SubjectId::Artist(id) => SubjectId::Artist(self.resolved(id)),
-            of @ (SubjectId::Match(_) | SubjectId::Person(_)) => of,
+            of @ (SubjectId::Match(_) | SubjectId::Person(_) | SubjectId::Choice(_)) => of,
         }
     }
 }
 
 impl MatchFacts {
-    /// What is said of the release itself, and by whom. `None` once nobody has said that there
-    /// is one, which is what editions are found by.
-    fn named_by(&self, is_asked: impl Fn(&str) -> bool) -> Option<(&str, DocumentFacts)> {
-        let mut said = self.documents.iter();
-        let (key, said) = said.find(|(key, _)| is_asked(key.as_str()))?;
-        said.is_found.then_some((key.as_str(), *said))
-    }
-
     fn needs(&self, providers: &[ProviderFacts]) -> Vec<Need> {
         let need = |provider: &ProviderFacts, operation, by: &str| Need {
             subject: SubjectId::Match(self.to.clone()),
@@ -508,7 +515,15 @@ impl MatchFacts {
             let mut asked = asked();
             asked.any(|(provider, of)| provider.key == key && of.matches.is_none())
         };
-        let release = self.named_by(|key| !is_of_editions(key));
+        // The first of them says it. What one said that is not asked any more counts last.
+        let place = |key: &str| {
+            let place = providers.iter().position(|of| of.key == key);
+            place.unwrap_or(providers.len())
+        };
+        let said = self.documents.iter().map(|(key, said)| (&**key, *said));
+        let said = said.filter(|(key, _)| !is_of_editions(key));
+        let release = said.min_by_key(|(key, _)| place(key));
+        let release = release.filter(|(_, said)| said.is_found);
         let Some(release) = release.filter(|_| names_editions) else {
             return needs;
         };

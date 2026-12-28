@@ -294,6 +294,8 @@ struct Fake {
     found: Vec<FoundRelease>,
     /// The editions of each album.
     albums: BTreeMap<String, Vec<DiscRelease>>,
+    /// How many editions of an album it lists before it knows none.
+    ends_after: Option<u32>,
     broken: Option<String>,
     /// Whether it answers with its releases in turn, whatever is asked for, as
     /// a service does that has made one release of several.
@@ -399,6 +401,7 @@ impl AlbumSource for Fake {
             };
             self.ask(&format!("editions of {}{after}", album.value), priority)?;
             let all = self.albums.get(&album.value);
+            let all = all.filter(|_| self.ends_after.is_none_or(|end| offset < end));
             Ok(all.map(|all| AlbumReleases {
                 releases: all.iter().skip(offset as usize).take(25).cloned().collect(),
                 offset,

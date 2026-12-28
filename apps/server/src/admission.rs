@@ -58,6 +58,9 @@ pub(crate) fn bind(core: &Arc<Core>) -> Result<(), ritornel_engine::Error> {
         let server = stores.server();
         let mut state = lock(&core.reconciler().availability);
         state.pauses = server.provider_pauses();
+        let now_ms = core.clock_ms();
+        let failures = server.provider_failures(now_ms)?;
+        core.reconciler().attempts.load(failures, now_ms);
         let mut bound = std::collections::BTreeSet::new();
         for (service, gate) in catalog.chain(credits).chain(pictures) {
             let Some(gate) = gate else { continue };
@@ -172,6 +175,10 @@ impl Control for Bucket {
                 .or_insert(until);
             core.lookup_hints().rests_until(until);
             core.lookups_changed();
+            // What each stage has ready may wait by now.
+            if until > Instant::now() + ritornel_source::LISTENER_WAITS {
+                core.reconciler().wake_all();
+            }
         }
         self.save(if search { "search" } else { "provider" }, until)
     }
@@ -194,5 +201,28 @@ impl Control for Bucket {
             }
         }
         Box::pin(async {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What each stage has ready may wait by now. A short wait is the gate's own.
+    #[tokio::test]
+    async fn long_wait_has_every_stage_planned_again() {
+        let (core, _scratch) = crate::testing::core();
+        let bucket = Bucket {
+            core: Arc::downgrade(&core),
+            service: "tin",
+            scope: "tin".to_owned(),
+        };
+        let mut woken = core.reconciler().woken();
+        for (seconds, is_woken) in [(5, false), (120, true)] {
+            woken.borrow_and_update();
+            let until = Instant::now() + Duration::from_secs(seconds);
+            bucket.wait(false, until).await;
+            assert_eq!(woken.has_changed().unwrap(), is_woken, "{seconds} seconds");
+        }
     }
 }

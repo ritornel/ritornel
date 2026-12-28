@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use ritornel_contract::{
-    AlbumCredits, AlbumGetParams, CreditPage, CreditProvider, Event, LibraryChange, LibraryEvent,
-    RpcError,
+    AlbumCredits, AlbumGetParams, CreditPage, CreditProvider, Event, IdentificationOutcome,
+    LibraryChange, LibraryEvent, RpcError,
 };
 use ritornel_engine::artist_links::may_have_portrait;
 use ritornel_engine::credit_page::{Counted, Words, fill, links_in, people_on};
@@ -82,9 +82,10 @@ impl Core {
                 })
             };
             let mut found = read().map_err(refused)?;
-            // It may have been identified and not be stored yet.
+            // It may have been identified and not be stored yet, or be stored since.
             if let Some((evidence, _)) = &found
-                && open(self, library, evidence.release).map_err(refused)?
+                && (open(self, library, evidence.release).map_err(refused)?
+                    || evidence.identification.outcome == IdentificationOutcome::Pending)
             {
                 found = read().map_err(refused)?;
             }
@@ -122,8 +123,9 @@ impl Core {
     fn providers(&self, album: &Matched, counted: &Counted) -> Vec<CreditProvider> {
         let editions = CREDIT_SOURCES.get(1..).unwrap_or_default().iter();
         let editions: Vec<&str> = editions.map(|known| known.key).collect();
-        let progress =
-            Glance::new(self, &counted.stored).progress_of(&editions, album, &counted.links());
+        let glance = Glance::new(self, &counted.stored, [album]);
+        let progress = glance.progress_of(&editions, album, &counted.links());
+        drop(glance);
         crate::crediting::are_damaged(self, counted.damaged.clone());
         crate::crediting::are_refuted(self, counted.stored.refuted.clone());
         if progress.is_due() {

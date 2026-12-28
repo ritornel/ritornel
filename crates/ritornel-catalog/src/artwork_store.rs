@@ -12,6 +12,7 @@ use ritornel_domain::identify::Identifier;
 use ritornel_store::{InvalidationSet, WriteScope, small_own_cover};
 use rusqlite::{Connection, OptionalExtension, named_params};
 
+use crate::artist_ids::tagged;
 use crate::artwork_decisions::{awaits_offer, has_artist_choice, project_choices};
 use crate::covers::{FetchedPicture, HAS_A_FILE, image_id, image_row};
 use crate::credit_store::{MatchIds, cover_matches};
@@ -431,6 +432,9 @@ impl ShownPicture {
 pub struct ArtworkRecord {
     /// What it is.
     pub of: SubjectState,
+    /// All IDs that it goes by: its match, or those in the tags of the artist and of
+    /// whoever was joined to them.
+    pub ids: BTreeSet<Identifier>,
     /// What sources said about it.
     pub answers: Vec<StoredAnswer>,
     /// The downloaded picture that shows.
@@ -553,6 +557,20 @@ pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<Artwor
     record_with_links(connection, of, links)
 }
 
+fn ids_of(connection: &Connection, of: &SubjectState) -> Result<BTreeSet<Identifier>, Error> {
+    let mut ids: BTreeSet<Identifier> = match &of.known_by {
+        KnownBy::Album { matched, .. } => {
+            let MatchIds { edition, album } = &matched.ids;
+            edition.iter().chain(album).cloned().collect()
+        }
+        KnownBy::Artist(id) => id.iter().cloned().collect(),
+    };
+    if let ArtworkOf::Portrait(artist) | ArtworkOf::Header(artist) = of.of {
+        ids.extend(tagged(connection, artist)?);
+    }
+    Ok(ids)
+}
+
 fn record_with_links(
     connection: &Connection,
     of: SubjectState,
@@ -639,6 +657,7 @@ fn record_with_links(
         .optional()?;
     let (is_chosen, shown) = display.unwrap_or_default();
     Ok(ArtworkRecord {
+        ids: ids_of(connection, &of)?,
         links,
         of,
         answers,

@@ -360,10 +360,17 @@ impl Rig {
         if self.running.is_some() {
             self.stop().await;
         }
-        let services = self.fakes.services(lookups, policy);
-        (self.core, self.session) = reopened(&self.core, &self.scratch, services);
+        self.open_again(lookups, policy);
         self.core
             .with_stores(|stores| stores.server().provider_failures(i64::MAX).unwrap());
+        // It reads what failed as it opens.
+        self.open_again(lookups, policy);
+    }
+
+    /// Opens its databases again at once.
+    fn open_again(&mut self, lookups: Lookups, policy: &str) {
+        let services = self.fakes.services(lookups, policy);
+        (self.core, self.session) = reopened(&self.core, &self.scratch, services);
     }
 
     fn call(&self, method: &str, params: Value) -> Value {
@@ -698,12 +705,39 @@ async fn failed_download_is_waited_for() {
     );
     assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
     assert_eq!(rig.status()["kinds"][0]["outstanding"], 1);
+    assert_eq!(rig.failures(), 1);
     rig.fakes
         .archive
         .reply("1-1200.jpg".to_owned(), 200, &[], png(RED));
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
     until("covered", || rig.source(1).is_some()).await;
     assert!(is_near(rig.colour(1).await, RED));
+    // Nothing is left of the failure.
+    rig.settled().await;
+    assert_eq!(rig.failures(), 0);
+    rig.stop().await;
+}
+
+/// That is an answer as well.
+#[tokio::test]
+async fn picture_that_is_none_after_a_failure_has_not_failed() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    fakes.has_fronts(
+        &format!("release/{}", release_id(1)),
+        &[("1", RED), ("2", GREEN)],
+    );
+    let copy = || "1-1200.jpg".to_owned();
+    fakes.archive.reply(copy(), 503, &[], "");
+    let mut rig = matched(1, fakes).await;
+    rig.start();
+    until("tried", || rig.failures() == 1).await;
+    rig.fakes.archive.reply(copy(), 404, &[], "gone");
+    rig.pass_time(HOUR + Duration::from_secs(60)).await;
+    until("covered", || rig.source(1).is_some()).await;
+    assert!(is_near(rig.colour(1).await, GREEN));
+    rig.settled().await;
+    assert_eq!(rig.failures(), 0);
     rig.stop().await;
 }
 

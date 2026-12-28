@@ -110,6 +110,31 @@ async fn album_with_more_editions_than_are_looked_at_is_no_miss() {
     assert_eq!(asked(&fake).len(), 5);
 }
 
+/// Of 50 editions it gave 25, none of which fits.
+#[tokio::test]
+async fn album_that_is_gone_after_a_page_is_no_miss() {
+    let mut fake = many_editions(50);
+    fake.ends_after = Some(25);
+    let failed = by(&Policy::shipped().unwrap(), &bare(), &fake).await;
+    assert_eq!(failed.unwrap_err().step, "search");
+    assert_eq!(
+        asked(&fake)[1..],
+        ["editions of g", "editions of g after 25"]
+    );
+}
+
+/// As when one is added while the pages are read. As many are listed as there are, and one of
+/// them is not among them.
+#[tokio::test]
+async fn edition_that_two_pages_list_is_no_miss() {
+    let mut fake = many_editions(50);
+    let listed = fake.albums.get_mut("g").unwrap();
+    listed[49] = listed[24].clone();
+    let failed = by(&Policy::shipped().unwrap(), &bare(), &fake).await;
+    assert_eq!(failed.unwrap_err().step, "search");
+    assert_eq!(asked(&fake).len(), 3);
+}
+
 #[tokio::test]
 async fn search_alone_never_attaches() {
     let fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);

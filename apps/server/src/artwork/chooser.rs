@@ -9,10 +9,11 @@ use ritornel_engine::artwork::{
 };
 use ritornel_engine::artwork_tiles::{Tiles, tiles};
 use ritornel_engine::covers::CoverError;
+use ritornel_engine::needs::{Need, Operation};
 use ritornel_engine::{LibraryStore, ServerStore};
 use tokio::time::Instant;
 
-use super::{Step, Wanted, look, one, pick_opens};
+use super::{Wanted, look, one, pick_opens};
 use crate::ArtworkRun;
 use crate::dispatch::{Core, lock};
 
@@ -144,7 +145,7 @@ fn state_of(
         }
         _ => {}
     }
-    let is_waiting = is_waiting(core, wanted, &Step::Ask(key.clone()));
+    let is_waiting = is_waiting(core, &wanted.offers_need(&by));
     match in_the_way(core, (wanted.of().role(), source), is_taken) {
         Some(state) => state,
         None if is_waiting => State::NotNow,
@@ -171,10 +172,10 @@ fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
     if wanted.links.is_some() {
         return None;
     }
-    let (_, id) = wanted.to_learn(services, core.clock_ms())?;
+    wanted.to_learn(services, core.clock_ms())?;
     let now = Instant::now();
     let opens = lock(&core.reconciler().availability).opens(now, source);
-    let is_waiting = is_waiting(core, wanted, &Step::Learn(source, id));
+    let is_waiting = is_waiting(core, &wanted.need(source, Operation::Links, &[]));
     Some(if opens == Some(now) && !is_waiting {
         State::NotAsked
     } else {
@@ -183,10 +184,8 @@ fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
 }
 
 /// Whether this failed, and is not tried again by itself yet.
-fn is_waiting(core: &Core, wanted: &Wanted, step: &Step) -> bool {
-    let services = core.services.providers.artwork.as_ref();
-    let need = services.and_then(|services| wanted.need(services, step));
-    need.is_some_and(|need| core.reconciler().attempts.until(&need).is_some())
+fn is_waiting(core: &Core, need: &Need) -> bool {
+    core.reconciler().attempts.until(need).is_some()
 }
 
 /// Why a source is not to be asked now, if it is not. `is_taken` says whether it may
@@ -227,8 +226,7 @@ fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     if looked_for.is_some_and(|tried| !tried.contains(&look::Tried::pick(pick))) {
         return ArtworkKeyState::Asking;
     }
-    let tried = lock(&core.artwork().picks).get(&pick.decision).copied();
-    if tried.is_some_and(|tried| tried.is_gone) {
+    if lock(&core.artwork().gone).contains(&pick.decision) {
         return ArtworkKeyState::NotThere;
     }
     if let Some(state) = in_the_way(core, (pick.of.role(), source), true) {

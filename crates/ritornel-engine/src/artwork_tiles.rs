@@ -390,6 +390,7 @@ mod tests {
                     known_by: KnownBy::Artist(None),
                     own_art: OwnArt::None,
                 },
+                ids: Default::default(),
                 links: None,
                 answers,
                 shown: None,

@@ -208,6 +208,8 @@ impl Rig {
         self.crash(with).await;
         self.core
             .with_stores(|stores| stores.server().provider_failures(i64::MAX).unwrap());
+        // It reads what failed as it opens.
+        self.crash(with).await;
         self.start();
     }
 

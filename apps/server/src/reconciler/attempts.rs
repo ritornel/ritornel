@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use ritornel_engine::needs::Need;
 use ritornel_engine::provider_state::{AttemptKey, Failure};
@@ -34,21 +33,14 @@ fn key_of(need: &Need) -> AttemptKey {
 }
 
 impl Attempts {
-    /// Reads what failed before the server started.
-    pub(super) async fn load(&self, core: &Arc<Core>) {
-        let read = core.run_in_flight(|core| {
-            core.with_stores(|stores| stores.server().provider_failures(core.clock_ms()))
-        });
-        let failures = match read.await.flatten() {
-            Some(Ok(failures)) => failures,
-            Some(Err(error)) => return warn!(%error, "earlier lookups that failed cannot be read"),
-            None => return,
-        };
-        let (now, now_ms) = (Instant::now(), core.clock_ms());
+    /// Takes in what failed before the server started.
+    #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+    pub(crate) fn load(&self, failures: Vec<(AttemptKey, Failure)>, now_ms: i64) {
+        let now = Instant::now();
         let mut attempts = lock(&self.0);
         attempts.extend(failures.into_iter().map(|(key, failure)| {
             let ahead = failure.retry_at_ms.saturating_sub(now_ms).max(0);
-            let ahead = Duration::from_millis(ahead.unsigned_abs());
+            let ahead = std::time::Duration::from_millis(ahead.unsigned_abs());
             let attempt = Attempt {
                 failed_at: Some(now),
                 // No clock that was set back makes it longer.
@@ -92,7 +84,8 @@ impl Attempts {
             attempts.insert(key.clone(), attempt);
             let alike =
                 |of: &AttemptKey| (&of.provider, &of.operation) == (&key.provider, &key.operation);
-            attempts.keys().filter(|of| alike(of)).count() == 1
+            let failed = attempts.iter().filter(|(_, of)| of.failed_at.is_some());
+            failed.filter(|(key, _)| alike(key)).count() == 1
         };
         // Said once of many, without what it was about.
         let (service, operation) = (&key.provider, &key.operation);
@@ -131,6 +124,9 @@ async fn record(core: &Arc<Core>, key: AttemptKey, failure: Option<Failure>) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+    use std::time::Duration;
+
     use ritornel_contract::Id;
     use ritornel_engine::needs::{InputVersion, Operation, SubjectId};
 
@@ -172,6 +168,7 @@ mod tests {
     }
 
     /// Nor does one that a clock that is right by now had far ahead.
+    #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
     #[tokio::test]
     async fn restart_reads_failures_and_waits_an_hour_at_most() {
         let (core, _scratch) = crate::testing::core();
@@ -185,7 +182,8 @@ mod tests {
             record(&core, key_of(&need(input)), Some(failure)).await;
         }
         let attempts = &core.reconciler().attempts;
-        attempts.load(&core).await;
+        let failures = core.with_stores(|stores| stores.server().provider_failures(now_ms));
+        attempts.load(failures.unwrap().unwrap(), now_ms);
         let wait = |input| attempts.until(&need(input)).map(|at| at - Instant::now());
         assert!(wait("a").unwrap() <= Duration::from_secs(60));
         let longest = wait("b").unwrap();

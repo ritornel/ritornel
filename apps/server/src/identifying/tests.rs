@@ -1501,6 +1501,84 @@ async fn album_that_is_opened_does_not_wait_to_be_stored() {
     rig.stop().await;
 }
 
+impl Rig {
+    /// What the page of the release at this place, by the plays, says that it is.
+    fn opened(&self, place: usize) -> Value {
+        let release = ritornel_contract::ReleaseId::from(self.read().releases[place].0);
+        let album = json!({"ref": {"type": "release", "id": release}});
+        self.call("albums.credits", album)["identification"]["outcome"].clone()
+    }
+}
+
+/// As while a scan goes on, which has changed others.
+#[tokio::test]
+async fn album_that_is_opened_is_stored_though_the_library_has_changed() {
+    let (rig, held, _) = two_decided().await;
+    // Nothing tells the reconciler, so the last check is of the library before.
+    rig.tamper(
+        "UPDATE library_meta SET catalog_revision = catalog_revision + 1,
+           projected_catalog_revision = projected_catalog_revision + 1",
+    );
+    assert_eq!(rig.opened(0), "nothing");
+    assert_eq!(rig.stored().len(), 1);
+    // The other waits for the next check.
+    assert_eq!(lock(&rig.core.identifying().decided).batch.len(), 1);
+    drop(held);
+    rig.look_again().await;
+    assert_eq!((rig.stored().len(), rig.asked().len()), (3, 3));
+    rig.stop().await;
+}
+
+/// Whoever read that it waits reads it again.
+#[tokio::test]
+async fn album_whose_decision_was_just_stored_is_read_again() {
+    let (rig, held, _) = two_decided().await;
+    let release = rig.read().releases[0].0;
+    let is_new = || {
+        let open = |library: &LibraryStore| open(&rig.core, library, release).unwrap();
+        rig.core.with_library(|_, library| open(library)).unwrap()
+    };
+    store_decided(&rig.core).await.unwrap();
+    assert!(is_new());
+    drop(held);
+    rig.settled().await;
+    rig.stop().await;
+}
+
+/// A lookup that takes long keeps none of those before it.
+#[tokio::test]
+async fn decisions_are_stored_after_30_seconds_whatever_is_under_way() {
+    let (rig, held, _) = two_decided().await;
+    let second = Duration::from_secs(1);
+    decided_since(&rig, Instant::now() + second - STORE_EVERY);
+    // So that it sees by when they are due.
+    rig.core.reconciler().wake(Stage::Credits);
+    rig.pass_time(second).await;
+    until("stored", || rig.stored().len() == 2).await;
+    assert_eq!(rig.asked().len(), 3);
+    drop(held);
+    rig.settled().await;
+    rig.stop().await;
+}
+
+/// They are kept, and tried again.
+#[tokio::test]
+async fn decisions_that_cannot_be_stored_are_not_lost() {
+    let (rig, held, _) = two_decided().await;
+    rig.tamper(
+        "CREATE TRIGGER broken BEFORE INSERT ON release_identification
+         BEGIN SELECT RAISE(ABORT, 'broken'); END",
+    );
+    drop(held);
+    until("put off", || rig.waits_until().is_some()).await;
+    assert_eq!(rig.stored().len(), 0);
+    rig.tamper("DROP TRIGGER broken");
+    rig.pass_time(STORE_EVERY).await;
+    until("stored", || rig.stored().len() == 3).await;
+    assert_eq!(rig.asked().len(), 3);
+    rig.stop().await;
+}
+
 /// Each decision is stored if its own release is as it was.
 #[tokio::test]
 async fn library_that_changes_costs_a_batch_only_what_changed() {

@@ -593,6 +593,60 @@ mod asking {
         rig.stop().await;
     }
 
+    /// What failed by the IDs of before holds nothing back, neither once two artists are one
+    /// nor once they are two again.
+    #[tokio::test]
+    async fn joined_artist_is_asked_for_by_all_of_their_ids() {
+        let other = release_id(77);
+        let mut rig = Rig::over(Fakes::start(), ON, "", |music| {
+            write_by(music, "Low Tide", "Wren Calloway", Some(ARTIST));
+            write_by(music, "High Tide", "Wren C.", Some(&other));
+        });
+        let db = rusqlite::Connection::open(rig.scratch.path().join("data/library.db")).unwrap();
+        let artist = |mbid: &str| {
+            let of = "SELECT a.id, a.public_uuid FROM artist a JOIN artist_key k
+                      ON k.artist_id = a.id WHERE k.key_value = ?1";
+            let row =
+                |row: &rusqlite::Row<'_>| Ok((row.get::<_, i64>(0)?, Id::from_bytes(row.get(1)?)));
+            db.query_row(of, [mbid], row).unwrap()
+        };
+        let ((stays, id), (goes, _)) = (artist(ARTIST), artist(&other));
+        let needed = |rig: &Rig| {
+            let of = ArtworkOf::Portrait(id);
+            let record = rig
+                .core
+                .with_library(|_, library| library.artwork_record(of));
+            let wanted = Wanted::new(record.unwrap().unwrap().unwrap());
+            let need = wanted.need("musicbrainz", Operation::Links, &[]);
+            (wanted.record.ids.len(), need)
+        };
+        let waits = |rig: &Rig, need| rig.core.reconciler().attempts.until(need).is_some();
+        let fail = async |rig: &Rig, need: &Need| {
+            let attempts = &rig.core.reconciler().attempts;
+            attempts.failed(&rig.core, need, "timeout".to_owned()).await;
+        };
+        let (ids, alone) = needed(&rig);
+        assert_eq!(ids, 1);
+        fail(&rig, &alone).await;
+        db.execute(
+            "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             VALUES (?1, 'artist', ?2, 1)",
+            [goes, stays],
+        )
+        .unwrap();
+        let (ids, joined) = needed(&rig);
+        assert_eq!(ids, 2);
+        assert_ne!(joined, alone);
+        assert!(!waits(&rig, &joined));
+        fail(&rig, &joined).await;
+        rig.open_again(ON, "");
+        assert!(waits(&rig, &joined));
+        db.execute("DELETE FROM entity_successor WHERE entity_id = ?1", [goes])
+            .unwrap();
+        // It is what failed first, and not what failed by both.
+        assert_eq!(needed(&rig), (1, alone));
+    }
+
     /// What they have stands for nobody, or is none at all.
     #[tokio::test]
     async fn artist_with_no_id_of_their_own_is_not_counted() {
@@ -635,8 +689,8 @@ mod asking {
             done.send(plan.ready.values().flatten().count())
         });
         let planned = planned.recv_timeout(Duration::from_secs(60));
-        // The portrait and the header.
-        assert_eq!(planned.expect("never planned"), 2);
+        // The portrait, and the header after it.
+        assert_eq!(planned.expect("never planned"), 1);
         rig.start();
         rig.settled().await;
         assert_eq!(rig.fakes.asked_about_artists()[0], 2);

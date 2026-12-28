@@ -731,20 +731,8 @@ async fn by_search(
     let mut releases: Vec<Candidate> = Vec::new();
     for found in likely {
         let album = external(&found.album);
-        let mut listed = Vec::new();
-        // An album without any is one that is gone.
-        while let Some(page) = source
-            .album_releases(&album, count(&listed), Priority::Background)
-            .await?
-        {
-            let is_empty = page.releases.is_empty();
-            listed.extend(page.releases);
-            let is_over = count(&listed) >= page.count;
-            if is_over || is_empty || count(&listed) >= MOST_LISTED {
-                *is_whole &= is_over;
-                break;
-            }
-        }
+        let (listed, is_all) = editions_of(source, &album).await?;
+        *is_whole &= is_all;
         let listed = listed
             .iter()
             .map(|of| disc_candidate(of, source.page(&of.edition)));
@@ -770,8 +758,35 @@ async fn by_search(
 /// How many editions of an album a search by its names looks at, or a page more.
 const MOST_LISTED: u32 = 100;
 
-fn count(listed: &[DiscRelease]) -> u32 {
-    u32::try_from(listed.len()).unwrap_or(u32::MAX)
+/// The editions of an album, page by page, and whether those are all that it has. An album
+/// that is gone has none. A list that ends early, or that skips or repeats an edition, is
+/// not all.
+async fn editions_of(
+    source: &dyn AlbumSource,
+    album: &ExternalId,
+) -> Result<(Vec<DiscRelease>, bool), Error> {
+    let (mut listed, mut seen) = (Vec::new(), BTreeSet::new());
+    let (mut offset, mut is_all) = (0, true);
+    loop {
+        let page = source.album_releases(album, offset, Priority::Background);
+        let Some(page) = page.await? else {
+            return Ok((listed, offset == 0));
+        };
+        is_all &= page.offset == offset;
+        let given = u32::try_from(page.releases.len()).unwrap_or(u32::MAX);
+        offset = offset.saturating_add(given);
+        for release in page.releases {
+            if seen.insert(release.edition.clone()) {
+                listed.push(release);
+            } else {
+                is_all = false;
+            }
+        }
+        let is_over = offset >= page.count;
+        if is_over || given == 0 || offset >= MOST_LISTED {
+            return Ok((listed, is_all && is_over));
+        }
+    }
 }
 
 /// An edition as a search tells of it.

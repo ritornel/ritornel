@@ -17,8 +17,13 @@ fn shipped() -> identify::Policy {
     identify::Policy::shipped().unwrap()
 }
 
-/// MusicBrainz, which does all, and Discogs, which has editions.
+/// MusicBrainz, Discogs, which has editions, and those that have pictures.
 fn providers() -> Vec<ProviderFacts> {
+    let pictures = |key: &str| ProviderFacts {
+        key: key.to_owned(),
+        pictures: ArtworkRole::ALL.into(),
+        ..ProviderFacts::default()
+    };
     let credits = |version, matches: Option<&str>| {
         let matches = matches.map(str::to_owned);
         Some(CreditFacts { version, matches })
@@ -28,12 +33,17 @@ fn providers() -> Vec<ProviderFacts> {
             key: "musicbrainz".to_owned(),
             identifies: Some("reader 1".to_owned()),
             credits: credits(7, Some(RELEASE)),
+            links: true,
+            ..ProviderFacts::default()
         },
         ProviderFacts {
             key: "discogs".to_owned(),
-            identifies: None,
             credits: credits(3, None),
+            ..ProviderFacts::default()
         },
+        pictures("coverartarchive"),
+        pictures("itunes"),
+        pictures("fanarttv"),
     ]
 }
 
@@ -311,6 +321,22 @@ mod credits {
         assert!(needs(None).is_empty());
     }
 
+    /// Not the first by its name.
+    #[test]
+    fn release_is_named_by_the_first_of_the_providers() {
+        let absent = DocumentFacts {
+            is_found: false,
+            ..SAID
+        };
+        let mut library = of(Some(SAID), None);
+        let documents = &mut library.matches[0].documents;
+        documents.insert("atlas".to_owned(), absent);
+        let needs = asked_with(&library, &shipped(), &providers()[..2]);
+        assert_eq!(told(&needs), ["discogs editions"]);
+        let by_musicbrainz = only(asked(&of(Some(SAID), None)));
+        assert_eq!(only(needs), by_musicbrainz);
+    }
+
     #[test]
     fn id_of_another_service_is_asked_about_nowhere() {
         let mut other = of(None, None);
@@ -489,6 +515,45 @@ mod pictures {
             ..links(Some(1), true)
         };
         assert_eq!(needed(portrait(nobody, fanart(Answer::Unasked))), [""; 0]);
+    }
+
+    /// What it had before shows, and the next in the order of the policy is asked.
+    #[test]
+    fn nobody_is_asked_for_pictures_who_is_not_there() {
+        let archive = |answer| key("coverartarchive", KeyKind::Release, answer);
+        let names = || key("itunes", KeyKind::Names, Answer::Unasked);
+        let needed = |keys, without: &str| {
+            let mut providers = providers();
+            providers.retain(|of| of.key != without);
+            told(&asked_with(&of(cover(keys)), &shipped(), &providers))
+        };
+        let next = ["itunes offers/album_cover/names"];
+        for answer in [Answer::Unasked, one(Picture::Pending)] {
+            assert_eq!(
+                needed(vec![archive(answer), names()], "coverartarchive"),
+                next
+            );
+        }
+        let stored = archive(one(Picture::Stored));
+        assert_eq!(needed(vec![stored, names()], "coverartarchive"), [""; 0]);
+        assert_eq!(needed(vec![names()], "itunes"), [""; 0]);
+    }
+
+    /// Nor is it waited for.
+    #[test]
+    fn links_that_nobody_can_say_are_not_needed() {
+        let links = LinkFacts {
+            provider: Some("musicbrainz".to_owned()),
+            ..LinkFacts::default()
+        };
+        let facts = of(portrait(
+            links,
+            vec![key("fanarttv", KeyKind::Artist, Answer::Unasked)],
+        ));
+        let mut providers = providers();
+        providers[0].links = false;
+        let needs = asked_with(&facts, &shipped(), &providers);
+        assert_eq!(told(&needs), ["fanarttv offers/artist_portrait/artist"]);
     }
 
     /// Artists that are joined or split have other IDs, and their albums the same files.

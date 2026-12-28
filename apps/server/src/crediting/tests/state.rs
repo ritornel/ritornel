@@ -468,12 +468,23 @@ async fn album_that_is_played_most_comes_first() {
 impl Rig {
     /// The releases that are to be asked about now, in order.
     fn queue(&self) -> Vec<Id> {
-        let queue = self.plan().ready.into_values().flatten();
-        let queue = queue.map(|task| match task {
-            Task::Credit(album) => album.matched.release,
-            other => panic!("{other:?}"),
-        });
-        queue.collect()
+        let services = self.core.services.providers.credits.as_ref().unwrap();
+        let attempts = &self.core.reconciler().attempts;
+        let (mut queue, mut passed) = (Vec::new(), Vec::new());
+        // Each is the first once those before it are not to be asked for now.
+        while let Some(task) = self.plan().ready.into_values().flatten().next() {
+            let Task::Credit(album) = task else {
+                panic!("{task:?}");
+            };
+            let there = lock(&self.core.crediting().there);
+            let need = services.need(&*album.source, &album.matched, &there);
+            attempts.put_off(need.as_ref().unwrap(), Instant::now() + HOUR);
+            passed.extend(need);
+            queue.push(album.matched.release);
+        }
+        let now = Instant::now();
+        passed.iter().for_each(|need| attempts.put_off(need, now));
+        queue
     }
 }
 
@@ -1035,6 +1046,39 @@ async fn recovery_that_spends_the_quota_goes_on_after_it() {
     }
     rig.pass_time(Duration::from_secs(121)).await;
     until("recovered", || (1..=3).all(|n| rig.editions(n).is_some())).await;
+    rig.stop().await;
+}
+
+/// MusicBrainz names another edition while the first is asked about.
+#[tokio::test]
+async fn editions_are_chosen_by_the_release_as_it_is_by_then() {
+    let mut rig = Rig::new(1, With::Token);
+    let first = edition(1, 1);
+    let held = rig.discogs.hold(first);
+    // One that is made by the first is never written, not even to be made again.
+    rig.tamper(&format!(
+        r#"CREATE TRIGGER superseded BEFORE INSERT ON credit_album
+           WHEN NEW.documents_json LIKE '%"{first}","linked":true%'
+           BEGIN SELECT RAISE(ABORT, 'superseded'); END"#
+    ));
+    rig.start();
+    until("asked", || !rig.asked_discogs().is_empty()).await;
+    let named = described(1, &[format!("release/{}", edition(1, 2))]);
+    rig.musicbrainz.release(&release_id(1), &named);
+    let services = rig.core.services.providers.credits.clone().unwrap();
+    let to = rig.read().albums.remove(0).to;
+    let source = services.of_release(&to).unwrap();
+    let asked = external(&to);
+    let said = source.release_credits(&asked, Priority::Background).await;
+    let description = source.credit_description();
+    let said = documents("musicbrainz", description, &to, said.unwrap().as_ref());
+    rig.core
+        .with_library(|_, library| store(library, said).unwrap());
+    drop(held);
+    until("chosen", || rig.editions(1).is_some()).await;
+    assert_eq!(rig.linked_edition(), Some(edition(1, 2)));
+    rig.settled(1).await;
+    assert!(is_complete(&rig));
     rig.stop().await;
 }
 

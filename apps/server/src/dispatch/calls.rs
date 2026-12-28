@@ -672,12 +672,13 @@ impl Core {
         }
         // Each of them, as far as one message has room.
         let mut left = MOST_IN_A_DETAIL.saturating_sub(json_bytes(&detail)?);
+        let mut after = 0;
         loop {
-            let after = detail.failed_items.len();
             let items = stores.server.failed_job_items(found.id, after, LISTED);
             let items = items.map_err(stored)?;
             let is_last = items.len() < LISTED as usize;
-            for (item, why) in items {
+            for (row, item, why) in items {
+                after = row;
                 let item = JobItem { item, detail: why };
                 let bytes = json_bytes(&item)? + 1;
                 if bytes > left {

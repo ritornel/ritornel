@@ -21,7 +21,6 @@ use ritornel_engine::needs::{self, LibraryFacts, Need, ProviderFacts, SubjectId}
 use ritornel_engine::{Error, Id, LibraryStore};
 use ritornel_source::{AlbumSource, CreditSource, DiscSource, ExternalId, SubjectSource};
 use tokio::time::Instant;
-use tracing::warn;
 
 use crate::dispatch::{Core, lock, stopped};
 use crate::reconciler::{Plan, Stage, Task, on_library};
@@ -166,7 +165,7 @@ struct LastCheck {
 #[derive(Debug, Default)]
 struct Decided {
     batch: Arc<BTreeMap<Id, StoredDecision>>,
-    /// When the first of them was made.
+    /// When the first of them was made, or when they could not be stored last.
     since: Option<Instant>,
     /// The releases whose decision was stored since the last check.
     stored: BTreeSet<Id>,
@@ -189,6 +188,13 @@ impl Identifying {
             .map(|of| (of.mark, Arc::clone(&of.pending)))
     }
 
+    /// When what is decided so far is to be stored, whatever is still under way.
+    pub(crate) fn stores_at(&self) -> Option<Instant> {
+        let decided = lock(&self.decided);
+        let since = decided.since.filter(|_| !decided.batch.is_empty());
+        since.map(|since| since + STORE_EVERY)
+    }
+
     /// Whether this is still to be found out of a release: nothing was decided since of
     /// the same evidence. Then `decided` is given what was, before the library can be
     /// checked again.
@@ -206,50 +212,92 @@ impl Identifying {
     }
 }
 
+/// How often an album that is opened is read again to store its decision, where the library
+/// changes each time.
+const OPEN_TRIES: usize = 3;
+
 /// Stores what was decided about the album that somebody opens, so that nobody reads that
-/// it waits to be looked up. Says whether that was so. What is decided of it from now on is
-/// stored at once.
+/// it waits to be looked up. Says whether anything was decided of late, so that what was read
+/// before may be otherwise. What is decided of it from now on is stored at once.
 pub(crate) fn open(core: &Core, library: &LibraryStore, release: Id) -> Result<bool, Error> {
     let identifying = core.identifying();
     lock(&identifying.opened).replace(release);
-    let is_decided = lock(&identifying.decided).batch.contains_key(&release);
-    if is_decided {
-        store_batch(core, library)?;
+    if !lock(&identifying.decided).has(release) {
+        return Ok(false);
     }
-    Ok(is_decided)
+    for _ in 0..OPEN_TRIES {
+        if store_batch(core, library)? {
+            break;
+        }
+        // The library has changed since it was checked, as while a scan runs. What was decided
+        // of files that are as they were stands all the same.
+        let Some((checked, _)) = identifying.pending() else {
+            break;
+        };
+        let Some(read) = library.identifiable()? else {
+            break;
+        };
+        let decision = lock(&identifying.decided).batch.get(&release).cloned();
+        let Some(decision) = decision else {
+            break;
+        };
+        let of = read.releases.iter().find(|(id, _)| *id == release);
+        let evidence = of.map(|(_, evidence)| evidence.hashes()).transpose()?;
+        let is_same = evidence == Some(decision.evidence);
+        let batch = Arc::new([(release, decision)].into());
+        if !is_same || store_at(core, library, (read.mark, checked), batch)? {
+            break;
+        }
+    }
+    Ok(true)
 }
 
-/// Stores the decisions made so far, all together, unless the library has changed since it
-/// was read. Then the next check says which of them stand.
-fn store_batch(core: &Core, library: &LibraryStore) -> Result<(), Error> {
+/// Stores the decisions made so far, all together. Says whether none is left of them: not
+/// when the library has changed since it was checked. Then the next check says which of them
+/// stand.
+fn store_batch(core: &Core, library: &LibraryStore) -> Result<bool, Error> {
     let identifying = core.identifying();
     let Some((mark, _)) = identifying.pending() else {
-        return Ok(());
+        return Ok(true);
     };
     let batch = Arc::clone(&lock(&identifying.decided).batch);
-    if batch.is_empty() || !library.store_decisions(mark, Arc::clone(&batch))? {
-        return Ok(());
+    Ok(batch.is_empty() || store_at(core, library, (mark, mark), batch)?)
+}
+
+/// Stores these decisions if the library is still at this mark. The last check was at the
+/// other.
+fn store_at(
+    core: &Core,
+    library: &LibraryStore,
+    (mark, last): (Mark, Mark),
+    batch: Arc<BTreeMap<Id, StoredDecision>>,
+) -> Result<bool, Error> {
+    let identifying = core.identifying();
+    if !library.store_decisions(mark, Arc::clone(&batch))? {
+        return Ok(false);
     }
     let checked = lock(&identifying.checked);
     let mut decided = lock(&identifying.decided);
     // A later check has read them itself.
-    if checked.as_ref().is_some_and(|of| of.mark == mark) {
+    if checked.as_ref().is_some_and(|of| of.mark == last) {
         decided.stored.extend(batch.keys());
     }
     // One of them may be another by now.
     Arc::make_mut(&mut decided.batch).retain(|release, of| batch.get(release) != Some(of));
     decided.since = decided.since.filter(|_| !decided.batch.is_empty());
-    Ok(())
+    Ok(true)
 }
 
-/// Stores what there is, as nothing more is on its way.
-pub(crate) async fn store_decided(core: &Arc<Core>) {
-    if lock(&core.identifying().decided).batch.is_empty() {
-        return;
+/// Stores what there is. Where that cannot be done now it is due again after as long.
+pub(crate) async fn store_decided(core: &Arc<Core>) -> Result<(), Error> {
+    {
+        let mut decided = lock(&core.identifying().decided);
+        if decided.batch.is_empty() {
+            return Ok(());
+        }
+        decided.since = Some(Instant::now());
     }
-    if let Err(error) = on_library(core, store_batch).await {
-        warn!(%error, "what albums were identified as could not be stored yet");
-    }
+    on_library(core, store_batch).await.map(drop)
 }
 
 /// A release to identify.
@@ -278,7 +326,7 @@ pub(crate) fn plan(core: &Core, policy: &Policy) -> Result<Plan, Error> {
     let providers = [ProviderFacts {
         key: online.key().to_owned(),
         identifies: Some(online.versions.reader.clone()),
-        credits: None,
+        ..ProviderFacts::default()
     }];
     let policy = needs::Policy {
         identification: Some(policy),
@@ -427,11 +475,9 @@ pub(crate) async fn carry(core: &Arc<Core>, release: Release) -> Result<bool, Er
             attempts.answered(core, &need).await;
             let is_due = identifying.if_open(id, hashes, |decided| {
                 Arc::make_mut(&mut decided.batch).insert(id, decision);
-                let since = *decided.since.get_or_insert_with(Instant::now);
+                decided.since.get_or_insert_with(Instant::now);
                 // Read last, so that whoever opens it finds it here or has it stored.
-                *lock(&identifying.opened) == Some(id)
-                    || decided.batch.len() >= STORE_AT
-                    || since.elapsed() >= STORE_EVERY
+                *lock(&identifying.opened) == Some(id) || decided.batch.len() >= STORE_AT
             });
             // The files may be others by now, or a listener may have said what they are.
             let Some(is_due) = is_due else {

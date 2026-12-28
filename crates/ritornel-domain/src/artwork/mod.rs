@@ -208,6 +208,25 @@ pub enum Answer {
     NotNow,
 }
 
+impl Answer {
+    /// What is left of it once nobody may be asked: the pictures that are stored. No other
+    /// can be had.
+    pub fn kept(&self) -> Self {
+        let offers = match self {
+            Self::There(offers) => &offers[..],
+            Self::Unasked | Self::NotThere { .. } | Self::NotNow => &[],
+        };
+        let offers = offers.iter().map(|of| Offered {
+            picture: match of.picture {
+                Picture::Stored => Picture::Stored,
+                Picture::Pending | Picture::Dropped | Picture::NotNow => Picture::Dropped,
+            },
+            size: of.size,
+        });
+        Self::There(offers.collect())
+    }
+}
+
 /// A picture that a source told of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Offered {

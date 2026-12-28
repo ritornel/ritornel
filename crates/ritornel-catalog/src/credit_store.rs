@@ -486,7 +486,16 @@ impl Catalog {
 
     /// The document about this, if there is one.
     pub fn credit_document(&self, of: &Subject) -> Result<Option<Document>, Error> {
-        self.read(|connection| Ok(document(connection, of)?.map(|(document, _)| document)))
+        let document = self.credit_document_as_asked(of)?;
+        Ok(document.map(|(document, _)| document))
+    }
+
+    /// The same with what was asked for it, which is of one revision with it.
+    pub fn credit_document_as_asked(
+        &self,
+        of: &Subject,
+    ) -> Result<Option<(Document, Asked)>, Error> {
+        self.read(|connection| document(connection, of))
     }
 
     /// Stores what sources said. What was read once stays, for as long as
@@ -535,16 +544,24 @@ impl Catalog {
 
     /// Stores which documents of a source were chosen for the albums with this
     /// match, in place of the choice before. Its revision stays when they are the
-    /// same, as nothing that is made from them changes.
+    /// same, as nothing that is made from them changes. Nothing is stored, and it says so,
+    /// where the document that it was `made_by` is not at that revision any more.
     pub fn store_credit_choice(
         &self,
-        to: Identifier,
-        source: String,
+        to: &Identifier,
+        source: &str,
         choice: Choice,
-    ) -> Result<(), Error> {
-        self.write_credits(move |write| {
-            write
-                .connection()
+        made_by: Option<(Subject, i64)>,
+    ) -> Result<bool, Error> {
+        let (to, source) = (to.clone(), source.to_owned());
+        let stored = self.write_credits(move |write| {
+            let connection = write.connection();
+            if let Some((of, rev)) = made_by
+                && document(connection, &of)?.is_none_or(|(_, asked)| asked.rev != rev)
+            {
+                return Err(Error::Unchanged);
+            }
+            connection
                 .prepare_cached(
                     "INSERT INTO credit_album
                        (match_scheme, match_value, source, documents_json, basis, rev)
@@ -562,7 +579,12 @@ impl Catalog {
                     write.rev(),
                 ))?;
             Ok(())
-        })
+        });
+        match stored {
+            Ok(()) => Ok(true),
+            Err(Error::Unchanged) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn write_credits(

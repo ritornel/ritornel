@@ -351,7 +351,12 @@ async fn editions_are_blocked_without_a_release() {
         assert_eq!(*lock(&rig.core.crediting().looked_at), None, "{state}");
         rig.old_reader("musicbrainz");
         rig.crash(With::Token).await;
-        assert_eq!(states(&credits(&rig, &release)), ["waiting", "waiting"]);
+        // A failure is known from the start.
+        let after = match state {
+            "failed" => ["failed", "blocked"],
+            _ => ["waiting", "waiting"],
+        };
+        assert_eq!(states(&credits(&rig, &release)), after);
     }
 }
 
@@ -438,7 +443,7 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
         let to = rig.read().albums.remove(0).to;
         let put = |library: &LibraryStore| {
             store(library, documents.to_vec()).unwrap();
-            library.store_credit_choice(to, "press".to_owned(), choice)
+            library.store_credit_choice(&to, "press", choice, None)
         };
         let put = rig.core.with_library(|_, library| put(library));
         put.unwrap().unwrap();
@@ -472,7 +477,7 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
             .core
             .with_library(|_, library| {
                 let (read, there) = super::super::read(&rig.core, library).unwrap();
-                let glance = Glance::new(&rig.core, &there);
+                let glance = Glance::new(&rig.core, &there, &read.albums);
                 let told = glance.progress_of(&["discogs"], &read.albums[0], &[]);
                 told.states()
             })
