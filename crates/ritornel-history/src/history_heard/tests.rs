@@ -3,7 +3,6 @@
 //! not have, a song credited to two artists, two namesakes, and a record
 //! bought later.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ritornel_contract::{HeardAlbum, HeardArtist, HeardListParams, HeardOrder};
@@ -423,38 +422,6 @@ fn plays_of<'a>(artists: &'a [HeardArtist], name: &str) -> Vec<(&'a str, u64, bo
             )
         })
         .collect()
-}
-
-#[test]
-fn records_of_an_artist_are_theirs_and_those_of_artists_merged_into_them() {
-    let rig = rig();
-    rig.record(&["Odile Castellan"], "Harbour", &["Night Ferry"]);
-    rig.record(&["O. Castellan"], "Breakwater", &["Low Tide"]);
-    rig.record(&["Calla Brandt"], "Paper Lanterns", &["Lantern"]);
-    let scoped = request("test.merge").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
-    let merged = rig.library.write(scoped, |write| {
-        let connection = write.connection();
-        connection.execute_batch(
-            "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
-             SELECT a.id, 'artist', b.id, 1 FROM artist a, artist b
-             WHERE a.display_name = 'O. Castellan' AND b.display_name = 'Odile Castellan'",
-        )?;
-        let mut statement = connection.prepare(
-            "SELECT id FROM artist WHERE id NOT IN (SELECT entity_id FROM entity_successor)
-             ORDER BY id",
-        )?;
-        let mut found = Vec::new();
-        for artist in statement.query_map([], |row| row.get(0))? {
-            let records = crate::history_heard::records_of(connection, artist?)?;
-            let titles: BTreeSet<String> = records.into_iter().map(|(title, _)| title).collect();
-            found.push(format!("{titles:?}"));
-        }
-        Ok(found.join(" "))
-    });
-    assert_eq!(
-        merged.unwrap().result_json,
-        r#"{"breakwater", "harbour"} {"paper lanterns"}"#
-    );
 }
 
 #[test]

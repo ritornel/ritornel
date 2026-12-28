@@ -288,25 +288,14 @@ pub(crate) fn only(found: Option<&Vec<i64>>) -> Option<i64> {
     }
 }
 
-/// An artist's records with files or that a play was heard from, as each
-/// version's title's key and the record.
+/// The records of an artist not merged into another, and of those merged into
+/// them, with files or that a play was heard from, as each version's title's
+/// key and the record.
 pub(crate) fn records_of(
     connection: &Connection,
     artist: i64,
 ) -> Result<Vec<(String, i64)>, Error> {
-    let mut statement = connection.prepare_cached(&records_of_sql())?;
-    let records = statement
-        .query_map([artist], |row| {
-            Ok((album_key(&row.get::<_, String>(1)?), row.get(0)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    Ok(records)
-}
-
-/// What [`records_of`] asks of an artist who is not merged into another:
-/// the records credited to them or to an artist merged into them.
-pub(crate) fn records_of_sql() -> String {
-    format!(
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT DISTINCT r.release_group_id, r.display_title FROM release r
          JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
          WHERE acn.artist_id IN (
@@ -315,7 +304,13 @@ pub(crate) fn records_of_sql() -> String {
            AND r.display_title IS NOT NULL
            AND ({REACHED_RELEASE_SQL} OR r.release_group_id IN (
                   SELECT release_group_id FROM heard_album WHERE release_group_id IS NOT NULL))"
-    )
+    ))?;
+    let records = statement
+        .query_map([artist], |row| {
+            Ok((album_key(&row.get::<_, String>(1)?), row.get(0)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(records)
 }
 
 /// The record whose title has this key, when exactly one has it.
