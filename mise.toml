@@ -33,19 +33,25 @@ run = "scripts/install.sh"
 [tasks.check]
 description = "Run everything CI runs"
 run = [
-    { task = "fmt" },
+    # First, because it may bring a lockfile up to date, which `budgets` and
+    # `licenses` read as it stands.
     { task = "deps" },
-    { task = "sleeps" },
-    { task = "build-version" },
-    { task = "contract-version" },
-    { task = "commit-trailers" },
-    { task = "budgets" },
-    { task = "clippy-config" },
-    { task = "schema-check" },
-    { task = "icons-check" },
-    { task = "pr-summary-tests" },
+    # These build nothing, so they run side by side. The rest share Cargo's
+    # build lock and follow one at a time.
+    { tasks = [
+        "fmt",
+        "sleeps",
+        "build-version",
+        "contract-version",
+        "commit-trailers",
+        "budgets",
+        "clippy-config",
+        "schema-check",
+        "icons-check",
+        "pr-summary-tests",
+        "licenses",
+    ] },
     { task = "docs" },
-    { task = "licenses" },
     { task = "lint" },
     { task = "test" },
     { task = "shipped-server" },
