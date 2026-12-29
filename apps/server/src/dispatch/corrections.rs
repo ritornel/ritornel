@@ -21,6 +21,11 @@ use super::{Core, Stores, command_write, fingerprint, lock, revision};
 use crate::providers::Providers;
 use crate::session::Session;
 
+fn scan_is_running() -> RpcError {
+    let why = "a scan is running: answer once it has finished";
+    RpcError::new(ErrorCode::Unavailable, why).with_reason(ErrorReason::ScanRunning)
+}
+
 /// Why MusicBrainz is not asked for a listener who asks: it or all providers are switched
 /// off, or this build has no client for it.
 pub(super) fn musicbrainz_off(providers: &Providers) -> RpcError {
@@ -284,11 +289,7 @@ impl Core {
         })?;
         match replayed {
             Some(written) => Ok(Some(answered_response(CurationApply::NAME, written)?)),
-            None => Err(RpcError::new(
-                ErrorCode::Unavailable,
-                "a scan is running: answer once it has finished",
-            )
-            .with_reason(ErrorReason::ScanRunning)),
+            None => Err(scan_is_running()),
         }
     }
 
@@ -472,7 +473,13 @@ impl Core {
         };
         let request = command_write::<LibraryEditMetadata>(params.command_id, params, session)?;
         let field = params.field.as_stored();
+        let is_first_scan = stores.server.is_first_scan_running().map_err(refused)?;
         let projected = self.library(stores, |library| {
+            // It would resolve half an album, and could then stay with another.
+            let replayed = library.replayed_curation_now(&request).map_err(refused)?;
+            if is_first_scan && replayed.is_none() {
+                return Err(scan_is_running());
+            }
             match &params.value {
                 Some(value) => library.set_metadata_edit(request, kind, entity, field, value),
                 None => library

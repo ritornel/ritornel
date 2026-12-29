@@ -67,7 +67,7 @@ pub struct ScanSettings {
     pub batch_files: usize,
     /// Threads that read and hash files.
     pub threads: usize,
-    /// The fewest files that a library's first scan records before it shows
+    /// The fewest files that a library's first scan reads before it shows
     /// their albums ([`FirstScan`]).
     pub show_files: usize,
     /// The most that is held of what was read of files that may have moved,
@@ -292,16 +292,15 @@ impl Linked {
 }
 
 /// How much a library's first scan shows on the way. An early resolve sees part
-/// of what is added, and can give one album the ID of another. So a later scan
-/// shows what it reads at its end, and a first scan resolves nothing early of
-/// its own accord once a person has chosen something by an ID. A correction
-/// shows what is recorded by then, in any scan.
-#[derive(Debug)]
-pub(crate) struct FirstScan {
-    /// The files with audio that the catalog shows.
-    pub shown: usize,
-    /// Those that were recorded since.
-    pub waiting: usize,
+/// of what is added, and can give one album the ID of another. So nothing is
+/// shown early once the library is used: when it holds a play or anything that a
+/// person chose. The end of the scan then resolves it all, and matches the plays.
+#[derive(Debug, Default)]
+struct FirstScan {
+    /// The files that the catalog showed when it was last looked at.
+    shown: usize,
+    /// How far the queue had been read then.
+    read: usize,
 }
 
 /// About how much memory a payload holds.
@@ -700,12 +699,7 @@ impl ScanRun {
         if resolved {
             dirty = false;
         }
-        let first = server.is_first_scan(job.id)?.then_some(FirstScan {
-            shown: 0,
-            waiting: 0,
-        });
-        // What an earlier try showed may have imported plays to match still.
-        dirty |= first.is_some();
+        let first = server.is_first_scan_running()?.then(FirstScan::default);
         Ok(Self {
             job,
             source,
@@ -1014,15 +1008,20 @@ impl ScanRun {
         Ok(())
     }
 
+    /// How many more files a first scan is to read before it may show them. No
+    /// other scan ever does.
+    fn still_due(&self) -> usize {
+        self.first.as_ref().map_or(usize::MAX, |first| {
+            let enough = first.shown.max(self.settings.show_files).max(1);
+            enough.saturating_sub(self.cursor - first.read)
+        })
+    }
+
     /// Where the batch to read now ends in the queue: in a first scan, between
     /// two albums once what was read is to be shown.
     fn batch_end(&self) -> usize {
         let end = (self.cursor + self.settings.batch_files.max(1)).min(self.queue.len());
-        let due = self.first.as_ref().map_or(usize::MAX, |first| {
-            let due = first.shown.saturating_sub(first.waiting);
-            due.max(self.settings.show_files).max(1)
-        });
-        (self.cursor.saturating_add(due)..=end)
+        (self.cursor.saturating_add(self.still_due().max(1))..=end)
             .find(|at| self.is_between_albums(*at))
             .unwrap_or(end)
     }
@@ -1034,32 +1033,38 @@ impl ScanRun {
         at.checked_sub(1).and_then(album) != album(at)
     }
 
-    /// Shows the albums that a first scan has recorded, once they have as many
-    /// files as those shown. The end shows it all again, so nothing more is
+    /// Shows the albums that a first scan has recorded, once it has read as many
+    /// files as are shown. The end shows it all again, so nothing more is
     /// shown early when less than that is still to be read, or if it fails.
     fn show(&mut self, library: &Catalog) -> Result<(), Error> {
+        if self.still_due() > 0 || !self.is_between_albums(self.cursor) {
+            return Ok(());
+        }
         let left = self.queue.len() - self.cursor;
-        let first = self.first.take();
-        let Some(mut first) = first.filter(|first| left >= first.shown + first.waiting) else {
+        self.first = None;
+        let files = library.first_files()?;
+        let Some((mut shown, waiting)) = files.filter(|(shown, waiting)| left >= shown + waiting)
+        else {
             return Ok(());
         };
-        let enough = first.shown.max(self.settings.show_files).max(1);
-        if first.waiting >= enough && self.is_between_albums(self.cursor) {
-            if library.first_files()?.is_none() {
-                return Ok(());
-            }
+        // A few files without audio among them are no reason to wait.
+        if 2 * waiting >= shown.max(1) {
             let request = WriteRequest {
                 method: CATALOG_PROJECT_METHOD,
                 command: None,
                 client: None,
             };
-            let Ok(shown) = library.resolve_with(request, self.cancel.clone()) else {
-                return Ok(());
-            };
-            self.count(shown.map(|(_, resolved)| resolved).unwrap_or_default());
-            first.shown += std::mem::take(&mut first.waiting);
+            match library.resolve_with(request, self.cancel.clone()) {
+                Ok(done) => self.count(done.map(|(_, done)| done).unwrap_or_default()),
+                Err(error) => {
+                    tracing::warn!(%error, "the end of the scan shows what was read so far");
+                    return Ok(());
+                }
+            }
+            shown += waiting;
         }
-        self.first = Some(first);
+        let read = self.cursor;
+        self.first = Some(FirstScan { shown, read });
         Ok(())
     }
 
@@ -1304,9 +1309,6 @@ impl ScanRun {
         let known = &self.known;
         self.queue
             .sort_by_key(|file| !known.contains_key(&file.path));
-        if self.first.is_some() {
-            self.first = library.first_files()?;
-        }
         for (path, why) in &walked.skipped {
             self.failed
                 .push((path.clone(), "skipped", format!("{{\"reason\":\"{why}\"}}")));
@@ -1423,11 +1425,6 @@ impl ScanRun {
         if ops.is_empty() {
             self.summary = counted;
             return Ok(());
-        }
-        if let Some(first) = &mut self.first {
-            let has_audio =
-                |op: &&RecordOp| matches!(op, RecordOp::New(file) if file.audio.is_some());
-            first.waiting += ops.iter().filter(has_audio).count();
         }
         self.verify_root()?;
         let request = self.next_step();

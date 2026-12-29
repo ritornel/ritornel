@@ -488,7 +488,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use ritornel_contract::{CONTRACT_VERSION, Frame, Id, Request, RequestId};
+    use ritornel_contract::{
+        CONTRACT_VERSION, ErrorReason, Frame, Id, ReleaseId, Request, RequestId, RpcError,
+    };
     use ritornel_engine::{JobState, ScanSettings};
     use serde_json::{Value, json};
 
@@ -496,7 +498,7 @@ mod tests {
     use crate::dispatch::Core;
     use crate::session::{Session, SessionGrant};
 
-    fn call(core: &Core, session: &Session, method: &str, params: Value) -> Value {
+    fn ask(core: &Core, session: &Session, method: &str, params: Value) -> Result<Value, RpcError> {
         let request = Frame::Request(Request {
             id: RequestId::Number(1),
             method: method.to_owned(),
@@ -505,7 +507,11 @@ mod tests {
         let Some(Frame::Response(response)) = core.dispatch(session, request) else {
             panic!("a request gets a response");
         };
-        response.outcome.unwrap()
+        response.outcome
+    }
+
+    fn call(core: &Core, session: &Session, method: &str, params: Value) -> Value {
+        ask(core, session, method, params).unwrap()
     }
 
     fn id(byte: u8) -> Id {
@@ -551,6 +557,45 @@ mod tests {
         );
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
         (session, job_id)
+    }
+
+    #[test]
+    fn edits_wait_for_the_first_scan_alone() {
+        let (core, scratch) = crate::testing::core();
+        let root = scratch.path().join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("track.flac"), b"not real audio").unwrap();
+        let (session, _) = start_scan(&core, &root);
+        // No such album: an edit that is let through finds none.
+        let is_refused = |byte| {
+            let edit = json!({
+                "commandId": CommandId::from(id(byte)),
+                "target": { "type": "release", "releaseId": ReleaseId::from(id(0x77)) },
+                "field": "album",
+                "value": "Edited",
+            });
+            let refused = ask(&core, &session, "library.editMetadata", edit).unwrap_err();
+            refused.reason() == Some(ErrorReason::ScanRunning)
+        };
+        let scan = |boot, command: u8| {
+            let claimed = core.with_stores(|stores| stores.server().claim_job(id(boot)).unwrap());
+            let mut refused = Vec::new();
+            let stop = Arc::new(AtomicBool::new(false));
+            let settings = ScanSettings::default();
+            scan_with(&core, claimed.flatten().unwrap(), settings, &stop, |_| {
+                refused.push(is_refused(command));
+            });
+            refused
+        };
+        assert!(scan(0xb0, 0x40).into_iter().all(|refused| refused));
+        assert!(!is_refused(0x41));
+        let sources = call(&core, &session, "sources.list", json!({}));
+        let again = json!({
+            "commandId": CommandId::from(id(0x42)),
+            "sourceId": sources["sources"][0]["sourceId"],
+        });
+        call(&core, &session, "library.scan", again);
+        assert!(!scan(0xb1, 0x43).into_iter().any(|refused| refused));
     }
 
     /// `library.coverage` is provisional until then, and nothing else tells.

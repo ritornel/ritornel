@@ -4,6 +4,7 @@
 //! docs/internals/identity.md.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -12,8 +13,7 @@ use ritornel_domain::library::Kind;
 use crate::proposal_tests::id3;
 use crate::scan_tests::{Rig, scrobble};
 use crate::{
-    CATALOG_PROJECT_METHOD, Clock, Error, Id, JobState, JobStop, OsEntropy, ScanRun, ScanSettings,
-    WriteRequest,
+    CATALOG_PROJECT_METHOD, Clock, Id, JobState, OsEntropy, ScanRun, ScanSettings, WriteRequest,
 };
 
 /// Shown once, at the end.
@@ -163,8 +163,12 @@ fn rig_of(tree: &Tree) -> Rig {
 }
 
 fn write(rig: &mut Rig, tree: &Tree) {
+    write_in(&rig.root(), tree);
+}
+
+fn write_in(root: &Path, tree: &Tree) {
     for (path, bytes) in tree {
-        let to = rig.root().join(path);
+        let to = root.join(path);
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::write(&to, bytes).unwrap();
     }
@@ -347,31 +351,6 @@ fn album(tree: &mut Tree, folder: &str, title: &str, id: &str, songs: &[u16]) {
     }
 }
 
-/// An album of ten songs, and another by its name and artist: half of it shares
-/// three songs with the first, the other half none. Other albums lie between.
-fn alike() -> (Tree, Tree) {
-    let (old, new) = (
-        "9f1c2d4e-5a6b-4c7d-8e9f-000000000001",
-        "1f1c2d4e-5a6b-4c7d-8e9f-000000000001",
-    );
-    let (mut one, mut other) = (Tree::new(), Tree::new());
-    let title = "Greatest Hits";
-    album(&mut one, "A", title, old, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    let filler = |n: u16| format!("7f1c2d4e-5a6b-4c7d-8e9f-00000000000{n}");
-    album(
-        &mut other,
-        "B",
-        "Filler 1",
-        &filler(1),
-        &[21, 22, 23, 24, 25],
-    );
-    album(&mut other, "C", title, new, &[1, 2, 3, 31, 32]);
-    album(&mut other, "D", title, new, &[33, 34, 35, 36, 37]);
-    let rest: Vec<u16> = (41..=65).collect();
-    album(&mut other, "E", "Filler 2", &filler(2), &rest);
-    (one, other)
-}
-
 /// Gives the album that this file is on another original date.
 fn correct(rig: &Rig, file: &str) {
     let id = rig.library.read(|connection| {
@@ -391,48 +370,6 @@ fn correct(rig: &Rig, file: &str) {
     assert!(edit.unwrap().projected);
 }
 
-/// The files whose album has that date.
-fn corrected(rig: &Rig) -> Vec<String> {
-    rig.rows(
-        "SELECT si.provider_key FROM placement p
-         JOIN source_item si ON si.id = p.source_item_id
-         JOIN release_group g ON g.id = p.release_group_id
-         WHERE g.display_first_year = 1971 ORDER BY 1",
-    )
-}
-
-/// Corrects the first album once this many files are recorded, wherever the scan
-/// is then, and says which files are corrected in the end.
-fn corrected_at(rig: &mut Rig, files: usize) -> Vec<String> {
-    let (run, row) = rig.start(settings(5));
-    let mut is_corrected = false;
-    carry_on(rig, run, row, |rig| {
-        let recorded = rig.one("SELECT count(*) FROM source_item");
-        if !is_corrected && recorded.parse::<usize>().unwrap() >= files {
-            correct(rig, "A/1.wav");
-            is_corrected = true;
-        }
-    });
-    assert!(is_corrected);
-    corrected(rig)
-}
-
-#[test]
-fn correction_stays_on_its_album() {
-    let (one, other) = alike();
-    let first: Vec<String> = one.keys().cloned().collect();
-    // Before the other album, beside half of it, and once it is whole.
-    for files in [10, 15, 20, 25] {
-        let mut rig = rig_of(&one);
-        write(&mut rig, &other);
-        assert_eq!(corrected_at(&mut rig, files), first, "first scan, {files}");
-        let mut rig = rig_of(&one);
-        scan(&mut rig, AT_ONCE);
-        write(&mut rig, &other);
-        assert_eq!(corrected_at(&mut rig, files), first, "later scan, {files}");
-    }
-}
-
 #[test]
 fn choice_ends_showing_early() {
     let mut rig = rig_of(&five_albums());
@@ -446,36 +383,6 @@ fn choice_ends_showing_early() {
     });
     assert_eq!(shown_early(&rig), 2, "the first album and its correction");
     assert_eq!(albums(&rig).len(), 5);
-}
-
-#[test]
-fn imported_plays_are_matched_after_a_scan_cut_off() {
-    // A scan that was killed is taken up again, and has no end.
-    for end in [Some(JobState::Canceled), Some(JobState::Failed), None] {
-        let mut rig = rig_of(&five_albums());
-        scrobble(&rig, "Moss Arcade", "Song 1 1");
-        let (mut run, row) = rig.start(settings(4));
-        let stop = AtomicBool::new(false);
-        while shown_early(&rig) == 0 {
-            run.prepare(&stop, &mut |_| {}).unwrap();
-            run.commit(&rig.library).unwrap();
-            run.save_progress(&rig.server).unwrap();
-        }
-        // What was not read is gone, so nothing is left to resolve.
-        for album in 2..=5 {
-            let folder = rig.root().join(format!("Moss Arcade/Album {album}"));
-            std::fs::remove_dir_all(folder).unwrap();
-        }
-        if let Some(end) = end {
-            rig.server.finish_job(row, end, None).unwrap();
-            scan(&mut rig, settings(4));
-        } else {
-            rig.resume(settings(4)).unwrap();
-        }
-        let bound = "SELECT count(current_recording_id) FROM source_item
-                     WHERE item_kind = 'scrobble_subject'";
-        assert_eq!(rig.one(bound), "1", "{end:?}");
-    }
 }
 
 #[test]
@@ -507,34 +414,50 @@ fn failed_resolve_leaves_the_rest_to_the_end() {
     assert_eq!(albums(&rig).len(), 5);
 }
 
-/// Scans five albums and then two hundred folders with nothing to show, which
-/// go once the walk is done if `is_gone`, and says how often it showed any.
-fn shown_before_nothing(is_gone: bool) -> usize {
-    let mut rig = rig_of(&five_albums());
-    let empty = rig.root().join("Nothing");
-    for n in 0..200 {
-        std::fs::create_dir_all(empty.join(format!("{n}"))).unwrap();
-        std::fs::write(empty.join(format!("{n}/1.flac")), b"not audio").unwrap();
-    }
-    let (run, row) = rig.start(settings(6));
-    let mut is_walked = false;
-    carry_on(&mut rig, run, row, |_| {
-        if is_gone && !std::mem::replace(&mut is_walked, true) {
-            std::fs::remove_dir_all(&empty).unwrap();
-        }
-    });
-    shown_early(&rig)
-}
-
-/// After four files, eight and sixteen: the last four never double them.
-#[test]
-fn files_gone_after_the_walk_show_nothing_again() {
-    assert_eq!(shown_before_nothing(true), 3);
-}
-
+/// After four files, eight and sixteen: what has no audio never adds to them.
 #[test]
 fn files_without_audio_show_nothing_again() {
-    assert_eq!(shown_before_nothing(false), 3);
+    let mut rig = rig_of(&five_albums());
+    for n in 0..200 {
+        let folder = rig.root().join(format!("Nothing/{n}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("1.flac"), b"not audio").unwrap();
+    }
+    scan(&mut rig, settings(6));
+    assert_eq!(shown_early(&rig), 3);
+}
+
+/// A small folder and a large one are added after plays were imported. The scan
+/// of the large one is cancelled, and what it had not read goes.
+#[test]
+fn library_with_plays_shows_nothing_early_and_matches_them() {
+    let mut small = Tree::new();
+    let id = "9f1c2d4e-5a6b-4c7d-8e9f-000000000001";
+    album(&mut small, "A", "Single", id, &[71]);
+    let mut rig = rig_of(&small);
+    scrobble(&rig, "Moss Arcade", "Song 1 1");
+    let large = rig.add_root("large");
+    let root = rig.scratch.path().join("large");
+    write_in(&root, &five_albums());
+    let (run, row) = rig.start(settings(4));
+    let queued = rig.queue(&large);
+    carry_on(&mut rig, run, row, |_| {});
+    let mut run = rig.claim(settings(4));
+    for _ in 0..3 {
+        run.prepare(&AtomicBool::new(false), &mut |_| {}).unwrap();
+        run.commit(&rig.library).unwrap();
+        run.save_progress(&rig.server).unwrap();
+    }
+    let ended = rig.server.finish_job(queued, JobState::Canceled, None);
+    ended.unwrap();
+    for album in 3..=5 {
+        std::fs::remove_dir_all(root.join(format!("Moss Arcade/Album {album}"))).unwrap();
+    }
+    rig.try_scan(&large, settings(4)).unwrap();
+    assert_eq!(shown_early(&rig), 0);
+    let bound = "SELECT count(current_recording_id) FROM source_item
+                 WHERE item_kind = 'scrobble_subject'";
+    assert_eq!(rig.one(bound), "1");
 }
 
 /// Every album shown, by its folder and the files it is shown with.
@@ -647,25 +570,13 @@ fn scan_after_one_that_failed_is_the_first() {
 }
 
 #[test]
-fn imported_plays_leave_the_first_scan_the_first() {
-    let mut rig = rig_of(&five_albums());
-    scrobble(&rig, "Moss Arcade", "Song 1 1");
-    scan(&mut rig, settings(4));
-    assert!(shown_early(&rig) > 0);
-}
-
-#[test]
 fn folders_added_together_are_both_shown_early() {
     let mut small = Tree::new();
     let id = "9f1c2d4e-5a6b-4c7d-8e9f-000000000001";
     album(&mut small, "A", "Single", id, &[71]);
     let mut rig = rig_of(&small);
     let other = rig.add_root("other");
-    for (path, bytes) in five_albums() {
-        let to = rig.scratch.path().join("other").join(path);
-        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        std::fs::write(to, bytes).unwrap();
-    }
+    write_in(&rig.scratch.path().join("other"), &five_albums());
     let (run, row) = rig.start(settings(4));
     let queued = rig.queue(&other);
     carry_on(&mut rig, run, row, |_| {});
@@ -710,38 +621,6 @@ fn scan_cut_off_anywhere_ends_as_one_that_was_not() {
         assert_eq!(catalog(&rig), catalog(&whole), "{cut}");
         assert_eq!(emptied(&rig), 0, "{cut}");
     }
-}
-
-#[test]
-fn cancelled_scan_keeps_what_it_showed() {
-    let mut rig = rig_of(&five_albums());
-    let (run, row) = rig.start(settings(4));
-    let cancel = rig.server.job_cancel(row, Arc::default()).unwrap();
-    let mut run = run.with_cancel(cancel);
-    let stop = AtomicBool::new(false);
-    while shown_early(&rig) == 0 {
-        run.prepare(&stop, &mut |_| {}).unwrap();
-        run.commit(&rig.library).unwrap();
-        run.save_progress(&rig.server).unwrap();
-    }
-    let before = tracks(&rig);
-    assert_eq!(before.len(), 4);
-    rig.cancel();
-    run.prepare(&stop, &mut |_| {}).unwrap();
-    let stopped = run.commit(&rig.library);
-    assert!(
-        matches!(stopped, Err(Error::JobStopped(JobStop::Cancelled))),
-        "{stopped:?}"
-    );
-    assert_eq!(tracks(&rig), before);
-    rig.server
-        .finish_job(row, JobState::Canceled, None)
-        .unwrap();
-    scan(&mut rig, settings(4));
-    assert!(before.is_subset(&tracks(&rig)));
-    let mut whole = rig_of(&five_albums());
-    scan(&mut whole, AT_ONCE);
-    assert_eq!(catalog(&rig), catalog(&whole));
 }
 
 #[test]

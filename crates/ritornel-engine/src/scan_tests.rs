@@ -187,15 +187,6 @@ impl Rig {
         crate::ScanRun::open(job, &self.server, &self.library, settings).unwrap()
     }
 
-    /// Asks for the newest job to be cancelled.
-    pub(crate) fn cancel(&mut self) {
-        let (command, job) = (self.command(), self.server.jobs(1).unwrap().remove(0));
-        let cancelled = self
-            .server
-            .cancel_job(command, "jobs.cancel", job.public_id);
-        assert!(cancelled.unwrap().is_some());
-    }
-
     /// Claims the queued job under a new run of the server and carries it
     /// on to its end.
     pub(crate) fn resume(&mut self, settings: ScanSettings) -> Result<ScanSummary, Error> {

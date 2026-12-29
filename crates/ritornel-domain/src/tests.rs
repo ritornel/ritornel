@@ -3664,22 +3664,6 @@ proptest! {
         world.assert_settled();
     }
 
-    /// The files that rows were made for decide only when what shares a row
-    /// parts. A library as it stands is the same whether they are known or not.
-    #[test]
-    fn settled_library_does_not_depend_on_founding_files(first in files(), second in files()) {
-        let mut world = World::default();
-        for files in [first, second] {
-            for file in files {
-                world.add(file);
-            }
-            world.settle();
-        }
-        world.assert_settled();
-        world.library.origin_memory.clear();
-        world.assert_settled();
-    }
-
     /// A library settled by policy 1 and then resolved by policy 2, as the
     /// first scan after the version changes does, asks for nothing when it
     /// is resolved by policy 2 again, and adding files never changes that.

@@ -48,11 +48,8 @@ pub(crate) fn read(root: &Path, rel: &str, name: &str, cap: u64) -> std::io::Res
 pub(crate) fn album_folder(audio: &str) -> &str {
     let folder = folder_of(audio);
     let name = file_name(folder);
-    if disc_folder(name) || disc_of_folder(name).is_some() {
-        folder_of(folder)
-    } else {
-        folder
-    }
+    let is_disc = disc_folder(name) || disc_of_folder(name).is_some();
+    if is_disc { folder_of(folder) } else { folder }
 }
 
 fn disc_folder(name: &str) -> bool {
