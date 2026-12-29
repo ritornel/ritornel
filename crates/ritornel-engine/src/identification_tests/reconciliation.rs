@@ -196,6 +196,15 @@ fn library_with_no_matches_is_left_as_it_is() {
     }
 }
 
+/// A new library stays at the revision that it was made at.
+#[test]
+fn look_is_not_noted_without_files() {
+    let rig = Rig::new();
+    let revision = rig.revision();
+    assert!(!reconcile(&rig.library, &attaching("")).unwrap());
+    assert_eq!(rig.revision(), revision);
+}
+
 mod disc_sets {
     use super::*;
 
