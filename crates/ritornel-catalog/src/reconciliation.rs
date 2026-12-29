@@ -23,6 +23,7 @@ use crate::identification_store::{StoredDecision, decision_about};
 use crate::library_store::Write;
 use crate::match_decisions::by_hand;
 use crate::resolver_task::{Plan, ResidentCatalog, load_files, reset_answers_for_undo, versions};
+use crate::scan_store::VERSIONS_SETTING;
 use crate::{Catalog, Error, WriteRequest};
 
 /// The scheme of an album at MusicBrainz.
@@ -413,18 +414,21 @@ impl Catalog {
     }
 
     fn beyond_last_look(&self, policy: &MatchPolicy) -> Result<Option<Looked>, Error> {
-        let (EvidenceMark(evidence), catalog, last) = self.read_snapshot(|connection| {
-            let (catalog, last): (i64, Option<String>) = connection.query_row(
+        let (EvidenceMark(evidence), (catalog, last)) = self.read_snapshot(|connection| {
+            // Another version projects the catalog again at no other revision of it, and
+            // records its versions as it does.
+            let catalog_and_last: ([i64; 2], Option<String>) = connection.query_row(
                 "SELECT catalog_revision,
-                        (SELECT value_json FROM library_setting WHERE key = ?1)
+                        coalesce((SELECT rev FROM library_setting WHERE key = ?1), 0),
+                        (SELECT value_json FROM library_setting WHERE key = ?2)
                  FROM library_meta WHERE id = 1",
-                [LOOKED_SETTING],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                [VERSIONS_SETTING, LOOKED_SETTING],
+                |row| Ok(([row.get(0)?, row.get(1)?], row.get(2)?)),
             )?;
-            Ok((evidence_mark(connection)?, catalog, last))
+            Ok((evidence_mark(connection)?, catalog_and_last))
         })?;
         let now = format!(
-            r#"{{"program":"{}","policy":"{}","versions":{},"catalog":{catalog},"evidence":{evidence:?}}}"#,
+            r#"{{"program":"{}","policy":"{}","versions":{},"catalog":{catalog:?},"evidence":{evidence:?}}}"#,
             env!("CARGO_PKG_VERSION"),
             policy.recorded_version(),
             versions(RESOLVER_VERSION),

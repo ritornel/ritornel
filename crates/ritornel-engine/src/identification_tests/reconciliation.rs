@@ -337,6 +337,34 @@ mod disc_sets {
         assert_eq!(titles(&rig), ["Tin Weather"]);
     }
 
+    /// It projects the catalog by its own rules and this one does so again, which moves no
+    /// revision of the catalog.
+    #[tokio::test]
+    async fn start_looks_again_after_another_version_ran() {
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        let before = catalog(&rig);
+        let of_other = "UPDATE library_setting
+             SET value_json = json_set(value_json, '$.catalog', 10), rev = ?1
+             WHERE key = 'identity.versions'";
+        let scoped = request().scoped(
+            ritornel_store::WriteScope::Arbitrary,
+            ritornel_store::InvalidationSet::NONE,
+        );
+        let written = rig.library.write(scoped, move |write| {
+            let changed = write.connection().execute(of_other, [write.rev()])?;
+            Ok(changed.to_string())
+        });
+        assert_eq!(written.unwrap().result_json, "1");
+        rig.restart();
+        assert!(rig.library.catch_up_catalog_unbounded().unwrap().projected);
+        assert_eq!(catalog(&rig), before);
+        let policy = attaching("");
+        assert!(rig.library.unreconciled(&policy).unwrap().is_some());
+        assert!(!join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
     #[tokio::test]
     async fn stop_leaves_a_look_to_the_next_start() {
         let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
