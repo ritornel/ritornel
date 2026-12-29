@@ -131,6 +131,9 @@ pub(crate) struct Artwork {
     cropper: crop::Cropper,
     /// Image IDs from earlier crop rules. Replacements have new IDs.
     pub(crate) old_crops: OnceLock<HashSet<Id>>,
+    /// Missing originals are left alone until restart. One crop can have
+    /// several sources, and the displayed image still needs its old ID.
+    missing_originals: Mutex<HashSet<String>>,
     /// What is stored of releases at services, by the revision it was read at.
     read: Mutex<BTreeMap<Subject, Kept>>,
 }
@@ -446,7 +449,12 @@ impl Wanted {
     }
 
     /// What is known by a key.
-    fn answer(&self, key: &ArtworkKey, now_ms: i64, refresh: impl Fn(Id) -> bool) -> Answer {
+    fn answer(
+        &self,
+        key: &ArtworkKey,
+        now_ms: i64,
+        refresh: impl Fn(&StoredOffer) -> bool,
+    ) -> Answer {
         match self.stored(&key.asked_by()) {
             None => key.first_answer(now_ms),
             Some(stored) if stored.offers.is_empty() => Answer::NotThere {
@@ -461,7 +469,7 @@ impl Wanted {
                 // Only the search treats an old crop as pending. Its offer still
                 // owns the displayed image while the service is unavailable.
                 let offers = stored.offers.iter().take(limit).map(|of| Offered {
-                    picture: if of.offer.address.is_some() && of.image.is_some_and(&refresh) {
+                    picture: if refresh(of) {
                         Picture::Pending
                     } else {
                         of.picture
@@ -533,7 +541,13 @@ impl Wanted {
             let answer = if self.needs_refresh(key, services) {
                 Answer::Unasked
             } else {
-                self.answer(key, now_ms, |image| core.artwork().old_crop(image))
+                self.answer(key, now_ms, |saved| {
+                    let artwork = core.artwork();
+                    saved.image.is_some_and(|image| artwork.old_crop(image))
+                        && saved.offer.address.as_ref().is_some_and(|address| {
+                            !lock(&artwork.missing_originals).contains(address)
+                        })
+                })
             };
             self.key_facts(core, key, answer)
         });
@@ -1515,11 +1529,14 @@ impl Asking<'_> {
             );
         }
         let stored = match (old, cut) {
-            (Some(_), Err(reason)) if !matches!(
-                reason, RejectionReason::PrimaryNoFace | RejectionReason::NoFaceDetected
-            ) => {
-                // A missing original says nothing about the cached crop.
-                attempts.put_off(&need, Instant::now() + RETRY_AFTER);
+            (Some(_), Err(reason))
+                if !matches!(
+                    reason,
+                    RejectionReason::PrimaryNoFace | RejectionReason::NoFaceDetected
+                ) =>
+            {
+                lock(&self.core.artwork().missing_originals).insert(picture.address);
+                attempts.answered(self.core, &need).await;
                 return Ok(true);
             }
             (Some(old), cut) => {

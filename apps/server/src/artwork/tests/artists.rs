@@ -543,13 +543,32 @@ mod crops {
             let of = ArtworkOf::Portrait(artist);
             let old = show_old(&rig, of, image::ImageFormat::Png);
             rig.fakes.fanarttv.reply(path.clone(), 404, &[], "");
+            let requests = |rig: &Rig| {
+                rig.fakes
+                    .fanarttv
+                    .seen()
+                    .iter()
+                    .filter(|r| r.path.contains(&path))
+                    .count()
+            };
+            let before = requests(&rig);
             rig.reopen(ON, "").await;
             rig.start();
             rig.settled().await;
             assert_eq!(rig.artist().artist.image_id.map(Id::from), Some(old));
-            rig.fakes.fanarttv.reply(path, 200, &[], square(side, RED));
+            let after = requests(&rig);
+            assert!(after > before);
+            rig.fakes
+                .fanarttv
+                .reply(path.clone(), 200, &[], square(side, RED));
             rig.pass_time(HOUR + Duration::from_secs(60)).await;
             rig.settled().await;
+            assert_eq!(requests(&rig), after);
+            assert_eq!(rig.artist().artist.image_id.map(Id::from), Some(old));
+            rig.reopen(ON, "").await;
+            rig.start();
+            rig.settled().await;
+            assert!(requests(&rig) > after);
             assert_eq!(
                 rig.rows("SELECT status FROM artwork_offer ORDER BY source_order"),
                 [status, "stored"]

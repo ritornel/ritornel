@@ -136,18 +136,12 @@ pub fn header_crop(width: u32, height: u32, faces: &[Face]) -> Option<CropRect> 
         .clone()
         .reduce(|(top, bottom), (a, b)| (top.min(a), bottom.max(b)));
     let spare = height - crop_height;
-    // When rows are too far apart, frame the tallest face that fits, then
-    // the uppermost on a tie. Even an oversized face beats the gap between rows.
+    // If the whole group cannot fit, keep the tallest face in view even
+    // when it is taller than the band. Prefer the uppermost on a tie.
     let focus = span
         .filter(|(top, bottom)| bottom - top <= band)
         .or_else(|| {
-            boxes.max_by(|(a, b), (c, d)| {
-                let (h, k) = (b - a, d - c);
-                (h <= band)
-                    .cmp(&(k <= band))
-                    .then(h.total_cmp(&k))
-                    .then(c.total_cmp(a))
-            })
+            boxes.max_by(|(a, b), (c, d)| (b - a).total_cmp(&(d - c)).then(c.total_cmp(a)))
         });
     let y = match focus {
         Some((top, bottom)) => {
@@ -296,7 +290,19 @@ mod tests {
         );
         let large_high = face(0.1, 0.1, 0.24, 0.9);
         assert_eq!(cut(&[large_high, low]), cut(&[large_high]));
-        assert_eq!(cut(&[face(0.4, 0.0, 0.5, 0.9), low]), cut(&[low]));
+        let close = face(0.4, 0.0, 0.5, 0.9);
+        assert_eq!(cut(&[close, low]), cut(&[close]));
+    }
+
+    #[test]
+    fn close_face_taller_than_the_band_outweighs_a_spectator() {
+        let main = face(0.2, 0.1, 538.0 / 1200.0, 0.95);
+        let spectator = face(0.8, 0.85, 87.0 / 1200.0, 0.8);
+        for faces in [[main, spectator], [spectator, main]] {
+            let band = header_crop(1600, 1200, &faces).unwrap();
+            assert_eq!(band.height, 533);
+            assert!((122..=123).contains(&band.y), "{band:?}");
+        }
     }
 
     #[test]
