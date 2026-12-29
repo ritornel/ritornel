@@ -13,9 +13,8 @@ ritornel-contract.workspace = true
 # same everywhere and does no I/O. Pinned exactly: a new database can move
 # a local date, which is a rebuild.
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
-# A payload is stored as JSON and a decision's evidence is written as JSON.
-# Only the derives are used for those: the engine does the reading and
-# writing.
+# A payload is stored as JSON. Only the derives are used for it: the engine
+# does the reading and writing.
 serde = { version = "1.0.229", features = ["derive"] }
 # A catalogue's reply is read here, so that its facts are read again with
 # no plugin and no network.

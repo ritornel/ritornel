@@ -16,8 +16,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::extract::Facts;
 use crate::key::{AudioAssetKey, RecordingKey, SourceItemKey};
 use crate::library::{
-    AcrossAlbums, Candidate, Decision, Evidence, Item, Kind, LearnedAlias, Library, Method,
-    Penalties, Withheld, WithheldCause, follow_merge,
+    Candidate, Decision, Evidence, Item, Kind, Library, Method, Penalties, Withheld, WithheldCause,
+    follow_merge,
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -286,10 +286,6 @@ pub(crate) struct Folded {
 struct Ev {
     item: SourceItemKey,
     rec: usize,
-    raw_title: Option<String>,
-    raw_artist: Option<String>,
-    norm_title: Option<String>,
-    norm_artist: Option<String>,
     full: Option<String>,
     core: Option<String>,
     artist: Option<String>,
@@ -449,20 +445,12 @@ impl Ev {
                 key
             }
         };
-        let raw_title = facts.title.clone();
-        let raw_artist = facts.artist_text();
-        let norm_title = raw_title.as_deref().map(normalize);
-        let norm_artist = raw_artist.as_deref().map(normalize);
-        let full = norm_title.clone().map(key);
-        let artist = norm_artist.clone().map(key);
+        let full = facts.title.as_deref().map(normalize).map(key);
+        let artist = facts.artist_text().as_deref().map(normalize).map(key);
         let album_full = facts.album.as_deref().map(normalize).map(key);
         Self {
             item,
             rec: usize::MAX,
-            raw_title,
-            raw_artist,
-            norm_title,
-            norm_artist,
             core: facts
                 .title
                 .as_deref()
@@ -803,75 +791,25 @@ impl<'a> Fold<'a> {
         ))
     }
 
-    /// The names a binding by audio or by identifier showed to be the same
-    /// thing, where they differ, carrying both the normalised keys and the raw
-    /// spellings they came from.
-    fn aliases_from(&mut self, probe: &Ev, rec: usize) -> Vec<LearnedAlias> {
+    /// Learns the names a binding by audio or by identifier showed to be the
+    /// same thing, where they differ.
+    fn learn_aliases(&mut self, probe: &Ev, rec: usize) {
         let Some(first) = self.recs.get(rec).and_then(|rec| rec.first_ev) else {
-            return Vec::new();
+            return;
         };
         let Some(ev) = self.evs.get(first) else {
-            return Vec::new();
+            return;
         };
-        let mut pairs = Vec::new();
-        let mut learned = Vec::new();
-        let candidates = [
-            (
-                Kind::Recording,
-                probe.full.as_deref(),
-                ev.full.as_deref(),
-                probe.norm_title.as_deref(),
-                ev.norm_title.as_deref(),
-                probe.raw_title.as_deref(),
-                ev.raw_title.as_deref(),
-            ),
-            (
-                Kind::Artist,
-                probe.artist.as_deref(),
-                ev.artist.as_deref(),
-                probe.norm_artist.as_deref(),
-                ev.norm_artist.as_deref(),
-                probe.raw_artist.as_deref(),
-                ev.raw_artist.as_deref(),
-            ),
-        ];
-        for (kind, folded_a, folded_b, norm_a, norm_b, raw_a, raw_b) in candidates {
-            if let (Some(fa), Some(fb)) = (folded_a, folded_b)
-                && fa != fb
+        for (aliases, a, b) in [
+            (&mut self.title_alias, &probe.full, &ev.full),
+            (&mut self.artist_alias, &probe.artist, &ev.artist),
+        ] {
+            if let (Some(a), Some(b)) = (a, b)
+                && a != b
             {
-                learned.push((kind, fa.to_owned(), fb.to_owned()));
-            }
-            // Persisted alias observations store unfolded `normalize()` keys
-            // alongside the raw spellings (earlier rows at v2 without spellings
-            // stored folded keys); in-memory matching folds per policy on load.
-            if let (Some(na), Some(nb), Some(sa), Some(sb)) = (norm_a, norm_b, raw_a, raw_b)
-                && !na.is_empty()
-                && !nb.is_empty()
-                && na != nb
-                && !sa.is_empty()
-                && !sb.is_empty()
-            {
-                let (name_a, name_b, spelling_a, spelling_b) = if na < nb {
-                    (na.to_owned(), nb.to_owned(), sa.to_owned(), sb.to_owned())
-                } else {
-                    (nb.to_owned(), na.to_owned(), sb.to_owned(), sa.to_owned())
-                };
-                pairs.push(LearnedAlias {
-                    kind,
-                    name_a,
-                    name_b,
-                    spelling_a,
-                    spelling_b,
-                });
+                learn(aliases, a, b);
             }
         }
-        for (kind, a, b) in &learned {
-            match kind {
-                Kind::Recording => learn(&mut self.title_alias, a, b),
-                _ => learn(&mut self.artist_alias, a, b),
-            }
-        }
-        pairs
     }
 
     /// The ladder, steps 0 to 4, for one item. A trial skips step 0 and
@@ -892,31 +830,26 @@ impl<'a> Fold<'a> {
                 _ => Outcome::Unbound,
             };
         };
-        let exact = |method, claims: Vec<(String, String)>| Decision {
+        let exact = |method| Decision {
             method,
             score: 0.0,
             runner_up_gap: None,
             penalties: None,
-            evidence: Evidence {
-                claims,
-                ..Evidence::default()
-            },
+            evidence: Evidence::default(),
             needs_review: false,
-            aliases: Vec::new(),
         };
 
         // Step 1: the same audio is bound through another item.
         if let Some(rec) = self.by_audio.get(&audio).copied()
             && !self.is_excluded(item.id, rec)
         {
-            let mut decision = exact(
-                Method::SameAudio,
-                vec![("audio".to_owned(), audio.to_string())],
-            );
             if !trial {
-                decision.aliases = self.aliases_from(probe, rec);
+                self.learn_aliases(probe, rec);
             }
-            return Outcome::Bind { rec, decision };
+            return Outcome::Bind {
+                rec,
+                decision: exact(Method::SameAudio),
+            };
         }
 
         // Step 2: a recording MBID that an existing recording carries.
@@ -964,35 +897,24 @@ impl<'a> Fold<'a> {
                 }
             }
             if let Some(rec) = found {
-                let mut decision = exact(
-                    Method::Identifier,
-                    vec![("mb_recording".to_owned(), mbid.clone())],
-                );
                 if !trial {
-                    decision.aliases = self.aliases_from(probe, rec);
+                    self.learn_aliases(probe, rec);
                 }
-                return Outcome::Bind { rec, decision };
+                return Outcome::Bind {
+                    rec,
+                    decision: exact(Method::Identifier),
+                };
             }
         }
 
         // Step 3: tags plus duration. It needs a title and an artist from
         // the tags, and is skipped after a contradiction.
         let policy = self.policy;
-        let mut claims = Vec::new();
         let mut candidates: Vec<Weighed> = Vec::new();
         let mut bindable: Vec<Weighed> = Vec::new();
         if contradictions.is_empty()
-            && let (Some(full), Some(core), Some(artist)) =
-                (&probe.full, &probe.core, &probe.artist)
+            && let (Some(full), Some(core), Some(_)) = (&probe.full, &probe.core, &probe.artist)
         {
-            claims.push(("title".to_owned(), full.clone()));
-            claims.push(("artist".to_owned(), artist.clone()));
-            if let Some(album) = &probe.album_full {
-                claims.push(("album".to_owned(), album.clone()));
-            }
-            if let Some(duration) = probe.duration {
-                claims.push(("duration_ms".to_owned(), duration.to_string()));
-            }
             let mut indexes: BTreeSet<usize> = self
                 .by_core
                 .get(core)
@@ -1111,20 +1033,14 @@ impl<'a> Fold<'a> {
                     runner_up_gap: eligible_gap,
                     penalties: Some(best.penalties),
                     evidence: Evidence {
-                        claims,
                         candidates: listed,
                         contradictions: Vec::new(),
                         withheld: None,
                         // Bound across albums only by the exception for an
                         // all but equal length, which says so.
-                        across_albums: (best.across && !policy.tags_bind_across_albums).then(
-                            || AcrossAlbums {
-                                length_difference_ms: best.apart_ms.unwrap_or_default(),
-                            },
-                        ),
+                        across_albums: best.across && !policy.tags_bind_across_albums,
                     },
                     needs_review: false,
-                    aliases: Vec::new(),
                 },
             };
         }
@@ -1152,10 +1068,9 @@ impl<'a> Fold<'a> {
                 penalties: None,
                 needs_review: doubtful || !contradictions.is_empty() || withheld.is_some(),
                 evidence: Evidence {
-                    claims,
                     candidates: listed,
                     contradictions,
-                    across_albums: None,
+                    across_albums: false,
                     withheld: withheld.map(|best| match best.clash {
                         Some(item) => Withheld {
                             cause: WithheldCause::SameRelease,
@@ -1169,7 +1084,6 @@ impl<'a> Fold<'a> {
                         },
                     }),
                 },
-                aliases: Vec::new(),
             },
             withheld: withheld.map(|best| best.rec),
         }

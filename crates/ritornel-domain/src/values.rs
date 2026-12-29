@@ -239,25 +239,10 @@ pub struct ArtistShape {
     pub tracks: u32,
 }
 
-/// Previews values: the projector run on the library as it is and with the
-/// values in place, read-only. See "Album proposals" in
-/// docs/internals/corrections.md.
-pub fn preview(
-    library: &Library,
-    values: &[Value],
-    joins: &[Join],
-    policy: &crate::Policy,
-) -> Preview {
-    let mut changed = library.clone();
-    apply(&mut changed, values);
-    changed.answer_joins.extend_from_slice(joins);
-    let touched: BTreeSet<SourceItemKey> = values.iter().map(|value| value.item).collect();
-    preview_between(library, &changed, (&touched, &BTreeSet::new()), policy)
-}
-
-/// Previews a change made otherwise, such as an undo: the projector run on
+/// Previews a change, such as an answer or its undo: the projector run on
 /// the library as it is (`now`) and as it would be (`after`), read-only,
 /// for the albums the `touched` files are on, now or after, and for `artists`.
+/// See "Album proposals" in docs/internals/corrections.md.
 pub fn preview_between(
     now: &Library,
     after: &Library,
@@ -266,12 +251,11 @@ pub fn preview_between(
 ) -> Preview {
     let before = crate::resolve(now, policy);
     let after = crate::resolve(after, policy);
-    let touched = touched.clone();
     // Every file on an album a touched file is on, now or after.
     let mut files = touched.clone();
     for resolution in [&before, &after] {
         let placed = placed(resolution);
-        let groups = groups_of(resolution, &placed, &touched);
+        let groups = groups_of(resolution, &placed, touched);
         files.extend(
             resolution
                 .items
@@ -372,13 +356,6 @@ fn songs_merged(from: &Resolution, to: &Resolution) -> u32 {
         .map(|had| had.len().saturating_sub(1))
         .sum();
     u32::try_from(merged).unwrap_or(u32::MAX)
-}
-
-/// The release each file's claims put it on, as the catalog forms releases
-/// for files the resolver places, by the file's key.
-#[must_use]
-pub fn release_keys(library: &Library) -> HashMap<SourceItemKey, String> {
-    crate::catalog::release_keys(library)
 }
 
 /// What a yes to an album puts together (see [`Join`]): the releases its
