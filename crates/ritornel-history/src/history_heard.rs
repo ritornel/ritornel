@@ -298,12 +298,13 @@ pub(crate) fn records_of(
     artist: i64,
 ) -> Result<Vec<(String, i64)>, Error> {
     let mut statement = connection.prepare_cached(&format!(
-        "SELECT DISTINCT r.release_group_id, r.display_title FROM (
-           SELECT ?1 AS id UNION ALL SELECT entity_id
-           FROM entity_successor INDEXED BY entity_successor_successor WHERE successor_id = ?1
-         ) a CROSS JOIN artist_credit_name acn INDEXED BY artist_credit_name_artist
-         CROSS JOIN release r INDEXED BY release_display_artist_credit
-         WHERE acn.artist_id = a.id AND r.display_artist_credit_id = acn.artist_credit_id
+        "SELECT DISTINCT r.release_group_id, r.display_title
+         FROM release r INDEXED BY release_display_artist_credit
+         WHERE r.display_artist_credit_id IN (
+             SELECT artist_credit_id FROM artist_credit_name INDEXED BY artist_credit_name_artist
+             WHERE artist_id IN (
+               SELECT ?1 UNION ALL SELECT entity_id
+               FROM entity_successor INDEXED BY entity_successor_successor WHERE successor_id = ?1))
            AND r.id NOT IN (SELECT entity_id FROM entity_successor) AND r.display_title IS NOT NULL
            AND ({REACHED_RELEASE_SQL}
                 OR r.release_group_id IN (SELECT release_group_id FROM heard_album))"

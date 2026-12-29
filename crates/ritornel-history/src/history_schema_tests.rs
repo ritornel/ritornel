@@ -445,12 +445,15 @@ const OTHERS: &str = "
 /// The last of [`OTHERS`], whom the one before is merged into.
 const LAST_ARTIST: i64 = 7000;
 
-/// Adds 8,000 scrobbled tracks, and a file for each release of [`OTHERS`].
-const SUBJECTS_THEN_FILES: &str = "
+/// Adds 8,000 scrobbled tracks.
+const SUBJECTS: &str = "
     WITH RECURSIVE seq(n) AS (SELECT 100001 UNION ALL SELECT n + 1 FROM seq WHERE n < 108000)
     INSERT INTO source_item
       (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
-    SELECT n, randomblob(16), 2, 'scrobble_subject', n, 0, 1 FROM seq;
+    SELECT n, randomblob(16), 2, 'scrobble_subject', n, 0, 1 FROM seq;";
+
+/// Adds a file for each release of [`OTHERS`].
+const FILES_OF_OTHERS: &str = "
     INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
     SELECT 40000 + id, randomblob(16), 40000 + id, id, 'song', 1
     FROM release WHERE id BETWEEN 25001 AND 27000;
@@ -524,7 +527,7 @@ fn records_of_an_artist_take_no_longer_in_a_library_that_has_grown() {
 #[test]
 fn records_of_the_last_artist_are_found_past_no_others() {
     let mut connection = library();
-    for sql in [ONE_RELEASE, OPTIMIZE, OTHERS, SUBJECTS_THEN_FILES] {
+    for sql in [ONE_RELEASE, OPTIMIZE, OTHERS, SUBJECTS, FILES_OF_OTHERS] {
         connection.execute_batch(sql).unwrap();
     }
     let (found, steps) = records_with_steps(&mut connection, LAST_ARTIST);
@@ -534,20 +537,28 @@ fn records_of_the_last_artist_are_found_past_no_others() {
     assert!(steps < 1_000_000, "{steps} steps");
 }
 
-/// The credits of each artist merged into another are searched, and not
-/// every credit of the library for each of them, though nobody was merged
-/// when the statistics were taken.
+/// A credit that names an artist twice, once by one merged into them, has
+/// each release under it looked at once. With no file left, that can read
+/// every item.
 #[test]
-fn records_of_an_artist_whom_many_are_merged_into_are_found_by_their_credits() {
+fn records_of_an_artist_credited_twice_are_looked_at_once() {
     let mut connection = library();
-    let unmerged = "DELETE FROM entity_successor";
-    let merged = "UPDATE entity_successor SET successor_id = 7000 WHERE entity_id <> 7000";
-    for sql in [ONE_RELEASE, unmerged, OPTIMIZE, OTHERS, merged] {
+    let gone = "UPDATE source_item SET retired_at_ms = 1 WHERE item_kind = 'file';
+                DELETE FROM heard_album;";
+    for sql in [ONE_RELEASE, OPTIMIZE, SUBJECTS, gone] {
         connection.execute_batch(sql).unwrap();
     }
-    let (found, steps) = records_with_steps(&mut connection, LAST_ARTIST);
-    assert_eq!(found, 1_001);
-    assert!(steps < 200_000, "{steps} steps");
+    let (found, once) = records_with_steps(&mut connection, 1);
+    assert_eq!(found, 0);
+    let twice = "INSERT INTO artist_credit_name
+                   (artist_credit_id, position, artist_id, credited_name, rev)
+                 VALUES (10000, 1, 10003, 'alias', 1);
+                 INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 VALUES (10003, 'artist', 1, 1);";
+    connection.execute_batch(twice).unwrap();
+    let (found, steps) = records_with_steps(&mut connection, 1);
+    assert_eq!(found, 0);
+    assert!(steps < once * 3 / 2, "{once} steps, then {steps}");
 }
 
 #[test]
