@@ -28,18 +28,18 @@ pub(crate) fn load(core: &Core) -> Result<(), ritornel_engine::Error> {
         lock(&core.reconciler().availability).pauses = server.provider_pauses();
         let now_ms = core.clock_ms();
         let providers = core.providers();
-        let mut failures = server.provider_failures(now_ms)?;
-        failures.retain_mut(|(key, _)| {
-            let Some(origin) = providers.origin_hash(&key.provider) else {
-                return true;
-            };
-            // Leave other origins and older, unscoped failures to expire in the store.
-            let Some(input) = key.input_version.strip_suffix(origin.as_bytes()) else {
-                return false;
-            };
-            key.input_version.truncate(input.len());
-            true
-        });
+        let mut failures = Vec::new();
+        for (mut key, failure) in server.provider_failures(now_ms)? {
+            if let Some(origin) = providers.origin_hash(&key.provider) {
+                let Some(input) = key.input_version.strip_suffix(origin.as_bytes()) else {
+                    // Coverage reads the store directly. Clear other origins and legacy keys.
+                    server.record_attempt(key, None)?;
+                    continue;
+                };
+                key.input_version.truncate(input.len());
+            }
+            failures.push((key, failure));
+        }
         core.reconciler().attempts.load(failures, now_ms);
         bind(core, server, &providers)
     });
