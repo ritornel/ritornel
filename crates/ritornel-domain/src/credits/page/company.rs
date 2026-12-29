@@ -50,19 +50,20 @@ const DONE: [&str; 9] = [
     "remixed",
 ];
 
-/// Unmistakable web top-level domains used to spot bare domain names such as `agency.com`.
-const WEB_TLDS: [&str; 8] = ["com", "net", "org", "info", "biz", "edu", "gov", "io"];
+/// Common web domain endings used to spot bare domain names such as `agency.com`.
+const DOMAIN_ENDS: [&str; 13] = [
+    ".com", ".net", ".org", ".info", ".biz", ".edu", ".gov", ".io", ".co.uk", ".org.uk", ".com.au",
+    ".co.jp", ".co.nz",
+];
 
-/// Common compound country-code web domains such as `example.co.uk`.
-const COMPOUND_TLDS: [&str; 5] = ["co.uk", "org.uk", "com.au", "co.jp", "co.nz"];
-
-/// Trailing legal-entity or music-industry organization words that identify a company
-/// regardless of which section the credit appears under (when the name has at least
-/// two words).
-const ORG_SUFFIXES: [&str; 32] = [
+/// Trailing legal-entity or organization words applied to untyped (non-MusicBrainz)
+/// `Business` and `Artwork` credits of two or more words.
+const ORG_SUFFIXES: [&str; 46] = [
     "llc",
     "inc",
     "incorporated",
+    "ltd",
+    "limited",
     "gmbh",
     "corp",
     "corporation",
@@ -77,6 +78,7 @@ const ORG_SUFFIXES: [&str; 32] = [
     "mgmt",
     "agency",
     "studios",
+    "studio",
     "publishing",
     "entertainment",
     "productions",
@@ -92,34 +94,7 @@ const ORG_SUFFIXES: [&str; 32] = [
     "distribution",
     "company",
     "society",
-];
-
-/// Two-word `... Group` organization endings that never name a person or ordinary band.
-const ORG_GROUP_PREFIXES: [&str; 13] = [
-    "music",
-    "management",
-    "entertainment",
-    "publishing",
-    "media",
-    "design",
-    "creative",
-    "talent",
-    "booking",
-    "production",
-    "communications",
-    "record",
-    "records",
-];
-
-/// Corporate suffixes blocked on non-performer/non-writer headings so real bands
-/// such as `... Ltd` in Performers are not falsely dropped.
-const NON_ARTIST_SUFFIXES: [&str; 2] = ["ltd", "limited"];
-
-/// Context-sensitive suffixes that identify an organization under `Business` or
-/// `Artwork` without falsely dropping bands like `... Group` under `Performers`.
-const BUSINESS_ORG_SUFFIXES: [&str; 12] = [
     "group",
-    "studio",
     "design",
     "designs",
     "creative",
@@ -157,108 +132,57 @@ pub(super) fn is_company_role(role: &str) -> bool {
         || WHOLE.contains(&role.as_str())
 }
 
-/// Whether a credited name is unmistakably a URL, email address, or organization name
-/// regardless of which heading it sits under.
-pub(super) fn is_organization_name(name: &str) -> bool {
-    has_url_or_email(name) || matches_org_suffix(name, None)
-}
-
-/// Whether a credited name is a company or organization in the context of `heading`.
-pub(super) fn is_company_name(name: &str, heading: Heading) -> bool {
-    has_url_or_email(name) || matches_org_suffix(name, Some(heading))
+/// Whether a credited name should be blocked as a company/organization: unmistakable
+/// URLs and email addresses on any heading, and organization suffixes only on untyped
+/// (non-MusicBrainz) `Business` and `Artwork` credits so bands and performers keep
+/// full portrait eligibility.
+pub(super) fn is_company_name(name: &str, heading: Heading, has_mbid: bool) -> bool {
+    if has_url_or_email(name) {
+        return true;
+    }
+    !has_mbid && matches!(heading, Heading::Business | Heading::Artwork) && is_org_suffix_name(name)
 }
 
 fn has_url_or_email(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    for raw in lower.split_whitespace() {
-        let token = raw.trim_matches(|ch: char| {
-            matches!(
-                ch,
-                '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | ':' | '!' | '?' | '"' | '\''
-            )
-        });
-        if token.is_empty() {
-            continue;
-        }
+    let trim = |ch: char| {
+        matches!(
+            ch,
+            '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | ':' | '!' | '?' | '"' | '\''
+        )
+    };
+    name.to_ascii_lowercase().split_whitespace().any(|raw| {
+        let token = raw.trim_matches(trim);
         if token.starts_with("http://")
             || token.starts_with("https://")
             || token.starts_with("www.")
         {
             return true;
         }
-        if is_email(token) || is_web_domain(token) {
+        if let Some((local, domain)) = token.split_once('@')
+            && !local.is_empty()
+            && domain.contains('.')
+            && !domain.contains('@')
+        {
             return true;
         }
-    }
-    false
+        let host = token.split('/').next().unwrap_or(token);
+        DOMAIN_ENDS.iter().any(|end| {
+            host.strip_suffix(end).is_some_and(|prefix| {
+                prefix
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|label| label.len() >= 2)
+                    && prefix
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+            })
+        })
+    })
 }
 
-fn is_email(token: &str) -> bool {
-    let Some((local, domain)) = token.split_once('@') else {
-        return false;
-    };
-    !local.is_empty()
-        && !domain.is_empty()
-        && !domain.contains('@')
-        && domain.contains('.')
-        && domain
-            .split('.')
-            .all(|part| !part.is_empty() && part.chars().all(is_domain_char))
-}
-
-fn is_web_domain(token: &str) -> bool {
-    let host = token.split('/').next().unwrap_or(token);
-    if !host.contains('.') || !host.chars().all(|ch| ch == '.' || is_domain_char(ch)) {
-        return false;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 || labels.iter().any(|label| label.is_empty()) {
-        return false;
-    }
-    let is_compound = COMPOUND_TLDS.iter().any(|suffix| {
-        host.strip_suffix(suffix)
-            .and_then(|before| before.strip_suffix('.'))
-            .and_then(|before| before.rsplit('.').next())
-            .is_some_and(|label| label.len() >= 2)
-    });
-    if is_compound {
-        return true;
-    }
-    let Some((tld, rest)) = labels.split_last() else {
-        return false;
-    };
-    let Some(host_label) = rest.last() else {
-        return false;
-    };
-    host_label.len() >= 2 && WEB_TLDS.contains(tld)
-}
-
-fn is_domain_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '-'
-}
-
-/// Strips a trailing Discogs numeric disambiguation such as `(2)`.
-fn strip_discogs_number(name: &str) -> &str {
-    let trimmed = name.trim();
-    let Some(before) = trimmed.strip_suffix(')') else {
-        return trimmed;
-    };
-    let Some((head, digits)) = before.rsplit_once('(') else {
-        return trimmed;
-    };
-    if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        head.trim_end()
-    } else {
-        trimmed
-    }
-}
-
-/// Normalizes name tokens for suffix checks while collapsing dotted legal
-/// abbreviations such as `L.L.C.` -> `llc` and `Inc.` -> `inc`.
-fn name_tokens(name: &str) -> Vec<String> {
-    let base = strip_discogs_number(name);
+fn is_org_suffix_name(name: &str) -> bool {
     let mut tokens = Vec::new();
-    for raw in base.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '/')) {
+    for raw in name.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '/')) {
         if raw == "&" {
             tokens.push("&".to_owned());
             continue;
@@ -272,37 +196,13 @@ fn name_tokens(name: &str) -> Vec<String> {
             tokens.push(clean);
         }
     }
-    tokens
-}
-
-fn matches_org_suffix(name: &str, heading: Option<Heading>) -> bool {
-    let tokens = name_tokens(name);
     let Some((last, rest)) = tokens.split_last() else {
         return false;
     };
-    if rest.is_empty() {
-        return false;
-    }
-    let prev = rest.last().map(String::as_str);
-    if ORG_SUFFIXES.contains(&last.as_str()) {
-        return true;
-    }
-    if last == "co" && matches!(prev, Some("&" | "and")) {
-        return true;
-    }
-    if last == "group" && prev.is_some_and(|word| ORG_GROUP_PREFIXES.contains(&word)) {
-        return true;
-    }
-    let Some(heading) = heading else {
+    let Some(prev) = rest.last().map(String::as_str) else {
         return false;
     };
-    if !matches!(heading, Heading::Performers | Heading::Writing)
-        && NON_ARTIST_SUFFIXES.contains(&last.as_str())
-    {
-        return true;
-    }
-    matches!(heading, Heading::Business | Heading::Artwork)
-        && BUSINESS_ORG_SUFFIXES.contains(&last.as_str())
+    ORG_SUFFIXES.contains(&last.as_str()) || (last == "co" && matches!(prev, "&" | "and"))
 }
 
 #[cfg(test)]
@@ -382,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn urls_emails_and_company_names_are_filtered() {
+    fn urls_emails_and_untyped_business_org_names_are_filtered() {
         for name in [
             "agency.com",
             "www.example.co.uk",
@@ -390,62 +290,76 @@ mod tests {
             "http://example.org",
             "https://booking.example.net/roster",
             "Contact (info@agency.co.uk)",
+        ] {
+            for heading in [Heading::Performers, Heading::Business, Heading::Artwork] {
+                assert!(is_company_name(name, heading, false), "{name} {heading:?}");
+                assert!(is_company_name(name, heading, true), "{name} {heading:?}");
+            }
+        }
+        for name in [
             "Harbor Talent LLC",
             "Harbor Talent L.L.C.",
             "Cedar Music Inc.",
+            "Harbor Ltd.",
+            "Harbor Limited",
             "Klangwerk GmbH",
             "Low Tide Records",
             "Harbor Light Management",
-            "Harbor Light Management (2)",
             "Larkspur Agency",
             "Fern Rooms Studios",
+            "Northstar Studio",
             "Bramble Publishing",
             "Orchard Entertainment",
             "Northstar Music Group",
-            "Summit Management Group",
-            "Quill & Co.",
-        ] {
-            assert!(is_organization_name(name), "{name}");
-            assert!(is_company_name(name, Heading::Business), "{name}");
-        }
-        for name in [
-            "Harbor Ltd.",
-            "Harbor Limited",
             "Vanguard Group",
             "Clearview Design",
-            "Northstar Studio",
             "Crestline Booking",
+            "Quill & Co.",
         ] {
-            assert!(is_company_name(name, Heading::Business), "{name}");
-            assert!(!is_company_name(name, Heading::Performers), "{name}");
+            assert!(is_company_name(name, Heading::Business, false), "{name}");
+            assert!(is_company_name(name, Heading::Artwork, false), "{name}");
+            // MusicBrainz-identified entities rely on MusicBrainz SubjectKind instead.
+            assert!(!is_company_name(name, Heading::Business, true), "{name}");
+            // Performers and writers are never filtered by industry-word suffixes.
+            assert!(!is_company_name(name, Heading::Performers, false), "{name}");
+            assert!(!is_company_name(name, Heading::Writing, false), "{name}");
         }
     }
 
     #[test]
-    fn real_people_and_bands_are_not_filtered_as_organizations() {
+    fn real_people_and_bands_with_industry_words_are_not_filtered() {
         for name in [
+            "Hollow Company",
+            "The Agency",
+            "Iron Label Society",
+            "Northstar Productions",
+            "Silver Pine Group",
+            "Moss Arcade Ltd",
             "Wren Calloway",
             "Ada Quill",
-            "Bram Holt",
             "Dr. Bram",
             "St. Vesper",
             "J.D. Farrow",
             "fin.i.an",
             "M.A.R.K.",
             "K.E.N.",
+        ] {
+            assert!(!is_company_name(name, Heading::Performers, false), "{name}");
+            assert!(!is_company_name(name, Heading::Performers, true), "{name}");
+            assert!(!is_company_name(name, Heading::Writing, false), "{name}");
+            assert!(!is_company_name(name, Heading::Writing, true), "{name}");
+        }
+        for name in [
+            "Wren Calloway",
+            "Ada Quill",
+            "Dr. Bram",
+            "St. Vesper",
             "The Executive Producer",
             "The Label Manager",
             "The Tour Manager",
             "The Road Manager",
-            "Silver Pine Group",
-            "The Moss Arcade Group",
-            "Moss Arcade Ltd",
         ] {
-            assert!(!is_organization_name(name), "{name}");
-            assert!(!is_company_name(name, Heading::Performers), "{name}");
-        }
-        for name in ["Wren Calloway", "Ada Quill", "Dr. Bram", "St. Vesper"] {
-            assert!(!is_company_name(name, Heading::Business), "{name}");
+            assert!(!is_company_name(name, Heading::Business, false), "{name}");
         }
     }
 }

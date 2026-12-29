@@ -287,7 +287,10 @@ fn fill_to(
     let entries = answer.sections.iter_mut().flat_map(|of| &mut of.entries);
     for (entry, person) in entries.zip(people) {
         let Some(person) = person else { continue };
-        let Some((art, source)) = portraits.get(&person) else {
+        if portraits.suppressed.contains(&person) {
+            continue;
+        }
+        let Some((art, source)) = portraits.shown.get(&person) else {
             if !filled.without_portrait.contains(&person) {
                 filled.without_portrait.push(person);
             }
@@ -452,7 +455,7 @@ mod tests {
                 "moreDormantChoices": 0, "refusals": [], "moreRefusals": 0},
         });
         let mut answer: AlbumCredits = serde_json::from_value(answer).unwrap();
-        let none = PersonPortraits::new();
+        let none = PersonPortraits::default();
         let filled = fill_to(&mut answer, track_ids(tracks), page, &none, most).unwrap();
         assert!(bytes(&answer).unwrap() <= most);
         (answer, filled.from.len())
@@ -615,7 +618,10 @@ mod tests {
             let art = Id::from_bytes(u128::from(number).to_be_bytes());
             (PersonId::Discogs(number), (art, source))
         };
-        people.map(portrait).collect()
+        PersonPortraits {
+            shown: people.map(portrait).collect(),
+            suppressed: BTreeSet::new(),
+        }
     }
 
     #[test]
@@ -630,7 +636,7 @@ mod tests {
         assert_eq!(filled.without_portrait, [PersonId::Discogs(4)]);
         for section in &answer.sections {
             let shown = section.entries.iter().map(|of| of.image_id);
-            let of = |number| Some(portraits[&PersonId::Discogs(number)].0.into());
+            let of = |number| Some(portraits.shown[&PersonId::Discogs(number)].0.into());
             let expected = [of(1), of(2), of(3), None];
             assert_eq!(shown.collect::<Vec<_>>(), expected);
         }
@@ -644,10 +650,10 @@ mod tests {
     fn portrait_without_a_credit_names_no_source() {
         let people = || page((1..=2).map(at_discogs).collect(), Vec::new());
         let mut portraits = portraits(1..3);
-        let (art, uncredited) = portraits.get_mut(&PersonId::Discogs(1)).unwrap();
+        let (art, uncredited) = portraits.shown.get_mut(&PersonId::Discogs(1)).unwrap();
         (uncredited.credit, uncredited.credit_url) = (None, None);
         let art = ImageId::from(*art);
-        let credited = portraits[&PersonId::Discogs(2)].1.clone();
+        let credited = portraits.shown[&PersonId::Discogs(2)].1.clone();
         let fill_to = |portraits: &PersonPortraits, most| {
             let mut answer = filled(page(Vec::new(), Vec::new()), 9, usize::MAX);
             fill_to(&mut answer, track_ids(9), people(), portraits, most).unwrap();
@@ -659,7 +665,7 @@ mod tests {
         assert!(entries[1].image_id.is_some());
         assert_eq!(both.portrait_sources, [credited]);
 
-        portraits.remove(&PersonId::Discogs(2));
+        portraits.shown.remove(&PersonId::Discogs(2));
         let shows = |most| fill_to(&portraits, most).sections[0].entries[0].image_id == Some(art);
         let least = (0..usize::MAX).find(|most| {
             let answer = fill_to(&portraits, *most);

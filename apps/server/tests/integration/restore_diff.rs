@@ -380,7 +380,7 @@ fn cover(data_dir: &Path, cover: Cover) {
         }
         let people = BTreeSet::from(people);
         let shown = library.credits_snapshot(|at| at.portraits(&people, |_| true));
-        assert_eq!(shown.unwrap().len(), 2);
+        assert_eq!(shown.unwrap().shown.len(), 2);
         let (header, picture) = (ArtworkOf::Header(id), cut("header"));
         let state = library.artwork_record(header).unwrap().unwrap().of;
         assert_eq!(state.matched().unwrap().value, ARTIST_ID);

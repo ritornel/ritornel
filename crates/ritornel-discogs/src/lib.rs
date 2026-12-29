@@ -177,7 +177,7 @@ impl Discogs {
             .get(&path, MAX_ARTIST_BYTES)
             .await?;
         if reply.status == 404 {
-            return Ok(PictureOffers::Empty(EmptyOffers::NotFound));
+            return Ok(PictureOffers::empty(EmptyOffers::NotFound));
         }
         let (number, pictures) = read_artist(&reply.body)?;
         let number = number.map(|number| ExternalId::new(ARTIST, number.to_string()));
@@ -385,18 +385,6 @@ impl PictureSource for Discogs {
     }
 
     fn offers<'a>(
-        &'a self,
-        key: &'a PictureKey,
-        priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        self.client.operation(async move {
-            self.ask_artist(key, priority)
-                .await
-                .map(PictureOffers::into_offers)
-        })
-    }
-
-    fn offers_for<'a>(
         &'a self,
         key: &'a PictureKey,
         _expected: SubjectKind,

@@ -102,7 +102,11 @@ fn has(fake: &Fake, name: &str, size: (u32, u32), mime: &str) {
 
 /// The references of what is offered.
 async fn offered(fake: &Fake, key: &PictureKey) -> Vec<String> {
-    let offers = wikimedia(fake).offers(key, Interactive).await.unwrap();
+    let offers = wikimedia(fake)
+        .offers(key, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap()
+        .into_offers();
     offers.into_iter().map(|offer| offer.reference).collect()
 }
 
@@ -114,7 +118,11 @@ async fn wide_picture_of_an_item_is_a_portrait_and_a_header() {
     let key = item("Q42");
     let wikimedia = wikimedia(&fake);
     assert!(wikimedia.takes(&key));
-    let offers = wikimedia.offers(&key, Interactive).await.unwrap();
+    let offers = wikimedia
+        .offers(&key, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap()
+        .into_offers();
     let offer = |kind, name: &str| PictureOffer {
         kind,
         found_by: key.clone(),
@@ -172,8 +180,10 @@ async fn picture_no_wider_than_the_copy_is_offered_as_it_was_uploaded() {
         ((2560, 1000), (copy("Moss.jpg"), (1280, 500))),
     ] {
         has(&fake, "Moss.jpg", size, "image/jpeg");
-        let offers = wikimedia.offers(&file("Moss.jpg"), Interactive).await;
-        let offer = offers.unwrap().remove(0);
+        let offers = wikimedia
+            .offers(&file("Moss.jpg"), SubjectKind::Unknown, Interactive)
+            .await;
+        let offer = offers.unwrap().into_offers().remove(0);
         assert_eq!((offer.address, offer.size.unwrap()), expected);
     }
 }
@@ -286,9 +296,9 @@ async fn file_that_says_nothing_of_itself_is_credited_to_commons() {
             page("Moss.jpg", &info),
         );
         let offers = wikimedia(&fake)
-            .offers(&file("Moss.jpg"), Interactive)
+            .offers(&file("Moss.jpg"), SubjectKind::Unknown, Interactive)
             .await;
-        let credit = offers.unwrap().remove(0).credit.unwrap();
+        let credit = offers.unwrap().into_offers().remove(0).credit.unwrap();
         assert_eq!(credit.line, "Wikimedia Commons");
     }
 }
@@ -301,9 +311,9 @@ async fn file_without_a_page_is_credited_without_a_link() {
     let page = page("Moss.jpg", &info);
     fake.reply("File%3AMoss.jpg".to_owned(), 200, &JSON, page);
     let offers = wikimedia(&fake)
-        .offers(&file("Moss.jpg"), Interactive)
+        .offers(&file("Moss.jpg"), SubjectKind::Unknown, Interactive)
         .await;
-    let credit = offers.unwrap().remove(0).credit.unwrap();
+    let credit = offers.unwrap().into_offers().remove(0).credit.unwrap();
     assert_eq!(credit.link, None);
 }
 
@@ -319,7 +329,10 @@ async fn service_that_could_not_answer_may_later() {
         (file("Moss.jpg"), "Wikimedia Commons"),
         (file("404.jpg"), "Wikimedia Commons"),
     ] {
-        let failed = wikimedia.offers(&key, Interactive).await.unwrap_err();
+        let failed = wikimedia
+            .offers(&key, SubjectKind::Unknown, Interactive)
+            .await
+            .unwrap_err();
         assert!(!failed.is_unreadable() && !failed.is_denied(), "{failed}");
         let shown = failed.to_string();
         assert!(
@@ -343,7 +356,10 @@ async fn reply_that_is_not_as_expected_is_a_failure() {
     ] {
         for (path, key) in [(CLAIMS, item("Q42")), ("File%3AMoss.jpg", file("Moss.jpg"))] {
             fake.reply(path.to_owned(), 200, &JSON, body);
-            let failed = wikimedia.offers(&key, Interactive).await.unwrap_err();
+            let failed = wikimedia
+                .offers(&key, SubjectKind::Unknown, Interactive)
+                .await
+                .unwrap_err();
             assert!(failed.is_unreadable(), "{failed}");
             assert!(!failed.to_string().contains("SENTINEL"), "{failed}");
         }
@@ -368,7 +384,10 @@ async fn nothing_is_sent_for_what_it_is_not_asked_by() {
     for key in refused {
         assert!(!wikimedia.takes(&key), "{key:?}");
         assert!(
-            wikimedia.offers(&key, Interactive).await.is_err(),
+            wikimedia
+                .offers(&key, SubjectKind::Unknown, Interactive)
+                .await
+                .is_err(),
             "{key:?}"
         );
     }
@@ -380,8 +399,10 @@ async fn picture_is_downloaded_from_where_it_was_offered() {
     let fake = fake();
     has(&fake, "Moss.jpg", (600, 800), "image/jpeg");
     let wikimedia = wikimedia(&fake);
-    let offers = wikimedia.offers(&file("Moss.jpg"), Interactive).await;
-    let mut offer = offers.unwrap().remove(0);
+    let offers = wikimedia
+        .offers(&file("Moss.jpg"), SubjectKind::Unknown, Interactive)
+        .await;
+    let mut offer = offers.unwrap().into_offers().remove(0);
     offer.address = format!("{}picture", fake.base_url());
     fake.reply("picture".to_owned(), 200, &[], "picture");
     let there = wikimedia.download(&offer, Interactive).await.unwrap();
@@ -405,7 +426,10 @@ async fn stopping_ends_both_lookups() {
         (item("Q42"), "Wikidata lookup stopped"),
         (file("Moss.jpg"), "Wikimedia Commons lookup stopped"),
     ] {
-        let stopped = wikimedia.offers(&key, Interactive).await.unwrap_err();
+        let stopped = wikimedia
+            .offers(&key, SubjectKind::Unknown, Interactive)
+            .await
+            .unwrap_err();
         assert_eq!(stopped.to_string(), why);
     }
     assert_eq!(fake.seen(), []);
@@ -417,7 +441,10 @@ async fn wikidata_wait_also_holds_commons() {
     let source = wikimedia(&fake);
     fake.refuse_once(CLAIMS.to_owned(), 429, &[("Retry-After", "3600")]);
     for key in [item("Q42"), file("Moss.jpg")] {
-        let error = source.offers(&key, Interactive).await.unwrap_err();
+        let error = source
+            .offers(&key, SubjectKind::Unknown, Interactive)
+            .await
+            .unwrap_err();
         assert!(error.retry_after().unwrap() > Duration::from_secs(3500));
     }
     assert_eq!(fake.seen().len(), 1);
@@ -431,12 +458,12 @@ async fn person_subject_rejects_group_wikidata_item_without_asking_commons() {
         instances(&fake, &[instance_claim("normal", group_class)]);
         has(&fake, "Band.jpg", (1500, 900), "image/jpeg");
         let answer = wikimedia(&fake)
-            .offers_for(&item("Q42"), SubjectKind::Person, Interactive)
+            .offers(&item("Q42"), SubjectKind::Person, Interactive)
             .await
             .unwrap();
         assert_eq!(
             answer,
-            PictureOffers::Empty(EmptyOffers::KindMismatch {
+            PictureOffers::empty(EmptyOffers::KindMismatch {
                 expected: SubjectKind::Person,
                 actual: SubjectKind::Group,
             }),
@@ -454,12 +481,12 @@ async fn group_subject_rejects_human_wikidata_item_without_asking_commons() {
     instances(&fake, &[instance_claim("normal", "Q5")]);
     has(&fake, "Solo.jpg", (1500, 900), "image/jpeg");
     let answer = wikimedia(&fake)
-        .offers_for(&item("Q42"), SubjectKind::Group, Interactive)
+        .offers(&item("Q42"), SubjectKind::Group, Interactive)
         .await
         .unwrap();
     assert_eq!(
         answer,
-        PictureOffers::Empty(EmptyOffers::KindMismatch {
+        PictureOffers::empty(EmptyOffers::KindMismatch {
             expected: SubjectKind::Group,
             actual: SubjectKind::Person,
         })
@@ -493,7 +520,7 @@ async fn matching_or_ambiguous_wikidata_kind_keeps_offers() {
         instances(&fake, &p31);
         has(&fake, "Moss.jpg", (800, 800), "image/jpeg");
         let answer = wikimedia(&fake)
-            .offers_for(&item("Q42"), expected, Interactive)
+            .offers(&item("Q42"), expected, Interactive)
             .await
             .unwrap();
         assert_eq!(answer.into_offers().len(), 1, "{expected:?} {p31:?}");
@@ -510,17 +537,17 @@ async fn no_such_entity_and_empty_claims_distinguish_negative_reasons() {
         r#"{"error":{"code":"no-such-entity","info":"SENTINEL"}}"#,
     );
     let not_found = wikimedia(&fake)
-        .offers_for(&item("Q42"), SubjectKind::Person, Interactive)
+        .offers(&item("Q42"), SubjectKind::Person, Interactive)
         .await
         .unwrap();
-    assert_eq!(not_found, PictureOffers::Empty(EmptyOffers::NotFound));
+    assert_eq!(not_found, PictureOffers::empty(EmptyOffers::NotFound));
 
     fake.reply(CLAIMS.to_owned(), 200, &JSON, r#"{"claims":{}}"#);
     let empty = wikimedia(&fake)
-        .offers_for(&item("Q42"), SubjectKind::Person, Interactive)
+        .offers(&item("Q42"), SubjectKind::Person, Interactive)
         .await
         .unwrap();
-    assert_eq!(empty, PictureOffers::Empty(EmptyOffers::NoPictures));
+    assert_eq!(empty, PictureOffers::empty(EmptyOffers::NoPictures));
     // P31 was never fetched when P18 was absent or empty.
     assert_eq!(fake.seen().len(), 2);
 }

@@ -125,15 +125,15 @@ impl Wikimedia {
         let names = match Subject::of(key) {
             Some(Subject::Item(id)) => {
                 let Some(names) = self.files_of(id, priority).await? else {
-                    return Ok(PictureOffers::Empty(EmptyOffers::NotFound));
+                    return Ok(PictureOffers::empty(EmptyOffers::NotFound));
                 };
                 if names.is_empty() {
-                    return Ok(PictureOffers::Empty(EmptyOffers::NoPictures));
+                    return Ok(PictureOffers::empty(EmptyOffers::NoPictures));
                 }
                 if matches!(expected, SubjectKind::Person | SubjectKind::Group) {
                     let actual = self.subject_kind_of(id, priority).await?;
                     if expected.conflicts_with(actual) {
-                        return Ok(PictureOffers::Empty(EmptyOffers::KindMismatch {
+                        return Ok(PictureOffers::empty(EmptyOffers::KindMismatch {
                             expected,
                             actual,
                         }));
@@ -255,18 +255,6 @@ impl PictureSource for Wikimedia {
     }
 
     fn offers<'a>(
-        &'a self,
-        key: &'a PictureKey,
-        priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        self.commons.operation(async move {
-            self.ask(key, SubjectKind::Unknown, priority)
-                .await
-                .map(PictureOffers::into_offers)
-        })
-    }
-
-    fn offers_for<'a>(
         &'a self,
         key: &'a PictureKey,
         expected: SubjectKind,

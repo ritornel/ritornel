@@ -65,13 +65,15 @@ impl Fakes {
         );
     }
 
-    /// Has Discogs give these pictures for the artist with this number.
+    /// Has Discogs give these pictures for the artist with this number, with the first
+    /// marked `primary` and the rest `secondary`.
     fn has_at_discogs(&self, id: u64, pictures: &[Vec<u8>]) {
         let images = pictures.iter().enumerate().map(|(at, picture)| {
             let file = format!("pictures/{id}-{at}.png");
             self.discogs.file(&file, 200, picture);
             let uri = format!("{}{file}", self.discogs.base_url());
-            json!({"type": "primary", "uri": uri, "width": 1500, "height": 900})
+            let kind = if at == 0 { "primary" } else { "secondary" };
+            json!({"type": kind, "uri": uri, "width": 1500, "height": 900})
         });
         let artist = json!({"id": id, "images": images.collect::<Vec<_>>()});
         self.discogs.artist(id, 200, &artist.to_string());
@@ -829,7 +831,7 @@ async fn portraits_are_of_the_state_of_the_credits() {
                 .unwrap();
             library.hide_artwork(ArtworkOf::Person(ada), shown)?;
             let portraits = at.portraits(&BTreeSet::from([ada]), |_| true)?;
-            Ok((evidence.library_revision, portraits.len()))
+            Ok((evidence.library_revision, portraits.shown.len()))
         });
         assert_ne!(library.revisions().unwrap().0, before);
         (found.unwrap(), before)
@@ -1050,7 +1052,153 @@ async fn shared_download_across_verified_mbid_and_discogs_fetches_once() {
     rig.stop().await;
 }
 
-/// Structured rejection reasons stay distinct for missing assets, bad bytes, and no face.
+/// Bands whose names contain industry words (`Company`, `Agency`, `Society`) keep full
+/// portrait eligibility under Performers, both with and without a MusicBrainz ID.
+#[tokio::test]
+async fn bands_with_industry_words_in_performers_get_portraits() {
+    let fakes = Fakes::start();
+    let recorded = [("performer", WREN, "Hollow Company")];
+    let printed = [
+        ("Performer", "72", "The Agency"),
+        ("Performer", "73", "Iron Label Society"),
+    ];
+    fakes.credits(1, &recorded, &[]);
+    fakes.credits(2, &[], &printed);
+    fakes.knows(WREN, json!("Group"), Some("Q42"), None);
+    fakes.has_commons((1500, 900), &face());
+    fakes.has_at_discogs(72, &[face()]);
+    fakes.has_at_discogs(73, &[face()]);
+    let mut rig = Rig::started(2, fakes);
+    rig.settled().await;
+    let first = rig.read_through(1).await;
+    assert_eq!(credited(&first), [("Hollow Company", true)], "{first}");
+    let second = rig.read_through(2).await;
+    let shown: BTreeMap<_, _> = credited(&second).into_iter().collect();
+    assert_eq!(shown.get("The Agency"), Some(&true), "{second}");
+    assert_eq!(shown.get("Iron Label Society"), Some(&true), "{second}");
+    rig.stop().await;
+}
+
+/// An explicit library-artist hide (`override_own = 1` with no image) suppresses portraits
+/// in album credits — even if a `person_portrait` row is already cached — and triggers no
+/// follow-up lookup (with or without a cached `person_portrait`).
+#[tokio::test]
+async fn explicit_artist_hide_suppresses_credits_and_lookups() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[("producer", ARTIST, "Wren Calloway")], &[]);
+    fakes.credits(2, &[], &[("Drums", "72", "Wren Calloway")]);
+    fakes.is_a(json!("Person"), None, Some(72));
+    fakes.has_fanart(&[face()], &[]);
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::over(fakes, ON, "", |music| {
+        write_by(music, "Low Tide", "Wren Calloway", Some(ARTIST));
+        write_tagged(music, "Album 1", &release_id(1));
+        write_tagged(music, "Album 2", &release_id(2));
+    });
+    rig.start();
+    rig.settled().await;
+
+    // Listener explicitly hides Wren Calloway's library artist portrait (`choice = "none"`).
+    let artists = rig.call("artists.list", json!({}));
+    let wren_id = artists["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "Wren Calloway")
+        .expect("library artist Wren Calloway")["artistId"]
+        .clone();
+    let seen = rig.call(
+        "artwork.offers",
+        json!({"subject": {"type": "artist_portrait", "artistId": wren_id}}),
+    );
+    let command = CommandId::from(rig.core.new_id().unwrap());
+    rig.call(
+        "artwork.choose",
+        json!({
+            "commandId": command,
+            "target": seen["target"],
+            "seen": seen["seen"],
+            "choice": {"type": "none"},
+        }),
+    );
+    rig.settled().await;
+
+    // Neither MBID nor verified Discogs-only credit shows a portrait or triggers lookups.
+    let before = rig.fakes.asked_about_people();
+    for n in [1, 2] {
+        let credits = rig.read_through(n).await;
+        assert_eq!(credited(&credits), [("Wren Calloway", false)], "album {n}");
+    }
+    assert_eq!(rig.fakes.asked_about_people(), before);
+
+    // Even with a pre-existing cached `person_portrait` row, the explicit hide wins.
+    let cached_id = rig
+        .core
+        .with_library(|_, library| {
+            library.write(
+                ritornel_engine::WriteRequest {
+                    method: "test.cache_person",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_engine::WriteScope::NonCatalog,
+                    ritornel_engine::InvalidationSet::NONE,
+                ),
+                |write| {
+                    write.connection().execute(
+                        "INSERT INTO artwork_display
+                           (subject_kind, subject_key, image_id, source, reference,
+                            edition_unsure, shown_at_ms, rev)
+                         SELECT 'person_portrait', ?1, id, 'discogs', 'cached', 0, ?2, ?3
+                         FROM image LIMIT 1",
+                        (
+                            format!("musicbrainz:artist:{ARTIST}"),
+                            write.now_ms(),
+                            write.rev(),
+                        ),
+                    )?;
+                    Ok(String::new())
+                },
+            )?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    cached_id.unwrap();
+    for n in [1, 2] {
+        let credits = rig.read_through(n).await;
+        assert_eq!(credited(&credits), [("Wren Calloway", false)], "cached {n}");
+    }
+    assert_eq!(rig.fakes.asked_about_people(), before);
+    rig.stop().await;
+}
+
+/// When MusicBrainz classifies an artist as `Other` and links them to a Discogs ID,
+/// opening an album with a Discogs-only credit for that ID suppresses the portrait and
+/// performs no Discogs portrait lookup.
+#[tokio::test]
+async fn verified_other_subject_suppresses_linked_discogs_credit_lookup() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[("producer", WREN, "Wren Calloway")], &[]);
+    fakes.credits(2, &[], &[("Drums", "72", "Wren Calloway")]);
+    fakes.knows(WREN, json!("Character"), None, Some(72));
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::started(2, fakes);
+    rig.settled().await;
+
+    // Album 1 learns from MusicBrainz that WREN is `Character` (Other) linked to Discogs 72.
+    let first = rig.read_through(1).await;
+    assert_eq!(credited(&first), [("Wren Calloway", false)]);
+    // Album 2 credits Discogs 72 directly: suppressed via the verified link, zero Discogs calls.
+    let second = rig.read_through(2).await;
+    assert_eq!(credited(&second), [("Wren Calloway", false)]);
+    let (at_discogs, _) = rig.fakes.asked_about_people();
+    assert_eq!(at_discogs, [""; 0]);
+    rig.stop().await;
+}
+
+/// Structured negative and rejection outcomes distinguish artist 404, missing asset 404,
+/// unreadable/corrupt bytes, and faceless candidates without turning 404 into retries.
 #[tokio::test]
 async fn rejected_candidates_drop_with_distinct_outcomes() {
     let fakes = Fakes::start();
@@ -1058,6 +1206,7 @@ async fn rejected_candidates_drop_with_distinct_outcomes() {
         ("Drums", "72", "Ada Quill"),
         ("Drums", "73", "Tom Reed"),
         ("Drums", "74", "Bram Holt"),
+        ("Drums", "75", "Lark Reed"),
     ];
     fakes.credits(1, &[], &printed);
     // 72: 404 on image asset.
@@ -1076,7 +1225,7 @@ async fn rejected_candidates_drop_with_distinct_outcomes() {
     fakes.has_at_discogs(73, &[b"not-a-picture".to_vec()]);
     // 74: valid image without a face.
     fakes.has_at_discogs(74, &[square(600, RED)]);
-    // 75: artist 404 does not become a retryable error.
+    // 75: artist 404 stored as negative `not_there`, not a retryable failure.
     fakes
         .discogs
         .artist(75, 404, r#"{"message":"Artist not found."}"#);
@@ -1088,31 +1237,28 @@ async fn rejected_candidates_drop_with_distinct_outcomes() {
         [
             ("Ada Quill", false),
             ("Bram Holt", false),
-            ("Tom Reed", false)
+            ("Lark Reed", false),
+            ("Tom Reed", false),
         ]
     );
     let statuses = "SELECT status FROM artwork_offer WHERE subject_kind = 'person_portrait'
                     ORDER BY subject_key";
     assert_eq!(rig.rows(statuses), ["dropped", "dropped", "dropped"]);
+    let not_found_outcome = "SELECT outcome FROM artwork_lookup
+                             WHERE subject_kind = 'person_portrait'
+                               AND subject_key = 'discogs:artist:75'";
+    assert_eq!(rig.rows(not_found_outcome), ["not_there"]);
+    let (asked, _) = rig.fakes.asked_about_people();
     assert_eq!(
-        [
-            RejectionReason::AssetNotFound.as_str(),
-            RejectionReason::TooLarge.as_str(),
-            RejectionReason::UnreadableReply.as_str(),
-            RejectionReason::DecodeFailed.as_str(),
-            RejectionReason::CropRejected.as_str(),
-            RejectionReason::NoFaceDetected.as_str(),
-            RejectionReason::PrimaryNoFace.as_str(),
-        ],
-        [
-            "asset_not_found",
-            "too_large",
-            "unreadable_reply",
-            "decode_failed",
-            "crop_rejected",
-            "no_face_detected",
-            "primary_no_face",
-        ]
+        asked
+            .iter()
+            .filter(|path| path.as_str() == "/artists/75")
+            .count(),
+        1,
+        "{asked:?}"
     );
+    // Re-reading does not retry the 404 artist or any dropped offer.
+    rig.read_through(1).await;
+    assert_eq!(rig.fakes.asked_about_people().0, asked);
     rig.stop().await;
 }

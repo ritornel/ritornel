@@ -27,16 +27,6 @@ impl SubjectKind {
             (Self::Person, Self::Group) | (Self::Group, Self::Person)
         )
     }
-
-    /// A stable lowercase label for structured diagnostics.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Person => "person",
-            Self::Group => "group",
-            Self::Other => "other",
-            Self::Unknown => "unknown",
-        }
-    }
 }
 
 /// What an artist is, and their IDs at other services.

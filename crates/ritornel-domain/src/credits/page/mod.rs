@@ -98,9 +98,9 @@ pub struct EntryRole {
 
 impl Entry {
     /// Whether they may have a portrait: they are somebody in particular, and not only
-    /// credited as a company or named as an organization/web address.
+    /// credited as a company is.
     pub fn may_have_portrait(&self) -> bool {
-        !self.placeholder && !self.is_company && !company::is_organization_name(&self.name)
+        !self.placeholder && !self.is_company
     }
 }
 
@@ -243,7 +243,11 @@ pub fn arrange(
             entries: people
                 .into_iter()
                 .map(|(_, mut entry)| {
-                    if company::is_company_name(&entry.name, heading) {
+                    let has_mbid = entry
+                        .keys
+                        .iter()
+                        .any(|key| matches!(key, Key::Id(id) if id.scheme == "musicbrainz:artist"));
+                    if company::is_company_name(&entry.name, heading, has_mbid) {
                         entry.is_company = true;
                     }
                     entry

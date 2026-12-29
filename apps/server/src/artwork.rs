@@ -28,8 +28,8 @@ use ritornel_engine::needs::{
 };
 use ritornel_engine::{Error, Id, LibraryStore, ServerStore};
 use ritornel_source::{
-    Download, EmptyOffers, Error as SourceError, ExternalId, PictureKey, PictureOffer,
-    PictureSource, Priority, ReleaseCredits, SubjectKind, SubjectLinks, SubjectSource,
+    Download, Error as SourceError, ExternalId, PictureKey, PictureOffer, PictureSource, Priority,
+    ReleaseCredits, SubjectKind, SubjectLinks, SubjectSource,
 };
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -176,21 +176,6 @@ pub(crate) enum RejectionReason {
     PrimaryNoFace,
 }
 
-impl RejectionReason {
-    /// A stable lowercase label for structured diagnostics.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::AssetNotFound => "asset_not_found",
-            Self::TooLarge => "too_large",
-            Self::UnreadableReply => "unreadable_reply",
-            Self::DecodeFailed => "decode_failed",
-            Self::CropRejected => "crop_rejected",
-            Self::NoFaceDetected => "no_face_detected",
-            Self::PrimaryNoFace => "primary_no_face",
-        }
-    }
-}
-
 /// An album or an artist that a picture is wanted for.
 #[derive(Debug)]
 pub(crate) struct Wanted {
@@ -277,11 +262,6 @@ impl Wanted {
         self.links
             .as_ref()
             .map_or(SubjectKind::Unknown, |links| links.kind)
-    }
-
-    fn is_primary_face_only(&self) -> bool {
-        self.primary_face_only
-            && self.links.as_ref().map(|links| links.kind) != Some(SubjectKind::Person)
     }
 
     fn of(&self) -> ArtworkOf {
@@ -477,7 +457,7 @@ impl Wanted {
                 at_ms: stored.asked_at_ms,
             },
             Some(stored) => {
-                let limit = if self.is_primary_face_only() {
+                let limit = if self.primary_face_only {
                     1
                 } else {
                     stored.offers.len()
@@ -1268,12 +1248,21 @@ impl Asking<'_> {
                 let needs = other.into_iter().chain([need]);
                 let mut may_go_on = true;
                 match self
-                    .request(source.offers_for(&key.by, wanted.subject_kind(), self.priority))
+                    .request(source.offers(&key.by, wanted.subject_kind(), self.priority))
                     .await
                 {
                     Some(Ok(offers)) => {
                         if let Some(reason) = offers.empty_reason() {
-                            log_empty_offers(of, &key.asked_by(), reason);
+                            let by = key.asked_by();
+                            debug!(
+                                subject = %of.key(),
+                                role = of.role().name(),
+                                source = %by.source,
+                                key_kind = by.kind.name(),
+                                lookup_key = %by.value,
+                                ?reason,
+                                "artwork source returned no offers"
+                            );
                         }
                         let offers = offers.into_offers();
                         self.keep(wanted, &key, &offers).await?;
@@ -1488,7 +1477,7 @@ impl Asking<'_> {
             Ok(cut) => {
                 let usable_cut = cut.and_then(|cut| {
                     if cut.lacks_face && wanted.needs_face(self.services) {
-                        let reason = if wanted.is_primary_face_only() {
+                        let reason = if wanted.primary_face_only {
                             RejectionReason::PrimaryNoFace
                         } else {
                             RejectionReason::NoFaceDetected
@@ -1508,7 +1497,7 @@ impl Asking<'_> {
                             key_kind = id.by.kind.name(),
                             lookup_key = %id.by.value,
                             reference = %id.reference,
-                            reason = reason.as_str(),
+                            ?reason,
                             "artwork offer rejected"
                         );
                         let drop = self.library(move |_, _, library| library.drop_offer(state, id));
@@ -1567,7 +1556,7 @@ impl Asking<'_> {
                     role = role.name(),
                     source = %pick.picked.source,
                     reference = %pick.picked.asset,
-                    reason = reason.as_str(),
+                    ?reason,
                     "picked artwork rejected"
                 );
                 lock(&artwork.gone).insert(decision);
@@ -1594,36 +1583,6 @@ impl Asking<'_> {
             usable(covers.store_picked_picture(library, server, &pick, picture, is_only_picked))
         });
         Ok(store.await?.unwrap_or(Ok(None)))
-    }
-}
-
-/// Records why a source answered with no usable offers for a lookup key.
-fn log_empty_offers(of: ArtworkOf, by: &AskedBy, reason: EmptyOffers) {
-    match reason {
-        EmptyOffers::KindMismatch { expected, actual } => {
-            debug!(
-                subject = %of.key(),
-                role = of.role().name(),
-                source = %by.source,
-                key_kind = by.kind.name(),
-                lookup_key = %by.value,
-                reason = reason.as_str(),
-                expected = expected.as_str(),
-                actual = actual.as_str(),
-                "artwork source rejected entity kind mismatch"
-            );
-        }
-        EmptyOffers::NotFound | EmptyOffers::NoPictures => {
-            debug!(
-                subject = %of.key(),
-                role = of.role().name(),
-                source = %by.source,
-                key_kind = by.kind.name(),
-                lookup_key = %by.value,
-                reason = reason.as_str(),
-                "artwork source returned no offers"
-            );
-        }
     }
 }
 

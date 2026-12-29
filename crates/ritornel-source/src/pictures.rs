@@ -96,50 +96,37 @@ pub enum EmptyOffers {
     },
 }
 
-impl EmptyOffers {
-    /// A stable lowercase label for structured diagnostics.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NoPictures => "no_pictures",
-            Self::NotFound => "not_found",
-            Self::KindMismatch { .. } => "kind_mismatch",
-        }
-    }
-}
-
-/// What a [`PictureSource`] answered for one key.
+/// What a [`PictureSource`] answered for one key: non-empty offers, or empty with
+/// the structured [`EmptyOffers`] reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PictureOffers {
-    /// One or more usable pictures, in the source's own order.
-    Found(Vec<PictureOffer>),
-    /// No usable pictures, with the structured reason why.
-    Empty(EmptyOffers),
+pub struct PictureOffers {
+    offers: Vec<PictureOffer>,
+    empty: Option<EmptyOffers>,
 }
 
 impl PictureOffers {
-    /// Wraps `offers`, using [`EmptyOffers::NoPictures`] when empty.
+    /// Wraps `offers`, recording [`EmptyOffers::NoPictures`] when empty.
     pub fn from_offers(offers: Vec<PictureOffer>) -> Self {
-        if offers.is_empty() {
-            Self::Empty(EmptyOffers::NoPictures)
-        } else {
-            Self::Found(offers)
+        let empty = offers.is_empty().then_some(EmptyOffers::NoPictures);
+        Self { offers, empty }
+    }
+
+    /// No usable pictures, with the structured reason why.
+    pub fn empty(reason: EmptyOffers) -> Self {
+        Self {
+            offers: Vec::new(),
+            empty: Some(reason),
         }
     }
 
     /// The offered pictures, or an empty list when none were found.
     pub fn into_offers(self) -> Vec<PictureOffer> {
-        match self {
-            Self::Found(offers) => offers,
-            Self::Empty(_) => Vec::new(),
-        }
+        self.offers
     }
 
     /// The structured negative reason when no offers were returned.
     pub fn empty_reason(&self) -> Option<EmptyOffers> {
-        match self {
-            Self::Found(_) => None,
-            Self::Empty(reason) => Some(*reason),
-        }
+        self.empty
     }
 }
 
@@ -158,28 +145,16 @@ pub trait PictureSource: fmt::Debug + Send + Sync {
     fn takes(&self, key: &PictureKey) -> bool;
 
     /// Asks which pictures it has by this key, once the service's limits and the
-    /// requests ahead of it allow. They are in the service's own order, and none
-    /// is an answer. A key that it does not [take](Self::takes) is refused, and
-    /// nothing is sent.
+    /// requests ahead of it allow, passing the subject's known [`SubjectKind`].
+    /// Offers are in the service's own order, and none is an answer with its
+    /// [`EmptyOffers`] reason. A key that it does not [take](Self::takes) is
+    /// refused, and nothing is sent.
     fn offers<'a>(
         &'a self,
         key: &'a PictureKey,
+        expected: SubjectKind,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>>;
-
-    /// Like [`offers`](Self::offers), passing the subject's known [`SubjectKind`]
-    /// and returning a structured reason when no pictures are offered.
-    fn offers_for<'a>(
-        &'a self,
-        key: &'a PictureKey,
-        _expected: SubjectKind,
-        priority: Priority,
-    ) -> BoxFuture<'a, Result<PictureOffers, Error>> {
-        Box::pin(async move {
-            let offers = self.offers(key, priority).await?;
-            Ok(PictureOffers::from_offers(offers))
-        })
-    }
+    ) -> BoxFuture<'a, Result<PictureOffers, Error>>;
 
     /// The pictures that this service told of when it was asked who made a
     /// release. Nothing is sent.
