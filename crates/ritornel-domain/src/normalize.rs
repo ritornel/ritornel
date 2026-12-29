@@ -480,20 +480,23 @@ pub fn title_key(title: &str) -> String {
 fn ascii_edits(shorter: &[u8], longer: &[u8]) -> usize {
     let mut places = [0_u64; 128];
     for (at, letter) in shorter.iter().enumerate() {
-        if let Some(places) = places.get_mut(usize::from(*letter)) {
-            *places |= 1 << at;
+        if let Some(found_at) = places.get_mut(usize::from(*letter)) {
+            *found_at |= 1 << at;
         }
     }
     let last = shorter.len() - 1;
     let (mut up, mut down, mut edits) = (u64::MAX, 0_u64, shorter.len());
     for letter in longer {
         let same = places.get(usize::from(*letter)).copied().unwrap_or(0) | down;
+        // Where the step to here from one letter less of both costs nothing.
         let level = ((same & up).wrapping_add(up) ^ up) | same;
+        // Where the count goes up or down by one from the column before.
         let (more, fewer) = (down | !(level | up), up & level);
         edits = edits + (more >> last & 1) as usize - (fewer >> last & 1) as usize;
-        let more = more << 1 | 1;
-        up = fewer << 1 | !(level | more);
-        down = more & level;
+        // The row above the first letter goes up by one with each column.
+        let more_above = more << 1 | 1;
+        up = fewer << 1 | !(level | more_above);
+        down = more_above & level;
     }
     edits
 }
