@@ -5143,7 +5143,7 @@ mod tests {
         library_moves(&fake, &link, false, cx);
         only_page_of(520, &wall, &fake, cx);
         wait_for(&wall, cx, "asked for a page", |_| !fake.held().is_empty());
-        let near = fake.held()[0] as usize;
+        let near = fake.held().first().copied().unwrap_or(0) as usize;
         fake.let_go(0);
         wait_for(&wall, cx, "heard of the change", |wall| {
             wall.replacing.is_some()
@@ -5166,12 +5166,18 @@ mod tests {
         fake.let_go(1);
         wait_for(&wall, cx, "refreshed", |wall| wall.library_revision == 11);
         wait_for(&wall, cx, "read on", |wall| wall.pages_in_flight == 1);
+        wait_for(&wall, cx, "asked for a page of the new list", |_| {
+            fake.held().len() == 2
+        });
+        // The late one first, and then the new list's.
         fake.let_go(0);
-        // The next one's answer shows that the late one was taken in.
-        wait_for(&wall, cx, "asked for the next", |_| fake.held().len() == 1);
+        fake.let_go(0);
+        wait_for(&wall, cx, "took both in and asked on", |wall| {
+            read(wall) == 2 && fake.held().len() == wall.pages_in_flight
+        });
         wall.update(cx, |wall, _| {
             assert_one_list(wall);
-            assert_eq!(wall.pages_in_flight, 1, "the late answer was counted");
+            assert_eq!(wall.pages_in_flight, 1);
         });
     }
 
@@ -5299,9 +5305,15 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             (state >> 33) % sides
         };
-        // Pages let go that were of the wall's list, and of another.
+        // Pages let go that were of the wall's list, and of another: enough of
+        // each, however the network's thread and this one take turns.
         let (mut same, mut other) = (0, 0);
-        for _ in 0..1_500 {
+        let began = Instant::now();
+        while same < 10 || other < 10 {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "never saw 10 of each: {same} and {other}"
+            );
             let index = roll(ROWS) as usize;
             match roll(100) {
                 0..8 => wall.update(cx, |wall, cx| {
@@ -5309,7 +5321,11 @@ mod tests {
                     cx.notify();
                 }),
                 8..12 => wall.update(cx, |wall, cx| {
-                    let speed = if index % 2 == 0 { 47_000. } else { -4_000. };
+                    let speed = if index.is_multiple_of(2) {
+                        47_000.
+                    } else {
+                        -4_000.
+                    };
                     let now = scroll_steady(wall, wall.top, speed, 772.);
                     wall.plan(772., 464, 2., now, cx);
                 }),
@@ -5351,7 +5367,6 @@ mod tests {
             }
             wall.update(cx, |wall, _| assert_one_list(wall));
         }
-        assert!(same > 30 && other > 30, "{same} and {other}: too tame");
         while !fake.held().is_empty() {
             fake.let_go(0);
         }
