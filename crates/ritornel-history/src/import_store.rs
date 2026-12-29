@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use ritornel_domain::scrobble::{Appearance, Catalog, Recording, Scrobbled, Verdict};
 use ritornel_domain::{ObservationKey, RecordingKey, TrackKey};
 use ritornel_source::{Batch, Love, LovesStored, Stored};
-use ritornel_store::{InvalidationSet, WriteScope};
+use ritornel_store::{InvalidationSet, WriteScope, sql_row};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::history_store::{INGEST_METHOD, SHIFTED_READ, record_of, rederive_new};
@@ -1214,7 +1214,7 @@ impl crate::History<'_> {
         }
         // Read first: a batch that is all stored already, with nothing to
         // set aside or lift, writes nothing and takes no library revision.
-        let (new, gone, rechecked, recordings) = {
+        let (has_new, gone, rechecked, recordings) = {
             let batch = batch.clone();
             self.read_snapshot(move |connection| {
                 let rows = rows_of(connection, account)?;
@@ -1231,28 +1231,21 @@ impl crate::History<'_> {
                 };
                 let relisted =
                     relisted(connection, rows.endpoint, &batch, &held, &found.set_aside)?;
-                let new: Vec<_> = batch
-                    .records
-                    .iter()
-                    .filter(|record| {
-                        !held.contains(&record.source_key)
-                            && !relisted.keys.contains(&record.source_key)
-                    })
-                    .collect();
                 // The matcher is made from the whole library, which in a large
                 // one takes longer than the rest of the batch. So the library
                 // is read for it here, and not in the write, which playback
                 // and edits wait for.
-                let mut recordings = None;
-                for record in &new {
+                let (mut has_new, mut recordings) = (false, None);
+                for record in batch.records.iter().filter(|record| {
+                    !held.contains(&record.source_key)
+                        && !relisted.keys.contains(&record.source_key)
+                }) {
+                    has_new = true;
                     let track = &record.track;
                     let key = provider_key(&track.artist, track.album.as_deref(), &track.title);
                     if subject_item(connection, rows.instance, &key)?.is_none() {
-                        let revision = connection.query_row(
-                            "SELECT rev FROM library_meta WHERE id = 1",
-                            [],
-                            |row| row.get(0),
-                        )?;
+                        let sql = "SELECT rev FROM library_meta WHERE id = 1";
+                        let revision = connection.query_row(sql, [], sql_row::scalar)?;
                         recordings = Some((revision, catalog_recordings(connection)?));
                         break;
                     }
@@ -1262,10 +1255,10 @@ impl crate::History<'_> {
                 let gone =
                     gone(connection, rows.endpoint, &batch)?.saturating_sub(relisted.replaced);
                 let rechecked = found.set_aside.len() + found.revoke.len();
-                Ok((new.len(), gone, rechecked, recordings))
+                Ok((has_new, gone, rechecked, recordings))
             })?
         };
-        if new == 0 && rechecked == 0 {
+        if !has_new && rechecked == 0 {
             return Ok(Stored {
                 new: 0,
                 gone,
