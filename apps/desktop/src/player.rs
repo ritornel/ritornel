@@ -657,7 +657,8 @@ impl Player {
         }
     }
 
-    fn read(&mut self, cx: &mut Context<Self>) {
+    /// Reads the place's state again.
+    pub(crate) fn read(&mut self, cx: &mut Context<Self>) {
         let Some(net) = self.net.clone() else { return };
         let client = Arc::clone(&net.client);
         let target = self.target;
@@ -1150,24 +1151,14 @@ impl Player {
         .detach();
     }
 
-    /// Reads the place's state again.
-    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.read(cx);
-    }
-
     /// A move begins: what the place it leaves says while it is empty is
     /// held back until the move is answered.
     pub(crate) fn move_began(&mut self) {
         self.moving = true;
     }
 
-    /// The move failed: the place stays, as it now is.
-    pub(crate) fn move_failed(&mut self, cx: &mut Context<Self>) {
-        self.move_ended(cx);
-    }
-
     /// No move is under way any more: what was held back through it is shown.
-    fn move_ended(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn move_ended(&mut self, cx: &mut Context<Self>) {
         self.moving = false;
         if let Some(state) = self.held_back.take() {
             self.took(state, cx);

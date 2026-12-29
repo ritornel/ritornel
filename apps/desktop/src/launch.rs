@@ -489,7 +489,12 @@ fn preparing_parts(status: &PreparingStatus) -> (&'static str, Option<(u64, u64,
 /// History pages.
 pub(crate) fn preparing_column(status: &PreparingStatus) -> gpui::Div {
     let (title, count) = preparing_parts(status);
-    status_column(title, None, count, true, None, None)
+    status_column(WaitingCopy {
+        title: title.to_owned(),
+        count,
+        spinning: true,
+        ..WaitingCopy::default()
+    })
 }
 
 type ActionButton = (
@@ -497,14 +502,15 @@ type ActionButton = (
     Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
 );
 
-fn status_column(
-    title: impl Into<gpui::SharedString>,
-    note: Option<String>,
-    count: Option<(u64, u64, &'static str)>,
-    spinning: bool,
-    action: Option<ActionButton>,
-    facts: Option<String>,
-) -> gpui::Div {
+fn status_column(copy: WaitingCopy) -> gpui::Div {
+    let WaitingCopy {
+        title,
+        note,
+        count,
+        spinning,
+        action,
+        facts,
+    } = copy;
     div()
         .flex()
         .flex_col()
@@ -515,7 +521,7 @@ fn status_column(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(26.))
                 .line_height(px(34.))
-                .child(title.into()),
+                .child(title),
         )
         .when_some(note, |column, text| {
             column.child(div().mt(px(8.)).text_color(theme::dim()).child(text))
@@ -589,6 +595,7 @@ fn status_column(
         })
 }
 
+#[derive(Default)]
 struct WaitingCopy {
     title: String,
     note: Option<String>,
@@ -599,14 +606,7 @@ struct WaitingCopy {
 }
 
 fn waiting_copy(scene: &Scene, inputs: &Inputs<'_>) -> WaitingCopy {
-    let mut copy = WaitingCopy {
-        title: String::new(),
-        note: None,
-        count: None,
-        spinning: false,
-        action: None,
-        facts: None,
-    };
+    let mut copy = WaitingCopy::default();
     match scene {
         Scene::Looking => {
             copy.title = "Looking for the server".to_owned();
@@ -715,19 +715,12 @@ fn waiting(scene: &Scene, inputs: &Inputs<'_>, opacity: f32, message: f32) -> An
 
     let top =
         ((inputs.height - crate::wall::TITLE_BAR - crate::wall::PLAYER_BAR) * 0.40 - 30.).max(105.);
-    let status = status_column(
-        copy.title,
-        copy.note,
-        copy.count,
-        copy.spinning,
-        copy.action,
-        copy.facts,
-    )
-    .opacity(message)
-    .absolute()
-    .top(px(top))
-    .left_0()
-    .right_0();
+    let status = status_column(copy)
+        .opacity(message)
+        .absolute()
+        .top(px(top))
+        .left_0()
+        .right_0();
 
     div()
         .id("launch-waiting")
@@ -744,12 +737,7 @@ fn waiting(scene: &Scene, inputs: &Inputs<'_>, opacity: f32, message: f32) -> An
 }
 
 fn this_computer_lower() -> String {
-    let label = crate::platform::THIS_COMPUTER;
-    let mut chars = label.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}", first.to_lowercase(), chars.as_str()),
-        None => "this computer".to_owned(),
-    }
+    crate::platform::THIS_COMPUTER.replacen('T', "t", 1)
 }
 
 /// Dev-tools-only state override for inspecting and capturing every launch,
