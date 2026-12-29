@@ -460,7 +460,7 @@ fn page_goes_by_the_titles_of_now() {
         ..Counted::default()
     };
     let on = |now: [&str; 2]| {
-        let mut sections = counted.page(&now, &words()).first.into_iter();
+        let mut sections = counted.page(&now, &[], &words()).first.into_iter();
         let writing = sections.find(|section| section.entries[0].name.ends_with('1'));
         writing.map(|section| section.entries[0].tracks.clone())
     };
@@ -569,7 +569,7 @@ async fn album_credits_cost() {
             let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
             let began = Instant::now();
             let matched = evidence.matched.unwrap();
-            let page = Counted::of(&matched, Some(&policy), |_, _| true).page(&titles, &words);
+            let page = Counted::of(&matched, Some(&policy), |_, _| true).page(&titles, &[], &words);
             let mut answer = AlbumCredits {
                 release_id: release.into(),
                 identification: evidence.identification,

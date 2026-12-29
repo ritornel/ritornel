@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::{BoxFuture, Description, Error, ExternalId, Priority, ReleaseCredits};
+use crate::{BoxFuture, Description, Error, ExternalId, Priority, ReleaseCredits, SubjectKind};
 
 /// What a picture is of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +79,57 @@ impl fmt::Debug for Download {
     }
 }
 
+/// Why a [`PictureSource`] answered with no usable offers for a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyOffers {
+    /// The entity existed at the source, with no usable pictures.
+    NoPictures,
+    /// The source answered that no such entity exists (such as HTTP 404 or
+    /// `no-such-entity`).
+    NotFound,
+    /// The entity at the source contradicted the subject's known [`SubjectKind`].
+    KindMismatch {
+        /// What the caller knew the subject to be.
+        expected: SubjectKind,
+        /// What the source classified the entity as.
+        actual: SubjectKind,
+    },
+}
+
+/// What a [`PictureSource`] answered for one key: non-empty offers, or empty with
+/// the structured [`EmptyOffers`] reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureOffers {
+    offers: Vec<PictureOffer>,
+    empty: Option<EmptyOffers>,
+}
+
+impl PictureOffers {
+    /// Wraps `offers`, recording [`EmptyOffers::NoPictures`] when empty.
+    pub fn from_offers(offers: Vec<PictureOffer>) -> Self {
+        let empty = offers.is_empty().then_some(EmptyOffers::NoPictures);
+        Self { offers, empty }
+    }
+
+    /// No usable pictures, with the structured reason why.
+    pub fn empty(reason: EmptyOffers) -> Self {
+        Self {
+            offers: Vec::new(),
+            empty: Some(reason),
+        }
+    }
+
+    /// The offered pictures, or an empty list when none were found.
+    pub fn into_offers(self) -> Vec<PictureOffer> {
+        self.offers
+    }
+
+    /// The structured negative reason when no offers were returned.
+    pub fn empty_reason(&self) -> Option<EmptyOffers> {
+        self.empty
+    }
+}
+
 /// A service that has pictures of albums or of artists.
 pub trait PictureSource: fmt::Debug + Send + Sync {
     /// The allowance used by this web service, if it has one.
@@ -94,14 +145,16 @@ pub trait PictureSource: fmt::Debug + Send + Sync {
     fn takes(&self, key: &PictureKey) -> bool;
 
     /// Asks which pictures it has by this key, once the service's limits and the
-    /// requests ahead of it allow. They are in the service's own order, and none
-    /// is an answer. A key that it does not [take](Self::takes) is refused, and
-    /// nothing is sent.
+    /// requests ahead of it allow, passing the subject's known [`SubjectKind`].
+    /// Offers are in the service's own order, and none is an answer with its
+    /// [`EmptyOffers`] reason. A key that it does not [take](Self::takes) is
+    /// refused, and nothing is sent.
     fn offers<'a>(
         &'a self,
         key: &'a PictureKey,
+        expected: SubjectKind,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>>;
+    ) -> BoxFuture<'a, Result<PictureOffers, Error>>;
 
     /// The pictures that this service told of when it was asked who made a
     /// release. Nothing is sent.

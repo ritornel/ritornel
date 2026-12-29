@@ -131,14 +131,14 @@ async fn editions_count_once_all_of_them_are_in() {
     drop(held);
     rig.settled(1).await;
     let after = credits(&rig, &release);
-    assert_eq!(names(&after), ["Tom Reed"]);
+    assert_eq!(names(&after), ["Tom Reed", "Ada Quill"]);
     assert_eq!(states(&after), ["fetched", "fetched"]);
     let keys = [0, 1].map(|at| after["providers"][at]["key"].as_str().unwrap());
     assert_eq!(keys, ["musicbrainz", "discogs"]);
-    // Nobody is shown by MusicBrainz's word any more.
+    // Whoever is shown by MusicBrainz's word stays beside them.
     let editions = [1, 2, 3].map(|nth| edition_page(edition(1, nth)));
-    assert_eq!(pages(&after), [vec![], editions.to_vec()]);
     let page = format!("https://musicbrainz.org/release/{}", release_id(1));
+    assert_eq!(pages(&after), [vec![page.clone()], editions.to_vec()]);
     assert_eq!(pages(&before), [vec![page], vec![]]);
     let row = rig.call("identification.list", json!({"releaseId": release}));
     assert_eq!(after["identification"], row["identifications"][0]);
@@ -162,7 +162,7 @@ async fn failure_leaves_the_last_page_as_it_was() {
         rig.settled(1).await;
         let release = releases(&rig)[&1].clone();
         let before = credits(&rig, &release);
-        assert_eq!(names(&before), ["Tom Reed"]);
+        assert_eq!(names(&before), ["Tom Reed", "Ada Quill"]);
         let asked = (rig.asked().len(), rig.asked_discogs().len());
         rig.old_reader(service);
         fail(&rig);
@@ -192,7 +192,7 @@ async fn edition_that_fails_takes_no_credits_away() {
     rig.settled(1).await;
     let release = releases(&rig)[&1].clone();
     let before = credits(&rig, &release);
-    assert_eq!(names(&before), ["Tom Reed"]);
+    assert_eq!(names(&before), ["Tom Reed", "Ada Quill"]);
     let fourth = edition(1, 4);
     let listed = [(edition(1, 1), 1987), (fourth, 1988)];
     rig.discogs.versions(master(1), 1, &versions(&listed));
@@ -214,7 +214,7 @@ async fn edition_that_fails_takes_no_credits_away() {
     rig.settled(1).await;
     // The fourth credits nobody.
     let read = credits(&rig, &release);
-    assert_eq!(pages(&read), [vec![], vec![edition_page(edition(1, 1))]]);
+    assert_eq!(pages(&read)[1], [edition_page(edition(1, 1))]);
     rig.stop().await;
 }
 
@@ -287,7 +287,7 @@ async fn service_that_is_switched_off_says_so() {
     rig.restart(With::NoDiscogs).await;
     rig.settled(1).await;
     assert_eq!(states(&read(&rig)), ["fetched", "fetched"]);
-    assert_eq!(names(&read(&rig)), ["Tom Reed"]);
+    assert_eq!(names(&read(&rig)), ["Tom Reed", "Ada Quill"]);
 
     rig.crash(With::NoMusicBrainz).await;
     rig.tamper("DELETE FROM credit_document; DELETE FROM credit_album");
@@ -465,8 +465,9 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
         rig.crash(With::Token).await;
         change(&rig);
         let page = credits(&rig, &only_release(&rig));
-        let shown = if is_usable { "Tom Reed" } else { "Ada Quill" };
-        assert_eq!(names(&page), [shown], "{what}");
+        let shown = ["Tom Reed", "Ada Quill"];
+        let shown = &shown[usize::from(!is_usable)..];
+        assert_eq!(names(&page), shown, "{what}");
         let state = if is_usable { "fetched" } else { "waiting" };
         assert_eq!(states(&page), ["fetched", state], "{what}");
         let told = rig
@@ -485,7 +486,7 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
         rig.settled(1).await;
         let expected = if what == "one is another album" { 2 } else { 3 };
         let page = credits(&rig, &only_release(&rig));
-        assert_eq!(names(&page), ["Tom Reed"], "{what}");
+        assert_eq!(names(&page), ["Tom Reed", "Ada Quill"], "{what}");
         assert_eq!(pages(&page)[1].len(), expected, "{what}");
         if expected == 2 {
             // It is the album after all by the next reply, in the same run.
@@ -512,7 +513,7 @@ async fn other_album_is_not_shown_under_another_id() {
     rig.start();
     rig.settled(1).await;
     let page = credits(&rig, &only_release(&rig));
-    assert_eq!(names(&page), ["Tom Reed"]);
+    assert_eq!(names(&page), ["Tom Reed", "Ada Quill"]);
     assert_eq!(states(&page), ["fetched", "fetched"]);
     assert_eq!(pages(&page)[1], [edition_page(third)]);
     rig.stop().await;
@@ -535,7 +536,7 @@ async fn other_album_leaves_the_page_though_the_rest_fails() {
     rig.settled(1).await;
     assert!(is_complete_but_for_time(&rig));
     let page = credits(&rig, &only_release(&rig));
-    assert_eq!(names(&page), ["Tom Reed"]);
+    assert_eq!(names(&page), ["Tom Reed", "Ada Quill"]);
     assert_eq!(states(&page), ["fetched", "fetched"]);
     assert_eq!(pages(&page)[1], [second, third].map(edition_page));
     rig.stop().await;
@@ -553,7 +554,7 @@ async fn damaged_edition_turns_no_vote() {
     rig.start();
     rig.settled(1).await;
     let before = credits(&rig, &only_release(&rig));
-    assert_eq!(names(&before), ["Tom Reed"]);
+    assert_eq!(names(&before), ["Tom Reed", "Ada Quill"]);
     replace(&rig, subject_of("discogs:release", edition(1, 3)), "{}");
     let page = credits(&rig, &only_release(&rig));
     assert!(!names(&page).contains(&"Minority".to_owned()));
@@ -585,7 +586,7 @@ async fn repaired_link_changes_the_page() {
     assert_eq!(states(&credits(&rig, &id)), ["fetched", "waiting"]);
     rig.start();
     rig.settled(1).await;
-    assert_eq!(names(&credits(&rig, &id)), ["Right Person"]);
+    assert_eq!(names(&credits(&rig, &id)), ["Right Person", "Ada Quill"]);
     rig.stop().await;
 }
 
@@ -655,7 +656,7 @@ async fn edition_of_another_album_leaves_the_page_without_a_token_too() {
     without_a_list(&rig, &subject_of("discogs:release", eighth));
     let id = only_release(&rig);
     assert_eq!(rig.editions(1), Some(vec![eighth]));
-    assert_eq!(names(&credits(&rig, &id)), ["Tom Reed"]);
+    assert_eq!(names(&credits(&rig, &id)), ["Tom Reed", "Ada Quill"]);
 
     rig.restart(With::NoToken).await;
     let mut renamed = described(1, &master_and_eight());

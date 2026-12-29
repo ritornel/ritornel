@@ -291,21 +291,19 @@ async fn choice_over_own_art_leaves_devices_as_they_are() {
         let offers = loop {
             let offers = rig.offers().await;
             let is_asking = |key: &ArtworkKeyProgress| key.state == ArtworkKeyState::Asking;
-            if !offers.keys.iter().any(is_asking) {
+            if offers.pick_state != Some(ArtworkKeyState::Asking)
+                && !offers.keys.iter().any(is_asking)
+            {
                 break offers;
             }
             tick().await;
         };
         assert_eq!(offers.in_force, ArtworkInForce::Own);
-        let tile_id = offers.tiles[1].tile_id.clone();
-        for (choice, shows) in [
-            (ArtworkChoice::Tile { tile_id }, offers.tiles[1].image_id),
-            (ArtworkChoice::None {}, None),
-        ] {
+        let check = async |offers: ArtworkOffers, choice, shows| {
             let choose = ArtworkChooseParams {
                 command_id: key().into(),
                 target: *offers.target.known().unwrap(),
-                seen: rig.offers().await.seen,
+                seen: offers.seen,
                 choice,
             };
             rig.client.call::<ArtworkChoose>(&choose).await.unwrap();
@@ -314,7 +312,11 @@ async fn choice_over_own_art_leaves_devices_as_they_are() {
             let after = rig.ready(device).await.plan.unwrap();
             assert_eq!(after, before);
             assert_eq!(rig.rows(device, Of::Plan(after.plan_revision)).await, rows);
-        }
+        };
+        let tile_id = offers.tiles[1].tile_id.clone();
+        let image = offers.tiles[1].image_id.expect("front was downloaded");
+        check(offers, ArtworkChoice::Tile { tile_id }, Some(image)).await;
+        check(rig.offers().await, ArtworkChoice::None {}, None).await;
     })
     .await;
 }

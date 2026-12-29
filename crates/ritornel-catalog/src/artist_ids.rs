@@ -25,6 +25,8 @@ pub struct ArtistReader {
     pub is_placeholder: fn(&str) -> bool,
     /// One entry per release artist, including those with no usable ID.
     pub read: fn(&str) -> Vec<CreditedArtist>,
+    /// The verified Discogs artist number stored inside an artist-links document.
+    pub read_discogs: fn(&str) -> Option<u64>,
 }
 
 fn identifier(value: String) -> Identifier {

@@ -84,8 +84,9 @@ pub struct Entry {
 pub struct EntryRole {
     /// The words for it.
     pub text: String,
-    /// The tracks of every credit that gives it, within those that the merge
-    /// has the person on. None when it is not known which.
+    /// The tracks of every credit that gives it, for one of an edition within
+    /// those that the editions have the person on. None when it is not known
+    /// which.
     pub tracks: BTreeSet<usize>,
     /// What says so. It is more than one only when two classes under a
     /// heading have the role.
@@ -156,11 +157,15 @@ pub fn arrange(
         };
     }
     let sources = Sources::new(titles, editions, recordings);
+    let mut bands: BTreeSet<&[Key]> = BTreeSet::new();
     let mut headings: BTreeMap<Heading, BTreeMap<&[Key], (Rank, Entry)>> = BTreeMap::new();
     for (class, heading, word, rank) in CLASSES {
         for of in credits.get(class).into_iter().flatten() {
-            let tracks = sources.on(&of.scope);
-            let behind = sources.behind(class, of, &tracks);
+            let [tracks, printed] = [&of.scope, &of.printed].map(|scope| sources.on(scope));
+            let behind = sources.behind(class, of, &tracks, &printed);
+            if of.is_band {
+                bands.insert(&of.keys);
+            }
             let labels = labels(&behind, words);
             let releases: Vec<Identifier> = behind.releases(&labels).collect();
             let assists = !labels.is_empty() && labels.iter().all(|of| of.assists);
@@ -206,6 +211,26 @@ pub fn arrange(
         }
     }
 
+    // Nobody needs to be told that a band performs where others do on at least
+    // half of its tracks.
+    if let Some(people) = headings.get_mut(&Heading::Performers) {
+        let named = people
+            .iter()
+            .filter(|(keys, (_, of))| !bands.contains(*keys) && !of.placeholder && !of.is_company);
+        let named: Tracks = named.flat_map(|(_, (_, of))| of.tracks.clone()).collect();
+        let all = sources.on(&Scope::Album);
+        people.retain(|keys, (_, of)| {
+            let on = if of.tracks.is_empty() {
+                &all
+            } else {
+                &of.tracks
+            };
+            let is_redundant = 2 * on.intersection(&named).count() >= on.len()
+                && of.roles.iter().all(|role| role.implied);
+            !bands.contains(keys) || !is_redundant
+        });
+    }
+
     let sections = headings.into_iter().map(|(heading, people)| {
         let mut people: Vec<(Rank, Entry)> = people.into_values().collect();
         people.sort_by_cached_key(|(rank, of)| {
@@ -215,7 +240,19 @@ pub fn arrange(
         });
         Section {
             heading,
-            entries: people.into_iter().map(|(_, entry)| entry).collect(),
+            entries: people
+                .into_iter()
+                .map(|(_, mut entry)| {
+                    let has_mbid = entry
+                        .keys
+                        .iter()
+                        .any(|key| matches!(key, Key::Id(id) if id.scheme == "musicbrainz:artist"));
+                    if company::is_company_name(&entry.name, heading, has_mbid) {
+                        entry.is_company = true;
+                    }
+                    entry
+                })
+                .collect(),
         }
     });
     let (first, later) = sections.partition(|of| of.heading.is_first());
@@ -244,13 +281,19 @@ impl Sources<'_> {
     /// The tracks of a scope that has the listener's.
     fn on(&self, scope: &Scope) -> Tracks {
         match scope {
-            Scope::Album => (0..self.listed.len()).collect(),
+            Scope::Album => (0..self.tracks).collect(),
             Scope::Tracks(tracks) => tracks.iter().copied().collect(),
         }
     }
 
     /// What was said of somebody in a class, by whatever credited them.
-    fn behind<'s>(&'s self, class: &'s str, of: &'s Credited, tracks: &'s Tracks) -> Behind<'s> {
+    fn behind<'s>(
+        &'s self,
+        class: &'s str,
+        of: &'s Credited,
+        tracks: &'s Tracks,
+        printed: &'s Tracks,
+    ) -> Behind<'s> {
         let said = |from: Evidence, (release, lines): &'s (&Release, Lines)| {
             let here = |of: &&SourceCredit| of.evidence == from && of.release == release.id;
             let places: BTreeSet<usize> =
@@ -258,9 +301,8 @@ impl Sources<'_> {
             let credits = places.into_iter().filter_map(|at| release.credits.get(at));
             let credits = credits.filter(|credit| credit.class == class);
             let roles = credits.filter_map(|credit| {
-                let titles = lines.place(&credit.scope)?;
-                let on = self.on(&scope(&titles, &self.ours, &self.listed));
-                Some((&credit.role, on))
+                let on = lines.place(&credit.scope)?;
+                Some((&credit.role, self.on(&scope(on))))
             });
             Said {
                 release: &release.id,
@@ -275,6 +317,7 @@ impl Sources<'_> {
         Behind {
             class,
             tracks,
+            printed,
             basis: of.basis,
             editions: editions.map(|of| said(Evidence::Edition, of)).collect(),
             recordings: self

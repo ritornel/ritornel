@@ -681,7 +681,7 @@ impl AudioRenderer {
         cancel: &Arc<OpenCancel>,
         scope: &OpenScope<'_>,
     ) -> Result<Self, RenderError> {
-        let (running, spec, ends) = device::start(&shared, queues, cancel, scope)?;
+        let (running, spec, ends) = device::start(&shared, cancel, scope)?;
         Ok(Self::new(
             running.name(),
             spec,

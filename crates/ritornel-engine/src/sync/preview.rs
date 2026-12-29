@@ -335,11 +335,8 @@ impl ServerStore {
             let rand_bits = u64::from_le_bytes(bytes);
             let time_bits = u64::from_le_bytes(now_ms.to_le_bytes());
             let step_blocks = ((rand_bits ^ time_bits) & PLAN_SALT_MASK) + 1;
-            let step = step_blocks
-                .checked_mul(PLAN_BLOCK_STRIDE)
-                .ok_or(Error::Corrupt("sync.plan_revision_floor overflowed"))?;
             let base = floor
-                .checked_add(step)
+                .checked_add(step_blocks * PLAN_BLOCK_STRIDE)
                 .ok_or(Error::Corrupt("sync.plan_revision_floor overflowed"))?;
             let limit = base
                 .checked_add(PLAN_BLOCK_STRIDE)
@@ -384,7 +381,7 @@ impl ServerStore {
             row.ordinal = ordinal as u64;
         }
         loop {
-            let needs_block = {
+            {
                 let mut state = self
                     .sync_state
                     .lock()
@@ -425,18 +422,15 @@ impl ServerStore {
                     }
                     return Ok(revision);
                 }
-                true
-            };
-            if needs_block {
-                let (base, limit) = self.claim_plan_block()?;
-                let mut state = self
-                    .sync_state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if state.next_revision < base {
-                    state.next_revision = base;
-                    state.revision_limit = limit;
-                }
+            }
+            let (base, limit) = self.claim_plan_block()?;
+            let mut state = self
+                .sync_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.next_revision < base {
+                state.next_revision = base;
+                state.revision_limit = limit;
             }
         }
     }
@@ -648,13 +642,10 @@ impl ServerStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(command) = request.command {
-            if let Some(written) = library.replay(&command).map_err(ChooseSyncError::Engine)? {
+            if let Some(written) = library.replay(&command)? {
                 return Ok(Some(written.revision));
             }
-            if self
-                .read(move |db| Ok(crate::jobs::receipt(db, &command)?.is_some()))
-                .map_err(ChooseSyncError::Engine)?
-            {
+            if self.device_command_done(&command)? {
                 return Ok(None);
             }
         }
@@ -702,10 +693,10 @@ impl ServerStore {
                     })
                     .collect(),
                 None => {
-                    // Validate every item first, then collapse duplicate action
-                    // IDs to their final choice so library.db and RAM always
-                    // converge to the same state before and after restart.
-                    let mut validated = Vec::with_capacity(choices.len());
+                    // An action chosen for twice keeps its last choice, so that
+                    // library.db and RAM converge to the same state before and
+                    // after a restart.
+                    let mut chosen: Vec<(i64, Choice)> = Vec::with_capacity(choices.len());
                     for one in choices {
                         let Some((_, detail)) = conflict_rows
                             .iter()
@@ -718,26 +709,18 @@ impl ServerStore {
                         else {
                             return Err(ChooseSyncError::Signature(one.sync_action_id.into()));
                         };
-                        validated.push((
+                        let action: Id = one.sync_action_id.into();
+                        chosen.retain(|(_, earlier)| earlier.action != action);
+                        chosen.push((
                             object,
                             Choice {
-                                action: one.sync_action_id.into(),
+                                action,
                                 signature: one.signature.clone(),
                                 choice: one.choice,
                             },
                         ));
                     }
-                    let mut collapsed: Vec<(i64, Choice)> = Vec::with_capacity(validated.len());
-                    for (object, choice) in validated {
-                        if let Some(pos) = collapsed
-                            .iter()
-                            .position(|(_, c)| c.action == choice.action)
-                        {
-                            collapsed.remove(pos);
-                        }
-                        collapsed.push((object, choice));
-                    }
-                    collapsed
+                    chosen
                 }
             };
             state.plans.remove(&target);
@@ -781,9 +764,8 @@ impl ServerStore {
         // Commit at most ONE database transaction: if durable skip rows change,
         // `library.db` commits them together with `library_revision`; otherwise
         // `server.db` records `command_receipt` for the ephemeral choice.
-        let library_revision = library
-            .apply_device_skip_choices(request, target, &skips, &cleared_skips)
-            .map_err(ChooseSyncError::Engine)?;
+        let library_revision =
+            library.apply_device_skip_choices(request, target, &skips, &cleared_skips)?;
         let now = if library_revision.is_some() {
             library.clock().now_ms()
         } else if let Some(command) = request.command {
@@ -798,8 +780,7 @@ impl ServerStore {
                     )?;
                 }
                 Ok(now)
-            })
-            .map_err(ChooseSyncError::Engine)?
+            })?
         } else {
             library.clock().now_ms()
         };

@@ -1291,3 +1291,12 @@ fn names_fold_as_a_filesystem_that_ignores_case_does() {
     }
     assert_ne!(folded("a"), folded("\u{e1}"));
 }
+
+#[test]
+fn on_disk_rounds_up_to_whole_clusters() {
+    assert_eq!(on_disk(1, 16_384), 16_384);
+    assert_eq!(on_disk(16_385, 16_384), 32_768);
+    assert_eq!(on_disk(0, 16_384), 0);
+    // A cluster nobody knows the size of.
+    assert_eq!(on_disk(5, 0), 5);
+}

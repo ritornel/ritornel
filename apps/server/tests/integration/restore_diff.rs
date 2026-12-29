@@ -37,7 +37,7 @@ use ritornel_server::{
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 
-use super::support::{Scratch, bounded, key};
+use super::support::{Scratch, bounded, key, looked_for_joins};
 use super::tone;
 
 /// The detail an import leaves on a delivery the service does not have.
@@ -380,7 +380,7 @@ fn cover(data_dir: &Path, cover: Cover) {
         }
         let people = BTreeSet::from(people);
         let shown = library.credits_snapshot(|at| at.portraits(&people, |_| true));
-        assert_eq!(shown.unwrap().len(), 2);
+        assert_eq!(shown.unwrap().shown.len(), 2);
         let (header, picture) = (ArtworkOf::Header(id), cut("header"));
         let state = library.artwork_record(header).unwrap().unwrap().of;
         assert_eq!(state.matched().unwrap().value, ARTIST_ID);
@@ -504,6 +504,18 @@ async fn until_counts(db: &Path, sql: &str, want: i64) {
         // test can follow; `bounded` limits the wait.
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Whether the next start of the stopped server on `data_dir` would look for joins.
+fn would_look(data_dir: &Path) -> bool {
+    let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+    let server = data_dir.join("server.db");
+    let server = ServerStore::open(&server, clock.clone(), entropy.clone()).unwrap();
+    let hub = server.identity().unwrap().unwrap().server_id;
+    let library = data_dir.join("library.db");
+    let library = LibraryStore::open(&library, hub, clock, entropy).unwrap();
+    let note = library.unreconciled(&Policy::shipped().unwrap());
+    note.unwrap().is_some()
 }
 
 /// A backup taken on demand, retried while the library is still settling.
@@ -705,6 +717,8 @@ async fn restore_matches(shows: Cover) {
         };
         idle.artwork.changes.suggested_covers = shows == Cover::Suggested;
         let (server, client) = start(&source_dir, idle).await;
+        // Idle is also that the look for joins that the decision has due is over.
+        looked_for_joins(&source_dir).await;
         let startup_scans = "SELECT count(*) FROM job WHERE kind = 'scan'
                              AND json_extract(params_json, '$.trigger') = 'start'";
         let before = count(&read_only(&source_dir.join("server.db")), startup_scans);
@@ -786,6 +800,8 @@ async fn restore_matches(shows: Cover) {
 
         let report = ritornel_diff::on_demand(&source_dir, &restored_dir).unwrap();
         assert!(report.clean(), "{report}");
+        // The copy had nothing to look for, and has not merely been stopped before it did.
+        assert!(!would_look(&restored_dir));
         let has_artist = shows == Cover::WithArtist;
         let kept = |what: &str| {
             let kept = format!("SELECT count(*) FROM artwork_display WHERE {what}");

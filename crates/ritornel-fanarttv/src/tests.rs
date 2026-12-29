@@ -56,7 +56,11 @@ async fn most_liked_of_each_kind_comes_first() {
     let key = artist(&ID.to_uppercase());
     let fanart = fanart(&fake, None);
     assert!(fanart.takes(&key));
-    let offers = fanart.offers(&key, Interactive).await.unwrap();
+    let offers = fanart
+        .offers(&key, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap()
+        .into_offers();
     let offer = |kind, name: &str, id| PictureOffer {
         kind,
         found_by: key.clone(),
@@ -85,8 +89,14 @@ async fn picture_without_an_address_or_a_name_is_passed_over() {
     ]);
     let reply = json!({"artistthumb": thumbs}).to_string();
     fake.reply(format!("music/{ID}"), 200, &JSON, reply);
-    let offers = fanart(&fake, None).offers(&artist(ID), Interactive).await;
-    let references = offers.unwrap().into_iter().map(|offer| offer.reference);
+    let offers = fanart(&fake, None)
+        .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+        .await;
+    let references = offers
+        .unwrap()
+        .into_offers()
+        .into_iter()
+        .map(|offer| offer.reference);
     assert_eq!(references.collect::<Vec<_>>(), ["artistthumb/5"]);
 }
 
@@ -98,7 +108,10 @@ async fn keys_are_sent_in_headers_and_never_shown() {
     let mut shown = vec![format!("{fanart:?}")];
     for status in [400, 401, 403, 429, 500] {
         fake.reply(path.clone(), status, &JSON, r#"{"error":"SENTINEL"}"#);
-        let failed = fanart.offers(&artist(ID), Interactive).await.unwrap_err();
+        let failed = fanart
+            .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+            .await
+            .unwrap_err();
         assert_eq!(failed.is_denied(), matches!(status, 401 | 403), "{status}");
         shown.push(format!("{failed} {failed:?}"));
     }
@@ -141,8 +154,10 @@ async fn no_key_is_sent_for_a_picture() {
 #[tokio::test]
 async fn unknown_artist_is_an_answer() {
     let fake = fake();
-    let offers = fanart(&fake, None).offers(&artist(ID), Interactive).await;
-    assert_eq!(offers, Ok(Vec::new()));
+    let offers = fanart(&fake, None)
+        .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+        .await;
+    assert_eq!(offers.unwrap().into_offers(), Vec::new());
 }
 
 #[tokio::test]
@@ -156,7 +171,9 @@ async fn reply_that_is_not_as_expected_is_a_failure() {
         r#"{"artistthumb":"SENTINEL"}"#,
     ] {
         fake.reply(format!("music/{ID}"), 200, &JSON, body);
-        let failed = fanart(&fake, None).offers(&artist(ID), Interactive).await;
+        let failed = fanart(&fake, None)
+            .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+            .await;
         let failed = failed.unwrap_err();
         assert!(failed.is_unreadable(), "{failed}");
         assert!(!failed.to_string().contains("SENTINEL"), "{failed}");
@@ -182,7 +199,9 @@ async fn error_in_a_reply_is_no_answer() {
         ),
     ] {
         fake.reply(format!("music/{ID}"), 200, &JSON, body);
-        let failed = fanart(&fake, None).offers(&artist(ID), Interactive).await;
+        let failed = fanart(&fake, None)
+            .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+            .await;
         let failed = failed.unwrap_err();
         assert_eq!(failed.is_denied(), is_denied, "{body}");
         assert!(!failed.is_unreadable(), "{body}");
@@ -201,7 +220,13 @@ async fn nothing_is_sent_for_what_it_is_not_asked_by() {
     let release = PictureKey::Id(ExternalId::new("musicbrainz:release", ID));
     for key in [names, release, artist(""), artist("../movies/1")] {
         assert!(!fanart.takes(&key), "{key:?}");
-        assert!(fanart.offers(&key, Interactive).await.is_err(), "{key:?}");
+        assert!(
+            fanart
+                .offers(&key, SubjectKind::Unknown, Interactive)
+                .await
+                .is_err(),
+            "{key:?}"
+        );
     }
     assert_eq!(fake.seen(), []);
 }
@@ -211,7 +236,10 @@ async fn stopped_source_sends_nothing() {
     let fake = fake();
     let fanart = fanart(&fake, None);
     fanart.stop();
-    let stopped = fanart.offers(&artist(ID), Interactive).await.unwrap_err();
+    let stopped = fanart
+        .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap_err();
     assert_eq!(stopped.to_string(), "Fanart.tv lookup stopped");
     assert_eq!(fake.seen(), []);
 }

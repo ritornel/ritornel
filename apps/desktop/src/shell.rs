@@ -719,6 +719,8 @@ impl Shell {
         cx.set_global(crate::menu::Here(here));
         cx.set_global(crate::menu::AppLink(link.clone()));
         crate::platform::main_window(window);
+        let on_wall = matches!(pages.current(), Page::Library { .. });
+        wall.update(cx, |wall, cx| wall.seen(on_wall, cx));
         let subject = pages.current().subject(cx);
         link.update(cx, |link, cx| link.focus(subject, cx));
         Self {
@@ -1110,6 +1112,8 @@ impl Shell {
 
     /// Tells the hub whose page is on screen.
     fn focus_page(&self, cx: &mut gpui::App) {
+        let on_wall = matches!(self.pages.current(), Page::Library { .. });
+        self.wall.update(cx, |wall, cx| wall.seen(on_wall, cx));
         let subject = self.pages.current().subject(cx);
         self.link.update(cx, |link, cx| link.focus(subject, cx));
     }

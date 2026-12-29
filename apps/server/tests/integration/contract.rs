@@ -44,7 +44,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use super::support::{Running, Scratch, Via, WAIT, bounded, on_both_transports};
+use super::support::{Running, Scratch, Via, WAIT, bounded, looked_for_joins, on_both_transports};
 
 fn scratch() -> Scratch {
     Scratch::new("ritornel-server-contract-")
@@ -506,8 +506,10 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
         (4, Some(4), 1, 0)
     );
     // The files were recorded at revision 3 and resolved at 4, and the
-    // library topic said so.
+    // library topic said so. That there is nothing to join is noted at 5,
+    // which sends no event.
     assert_eq!(said(&mut client, revisions, 4).await.last(), Some(&4));
+    looked_for_joins(&running.data_dir()).await;
     assert_eq!(
         client
             .call::<ServerStatus>(&NoParams {})
@@ -516,7 +518,7 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
             .library
             .unwrap()
             .revision,
-        4
+        5
     );
 
     // The job is a durable resource: it is listed and can be read after it
@@ -536,7 +538,7 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
     let stats = client.call::<LibraryStats>(&NoParams {}).await.unwrap();
     assert_eq!(
         (stats.files, stats.files_unreadable, stats.library_revision),
-        (4, 1, 4)
+        (4, 1, 5)
     );
     assert_eq!(
         (
@@ -584,7 +586,7 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
             .library
             .unwrap()
             .revision,
-        4
+        5
     );
     assert_eq!(
         client.call::<LibraryStats>(&NoParams {}).await.unwrap(),

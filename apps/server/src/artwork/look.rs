@@ -53,6 +53,9 @@ impl Tried {
     }
 }
 
+/// What each active source has tried for one album or artist.
+pub(super) type Progress = BTreeMap<Source, HashSet<Tried>>;
+
 /// What a listener looks at the pictures of.
 #[derive(Debug, Default)]
 pub(super) struct Looks {
@@ -100,9 +103,24 @@ impl Looks {
         new
     }
 
+    /// The library resolves a group to its release, so the chooser only knows
+    /// which subject it needs after it has read the choices.
+    pub(super) fn snapshot(&self) -> BTreeMap<ArtworkOf, Progress> {
+        let looks = lock(&self.under_way);
+        looks
+            .iter()
+            .map(|(&of, lanes)| {
+                let tried = lanes
+                    .iter()
+                    .map(|(&source, lane)| (source, lane.tried.clone()));
+                (of, tried.collect())
+            })
+            .collect()
+    }
+
     /// What a source was asked for in the look at this. `None` when it is asked
     /// for nothing more.
-    pub(super) fn tried(&self, of: ArtworkOf, source: &str) -> Option<HashSet<Tried>> {
+    fn tried(&self, of: ArtworkOf, source: &str) -> Option<HashSet<Tried>> {
         let looks = lock(&self.under_way);
         Some(looks.get(&of)?.get(source)?.tried.clone())
     }
