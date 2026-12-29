@@ -58,12 +58,13 @@ const PREDECESSORS: &str = "SELECT ?1 UNION ALL
     SELECT entity_id FROM entity_successor WHERE successor_id = ?1 AND kind = 'artist'";
 
 /// Every ID in the tags of an artist and of their predecessors, whichever of them is used.
+/// It is read for thousands in a row: `+?` as in `album` in `artwork_store.rs`.
 pub(crate) fn tagged(db: &Connection, artist: Id) -> Result<Vec<Identifier>, Error> {
     let mut keys = db.prepare_cached(
         "SELECT k.key_value FROM artist a
          LEFT JOIN entity_successor s ON s.successor_id = a.id AND s.kind = 'artist'
          JOIN artist_key k ON k.artist_id IN (a.id, s.entity_id)
-         WHERE a.public_uuid = ?1 AND k.key_kind = 'mbid'",
+         WHERE a.public_uuid = +?1 AND k.key_kind = 'mbid'",
     )?;
     let keys = keys.query_map([artist.as_bytes()], |row| row.get::<_, String>("key_value"))?;
     let ids = keys.map(|value| Ok(Identifier::given(ARTIST, &value?)));
