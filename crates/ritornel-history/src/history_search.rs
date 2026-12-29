@@ -141,7 +141,8 @@ struct KeyPostings {
     postings: Vec<u32>,
 }
 
-/// The entities under each key, in ascending order: they are added in it.
+/// The entities under each key. They are added in ascending order, so an
+/// entity already under a key is the last there.
 #[derive(Default)]
 struct KeyPostingsBuilder(FastHashMap<String, Vec<u32>>);
 
@@ -151,8 +152,12 @@ impl KeyPostingsBuilder {
             return;
         }
         match self.0.get_mut(key) {
-            Some(entities) if entities.last() == Some(&entity) => {}
-            Some(entities) => entities.push(entity),
+            Some(entities) => {
+                debug_assert!(entities.last() <= Some(&entity), "added out of order");
+                if entities.last() != Some(&entity) {
+                    entities.push(entity);
+                }
+            }
             None => {
                 self.0.insert(key.to_owned(), vec![entity]);
             }
@@ -877,16 +882,15 @@ impl HistorySearchIndex {
         }
         let mut unbound_keys: Vec<u64> = unbound_counts.keys().copied().collect();
         unbound_keys.sort_unstable();
-        let empty_artist = ResolvedHeardArtist::default();
         for packed in unbound_keys {
             let Some(acc) = unbound_counts.get(&packed) else {
                 continue;
             };
             let artist_slot = (packed >> 32) as u32;
             let title_key_id = (packed & 0xffff_ffff) as u32;
-            let artist = heard_artists
-                .get(&acc.artist_row.1)
-                .unwrap_or(&empty_artist);
+            let Some(artist) = heard_artists.get(&acc.artist_row.1) else {
+                continue;
+            };
             let tkey = title_keys_vec
                 .get(title_key_id as usize)
                 .cloned()
@@ -2382,9 +2386,9 @@ fn count_scoped_albums_and_songs(
     filter: CountedFilter,
     limit: usize,
 ) -> Result<(Vec<u32>, u64, Vec<u32>, u64), Error> {
-    let mut album_counts = vec![0u32; index.albums.len()];
+    let mut album_counts = vec![0u32; q.album_bits.map_or(0, |_| index.albums.len())];
     let mut album_active: Vec<u32> = Vec::new();
-    let mut song_counts = vec![0u32; index.songs.len()];
+    let mut song_counts = vec![0u32; q.song_bits.map_or(0, |_| index.songs.len())];
     let mut song_active: Vec<u32> = Vec::new();
 
     for_each_counted_play(connection, listener, PlayScope::All, filter, |play| {

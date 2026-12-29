@@ -33,6 +33,37 @@ fn params(query: &str) -> HistorySearchParams {
 }
 
 #[test]
+fn interrupted_read_is_a_shutdown_only_when_cancelled() {
+    let interrupt = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT);
+    let interrupted = || Error::from(rusqlite::Error::SqliteFailure(interrupt, None));
+    let cancelled = AtomicBool::new(false);
+    let kept = map_interrupted(interrupted(), &cancelled);
+    assert!(matches!(kept, Error::Sqlite(_)), "{kept:?}");
+    cancelled.store(true, Ordering::Release);
+    let stopped = map_interrupted(interrupted(), &cancelled);
+    assert!(
+        matches!(stopped, Error::JobStopped(JobStop::Shutdown)),
+        "{stopped:?}"
+    );
+    let other = map_interrupted(Error::NotFound("a listener"), &cancelled);
+    assert!(matches!(other, Error::NotFound(_)), "{other:?}");
+}
+
+#[test]
+fn unbound_song_goes_by_its_first_artist_in_any_order() {
+    // A library's artist comes before one only scrobbles name.
+    let (library, scrobbled) = ((false, 9), (true, 2));
+    for rows in [[library, scrobbled], [scrobbled, library]] {
+        let mut counts = FastHashMap::default();
+        for row in rows {
+            record_unbound_hit(&mut counts, 1, row);
+        }
+        let count = counts.get(&1).unwrap();
+        assert_eq!((count.plays, count.artist_row), (2, library));
+    }
+}
+
+#[test]
 fn index_built_from_old_snapshot_is_not_kept() {
     let rig = Rig::new();
     play(&rig, 30, "Rhea Prieto", "Low Fog", "Driftwood");
