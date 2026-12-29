@@ -481,7 +481,9 @@ baseline_loc = 0
 shipped = true
 # Preserving track zero in MP4 tags adds 7. Lock the cap to the measured size.
 # Reading ID3 chunks in the shared WAV probe adds 71.
-max_loc = 2019
+# Seeking ahead in an MP3 of the highest constant bitrate without waiting for what
+# precedes, by standing in for the headers that have not arrived, adds 121.
+max_loc = 2140
 
 [crates."crates/ritornel-build"]
 baseline_loc = 127
