@@ -608,9 +608,10 @@ async fn sources_are_named_once_and_in_order() {
     rig.stop().await;
 }
 
-/// It is told as a cover is, which wakes no device (`Sessions::changed`).
+/// It is told as `credits`, not `artwork`, so clients refresh only open album credits,
+/// no player is told again what plays, and no device is woken (`Fanout::changed`).
 #[tokio::test]
-async fn portrait_that_lands_is_told_of_as_artwork() {
+async fn portrait_that_lands_is_told_of_as_credits() {
     let fakes = Fakes::start();
     fakes.credits(1, &[], &[("Photography By", "72", "Ada Quill")]);
     fakes.has_at_discogs(72, &[face()]);
@@ -624,9 +625,87 @@ async fn portrait_that_lands_is_told_of_as_artwork() {
     // Whatever was to be told before.
     rig.pass_time(Duration::from_secs(60)).await;
     rig.told();
+    let shown = rig.core.artwork().shown.subscribe();
     rig.read_through(1).await;
-    assert_eq!(rig.told(), [LibraryChange::Artwork]);
+    assert_eq!(rig.told(), [LibraryChange::Credits]);
+    assert!(!shown.has_changed().unwrap());
     assert_eq!(mark(&rig), before);
+    rig.stop().await;
+}
+
+/// Hiding a credited person's portrait through `hide_person` when MusicBrainz
+/// classifies them as not a person emits `credits`.
+#[tokio::test]
+async fn hiding_person_portrait_emits_credits() {
+    use ritornel_engine::credit_sources::{Document, Said};
+
+    let mut rig = with_portrait_of_unknown_kind().await;
+    rig.told();
+    let wren: Id = WREN.parse().unwrap();
+    let document = Document {
+        of: Subject {
+            source: "musicbrainz".to_owned(),
+            id: Identifier {
+                scheme: "musicbrainz:artist".to_owned(),
+                value: WREN.to_owned(),
+            },
+        },
+        snapshot: None,
+        version: 1,
+        said: Said::Found(r#"{"format":1,"kind":"other"}"#.to_owned()),
+    };
+    rig.core
+        .with_library(|_, library| {
+            library
+                .store_artist_document(document, Some(PersonId::MusicBrainz(wren)))
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(rig.told(), [LibraryChange::Credits]);
+    rig.stop().await;
+}
+
+/// The cache loses a credited person's portrait while the album stays in focus.
+/// Requesting it reports 404, emits `credits` (not `artwork`), and wakes `Stage::Artwork`
+/// to re-download and show the portrait again without refocusing or restarting.
+#[tokio::test]
+async fn lost_portrait_while_focused_is_downloaded_again() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[], &[("Photography By", "72", "Ada Quill")]);
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::started(1, fakes);
+    rig.settled().await;
+    let credits = rig.read_through(1).await;
+    let first: ritornel_contract::ImageId =
+        serde_json::from_value(credits["sections"][0]["entries"][0]["imageId"].clone()).unwrap();
+    assert_eq!(rig.shown(), 1);
+    assert_eq!(rig.fakes.asked_about_people().0.len(), 2);
+    rig.pass_time(HOUR + Duration::from_secs(60)).await;
+    rig.told();
+    let shown = rig.core.artwork().shown.subscribe();
+    for entry in std::fs::read_dir(rig.scratch.path().join("data/cache/pictures")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert_eq!(
+        rig.core.cover(first.into(), 64).await,
+        Err(crate::NoCover::NotFound)
+    );
+    until("re-downloaded", || {
+        rig.fakes.asked_about_people().0.len() == 3 && rig.shown() == 1
+    })
+    .await;
+    rig.settled().await;
+    let after = rig.credits(1);
+    let second: ritornel_contract::ImageId =
+        serde_json::from_value(after["sections"][0]["entries"][0]["imageId"].clone()).unwrap();
+    assert_ne!(second, first);
+    let events = rig.told();
+    assert!(!events.is_empty());
+    assert!(
+        events.iter().all(|of| *of == LibraryChange::Credits),
+        "{events:?}"
+    );
+    assert!(!shown.has_changed().unwrap());
     rig.stop().await;
 }
 

@@ -746,6 +746,15 @@ fn by_id(id: Identifier) -> CoverMatch {
     }
 }
 
+/// Which invalidation domain a display change for `subject_kind` belongs to.
+fn display_invalidation(subject_kind: &str) -> InvalidationSet {
+    if subject_kind == ArtworkRole::Person.name() {
+        InvalidationSet::CREDITS
+    } else {
+        InvalidationSet::ARTWORK
+    }
+}
+
 /// The same for what goes by these IDs now.
 fn settle_by(
     write: &Write<'_>,
@@ -812,7 +821,7 @@ fn settle_by(
         },
     )?;
     if cleared + updated > 0 {
-        write.touch(InvalidationSet::ARTWORK);
+        write.touch(display_invalidation(of.role));
     }
     Ok(())
 }
@@ -963,28 +972,34 @@ pub(crate) fn show(write: &Write<'_>, offer: i64) -> Result<bool, Error> {
     if !may_show_now(write.connection(), offer)? {
         return Ok(false);
     }
-    let changed = write.connection().execute(
-        "INSERT INTO artwork_display
-           (subject_kind, subject_key, entity_id, image_id, source, reference,
-            edition_unsure, credit_line, credit_url, shown_at_ms, rev)
-         SELECT subject_kind, subject_key, entity_id, image_id, source, reference,
-                edition_unsure, credit_line, credit_url, ?2, ?3
-         FROM artwork_offer WHERE rowid = ?1
-         ON CONFLICT (subject_kind, subject_key) DO UPDATE SET
-           image_id = excluded.image_id, source = excluded.source,
-           reference = excluded.reference, edition_unsure = excluded.edition_unsure,
-           credit_line = excluded.credit_line, credit_url = excluded.credit_url,
-           shown_at_ms = excluded.shown_at_ms, rev = excluded.rev
-         WHERE override_own = 0
-           AND (image_id, source, reference, edition_unsure, credit_line, credit_url)
-             IS NOT (excluded.image_id, excluded.source, excluded.reference,
-                     excluded.edition_unsure, excluded.credit_line, excluded.credit_url)",
-        (offer, write.now_ms(), write.rev()),
-    )?;
-    if changed > 0 {
-        write.touch(InvalidationSet::ARTWORK);
-    }
-    Ok(changed > 0)
+    let kind: Option<String> = write
+        .connection()
+        .query_row(
+            "INSERT INTO artwork_display
+               (subject_kind, subject_key, entity_id, image_id, source, reference,
+                edition_unsure, credit_line, credit_url, shown_at_ms, rev)
+             SELECT subject_kind, subject_key, entity_id, image_id, source, reference,
+                    edition_unsure, credit_line, credit_url, ?2, ?3
+             FROM artwork_offer WHERE rowid = ?1
+             ON CONFLICT (subject_kind, subject_key) DO UPDATE SET
+               image_id = excluded.image_id, source = excluded.source,
+               reference = excluded.reference, edition_unsure = excluded.edition_unsure,
+               credit_line = excluded.credit_line, credit_url = excluded.credit_url,
+               shown_at_ms = excluded.shown_at_ms, rev = excluded.rev
+             WHERE override_own = 0
+               AND (image_id, source, reference, edition_unsure, credit_line, credit_url)
+                 IS NOT (excluded.image_id, excluded.source, excluded.reference,
+                         excluded.edition_unsure, excluded.credit_line, excluded.credit_url)
+             RETURNING subject_kind",
+            (offer, write.now_ms(), write.rev()),
+            |row| row.get("subject_kind"),
+        )
+        .optional()?;
+    let Some(kind) = kind else {
+        return Ok(false);
+    };
+    write.touch(display_invalidation(&kind));
+    Ok(true)
 }
 
 /// Writes an answer in place of the one that this key had. An offer that is in both
@@ -1163,7 +1178,7 @@ pub(crate) fn hide_person(write: &Write<'_>, person: PersonId) -> Result<(), Err
         [person.to_string()],
     )?;
     if hidden > 0 {
-        write.touch(InvalidationSet::ARTWORK);
+        write.touch(InvalidationSet::CREDITS);
     }
     Ok(())
 }
@@ -1191,7 +1206,8 @@ fn artists_wanted(connection: &Connection, role: ArtworkRole) -> Result<Vec<i64>
 
 impl Catalog {
     /// Runs `work` as one write of what is stored of these pictures. It says itself where
-    /// that changes which one shows, as [`InvalidationSet::ARTWORK`]. The catalog
+    /// that changes which one shows, as [`InvalidationSet::ARTWORK`] (or
+    /// [`InvalidationSet::CREDITS`] for a credited person's portrait). The catalog
     /// reads none of it, so its revision stays. `None` where `work` found nothing
     /// to change, and nothing is written.
     pub(crate) fn write_artwork(
@@ -1371,7 +1387,7 @@ impl Catalog {
             if hidden == 0 {
                 return Ok(None);
             }
-            write.touch(InvalidationSet::ARTWORK);
+            write.touch(display_invalidation(subject.role));
             Ok(Some(String::new()))
         })?;
         Ok(())
@@ -1493,12 +1509,13 @@ impl Catalog {
                     ),
                     (image, PICKED),
                 )?;
-                let hidden = connection.execute(
-                    "DELETE FROM artwork_display WHERE image_id = ?1 AND override_own = 0",
-                    [image],
+                let mut hide = connection.prepare_cached(
+                    "DELETE FROM artwork_display
+                     WHERE image_id = ?1 AND override_own = 0
+                     RETURNING subject_kind",
                 )?;
-                if hidden > 0 {
-                    write.touch(InvalidationSet::ARTWORK);
+                for kind in hide.query_map([image], |row| row.get::<_, String>("subject_kind"))? {
+                    write.touch(display_invalidation(&kind?));
                 }
                 connection.execute(
                     "UPDATE artwork_offer

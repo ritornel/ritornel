@@ -112,6 +112,8 @@ impl Fanout {
             self.reconciler.wake(Stage::Artwork);
             // Also while lookups are off, when nothing else looks at the library.
             self.provider_hints.changed();
+        } else if touches(InvalidationSet::CREDITS) {
+            self.reconciler.wake(Stage::Artwork);
         }
         if touches(InvalidationSet::ARTWORK) {
             self.reconciler.artwork.shows_another();
@@ -383,8 +385,9 @@ mod tests {
         let (_session, fanout) = watching();
         fanout.changed(commit("library.identify", InvalidationSet::IDENTIFICATION));
         assert!(!fanout.devices.heard_library());
-        // Nor of downloaded covers, which no device is sent.
+        // Nor of downloaded covers or credited-person portraits, which no device is sent.
         fanout.changed(commit("library.artwork", InvalidationSet::ARTWORK));
+        fanout.changed(commit("library.artwork", InvalidationSet::CREDITS));
         let refused = InvalidationSet::IDENTIFICATION | InvalidationSet::ARTWORK;
         fanout.changed(commit("identification.refuse", refused));
         assert!(!fanout.devices.heard_library());
@@ -395,7 +398,9 @@ mod tests {
 
     #[test]
     fn what_is_touched_is_told_whatever_the_writer() {
-        use LibraryChange::{Artwork, Identification, Membership, Metadata, Ratings, Stats};
+        use LibraryChange::{
+            Artwork, Credits, Identification, Membership, Metadata, Ratings, Stats,
+        };
 
         let (session, fanout) = watching();
         for (touched, changed) in [
@@ -409,7 +414,12 @@ mod tests {
                 vec![Stats, Ratings],
             ),
             (InvalidationSet::IDENTIFICATION, vec![Identification]),
+            (InvalidationSet::CREDITS, vec![Credits]),
             (InvalidationSet::ARTWORK, vec![Artwork]),
+            (
+                InvalidationSet::CREDITS | InvalidationSet::ARTWORK,
+                vec![Credits, Artwork],
+            ),
             (
                 InvalidationSet::ALL_VISIBLE | InvalidationSet::IDENTIFICATION,
                 vec![Membership, Metadata, Stats, Ratings, Identification],
@@ -425,6 +435,38 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn credits_invalidation_wakes_artwork_stage_without_provider_hints() {
+        let (session, fanout) = watching();
+        let mut woken = fanout.reconciler.woken();
+        woken.borrow_and_update();
+        fanout.provider_hints.take_owed();
+
+        fanout.changed(commit("library.artwork", InvalidationSet::CREDITS));
+        assert_eq!(
+            told(&session),
+            [LibraryEvent {
+                library_revision: 9,
+                catalog_revision: 7,
+                changed: vec![LibraryChange::Credits],
+            }]
+        );
+        assert_eq!(woken.borrow_and_update().get(&Stage::Artwork), Some(&1));
+        assert!(!fanout.provider_hints.take_owed());
+
+        fanout.changed(commit("library.artwork", InvalidationSet::ARTWORK));
+        assert_eq!(
+            told(&session),
+            [LibraryEvent {
+                library_revision: 9,
+                catalog_revision: 7,
+                changed: vec![LibraryChange::Artwork],
+            }]
+        );
+        assert_eq!(woken.borrow_and_update().get(&Stage::Artwork), Some(&2));
+        assert!(fanout.provider_hints.take_owed());
     }
 
     #[tokio::test]
