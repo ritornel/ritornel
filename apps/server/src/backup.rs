@@ -34,12 +34,13 @@
 //! A place holds the backups of one data directory, which
 //! `ritornel-data-dir.txt` in it names on its first line. The first backup
 //! there makes the file, only if no other writer has, and removes it again
-//! if the backup fails. A copy of a data directory carries its settings,
-//! and with them where its backups go, and its databases, and with them the
-//! same server and library IDs: only the data directory's path tells the
-//! copy from what it copied. So a server whose data directory is not the
-//! one named writes no backup there. A place whose owner is in doubt, as
-//! one with backups and no such file, is written to by no one.
+//! if the backup fails and leaves nothing named as a backup. A copy of a
+//! data directory carries its settings, and with them where its backups
+//! go, and its databases, and with them the same server and library IDs:
+//! only the data directory's path tells the copy from what it copied. So a
+//! server whose data directory is not the one named writes no backup
+//! there. A place whose owner is in doubt, as one with backups and no such
+//! file, is written to by no one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -353,7 +354,7 @@ impl Backups {
 /// Writes a backup into a place named for backups: one that is there,
 /// outside the data directory, and that holds no other data directory's
 /// backups. A place that is no one's yet is claimed first, and given up
-/// again if the backup fails.
+/// again if the backup fails and leaves none there.
 fn to_place(
     dir: &DataDir,
     place: &Path,
@@ -1008,8 +1009,8 @@ pub(crate) fn reserve_named(place: &Path, base: &str) -> Result<(String, PathBuf
 /// it is synced, so that its names are kept, renamed, and the place synced,
 /// so that the new name is. On Windows, where a folder is not synced, the
 /// rename asks to be written through to the disk instead. Each file in it
-/// was synced as it was written. On an error nothing of it is left, and it
-/// is not to be called whole.
+/// was synced as it was written. On an error it is removed, if it can be,
+/// and is not to be called whole.
 pub(crate) fn publish(partial: &Path, place: &Path, name: &str) -> Result<PathBuf, BackupError> {
     let finished = place.join(name);
     let renamed = sync_dir(partial)
