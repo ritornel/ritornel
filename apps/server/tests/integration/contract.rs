@@ -44,7 +44,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use super::support::{Running, Scratch, Via, WAIT, bounded, on_both_transports};
+use super::support::{Running, Scratch, Via, WAIT, bounded, looked_for_joins, on_both_transports};
 
 fn scratch() -> Scratch {
     Scratch::new("ritornel-server-contract-")
@@ -509,14 +509,17 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
     // library topic said so. That there is nothing to join is noted at 5,
     // which sends no event.
     assert_eq!(said(&mut client, revisions, 4).await.last(), Some(&4));
-    loop {
-        let status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
-        if status.library.unwrap().revision == 5 {
-            break;
-        }
-        // sleep: no event tells of it. The test's bound ends it.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    looked_for_joins(&running.data_dir()).await;
+    assert_eq!(
+        client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .library
+            .unwrap()
+            .revision,
+        5
+    );
 
     // The job is a durable resource: it is listed and can be read after it
     // has ended, with what could not be read.

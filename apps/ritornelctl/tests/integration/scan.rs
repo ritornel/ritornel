@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::support::{ABORTED, Scratch, Server, json, logs, ok, ritornelctl};
+use super::support::{ABORTED, Scratch, Server, json, logs, ok, ritornelctl, until};
 
 fn scratch() -> Scratch {
     Scratch::new("ritornelctl-scan-")
@@ -90,13 +90,15 @@ fn scan_adds_the_folder_scans_it_and_the_stats_say_what_came_out() {
     }
 
     // The folder is a source now, so a second scan adds nothing: it finds
-    // every file unchanged, and the library stays at its revision, but for the
-    // note that there was nothing to join.
+    // every file unchanged, and the library stays at its revision. The first was
+    // resolved at 4, and at 5 it was noted that there was nothing to join.
+    until(&data_dir, &["library", "stats"], |stats| {
+        stats["libraryRevision"] == 5
+    });
     let again = json(&data_dir, &["scan", folder]);
     assert_eq!(again["job"]["state"], "succeeded");
     assert_eq!(again["job"]["scan"]["unchanged"], 4);
-    let revision = json(&data_dir, &["library", "stats"])["libraryRevision"].as_u64();
-    assert!(matches!(revision, Some(4 | 5)), "{revision:?}");
+    assert_eq!(json(&data_dir, &["library", "stats"])["libraryRevision"], 5);
     // The server watches its sources, and the system may tell it of a
     // change in the folder after the scans, so it may have rescanned it as
     // well: every job listed is a scan, and the second scan is one.

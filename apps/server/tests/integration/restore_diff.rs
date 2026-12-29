@@ -37,7 +37,7 @@ use ritornel_server::{
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 
-use super::support::{Scratch, bounded, key};
+use super::support::{Scratch, bounded, key, looked_for_joins};
 use super::tone;
 
 /// The detail an import leaves on a delivery the service does not have.
@@ -717,14 +717,8 @@ async fn restore_matches(shows: Cover) {
         };
         idle.artwork.changes.suggested_covers = shows == Cover::Suggested;
         let (server, client) = start(&source_dir, idle).await;
-        // Idle is also that the look for joins that the decision has due is over, as the
-        // guide has its reader ask.
-        let guide = include_str!("../../../../docs/internals/cutover.md").replace('\r', "");
-        let (_, asked) = guide.split_once("```sql\n").unwrap();
-        let (asked, _) = asked.split_once(";\n```").unwrap();
-        assert!(asked.contains("has_looked"), "{asked}");
-        let has_looked = format!("SELECT count(*) FROM ({asked}) WHERE has_looked");
-        until_counts(&library_db, &has_looked, 1).await;
+        // Idle is also that the look for joins that the decision has due is over.
+        looked_for_joins(&source_dir).await;
         let startup_scans = "SELECT count(*) FROM job WHERE kind = 'scan'
                              AND json_extract(params_json, '$.trigger') = 'start'";
         let before = count(&read_only(&source_dir.join("server.db")), startup_scans);
