@@ -421,9 +421,12 @@ pub(crate) mod credits {
         }
     }
 
-    /// "3 of 12 tracks", for somebody who is not on all of them. It is left out
-    /// where one role has all of those tracks after it.
+    /// "3 of 12 tracks", for somebody who is not on all of them, or that nobody
+    /// knows which. It is left out where one role has all of those tracks after it.
     pub(crate) fn coverage(entry: &CreditEntry, printed: &Printed) -> Option<String> {
+        if entry.tracks.is_empty() {
+            return Some("Tracks not known".to_owned());
+        }
         let count = printed.partial(&entry.tracks)?;
         let says_it = entry.roles.iter().any(|role| role.tracks == entry.tracks)
             && printed.reference(&entry.tracks).is_some();
@@ -432,10 +435,14 @@ pub(crate) mod credits {
     }
 
     /// What somebody did, each role with its tracks where those are not all of
-    /// the album's, and how many more roles there are.
+    /// the album's, and how many more roles there are. That a role's tracks are not
+    /// known is said where the person's are.
     pub(crate) fn roles(entry: &CreditEntry, printed: &Printed) -> String {
         let role = |role: &ritornel_contract::CreditRole| match printed.reference(&role.tracks) {
             Some(tracks) => format!("{} ({tracks})", role.text),
+            None if role.tracks.is_empty() && !entry.tracks.is_empty() => {
+                format!("{} (tracks not known)", role.text)
+            }
             None => role.text.clone(),
         };
         let mut said: Vec<String> = entry.roles.iter().map(role).collect();
@@ -1003,6 +1010,16 @@ mod credit_tests {
         assert_eq!(said(&[(0, 10)]), "Cello (tracks 1–11)");
     }
 
+    /// Beside tracks that are known it would read as if it were on all of them.
+    #[test]
+    fn role_says_that_only_its_own_tracks_are_not_known() {
+        let mut of = entry(&[("Vocals", &[(0, 11)]), ("Cello", &[])], 0);
+        of.tracks = spans(&[(0, 11)]);
+        let said = roles(&of, &one_disc(12));
+        assert_eq!(said, "Vocals · Cello (tracks not known)");
+        assert_eq!(coverage(&of, &one_disc(12)), None);
+    }
+
     #[test]
     fn role_goes_by_the_numbers_of_the_track_list() {
         let on = |on: On<'_>, printed: &Printed| roles(&entry(&[("Cello", on)], 0), printed);
@@ -1056,9 +1073,10 @@ mod credit_tests {
         };
         let count = |text: &str| Some(text.to_owned());
         let (some, all): (On<'_>, On<'_>) = (&[(2, 9)], &[(0, 11)]);
-        // All of the tracks, and tracks that nobody knows.
         assert_eq!(said(all, &[("Cello", all)]), None);
-        assert_eq!(said(&[], &[("Cello", &[])]), None);
+        // Tracks that nobody knows are not the whole album.
+        assert_eq!(said(&[], &[("Cello", &[])]), count("Tracks not known"));
+        assert_eq!(said(&[], &[]), count("Tracks not known"));
         // One role has all of their tracks after it, whatever others have.
         assert_eq!(said(some, &[("Cello", some)]), None);
         assert_eq!(said(some, &[("Cello", some), ("Viola", some)]), None);

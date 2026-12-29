@@ -27,14 +27,19 @@ first = ["additional", "further"]
 [roles]
 "abridged by" = { label = "Abridgement" }
 "accompanied by" = { label = "Accompaniment" }
-"additional music by" = { label = "Additional music" }
+"additional music by" = { label = "Music", marks = ["additional"] }
 "additional engineer" = { label = "Engineer", person = true, marks = ["additional"], rank = "engineer" }
 "additional producer" = { label = "Producer", person = true, marks = ["additional"], rank = "producer" }
 "arranged and conducted by" = { label = "Arranger and conductor", person = true }
 "arranged by" = { label = "Arranger", person = true }
 "assistant engineer" = { label = "Engineer", person = true, marks = ["assistant"], rank = "engineer" }
+"assistant production" = { label = "Production", person = true, marks = ["assistant"] }
+"asst. engineer" = { label = "Engineer", person = true, marks = ["assistant"], rank = "engineer" }
+"asst. producer" = { label = "Producer", person = true, marks = ["assistant"], rank = "producer" }
+"assistant producer" = { label = "Producer", person = true, marks = ["assistant"], rank = "producer" }
 artwork = { in = { artwork = { label = "Artwork" } } }
 "artwork by" = { in = { artwork = { label = "Artwork" } } }
+band = { in = { player = { label = "Performer", kind = "presence", person = true } } }
 "beat by" = { label = "Beats" }
 co-producer = { person = true, rank = "co_producer" }
 "collected by" = { label = "Collector" }
@@ -79,17 +84,21 @@ performer = { in = { player = { label = "Performer", kind = "presence", person =
 "plated by" = { label = "Plating" }
 "produced by" = { in = { producer = { label = "Producer", person = true, rank = "producer" } } }
 "productions / engineered by" = { label = "Producer and engineer", person = true }
+"production assistant" = { label = "Production assistant", person = true, marks = ["assistant"] }
 "programmed by" = { label = "Programming" }
 "read by" = { label = "Reader", person = true }
 "recording engineer" = { rank = "engineer" }
 "remastered by" = { label = "Remastering" }
+remix = { label = "Remixer", person = true }
 "remixed by" = { label = "Remixer", person = true }
 "second engineer" = { label = "Engineer", person = true, marks = ["second"], rank = "engineer" }
 "sequenced by" = { label = "Sequencing" }
 "songs by" = { label = "Songwriter", person = true }
 songwriter = { in = { writer = { label = "Writer", person = true } } }
 "strings arranged" = { label = "String arrangement" }
+"studio assistant" = { label = "Studio assistant", person = true, marks = ["assistant"] }
 "supervised by" = { label = "Supervisor", person = true }
+synth = { label = "Synthesizer" }
 "tracking by" = { label = "Tracking" }
 "transcription by" = { label = "Transcription" }
 "transferred by" = { label = "Transfer" }
