@@ -362,16 +362,19 @@ pub(crate) mod credits {
         /// it can be for as long as only one of the two has been read again.
         pub(crate) fn of(answered: &[TrackId], listed: &[TrackRow]) -> Option<Self> {
             use crate::tracks::{disc, number};
-            let listed: HashMap<TrackId, &TrackRow> =
+            if listed.len() != answered.len() {
+                return None;
+            }
+            let mut listed: HashMap<TrackId, &TrackRow> =
                 listed.iter().map(|song| (song.track_id, song)).collect();
             let discs: HashSet<i64> = listed.values().map(|song| disc(song)).collect();
             let place = |id: &TrackId| {
-                let song = listed.get(id)?;
+                let song = listed.remove(id)?;
                 Some(number(song).map(|number| (disc(song), number)))
             };
             let each: Option<Vec<_>> = answered.iter().map(place).collect();
             Some(Self {
-                each: each.filter(|each| each.len() == listed.len())?,
+                each: each.filter(|_| listed.is_empty())?,
                 several_discs: discs.len() > 1,
             })
         }
@@ -423,34 +426,72 @@ pub(crate) mod credits {
     }
 
     /// "3 of 12 tracks", for somebody who is not on all of them, or that nobody
-    /// knows which. It is left out where one role has all of those tracks after it.
+    /// knows which.
     pub(crate) fn coverage(entry: &CreditEntry, printed: &Printed) -> Option<String> {
         if entry.tracks.is_empty() {
             return Some("Tracks not known".to_owned());
         }
         let count = printed.partial(&entry.tracks)?;
-        let says_it = entry.roles.iter().any(|role| role.tracks == entry.tracks)
-            && printed.reference(&entry.tracks).is_some();
         let total = plural(printed.total() as u64, "track");
-        (!says_it).then(|| format!("{count} of {total}"))
+        Some(format!("{count} of {total}"))
     }
 
-    /// What somebody did, each role with its tracks where those are not all of
-    /// the album's, and how many more roles there are. That a role's tracks are not
-    /// known is said where the person's are.
-    pub(crate) fn roles(entry: &CreditEntry, printed: &Printed) -> String {
-        let role = |role: &ritornel_contract::CreditRole| match printed.reference(&role.tracks) {
-            Some(tracks) => format!("{} ({tracks})", role.text),
-            None if role.tracks.is_empty() && !entry.tracks.is_empty() => {
-                format!("{} (tracks not known)", role.text)
-            }
-            None => role.text.clone(),
-        };
-        let mut said: Vec<String> = entry.roles.iter().map(role).collect();
+    pub(crate) fn roles(entry: &CreditEntry) -> String {
+        let mut said: Vec<_> = entry.roles.iter().map(|role| role.text.clone()).collect();
         if entry.more_roles > 0 {
             said.push(format!("+{}", entry.more_roles));
         }
         said.join(" · ")
+    }
+
+    /// Preserve the printed numbers and gaps. Where a song has no number, give
+    /// the count for its role rather than invent a number.
+    pub(super) fn assignment(printed: &Printed, spans: &[TrackSpan]) -> String {
+        if spans.is_empty() {
+            return "Tracks not known".into();
+        }
+        if let Some(count) = printed.partial(spans) {
+            return printed
+                .reference(spans)
+                .unwrap_or_else(|| format!("{count} of {} tracks", printed.total()));
+        }
+        "All tracks".into()
+    }
+
+    pub(crate) fn breakdown(entry: &CreditEntry, printed: &Printed) -> Vec<String> {
+        let different = entry.roles.iter().any(|role| role.tracks != entry.tracks);
+        if !different && printed.partial(&entry.tracks).is_none() {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        // The union can include tracks that no named role accounts for.
+        if printed.partial(&entry.tracks).is_some()
+            && !entry.roles.iter().any(|role| role.tracks == entry.tracks)
+        {
+            lines.push(assignment(printed, &entry.tracks));
+        }
+        lines.extend(
+            entry
+                .roles
+                .iter()
+                .map(|role| format!("{} · {}", role.text, assignment(printed, &role.tracks))),
+        );
+        lines
+    }
+
+    pub(crate) fn details(of: &ritornel_contract::AlbumDetails) -> Vec<(&'static str, String)> {
+        let labels = of.labels.iter().map(|label| match &label.catalogue_number {
+            Some(number) => format!("{} ({number})", label.name),
+            None => label.name.clone(),
+        });
+        [
+            ("Labels", labels.collect::<Vec<_>>().join(" · ")),
+            ("Genres", of.genres.join(" · ")),
+            ("Styles", of.styles.join(" · ")),
+        ]
+        .into_iter()
+        .filter(|(_, words)| !words.is_empty())
+        .collect()
     }
 
     /// How a match that is in force was made. `None` for any other outcome,
@@ -1001,42 +1042,42 @@ mod credit_tests {
     }
 
     #[test]
-    fn role_says_its_tracks_unless_it_is_on_all_or_nobody_knows() {
-        let said = |on: On<'_>| roles(&entry(&[("Cello", on)], 0), &one_disc(12));
-        assert_eq!(said(&[(0, 11)]), "Cello");
-        assert_eq!(said(&[]), "Cello");
-        assert_eq!(said(&[(2, 2)]), "Cello (track 3)");
-        assert_eq!(said(&[(0, 1)]), "Cello (tracks 1–2)");
+    fn breakdown_names_tracks_only_on_request() {
+        let said = |on: On<'_>| {
+            let mut credit = entry(&[("Cello", on)], 0);
+            credit.tracks = spans(on);
+            breakdown(&credit, &one_disc(12))
+        };
+        assert!(said(&[(0, 11)]).is_empty());
+        assert!(said(&[]).is_empty());
+        assert_eq!(said(&[(2, 2)]), ["Cello · track 3"]);
+        assert_eq!(said(&[(0, 1)]), ["Cello · tracks 1–2"]);
         assert_eq!(
             said(&[(0, 2), (4, 4), (10, 11)]),
-            "Cello (tracks 1–3, 5, 11–12)"
+            ["Cello · tracks 1–3, 5, 11–12"]
         );
-        assert_eq!(said(&[(0, 10)]), "Cello (tracks 1–11)");
+        assert_eq!(said(&[(0, 10)]), ["Cello · tracks 1–11"]);
     }
 
-    /// Beside tracks that are known it would read as if it were on all of them.
     #[test]
-    fn role_says_that_only_its_own_tracks_are_not_known() {
+    fn breakdown_says_that_only_a_role_has_no_known_tracks() {
         let mut of = entry(&[("Vocals", &[(0, 11)]), ("Cello", &[])], 0);
         of.tracks = spans(&[(0, 11)]);
-        let said = roles(&of, &one_disc(12));
-        assert_eq!(said, "Vocals · Cello (tracks not known)");
+        let said = breakdown(&of, &one_disc(12));
+        assert_eq!(said, ["Vocals · All tracks", "Cello · Tracks not known"]);
         assert_eq!(coverage(&of, &one_disc(12)), None);
     }
 
     #[test]
     fn role_goes_by_the_numbers_of_the_track_list() {
-        let on = |on: On<'_>, printed: &Printed| roles(&entry(&[("Cello", on)], 0), printed);
+        let on = |on: On<'_>, printed: &Printed| assignment(printed, &spans(on));
         let disc = |disc, tracks| (1..=tracks).map(move |n| (Some(disc), Some(n)));
         let two: Vec<_> = disc(1, 3).chain(disc(2, 5)).collect();
         let two = listed(&two);
-        assert_eq!(on(&[(3, 6)], &two), "Cello (disc 2, tracks 1–4)");
-        assert_eq!(on(&[(1, 1)], &two), "Cello (disc 1, track 2)");
-        assert_eq!(
-            on(&[(2, 4)], &two),
-            "Cello (disc 1, track 3; disc 2, tracks 1–2)"
-        );
-        assert_eq!(on(&[(0, 7)], &two), "Cello");
+        assert_eq!(on(&[(3, 6)], &two), "disc 2, tracks 1–4");
+        assert_eq!(on(&[(1, 1)], &two), "disc 1, track 2");
+        assert_eq!(on(&[(2, 4)], &two), "disc 1, track 3; disc 2, tracks 1–2");
+        assert_eq!(on(&[(0, 7)], &two), "All tracks");
         // A folder that lacks the third song, on a disc that is only the second.
         let gap = listed(&[
             (Some(2), Some(1)),
@@ -1044,20 +1085,20 @@ mod credit_tests {
             (Some(2), Some(4)),
             (Some(2), Some(5)),
         ]);
-        assert_eq!(on(&[(1, 2)], &gap), "Cello (tracks 2, 4)");
+        assert_eq!(on(&[(1, 2)], &gap), "tracks 2, 4");
         // The list has a dot for a song without a number.
         let bare = listed(&[(None, Some(1)), (None, None), (None, Some(3))]);
-        assert_eq!(on(&[(0, 0)], &bare), "Cello (track 1)");
-        assert_eq!(on(&[(0, 1)], &bare), "Cello");
+        assert_eq!(on(&[(0, 0)], &bare), "track 1");
+        assert_eq!(on(&[(0, 1)], &bare), "2 of 3 tracks");
     }
 
     #[test]
     fn roles_follow_one_another_as_they_came() {
         let two = [("Viola", &[(0, 3)][..]), ("Alto", &[(1, 1)][..])];
-        let four = one_disc(4);
-        assert_eq!(roles(&entry(&two, 0), &four), "Viola · Alto (track 2)");
-        assert_eq!(roles(&entry(&two, 7), &four), "Viola · Alto (track 2) · +7");
-        assert_eq!(roles(&entry(&[], 0), &four), "");
+
+        assert_eq!(roles(&entry(&two, 0)), "Viola · Alto");
+        assert_eq!(roles(&entry(&two, 7)), "Viola · Alto · +7");
+        assert_eq!(roles(&entry(&[], 0)), "");
     }
 
     /// The server's own word for somebody is shown as any other.
@@ -1065,11 +1106,11 @@ mod credit_tests {
     fn implied_role_is_worded_as_any_other() {
         let mut of = entry(&[("Performer", &[(0, 0)])], 0);
         of.roles.iter_mut().for_each(|role| role.implied = true);
-        assert_eq!(roles(&of, &one_disc(2)), "Performer (track 1)");
+        assert_eq!(roles(&of), "Performer");
     }
 
     #[test]
-    fn coverage_is_said_only_where_no_role_does() {
+    fn coverage_counts_the_entry_once_across_roles() {
         let said = |on: On<'_>, roles: &[OnTracks<'_>]| {
             let mut entry = entry(roles, 0);
             entry.tracks = spans(on);
@@ -1081,16 +1122,18 @@ mod credit_tests {
         // Tracks that nobody knows are not the whole album.
         assert_eq!(said(&[], &[("Cello", &[])]), count("Tracks not known"));
         assert_eq!(said(&[], &[]), count("Tracks not known"));
-        // One role has all of their tracks after it, whatever others have.
-        assert_eq!(said(some, &[("Cello", some)]), None);
-        assert_eq!(said(some, &[("Cello", some), ("Viola", some)]), None);
+        assert_eq!(said(some, &[("Cello", some)]), count("8 of 12 tracks"));
+        assert_eq!(
+            said(some, &[("Cello", some), ("Viola", some)]),
+            count("8 of 12 tracks")
+        );
         assert_eq!(
             said(some, &[("Vocals", some), ("Piano", &[(2, 4), (8, 8)])]),
-            None
+            count("8 of 12 tracks")
         );
         assert_eq!(
             said(&[(0, 1)], &[("Piano", &[(0, 0)]), ("Vocals", &[(0, 1)])]),
-            None
+            count("2 of 12 tracks")
         );
         // No one role does.
         let apart: &[OnTracks<'_>] = &[("Cello", &[(0, 0)]), ("Oboe", &[(5, 5)])];

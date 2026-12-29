@@ -984,3 +984,53 @@ fn review_names_the_difference() -> Result<(), serde_json::Error> {
     );
     Ok(())
 }
+
+#[gpui::test]
+fn narrow_match_wraps_without_overlapping_the_actions(cx: &mut TestAppContext) {
+    let mut answer = album("matched", "attached");
+    answer["identification"]["matched"]["title"] = json!("Northern Rain ".repeat(14));
+    let mut open = Open::new(answer, cx);
+    for width in [860., 1100., 2000., 2600., 3400.] {
+        open.cx.simulate_resize(size(px(width), px(1800.)));
+        open.draw();
+        let mut at = |id| open.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+        let bounds = at("credits");
+        let title = at("credits-match");
+        let change = at("identify-album");
+        let refuse = at("not-this-album");
+        for item in [title, change, refuse] {
+            assert!(item.left() >= bounds.left() && item.right() <= bounds.right());
+        }
+        assert!(change.left() >= title.right() || change.top() >= title.bottom());
+        assert!(refuse.left() >= change.right() || refuse.top() >= change.bottom());
+    }
+}
+
+#[gpui::test]
+fn stale_review_does_not_open_the_sheet(cx: &mut TestAppContext) {
+    let mut answer = album("review", "tie");
+    answer["identification"]["release"]["trackCount"] = json!(TRACKS + 1);
+    let mut open = Open::new(answer, cx);
+    open.click("identify-album");
+    assert!(open.page.read_with(open.cx, |p, _| p.identify.is_none()));
+    assert!(open.asked.of("identification.compare").is_empty());
+}
+
+#[gpui::test]
+fn cover_choice_requires_a_writable_session(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("matched", "attached"), cx);
+    let mut descriptor = descriptor_with_contract(ServerRole::Hub, CONTRACT_VERSION, None);
+    descriptor
+        .permissions
+        .push(ritornel_contract::Permission::LibraryWrite);
+    open.hello(descriptor);
+    open.draw();
+    let cover = open.cx.debug_bounds("album-cover").unwrap_or_default();
+    let button = open
+        .cx
+        .debug_bounds("Choose Cover")
+        .unwrap_or_else(|| panic!("no choice"));
+    assert!(cover.contains(&button.center()) && button.right() < cover.right());
+    open.read_only();
+    assert!(!open.drawn("Choose Cover"));
+}

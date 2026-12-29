@@ -1121,14 +1121,14 @@ impl Layout {
         }
     }
 
-    /// The most that is under the cover: the picture of your years, which has a
-    /// gap, a heading and a labelled axis of its own, or the credit alone, which
-    /// else is in that gap.
-    fn under(&self, years: bool, credit: bool) -> f32 {
-        match (years, credit) {
-            (true, _) => 100. + self.chart,
-            (false, true) => crate::artwork::credit::HEIGHT,
-            (false, false) => 0.,
+    /// The first caption fits in the gap over the years. Each extra line
+    /// moves the chart and the point where the whole column starts to scroll.
+    fn under(&self, years: bool, captions: usize) -> f32 {
+        let line = crate::artwork::credit::HEIGHT;
+        if years {
+            100. + self.chart + captions.saturating_sub(1) as f32 * line
+        } else {
+            captions as f32 * line
         }
     }
 
@@ -1270,7 +1270,9 @@ impl Render for Album {
             None
         };
         let frame = self.scroll.update(cx, |scroll, cx| {
+            let moving = self.credits.advance(scroll, cx.background_executor().now());
             let mut frame = scroll.frame(viewport, window, cx);
+            frame.animating |= moving;
             if let Some(dy) = bring_dy {
                 scroll.shift(dy);
                 frame.top = scroll.top();
@@ -1340,6 +1342,34 @@ impl Render for Album {
             cover_box = cover_box.child(crate::menu::ring(side, 12., ringed));
         }
 
+        let choice = self
+            .page
+            .as_ref()
+            .filter(|_| crate::artwork::can_choose(&self.net))
+            .map(|page| ritornel_contract::ArtworkSubject::AlbumCover {
+                album: AlbumRef::Release {
+                    id: page.release_id,
+                },
+            });
+        if let Some(subject) = choice.filter(|_| !self.cover_away) {
+            let group = "album-picture";
+            let button = crate::artwork::chooser_button(subject, group);
+            let inset = theme::space::LG;
+            let control = div()
+                .w(px(side))
+                .pr(px(inset))
+                .flex()
+                .justify_end()
+                .child(button);
+            let y = side - inset - theme::control::COMPACT;
+            let leaves = self.leaves.clone();
+            cover_box = cover_box.group(group).child(placed(control, side, move || {
+                // A fixed control outside the scroll view cannot reveal itself on Tab.
+                let top = layout.bounds(top, leaves.get()).top() - px(TITLE_BAR);
+                (!beside || top + px(y) >= px(0.)).then_some(point(px(0.), px(y)))
+            }));
+        }
+
         let mut body = div()
             .pl(px(gutter))
             .pr(px(width - gutter - content))
@@ -1364,10 +1394,27 @@ impl Render for Album {
                 )
             })
         });
-        let credit = page
-            .as_ref()
-            .and_then(|p| p.cover_source.as_ref())
-            .and_then(crate::artwork::credit::cover);
+        let source = page.as_ref().and_then(|p| p.cover_source.as_ref());
+        let credit = source.and_then(crate::artwork::credit::cover);
+        let edition = source.filter(|s| s.edition_unsure).map(|_| {
+            let label = "Possibly another edition";
+            let status = div()
+                .id("cover-edition")
+                .debug_selector(|| "cover-edition".into())
+                .when_some(choice, |line, subject| {
+                    line.cursor_pointer()
+                        .keyboard_button(
+                            "Possibly another edition · Choose Cover",
+                            theme::focus_ring(),
+                        )
+                        .hover(|s| s.underline().text_color(theme::ink()))
+                        .active(theme::pressed)
+                        .on_click(move |_, window, cx| crate::artwork::choose(subject, window, cx))
+                })
+                .child(label);
+            crate::artwork::credit::caption().child(ritornel_ui::reveal_focus(status))
+        });
+        let captions: Vec<_> = credit.into_iter().chain(edition).collect();
         // Only the part of the page below the header can paint or answer input.
         // The cover alone lies over it.
         let mask = (banner::HEIGHT - top).max(banner::STRIP);
@@ -1377,7 +1424,7 @@ impl Render for Album {
             let leaves = Rc::clone(&self.leaves);
             move || layout.bounds(top, leaves.get())
         };
-        let under = layout.under(years.is_some(), credit.is_some());
+        let under = layout.under(years.is_some(), captions.len());
         let mut fixed = None;
         if beside {
             let cover = cover_at.clone();
@@ -1387,8 +1434,7 @@ impl Render for Album {
             });
             // It goes under the header with the cover, whose foot `at` is given
             // from there.
-            type At = fn(gpui::Point<Pixels>) -> Option<gpui::Point<Pixels>>;
-            let below = |child: gpui::Div, at: At| {
+            let below = |child: gpui::Div, gap: f32, height: Option<f32>| {
                 let cover = cover_at.clone();
                 div()
                     .absolute()
@@ -1397,22 +1443,31 @@ impl Render for Album {
                     .overflow_hidden()
                     .child(placed(child, side, move || {
                         let foot = cover().bottom_left();
-                        at(point(foot.x, foot.y - px(TITLE_BAR + mask)))
+                        let y = foot.y - px(TITLE_BAR + mask) + px(gap);
+                        height
+                            .is_none_or(|h| y + px(h) > px(0.))
+                            .then_some(point(foot.x, y))
                     }))
             };
-            // The credit fits in the gap over the years. Once it has gone up with
-            // the cover it is not drawn, so its link neither takes nor keeps focus.
-            let credit = credit.map(|credit| {
-                below(div().flex().flex_col().child(credit), |foot| {
-                    (foot.y + px(crate::artwork::credit::HEIGHT) > px(0.)).then_some(foot)
+            // Drop each link from the focus order as soon as its own line is hidden.
+            let line = crate::artwork::credit::HEIGHT;
+            let gap = YEARS_GAP + captions.len().saturating_sub(1) as f32 * line;
+            let captions = captions
+                .into_iter()
+                .enumerate()
+                .map(|(index, caption)| {
+                    below(
+                        div().flex().flex_col().child(caption),
+                        index as f32 * line,
+                        Some(line),
+                    )
                 })
-            });
+                .collect::<Vec<_>>();
             let years = years.map(|years| {
                 let years = div().debug_selector(|| "album-years".into()).child(years);
-                below(years, |foot| Some(point(foot.x, foot.y + px(YEARS_GAP))))
-                    .debug_selector(|| "album-years-area".into())
+                below(years, gap, None).debug_selector(|| "album-years-area".into())
             });
-            fixed = Some((credit, years, cover));
+            fixed = Some((captions, years, cover));
         } else {
             let cover_box = div()
                 .w(px(side))
@@ -1420,7 +1475,7 @@ impl Render for Album {
                 .flex()
                 .flex_col()
                 .child(cover_box)
-                .children(credit.map(ritornel_ui::reveal_focus));
+                .children(captions);
             body = body.child(
                 div()
                     .mb(px(30.))
@@ -1458,6 +1513,7 @@ impl Render for Album {
                 .debug_selector(|| "album-tracks".into())
                 .relative()
                 .w(px(tracks_width))
+                .children(self.credits_preview(window, cx))
                 .child(
                     div()
                         .relative()
@@ -1516,6 +1572,7 @@ impl Render for Album {
                 |credit| credit.text.clone().into(),
             );
         let banner = Banner {
+            choose_pictures: false,
             title,
             year: page.as_ref().and_then(|p| p.tile.year),
             facts: page.as_ref().map(words::album_facts).unwrap_or_default(),
@@ -1532,7 +1589,7 @@ impl Render for Album {
                                 format!("Filter by release type: {label}"),
                                 theme::on_media::white(),
                             )
-                            .hover(theme::hovered_ink)
+                            .hover(|s| s.text_color(theme::on_media::white()).underline())
                             .active(theme::pressed)
                             .child(label)
                             .on_click(
@@ -2578,6 +2635,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn uncertain_edition_clears_the_chart_and_scrolls_under_the_strip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (page, _, _, cx) = laid_out(30, 3, true, (1100., 760.), cx);
+        credit_cover(&page, cx);
+        page.update(cx, |page, cx| {
+            if let Some(source) = page.page.as_mut().and_then(|p| p.cover_source.as_mut()) {
+                source.edition_unsure = true;
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let status = at(cx, "cover-edition");
+        assert!(status.top() >= at(cx, "cover-credit").bottom());
+        assert!(status.bottom() <= at(cx, "album-years").top());
+        scroll(&page, 5000., cx);
+        assert!(cx.debug_bounds("cover-edition").is_none());
+        assert!(cx.debug_bounds("cover-credit").is_none());
+        scroll(&page, -5000., cx);
+        page.update(cx, |page, cx| {
+            if let Some(source) = page.page.as_mut().and_then(|p| p.cover_source.as_mut()) {
+                source.credit = None;
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(near(
+            at(cx, "cover-edition").top(),
+            at(cx, "album-cover").bottom() + px(4.)
+        ));
+    }
+
+    #[gpui::test]
     fn what_follows_starts_under_a_credit_without_years(cx: &mut gpui::TestAppContext) {
         let (page, _, _, cx) = laid_out(2, 3, true, (1400., 760.), cx);
         credit_cover(&page, cx);
@@ -2774,8 +2864,8 @@ mod tests {
                 assert_eq!(at(cx, part).left(), px(40.));
             }
             // The first row of the credits, and the one after it.
-            let first = at(cx, "credit-Player 0").top();
-            let rows = ["credit-Player 2", "credit-Player 3", "credit-Player 4"];
+            let first = at(cx, "credit-0-0").top();
+            let rows = ["credit-0-2", "credit-0-3", "credit-0-4"];
             let in_first = rows.map(|part| at(cx, part).top() == first);
             assert_eq!(in_first, [true, across > 3, false], "at {window}");
         }

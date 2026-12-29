@@ -322,11 +322,11 @@ fn opening_a_heading_opens_that_one_alone(cx: &mut TestAppContext) {
         section("writing", false, 9),
     ];
     let mut open = Open::new(credited(sections, vec![]), cx);
-    assert!(open.drawn("credit-performers 8") && !open.drawn("credit-performers 9"));
+    assert!(open.drawn("credit-0-7") && !open.drawn("credit-0-8"));
     open.click("all-Performers");
-    assert!(open.drawn("credit-performers 9") && !open.drawn("credit-writing 9"));
+    assert!(open.drawn("credit-0-8") && !open.drawn("credit-1-8"));
     open.click("all-Performers");
-    assert!(!open.drawn("credit-performers 9") && open.drawn("credit-performers 8"));
+    assert!(!open.drawn("credit-0-8") && open.drawn("credit-0-7"));
 }
 
 #[gpui::test]
@@ -336,7 +336,7 @@ fn heading_that_fits_has_nothing_to_open(cx: &mut TestAppContext) {
     assert!(!open.drawn("all-Performers"));
     open.click("later-credits");
     // Later headings are in full once they are open.
-    assert!(open.drawn("credit-artwork 9") && !open.drawn("all-Artwork"));
+    assert!(open.drawn("credit-1-8") && !open.drawn("all-Artwork"));
 }
 
 #[gpui::test]
@@ -351,7 +351,7 @@ fn one_link_opens_every_later_heading(cx: &mut TestAppContext) {
     let mut open = Open::new(answer, cx);
     assert!(!open.drawn("credits-Assistants") && !open.drawn("credits-Business"));
     open.click("later-credits");
-    assert!(open.drawn("credit-assistants 2") && open.drawn("credit-business 9"));
+    assert!(open.drawn("credit-1-1") && open.drawn("credit-2-8"));
     open.click("later-credits");
     assert!(!open.drawn("credits-Assistants") && !open.drawn("credits-Business"));
 }
@@ -361,7 +361,7 @@ fn later_headings_alone_are_shown_at_once(cx: &mut TestAppContext) {
     let sections = vec![section("artwork", true, 9), section("business", true, 1)];
     let mut open = Open::new(credited(sections, vec![]), cx);
     assert!(!open.drawn("later-credits"));
-    assert!(open.drawn("credit-artwork 9") && open.drawn("credit-business 1"));
+    assert!(open.drawn("credit-0-8") && open.drawn("credit-1-0"));
 }
 
 #[gpui::test]
@@ -374,9 +374,9 @@ fn grid_keeps_its_columns_whatever_the_names(cx: &mut TestAppContext) {
     first["entries"][1]["name"] = json!(unbroken);
     let open = Open::new(credited(vec![first], vec![]), cx);
     let mut at = |selector| open.cx.debug_bounds(selector).unwrap_or_default();
-    let long = at("credit-Long");
-    let wide = at(String::leak(format!("credit-{unbroken}")));
-    let (beside, below) = (at("credit-performers 3"), at("credit-performers 5"));
+    let long = at("credit-0-0");
+    let wide = at("credit-0-1");
+    let (beside, below) = (at("credit-0-2"), at("credit-0-4"));
     // They wrapped, a line for each role at least.
     assert!(long.size.height > px(50. * 17.) && wide.size.height > beside.size.height);
     assert_eq!(long.size.width, beside.size.width);
@@ -410,7 +410,7 @@ fn entry_on_some_tracks_says_how_many() {
     let [some, all] = &shown.sections[0].entries[..] else {
         panic!("not two entries");
     };
-    assert_eq!(some.roles.as_ref(), "Guitar (track 3) · +3");
+    assert_eq!(some.roles.as_ref(), "Guitar · +3");
     assert_eq!(some.coverage.as_deref(), Some("2 of 4 tracks"));
     assert_eq!((all.roles.as_ref(), &all.coverage), ("Guitar", &None));
 }
@@ -443,7 +443,7 @@ fn unknown_heading_and_state_leave_the_rest_as_it_is(cx: &mut TestAppContext) {
     // A heading that is not shown is not offered either.
     assert_eq!(shown_of(answer.clone()).folded_later(), None);
     let mut open = Open::new(answer, cx);
-    assert!(open.drawn("credit-performers 1") && !open.drawn("credit-liner_notes 1"));
+    assert!(open.drawn("credit-0-0") && !open.drawn("credit-1-0"));
     assert!(!open.drawn("credits-state") && open.drawn("credits-sources"));
 }
 
@@ -468,7 +468,7 @@ fn state_goes_under_credits_that_are_there(cx: &mut TestAppContext) {
     let open = Open::new(credited(sections, providers), cx);
     let mut top = |selector| open.cx.debug_bounds(selector).map(|of| of.origin.y);
     assert!(top("credits-state").is_some());
-    assert!(top("credit-performers 1") < top("credits-state"));
+    assert!(top("credit-0-0") < top("credits-state"));
 }
 
 #[test]
@@ -490,14 +490,16 @@ fn sources_are_those_that_were_fetched() {
 }
 
 #[gpui::test]
-fn source_opens_its_first_page(cx: &mut TestAppContext) {
+fn source_opens_each_edition(cx: &mut TestAppContext) {
     let mut discogs = provider("Discogs", "fetched");
     let pages = ["https://discogs.example/7", "https://discogs.example/8"];
     discogs["pages"] = json!(pages.map(|url| json!({"url": url})));
     let sections = vec![section("performers", false, 1)];
     let mut open = Open::new(credited(sections, vec![discogs]), cx);
-    open.click("page-Discogs");
+    open.click("credits-source-0");
     assert_eq!(open.cx.opened_url().as_deref(), Some(pages[0]));
+    open.click("edition-0-1");
+    assert_eq!(open.cx.opened_url().as_deref(), Some(pages[1]));
 }
 
 /// The address comes from a service, which has no say in what else is opened.
@@ -506,13 +508,13 @@ fn only_web_addresses_are_opened(cx: &mut TestAppContext) {
     let mut answer = credited(vec![], vec![]);
     answer["identification"]["matched"]["link"] = json!("file:///etc/hosts");
     let mut open = Open::new(answer, cx);
-    assert!(open.drawn("not-this-album") && !open.drawn("page-Tin Weather"));
+    assert!(open.drawn("not-this-album") && !open.drawn("credits-match"));
 }
 
 #[gpui::test]
 fn match_opens_its_page(cx: &mut TestAppContext) {
     let mut open = Open::new(credited(vec![], vec![]), cx);
-    open.click("page-Tin Weather");
+    open.click("credits-match");
     assert_eq!(
         open.cx.opened_url().as_deref(),
         Some("https://tin.example/c1")
@@ -567,7 +569,7 @@ fn refusing_the_match_offers_to_undo_it(cx: &mut TestAppContext) {
     assert_eq!(sent[0]["seen"], json!("seen-1"));
     assert_eq!(sent[0]["releaseId"], json!(release()));
     assert!(open.drawn("undo-not-this-album") && !open.drawn("not-this-album"));
-    assert!(!open.drawn("credit-performers 1"));
+    assert!(!open.drawn("credit-0-0"));
 
     // Undone, the hub finds the album again, now or a while later.
     open.plan("identification.undo", Ok(done(decision(3))));
@@ -964,7 +966,7 @@ fn credits_of_other_tracks_are_held_back(cx: &mut TestAppContext) {
     let mut answer = credited(vec![first], vec![provider("Discogs", "fetched")]);
     answer["moreEntries"] = json!(3);
     let mut open = Open::new(answer.clone(), cx);
-    assert!(open.drawn("credit-performers 1") && !open.drawn("credits-state"));
+    assert!(open.drawn("credit-0-0") && !open.drawn("credits-state"));
 
     let mut fewer = page_of(release(), 6);
     let rows = fewer["tracks"].as_array().map(|rows| rows[..3].to_vec());
@@ -980,13 +982,14 @@ fn credits_of_other_tracks_are_held_back(cx: &mut TestAppContext) {
     let state = open.page.read_with(open.cx, |page, _| state(page));
     assert_eq!(state.as_deref(), Some("Looking up credits…"));
 
+    answer["identification"]["release"]["trackCount"] = json!(3);
     answer["trackIds"] = json!((0..3).map(track_id).collect::<Vec<_>>());
     answer["sections"][0]["entries"][0]["tracks"] = json!([{"first": 2, "last": 2}]);
     answer["sections"][0]["entries"][0]["roles"][0]["tracks"] = json!([{"first": 2, "last": 2}]);
     open.plan("albums.credits", Ok(answer));
     open.change();
     open.finished();
-    assert!(open.drawn("credit-performers 1") && !open.drawn("credits-state"));
+    assert!(open.drawn("credit-0-0") && !open.drawn("credits-state"));
 }
 
 /// Its track list is read later than its credits, or not at all.
@@ -996,13 +999,14 @@ fn match_of_tracks_not_listed_is_not_refused(cx: &mut TestAppContext) {
     let mut answer = credited(vec![section("performers", false, 1)], providers);
     let mut open = Open::new(answer.clone(), cx);
     answer["identification"]["seen"] = json!("seen-2");
+    answer["identification"]["release"]["trackCount"] = json!(3);
     answer["trackIds"] = json!((0..3).map(track_id).collect::<Vec<_>>());
     answer["sections"][0]["entries"] = json!([]);
     open.plan("albums.get", refused(ErrorCode::Unavailable, "busy"));
     open.plan("albums.credits", Ok(answer.clone()));
     open.event(6, vec![LibraryChange::Membership]);
     open.finished();
-    assert!(open.drawn("page-Tin Weather") && open.drawn("from-discogs"));
+    assert!(open.drawn("credits-match") && open.drawn("from-discogs"));
     open.click("not-this-album");
     let page = open.page.clone();
     page.update(open.cx, |page, cx| page.refuse_match(cx));
@@ -1132,7 +1136,7 @@ fn listener_who_only_reads_is_offered_no_change(cx: &mut TestAppContext) {
     let page = open.page.clone();
     page.update(open.cx, |page, _| page.net = Arc::clone(&net));
     open.draw();
-    assert!(open.drawn("page-Tin Weather") && !open.drawn("not-this-album"));
+    assert!(open.drawn("credits-match") && !open.drawn("not-this-album"));
     page.update(open.cx, |page, _| {
         let (release, decision) = (release(), decision(3));
         page.credits.removed = Some(Removed { release, decision });
@@ -1150,13 +1154,13 @@ fn failed_read_is_tried_again_at_the_next_visit(cx: &mut TestAppContext) {
     open.change();
     open.finished();
     assert_eq!(open.reads(), 2);
-    assert!(open.drawn("credit-performers 1"));
+    assert!(open.drawn("credit-0-0"));
     open.seen(false);
     let sections = vec![section("writing", false, 1)];
     open.plan("albums.credits", Ok(credited(sections, vec![])));
     open.seen(true);
     open.finished();
-    assert!(open.reads() == 3 && open.drawn("credit-writing 1"));
+    assert!(open.reads() == 3 && open.drawn("credits-Writing") && open.drawn("credit-0-0"));
     // One that was read is not.
     open.seen(false);
     open.seen(true);
@@ -1166,3 +1170,159 @@ fn failed_read_is_tried_again_at_the_next_visit(cx: &mut TestAppContext) {
 
 mod identify;
 mod portraits;
+
+#[gpui::test]
+fn namesakes_expand_independently_across_rows(cx: &mut TestAppContext) {
+    let mut answer = credited(vec![section("performers", false, 2)], vec![]);
+    answer["lead"] = people("Lead", 1);
+    let mut person = people("Person", 1)[0].take();
+    person["sameName"] = json!(true);
+    person["tracks"] = json!([{"first":0,"last":1}]);
+    person["roles"] = json!([
+        {"text":"Guitar","tracks":[{"first":0,"last":0}],"implied":false},
+        {"text":"Vocals","tracks":[{"first":1,"last":1}],"implied":false}
+    ]);
+    answer["lead"][0] = person.clone();
+    answer["sections"][0]["entries"] = json!([person, person]);
+    let shown = shown_of(answer.clone());
+    let lead = &shown.lead[0];
+    assert_eq!(lead.roles.as_ref(), "Guitar · Vocals");
+    assert_eq!(lead.coverage.as_deref(), Some("2 of 4 tracks"));
+    assert_eq!(
+        lead.breakdown,
+        ["tracks 1–2", "Guitar · track 1", "Vocals · track 2"]
+    );
+    let mut open = Open::new(answer, cx);
+    assert!(!open.drawn("tracks-0-0"));
+    open.click("credit-0-1");
+    assert!(open.drawn("tracks-0-1") && !open.drawn("tracks-0-0"));
+    open.click("credit-lead-0");
+    assert!(open.drawn("tracks-lead-0") && open.drawn("tracks-0-1"));
+    open.click("credit-0-1");
+    assert!(open.drawn("tracks-lead-0") && !open.drawn("tracks-0-1"));
+}
+
+#[test]
+fn preview_prioritizes_the_lineup_then_guests_and_one_producer() {
+    let mut answer = credited(
+        vec![
+            section("performers", false, 4),
+            section("production_and_sound", false, 2),
+        ],
+        vec![],
+    );
+    answer["lead"] = people("Lead", 1);
+    let people = &mut answer["sections"][0]["entries"];
+    people[0]["roles"][0]["text"] = json!("Lead vocals");
+    people[1]["bandMember"] = json!(true);
+    people[2]["name"] = json!("Lead 1");
+    people[2]["roles"][0]["text"] = json!("Featured");
+    for index in [0, 1] {
+        answer["sections"][1]["entries"][index]["roles"][0]["text"] = json!("Producer");
+    }
+    let keys = |answer| {
+        shown_of(answer)
+            .preview()
+            .iter()
+            .map(|entry| entry.key.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(answer.clone()), ["lead-0", "0-1", "0-0", "1-0"]);
+    answer["sections"][0]["entries"][2]["sameName"] = json!(true);
+    assert_eq!(keys(answer.clone()), ["lead-0", "0-1", "0-0", "0-2"]);
+    answer["lead"] = json!([]);
+    answer["sections"][0]["entries"] = json!([]);
+    assert_eq!(keys(answer), ["1-0"]);
+}
+
+#[gpui::test]
+fn lineup_fits_the_page_at_each_width(cx: &mut TestAppContext) {
+    let mut answer = credited(vec![section("pressing", true, 10)], vec![]);
+    answer["lead"] = people("Lineup", 6);
+    let mut open = Open::new(answer, cx);
+    for width in [1100., 1400., 2000., 2600., 3400.] {
+        open.cx.simulate_resize(size(px(width), px(2600.)));
+        open.draw();
+        let mut at = |id| open.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+        let first = at("initials-lead-0");
+        let last = at("initials-lead-5");
+        let bounds = at("credits");
+        assert!(first.left() >= bounds.left() && last.right() <= bounds.right());
+        assert_eq!(first.size.width, first.size.height);
+        assert!((px(144.)..=px(175.)).contains(&first.size.width));
+        assert_eq!(at("initials-preview-lead-0").size.width, px(36.));
+        assert_eq!(first.top(), last.top());
+    }
+    assert!(!open.drawn("credits-This pressing"));
+    open.click("later-credits");
+    assert!(open.drawn("credits-This pressing") && open.drawn("credit-0-9"));
+}
+
+#[gpui::test]
+fn details_can_stand_alone(cx: &mut TestAppContext) {
+    let mut answer = credited(vec![], vec![]);
+    answer["trackIds"] = json!([]);
+    answer["details"] = json!({
+        "labels":[{"name":"North","catalogueNumber":"N-4"},{"name":"West"}],
+        "genres":["Rock","Pop"],"styles":["Jangle pop"]
+    });
+    let shown = shown_of(answer.clone());
+    assert_eq!(
+        shown.details,
+        [
+            ("Labels", "North (N-4) · West".into()),
+            ("Genres", "Rock · Pop".into()),
+            ("Styles", "Jangle pop".into())
+        ]
+    );
+    let mut open = Open::new(answer.clone(), cx);
+    assert!(open.drawn("credits-Album details") && open.drawn("credits-preview"));
+    answer["details"] = json!({"labels":[],"genres":[],"styles":[]});
+    open.plan("albums.credits", Ok(answer));
+    open.change();
+    open.finished();
+    assert!(!open.drawn("credits-Album details") && !open.drawn("credits-preview"));
+}
+
+#[test]
+fn lead_waits_for_both_track_ids_and_local_count() {
+    let mut answer = credited(vec![], vec![]);
+    answer["lead"] = people("Band", 2);
+    assert_eq!(shown_of(answer.clone()).lead.len(), 2);
+    answer["trackIds"][0] = json!(track_id(1));
+    let stale = shown_of(answer.clone());
+    assert!(stale.stale && stale.lead.is_empty());
+    answer["trackIds"][0] = json!(track_id(0));
+    answer["identification"]["release"]["trackCount"] = json!(TRACKS + 1);
+    let stale = shown_of(answer);
+    assert!(stale.stale && stale.lead.is_empty());
+}
+
+#[gpui::test]
+fn preview_restores_the_exact_track_offset(cx: &mut TestAppContext) {
+    let mut answer = credited(vec![section("writing", false, 8)], vec![]);
+    answer["lead"] = people("Band", 4);
+    let mut open = Open::new(answer, cx);
+    open.cx.simulate_resize(size(px(1100.), px(580.)));
+    open.draw();
+    let state = open.page.read_with(open.cx, |page, _| page.scroll.clone());
+    state.update(open.cx, |s, cx| s.jump(61.25, 452., cx));
+    open.draw();
+    let top = |open: &Open<'_>| state.read_with(open.cx, |s, _| s.top());
+    let before = top(&open);
+    assert_eq!(before, 61.25);
+    open.click("credits-preview");
+    let finish = |open: &mut Open<'_>| {
+        open.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        open.draw();
+    };
+    finish(&mut open);
+    assert!(top(&open) > before);
+    assert!(open.drawn("back-to-tracks"));
+    open.click("back-to-tracks");
+    finish(&mut open);
+    assert_eq!(top(&open), before);
+    assert!(!open.drawn("back-to-tracks"));
+}

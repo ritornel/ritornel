@@ -92,6 +92,65 @@ fn permitted(net: &Net) -> bool {
     net.holds && net.client.can::<ArtworkOffersCall>() && net.client.can::<ArtworkChoose>()
 }
 
+pub(crate) fn can_choose(net: &Net) -> bool {
+    net.changes_library && permitted(net)
+}
+
+fn labels(subject: ArtworkSubject) -> Labels {
+    match subject {
+        ArtworkSubject::AlbumCover { .. } => COVER,
+        ArtworkSubject::ArtistPortrait { .. } => PORTRAIT,
+        ArtworkSubject::ArtistHeader { .. } => HEADER,
+    }
+}
+
+pub(crate) fn choose(subject: ArtworkSubject, window: &mut Window, cx: &mut App) {
+    let Some(shell) = cx
+        .try_global::<crate::menu::Here>()
+        .and_then(|here| here.0.upgrade())
+    else {
+        return;
+    };
+    let artwork = shell.read(cx).artwork.clone();
+    artwork.update(cx, |state, cx| {
+        state.open(subject, labels(subject), window, cx)
+    });
+}
+
+/// The same action as the picture menu, also reachable by tab.
+pub(crate) fn chooser_button(
+    subject: ArtworkSubject,
+    group: &'static str,
+) -> impl gpui::IntoElement {
+    use crate::theme::{self, on_media, space, text};
+    use gpui::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px};
+    use ritornel_ui::InteractiveExt as _;
+    let label = labels(subject).choose;
+    let button = div()
+        .id(label)
+        .debug_selector(move || label.into())
+        .flex_none()
+        .px(px(space::LG))
+        .h(px(theme::control::COMPACT))
+        .flex()
+        .items_center()
+        .rounded_full()
+        .text_size(px(text::LABEL))
+        .font_weight(text::WEIGHT_MEDIUM)
+        .text_color(on_media::ink())
+        .bg(on_media::dark().opacity(0.84))
+        .cursor_pointer()
+        .opacity(0.)
+        .keyboard_button(label, on_media::white())
+        .group_hover(group, |s| s.opacity(1.))
+        .focus_visible(|s| ritornel_ui::focus_ring(on_media::white(), s).opacity(1.))
+        .hover(|s| s.bg(on_media::dark()).text_color(on_media::white()))
+        .active(theme::pressed)
+        .on_click(move |_, window, cx| choose(subject, window, cx))
+        .child(label);
+    ritornel_ui::reveal_focus(button)
+}
+
 impl Artwork {
     pub(crate) fn new(
         link: Entity<Link>,
@@ -197,11 +256,7 @@ impl Artwork {
         if state.available(cx).is_none() {
             return;
         }
-        let labels = match subject {
-            ArtworkSubject::AlbumCover { .. } => COVER,
-            ArtworkSubject::ArtistPortrait { .. } => PORTRAIT,
-            ArtworkSubject::ArtistHeader { .. } => HEADER,
-        };
+        let labels = labels(subject);
         let open = artwork.clone();
         let undo = state.decisions.iter().find(|(of, _)| *of == subject);
         let adjacent_choices = matches!(subject, ArtworkSubject::ArtistHeader { .. })

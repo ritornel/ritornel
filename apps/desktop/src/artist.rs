@@ -1635,6 +1635,7 @@ impl Render for Artist {
             artist_facts(&counts, artist.artist.track_count)
         });
         let banner = Banner {
+            choose_pictures: artist.is_some() && crate::artwork::can_choose(&self.net),
             title: self.name.clone(),
             facts,
             release: None,

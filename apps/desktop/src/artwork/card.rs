@@ -183,6 +183,13 @@ impl Chooser {
                         .child(crate::icons::icon("check", 13., theme::bg())),
                 )
             });
+        let credits = tile
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(index, source)| {
+                credit::tile(format!("tile-credit-{}-{index}", tile.tile_id), source)
+            });
         let tile = div()
             .id(group.clone())
             .group(group)
@@ -227,7 +234,8 @@ impl Chooser {
                     .text_size(px(text::LABEL))
                     .text_color(theme::dim())
                     .child(caption),
-            );
+            )
+            .children(credits);
         ritornel_ui::reveal_focus(tile)
     }
 
