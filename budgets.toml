@@ -585,7 +585,9 @@ shipped = true
 # URL/email filtering and business/artwork company-suffix filtering add 131 lines (net +97 over cap, #1153).
 # Assistants whom editions word differently, one word for two that mean the same, and
 # mastering, artwork and business from editions that do not match add 31 (#1152).
-max_loc = 17128
+# Working out how far two plain titles are apart a word of bits at a time, for the
+# matching that every change to the library waits for, adds 29.
+max_loc = 17157
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
