@@ -402,6 +402,7 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
 
+    use crate::dispatch::is_heavy_read;
     use crate::session::SessionGrant;
 
     use super::*;
