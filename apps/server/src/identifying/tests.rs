@@ -382,7 +382,7 @@ fn at_ms(at_ms: i64) -> Instant {
     Instant::now() + Duration::from_millis(ahead.max(0).unsigned_abs())
 }
 
-/// Advance only after the reconciler has armed its timer. Resume before waiting
+/// Advance only after the reconciler has finished planning. Resume before waiting
 /// for the next plan so Tokio cannot skip ahead to a second deadline.
 pub(crate) async fn pass_time(core: &Core, time: Duration) {
     wait_for_plan(core, false).await;

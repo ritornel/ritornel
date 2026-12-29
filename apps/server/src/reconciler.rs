@@ -306,8 +306,8 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
         let again = plans.values().filter_map(Plan::again);
         let again = again.chain(core.identifying().stores_at(false));
         let again = again.chain(is_matching.then_some(joins_at)).min();
-        // On the tests' current-thread runtime the observer can run only once select!
-        // has polled its branches and yielded, or the next turn has cleared this.
+        // Tests can advance time once the deadline is fixed. Even if select! yields
+        // before polling the timer, sleep_until still uses that absolute deadline.
         #[cfg(all(test, feature = "musicbrainz"))]
         reconciler.waiting.send_replace(Some(Waiting {
             wakes: wakes.clone(),
