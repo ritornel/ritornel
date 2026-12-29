@@ -363,9 +363,9 @@ fn usable(route: &str, found: &[SocketAddr]) -> Vec<SocketAddr> {
 const STAGGER: Duration = Duration::from_millis(500);
 
 /// The same wait on the way to the address that answered last. It is a choice,
-/// not a measured best: a home network connects within it even when its Wi-Fi is
-/// a little slow, and nobody notices waiting it out. A home address that needs
-/// this much longer than a tunnel loses to it.
+/// not a measured best. For an ordinary dial it covers the TCP connection, the
+/// TLS handshake, the WebSocket's upgrade and the hello, about four round trips.
+/// A home address that takes this much longer than a tunnel loses to it.
 const HEAD_START: Duration = Duration::from_millis(50);
 
 /// Tries `attempt` at each of `candidates`, best first, each given
