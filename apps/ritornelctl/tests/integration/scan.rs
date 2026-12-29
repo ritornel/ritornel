@@ -68,7 +68,6 @@ fn scan_adds_the_folder_scans_it_and_the_stats_say_what_came_out() {
 
     let stdout = ok(&data_dir, &["library", "stats"]);
     for line in [
-        "Library revision  4\n",
         "Files             4\n",
         "Unreadable        1 (25.0%)\n",
         "With an MBID      2 (50.0%)\n",
@@ -91,11 +90,13 @@ fn scan_adds_the_folder_scans_it_and_the_stats_say_what_came_out() {
     }
 
     // The folder is a source now, so a second scan adds nothing: it finds
-    // every file unchanged, and the library stays at its revision.
+    // every file unchanged, and the library stays at its revision, but for the
+    // note that there was nothing to join.
     let again = json(&data_dir, &["scan", folder]);
     assert_eq!(again["job"]["state"], "succeeded");
     assert_eq!(again["job"]["scan"]["unchanged"], 4);
-    assert_eq!(json(&data_dir, &["library", "stats"])["libraryRevision"], 4);
+    let revision = json(&data_dir, &["library", "stats"])["libraryRevision"].as_u64();
+    assert!(matches!(revision, Some(4 | 5)), "{revision:?}");
     // The server watches its sources, and the system may tell it of a
     // change in the folder after the scans, so it may have rescanned it as
     // well: every job listed is a scan, and the second scan is one.

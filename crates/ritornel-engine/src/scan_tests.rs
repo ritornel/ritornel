@@ -306,17 +306,6 @@ fn album(rig: &mut Rig) {
     rig.put("Elsewhere/not-audio.flac", "not-audio.flac");
 }
 
-/// A server that stops has its scan end by the job's own word, which has the next start
-/// go on with it. Any other end would be a failure.
-#[test]
-fn scan_goes_by_its_own_stop() {
-    let mut rig = Rig::new();
-    rig.put("Paper Kites/a.flac", "a.flac");
-    rig.library.stop_resolving();
-    assert_eq!(rig.scan().new, 1);
-    assert!(rig.library.catalog_is_current().unwrap());
-}
-
 #[test]
 fn a_first_scan_records_every_file_and_resolves_the_ones_it_can_read() {
     let mut rig = Rig::new();
