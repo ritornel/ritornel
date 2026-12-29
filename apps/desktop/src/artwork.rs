@@ -567,11 +567,6 @@ fn needs_look(offers: &ArtworkOffers) -> bool {
         .any(|state| matches!(state, NotAsked | NotNow))
 }
 
-/// Whether what shows is as a listener said.
-fn chosen(offers: &ArtworkOffers) -> bool {
-    offers.decision_id.is_some()
-}
-
 // Keep the earliest slot of a merged picture, even if its new representative
 // has a different image ID. A pending offer has no pixels to match: use its
 // source only when it disappeared into a single unambiguous merged tile.
