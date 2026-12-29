@@ -13,8 +13,8 @@ use ritornel_contract::{ErrorCode, ErrorReason, Frame, Request, Response, RpcErr
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::bounds::{MAX_SESSION_SLOW_CALLS, MAX_WAITING_HEAVY_READS};
-use crate::dispatch::{Core, Received, is_heavy_read, is_slow_call, waits_for_reads};
+use crate::bounds::{MAX_SESSION_SLOW_CALLS, MAX_WAITING_READS};
+use crate::dispatch::{Core, Received, is_slow_call};
 use crate::session::Session;
 
 /// A data frame or evidence that the peer is still there.
@@ -110,11 +110,11 @@ impl Drop for DetachedSet {
 /// reply is queued, and any accepted slow call detaches on session exit while
 /// keeping its server-wide permit until it finishes.
 ///
-/// Heavy reads ([`is_heavy_read`]) run one at a time in arrival order as well,
-/// but beside the ordered calls: one starts only after any ordered call before
-/// it has finished, and later calls may overtake it. They are queued and never
-/// refused. A command that is not for a player ([`waits_for_reads`]) waits for
-/// them all. A satellite has none: it forwards them, in order.
+/// Reads that could hold up the others ([`Core::reads_beside`]) run one at a
+/// time in arrival order as well, but beside the ordered calls: one starts only
+/// after any ordered call before it has finished, and later calls may overtake
+/// it. They are queued and never refused. A call that must not overtake them
+/// ([`Core::follows_reads`]) waits for them all.
 ///
 /// Whatever this is waiting on, it stops waiting when the session closes.
 /// A write to a client that has stopped reading never finishes by itself,
@@ -221,10 +221,10 @@ async fn exchange_async<W, F, Fut>(
     let session_permits = Arc::new(Semaphore::new(max_session_slow));
     let mut serial: Option<JoinHandle<()>> = None;
     let mut concurrent = DetachedSet(JoinSet::new());
-    // The heavy read that runs, and those that wait for it.
+    // The read that runs beside the ordered calls, and those that wait for it.
     let mut reading: Option<JoinHandle<()>> = None;
     let mut waiting: VecDeque<Request> = VecDeque::new();
-    // A command that waits for all of them. Nothing is read while there is one.
+    // A call that waits for all of them. Nothing is read while there is one.
     let mut held: Option<Incoming> = None;
     let begin = |request: Request, permits: Option<_>| {
         let guard = core.enter_in_flight();
@@ -260,7 +260,7 @@ async fn exchange_async<W, F, Fut>(
                 ping = Some((mode, interval));
             }
         }
-        // Neither a read nor a held command starts once the session has closed.
+        // Neither a read nor a held call starts once the session has closed.
         if session.is_closed() {
             break true;
         }
@@ -269,7 +269,7 @@ async fn exchange_async<W, F, Fut>(
         {
             reading = Some(tokio::spawn(begin(request, None)));
         }
-        let room = waiting.len() < MAX_WAITING_HEAVY_READS;
+        let room = waiting.len() < MAX_WAITING_READS;
         tokio::select! {
             () = &mut closed => break true,
             _ = async {
@@ -301,10 +301,10 @@ async fn exchange_async<W, F, Fut>(
                     break false;
                 }
             }
-            // The held command is taken and given in one poll, so it cannot be lost.
+            // The held call is taken and given in one poll, so it cannot be lost.
             message = async {
                 match held.take() {
-                    Some(command) => Some(command),
+                    Some(call) => Some(call),
                     None => wire.recv().await,
                 }
             }, if serial.is_none() && room && (held.is_none() || reading.is_none()) => {
@@ -316,12 +316,11 @@ async fn exchange_async<W, F, Fut>(
                     Received::Handled => continue,
                     Received::Refused => break false,
                 };
-                // A satellite's hub may answer in turn, so what it is asked keeps its order.
-                if session.greeted() && is_heavy_read(&request.method) && core.uplink().is_none() {
+                if session.greeted() && core.reads_beside(&request.method) {
                     waiting.push_back(request);
                     continue;
                 }
-                if reading.is_some() && waits_for_reads(&request.method) {
+                if reading.is_some() && core.follows_reads(&request) {
                     held = Some(Incoming::Text(text));
                     continue;
                 }
@@ -400,9 +399,13 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
 
+    use crate::dispatch::is_heavy_read;
     use crate::session::SessionGrant;
 
     use super::*;
+
+    /// What may pass a satellite's reads, and what waits for them.
+    mod satellite;
 
     /// Says when it has been dropped.
     struct Gone(Arc<AtomicBool>);
@@ -1009,7 +1012,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn heavy_reads_are_queued_and_answered_in_order() {
         let unread = 8;
-        let count = 1 + (MAX_WAITING_HEAVY_READS + unread) as i64;
+        let count = 1 + (MAX_WAITING_READS + unread) as i64;
         let (core, _scratch) = crate::testing::core();
         let session = core.open_session(SessionGrant::OWNER).unwrap();
         session.greet();
@@ -1217,7 +1220,14 @@ mod tests {
                             let heavy = running.iter().filter(|c| matches!(c, Asked::Heavy(_)));
                             let heavy = heavy.count();
                             assert!(heavy <= 1, "seed {seed}");
-                            assert!(running.len() <= heavy + 1, "seed {seed}");
+                            // On a satellite every read runs where a heavy one does.
+                            let is_beside = |c: &&Asked| match c {
+                                Asked::Ordered(_) => on_satellite,
+                                call => matches!(call, Asked::Heavy(_)),
+                            };
+                            let reads = running.iter().filter(is_beside).count();
+                            assert!(reads <= 1, "seed {seed}");
+                            assert!(running.len() <= reads + 1, "seed {seed}");
                         }
                         let began = revision.load(Ordering::SeqCst);
                         let _ = waits[id as usize].lock().unwrap().recv();
@@ -1277,10 +1287,14 @@ mod tests {
                     for &(before, was) in &answered {
                         assert_ne!(before, id, "seed {seed}: answered twice");
                         let (one, other) = (asked[before], asked[id]);
-                        // Only a heavy read is overtaken, and by no change.
-                        let may_overtake = matches!(other, Asked::Heavy(_))
-                            && matches!(one, Asked::Ordered(_) | Asked::Playback)
-                            && !on_satellite;
+                        // Only a heavy read is overtaken, and by no change. On a
+                        // satellite any read is, but by no other read.
+                        let may_overtake = match (one, other) {
+                            (Asked::Playback, Asked::Heavy(_)) => true,
+                            (Asked::Playback, Asked::Ordered(_)) => on_satellite,
+                            (Asked::Ordered(_), Asked::Heavy(_)) => !on_satellite,
+                            _ => false,
+                        };
                         assert!(
                             may_overtake || before < id,
                             "seed {seed}: {before} over {id}"
@@ -1310,7 +1324,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn satellite_keeps_every_call_in_order() {
+    async fn satellite_reads_are_overtaken_by_playback_alone() {
         answer_random_calls(true).await;
     }
 
