@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::Id;
-use ritornel_domain::identify::{Candidate, Identifier};
+use ritornel_domain::identify::{Candidate, Identifier, Policy as MatchPolicy};
 use ritornel_domain::key::{ReleaseKey, SourceItemKey};
 use ritornel_domain::library::{CreditedArtist, DiscSet, Library, Matched, Ref};
 use ritornel_domain::{Policy, reconcile};
@@ -23,16 +23,26 @@ use crate::identification_store::{StoredDecision, decision_about};
 use crate::library_store::Write;
 use crate::match_decisions::by_hand;
 use crate::resolver_task::{Plan, ResidentCatalog, load_files, reset_answers_for_undo};
+use crate::scan_store::VERSIONS_SETTING;
 use crate::{Catalog, Error, WriteRequest};
 
 /// The scheme of an album at MusicBrainz.
 const RELEASE_GROUP: &str = "musicbrainz:release-group";
 
+/// The setting that holds the last [`Note`].
+const NOTE_SETTING: &str = "identity.reconciled";
+
 /// How far everything that is read here had come: another count or revision of
 /// any of it is another mark. The files are among it, as where they are, what they are
 /// called and the logs beside them say which are the discs of one release.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EvidenceMark([i64; 7]);
+pub(crate) struct EvidenceMark([i64; 7]);
+
+/// What a look for joins found nothing to do for: how far all that they are made from had
+/// come, and the rules they are made by, as JSON. It is kept in the library, so that a
+/// start need not look again. Every release of the program counts as other rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note(String);
 
 pub(crate) fn evidence_mark(connection: &Connection) -> Result<EvidenceMark, Error> {
     let mark = connection
@@ -345,6 +355,7 @@ impl ResidentCatalog {
         &self,
         mut sets: Vec<StoredSet>,
         policy: &Policy,
+        check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<Vec<StoredSet>, Error> {
         sets.retain(|set| set.in_force(&self.library).is_some());
         if sets.is_empty() {
@@ -359,7 +370,7 @@ impl ResidentCatalog {
         }
         let mut library = self.library.clone();
         reset_answers_for_undo(&mut library, &self.base_facts, &decisions, &HashSet::new())?;
-        let resolved = ritornel_domain::resolve(&library, policy);
+        let resolved = ritornel_domain::resolve_unless(&library, policy, check)?;
         let on = resolved_releases_by_item(&resolved, &library);
         sets.retain(|set| {
             let set = set.in_force(&library);
@@ -376,7 +387,7 @@ impl Catalog {
         &self,
         stands: impl Fn(&StoredDecision) -> bool,
     ) -> Result<Vec<SetParts>, Error> {
-        self.resolver.with_resident(|resident| {
+        self.resolver.with_resident_unless_stopped(|resident| {
             self.read_snapshot(|connection| set_parts(connection, resident, stands))
         })
     }
@@ -392,39 +403,71 @@ impl Catalog {
         Ok(found.filter(|document| matches!(document.said, Said::Found(_))))
     }
 
-    /// How far everything that artists and albums are joined by has come, if that is on
-    /// from where [`Catalog::reconcile`] last looked.
-    pub fn unreconciled(&self) -> Result<Option<EvidenceMark>, Error> {
+    /// The note to keep of a look now, unless it is the one that [`Catalog::reconcile`]
+    /// kept last: then nothing has changed that artists and albums are joined by.
+    pub fn unreconciled(&self, policy: &MatchPolicy) -> Result<Option<Note>, Error> {
+        // To catch up looks at every file, also where there is nothing to catch up with.
+        if self.other_note(policy)?.is_none() {
+            return Ok(None);
+        }
         let _ = self.catch_up_catalog()?;
-        let mark = self.read(evidence_mark)?;
-        let last = self.resolver.reconciled()?;
-        Ok((last != Some(mark)).then_some(mark))
+        self.other_note(policy)
+    }
+
+    fn other_note(&self, policy: &MatchPolicy) -> Result<Option<Note>, Error> {
+        let (EvidenceMark(evidence), (catalog, kept)) = self.read_snapshot(|connection| {
+            // A build with other versions projects the catalog first, which moves no
+            // revision of it, and records its versions as it does.
+            let catalog_and_kept: ([i64; 2], Option<String>) = connection.query_row(
+                "SELECT catalog_revision,
+                        coalesce((SELECT rev FROM library_setting WHERE key = ?1), 0),
+                        (SELECT value_json FROM library_setting WHERE key = ?2)
+                 FROM library_meta WHERE id = 1",
+                [VERSIONS_SETTING, NOTE_SETTING],
+                |row| Ok(([row.get(0)?, row.get(1)?], row.get(2)?)),
+            )?;
+            Ok((evidence_mark(connection)?, catalog_and_kept))
+        })?;
+        let program = env!("CARGO_PKG_VERSION");
+        let policy = policy.recorded_version();
+        let now = format!(
+            "{{\"program\":\"{program}\",\"policy\":\"{policy}\",\
+             \"catalog\":{catalog:?},\"evidence\":{evidence:?}}}"
+        );
+        Ok((kept.as_ref() != Some(&now)).then_some(Note(now)))
     }
 
     /// Keeps these disc sets, takes away those whose release a listener has refused
     /// since, and shows the catalog as all matches have it now. Says whether these put
-    /// anything together or apart. Nothing is written otherwise, also where what is shown
-    /// is not what the files say, which is for the next change of those.
+    /// anything together or apart. Otherwise only `note` is kept, also where what is shown
+    /// is not what the files say, which is for the next change of those. None is kept while
+    /// the catalog is behind, nor for a library without files, where a look costs nothing.
     ///
-    /// `looked_at` is what [`Catalog::unreconciled`] said before the sets were looked for.
-    /// What was stored since then is left for the next time.
-    pub fn reconcile(&self, found: Vec<StoredSet>, looked_at: EvidenceMark) -> Result<bool, Error> {
+    /// `note` is what [`Catalog::unreconciled`] gave before the sets were looked for.
+    /// What was stored since then is left for the next time. So is all of it once
+    /// [`Catalog::stop_resolving`] was called, with [`Error::WriterStopped`].
+    pub fn reconcile(&self, found: Vec<StoredSet>, note: Note) -> Result<bool, Error> {
         let _ = self.catch_up_catalog()?;
         let policy = Policy::current();
         // A set that a person's word or edits leave without effect is not kept.
-        let (found, parted, regroups) = self.resolver.with_resident(|resident| {
-            let library = &resident.library;
-            let resolved = ritornel_domain::resolve(library, &policy);
-            let on = resolved_releases_by_item(&resolved, library);
-            let parted = library
-                .disc_sets
-                .iter()
-                .filter(|set| !is_one_release(set, &on));
-            let parted: Vec<DiscSet> = parted.cloned().collect();
-            let found = resident.effective_sets(found, &policy)?;
-            let plan = Plan::new(resolved, library, &resident.shown, policy.version);
-            Ok((found, parted, plan.regroups()))
-        })?;
+        let (found, parted, regroups, is_noted) =
+            self.resolver.with_resident_unless_stopped(|resident| {
+                let library = &resident.library;
+                let check = || self.resolver.check();
+                let resolved = ritornel_domain::resolve_unless(library, &policy, &check)?;
+                let on = resolved_releases_by_item(&resolved, library);
+                let parted = library
+                    .disc_sets
+                    .iter()
+                    .filter(|set| !is_one_release(set, &on));
+                let parted: Vec<DiscSet> = parted.cloned().collect();
+                let found = resident.effective_sets(found, &policy, &check)?;
+                let plan = Plan::new(resolved, library, &resident.shown, policy.version);
+                let shown = &resident.shown;
+                let is_behind = shown.projected_catalog_revision < shown.catalog_revision;
+                let is_noted = !is_behind && !library.items.is_empty();
+                Ok((found, parted, plan.regroups(), is_noted))
+            })?;
         let (sets, gone) = self.read_snapshot(move |connection| {
             let stored = stored_sets(connection)?;
             let mut gone = sets_refused(connection, &stored)?;
@@ -454,19 +497,33 @@ impl Catalog {
             let gone: BTreeSet<i64> = gone.iter().copied().chain(replaced).collect();
             Ok((new, gone))
         })?;
-        if !regroups && sets.is_empty() && gone.is_empty() {
-            self.resolver.set_reconciled(looked_at)?;
+        self.resolver.check()?;
+        let is_settled = !regroups && sets.is_empty() && gone.is_empty();
+        if is_settled && !is_noted {
             return Ok(false);
         }
+        let scope = match is_settled {
+            true => WriteScope::NonCatalog,
+            false => WriteScope::CurationOnly,
+        };
         let request = WriteRequest {
             method: "library.reconcile",
             command: None,
             client: None,
         };
         let scoped = request
-            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
+            .scoped(scope, InvalidationSet::NONE)
             .search_when_marked();
         let written = self.write(scoped, move |write: &Write<'_>| {
+            if is_settled {
+                write.connection().execute(
+                    "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json,
+                                                     rev = excluded.rev",
+                    (NOTE_SETTING, note.0, write.rev()),
+                )?;
+                return Ok(String::new());
+            }
             for row in &gone {
                 let (kind, nothing) = (DecisionKind::Withdraw, serde_json::Map::new());
                 insert_row(write, None, kind, None, &nothing, Some(*row))?;
@@ -477,9 +534,11 @@ impl Catalog {
             write.advance_catalog_revision();
             Ok(String::new())
         })?;
-        // What came of it is looked at the next time.
-        self.wait_for_projection(written.catalog_revision);
-        Ok(true)
+        if !is_settled {
+            // What came of it is looked at the next time.
+            self.wait_for_projection(written.catalog_revision);
+        }
+        Ok(!is_settled)
     }
 }
 

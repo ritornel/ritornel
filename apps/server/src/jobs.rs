@@ -667,6 +667,25 @@ mod tests {
         assert!(is_stale());
     }
 
+    /// The worker is told of a stop later than the rest of the server. A scan that ended
+    /// by the word of the others would have failed, and not go on at the next start.
+    #[test]
+    fn scan_goes_by_its_own_stop() {
+        let (core, scratch) = crate::testing::core();
+        let root = scratch.path().join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::copy("../../fixtures/audio/a.flac", root.join("a.flac")).unwrap();
+        start_scan(&core, &root);
+        core.begin_shutdown();
+        let claimed = core.with_stores(|stores| stores.server().claim_job(id(5)).unwrap());
+        let claimed = claimed.flatten().unwrap();
+        let row = claimed.public_id;
+        let worker = Arc::new(AtomicBool::new(false));
+        scan_with(&core, claimed, ScanSettings::default(), &worker, |_| {});
+        let ended = core.with_stores(|stores| stores.server().job(row).unwrap());
+        assert_eq!(ended.flatten().unwrap().state, JobState::Succeeded);
+    }
+
     #[test]
     fn a_scan_cancelled_before_commit_does_not_commit_the_prepared_step() {
         let (core, scratch) = crate::testing::core();

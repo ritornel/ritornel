@@ -90,7 +90,26 @@ For every table `schema/tables.toml` marks `backup = true`, it compares the sour
 An on-demand `ritornelctl backup` is verified by comparing the hub it was taken from with a restored copy of it. The comparison holds only under these conditions:
 
 - Let queued scans and the source's colour fill finish (`image.dominant_color` filled for every live picture with a measurable dominant colour). A restored copy runs the background colour fill on its one start, so taking the backup before the source's colour fill has finished (or from a pre-upgrade hub with unfilled colours) causes `ritornel-diff on-demand` to report mismatches in `library.image`, `library_meta`, and `library_revision`. The source hub is idle when the backup is taken: nothing is playing, no job is running, and nothing waits in `observation_outbox`. It is stopped cleanly after the backup and before the comparison, and nothing is written to it in between but the backup's own record: its `backup.last`, and the clearing of any earlier `backup.failed`.
+- The source has looked for artists, albums and disc sets to join since the last change to its files, matches or corrections (["What the matches say" in `docs/internals/identity.md`](identity.md#what-the-matches-say)). It notes this in `library_setting` under `identity.reconciled`. The query below gives 1 for `has_looked` on its `library.db` when the note is of the library as it is, and it can be asked while the hub runs. It also gives the release and the match policy that the note was made by, which the hub has to run now: `program` is its version, and after a change of `[identification.policy]` the note counts only once `policy` differs from what it was before the hub started again. With another answer, or with none where the library has files, the hub has yet to look. A large library takes minutes, and a hub without lookups may not look by itself, as `ritornelctl curation stop-asking` wakes nothing: a restart has it look. A copy that was backed up before that looks on its one start, which `ritornel-diff on-demand` reports as mismatches in `library.library_setting`, `library_meta` and `library_revision` (a `library.reconcile` row). The same comes of another release of the program, and of another `[identification.policy]`: put the source's `config.toml` beside the restored databases where it changes that.
 - The backup's `server.db` and `library.db` are restored into an empty scratch data directory, with no `credential` file. A server is started on it once with `--backup-dir <scratch-folder> --no-volumes --no-media-session --no-watch --no-lookups --listen 127.0.0.1:0 --output none` and Last.fm credentials unset, allowed to finish projecting (`catalog_revision` equal to `projected_catalog_revision` and `history_rebuild_pending` 0 in `library_meta`), and stopped cleanly.
+
+The query for the note of the source hub:
+
+```sql
+SELECT json_extract(note.value_json, '$.catalog') = json_array(meta.catalog_revision,
+         coalesce((SELECT rev FROM library_setting WHERE key = 'identity.versions'), 0))
+   AND json_extract(note.value_json, '$.evidence') = json_array(
+         (SELECT count(*) FROM release_identification),
+         (SELECT coalesce(max(rev), 0) FROM release_identification),
+         (SELECT count(*) FROM credit_document WHERE source = 'musicbrainz'),
+         (SELECT coalesce(max(rev), 0) FROM credit_document WHERE source = 'musicbrainz'),
+         (SELECT coalesce(max(id), 0) FROM curation_decision),
+         (SELECT coalesce(max(rev), 0) FROM sidecar),
+         meta.projected_catalog_revision) AS has_looked,
+       json_extract(note.value_json, '$.program') AS program,
+       json_extract(note.value_json, '$.policy') AS policy
+FROM library_meta meta JOIN library_setting note ON note.key = 'identity.reconciled';
+```
 
 Run the verifier after both servers stop.
 

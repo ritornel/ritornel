@@ -12,6 +12,7 @@
 //! the same thing.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::convert::Infallible;
 
 use crate::extract::Facts;
 use crate::key::{AudioAssetKey, RecordingKey, SourceItemKey};
@@ -1115,10 +1116,12 @@ impl<'a> Fold<'a> {
         self.evs.push(ev);
     }
 
-    fn run(&mut self) -> Vec<Bound> {
+    /// Stops at the first file that `check` fails before.
+    fn run<E>(&mut self, check: &dyn Fn() -> Result<(), E>) -> Result<Vec<Bound>, E> {
         let library = self.library;
         let mut bounds = Vec::with_capacity(library.items.len());
         for (index, item) in library.items.iter().enumerate() {
+            check()?;
             let probe = Ev::of(
                 item.id,
                 &item.facts,
@@ -1204,17 +1207,21 @@ impl<'a> Fold<'a> {
                 frozen,
             });
         }
-        bounds
+        Ok(bounds)
     }
 }
 
-pub(crate) fn fold(library: &Library, policy: &Policy) -> Folded {
+pub(crate) fn fold<E>(
+    library: &Library,
+    policy: &Policy,
+    check: &dyn Fn() -> Result<(), E>,
+) -> Result<Folded, E> {
     let mut fold = Fold::new(library, policy);
-    let items = fold.run();
-    Folded {
+    let items = fold.run(check)?;
+    Ok(Folded {
         recs: fold.recs.iter().map(|rec| rec.key).collect(),
         items,
-    }
+    })
 }
 
 /// Audio that has taken the path of an item the library already has.
@@ -1260,7 +1267,7 @@ pub fn judge_replacements(
     }
     let implied = crate::discs::apply_with_probes(library, policy, &mut probes, &keeps);
     let mut fold = Fold::new(implied.as_ref().unwrap_or(library), policy);
-    let bounds = fold.run();
+    let Ok(bounds) = fold.run::<Infallible>(&|| Ok(()));
     replacements
         .iter()
         .zip(probes)

@@ -227,8 +227,10 @@ async fn join(core: &Arc<Core>, policy: &Arc<Policy>) {
             Ok(!server.running("scan")? && reconciliation::reconcile(library, &policy)?)
         })
     });
-    let joined = async { done.await.flatten().transpose() };
-    if let Err(error) = joined.await {
+    // One that a stop ended is left to the next start.
+    if let Some(Some(Err(error))) = done.await
+        && !matches!(error, Error::WriterStopped)
+    {
         warn!(%error, "artists and albums could not be joined by their matches");
     }
 }
@@ -347,5 +349,25 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     while running.join_next().await.is_some() {}
     if let Err(error) = identifying::store_decided(&core).await {
         warn!(%error, "what albums were identified as could not be stored");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_leaves_a_look_to_the_next_start() {
+        let policy = Policy::shipped().unwrap();
+        for stops in [false, true] {
+            let (core, _scratch) = crate::testing::core();
+            crate::testing::create_library(&core);
+            if stops {
+                core.begin_shutdown();
+            }
+            let look = |_: &_, library: &_| reconciliation::reconcile(library, &policy);
+            let is_stopped = matches!(core.with_library(look), Some(Err(Error::WriterStopped)));
+            assert_eq!(is_stopped, stops);
+        }
     }
 }
