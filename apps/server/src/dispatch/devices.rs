@@ -22,8 +22,8 @@ use ritornel_contract::{
     DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRoom, DeviceRow, DeviceSetup,
     DeviceSpeed, DeviceStart, DeviceStarted, DeviceSyncParams, DeviceTrackRow, DeviceUnmanaged,
     DeviceUnmanagedFile, DeviceUpdated, DeviceWhenFull, ErrorCode, ErrorReason, Id, ListKind,
-    MAX_SYNC_DEVICE_ROWS, Permission, Predicate, PredicateName, Receipt, ResolveDeviceParams,
-    RpcError, SetDeviceParams, SyncActionError, SyncActionKind, SyncActionState, SyncActions,
+    MAX_SYNC_DEVICE_ROWS, Permission, Predicate, Receipt, ResolveDeviceParams, RpcError,
+    SetDeviceParams, SyncActionError, SyncActionKind, SyncActionState, SyncActions,
     SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunState,
 };
 use ritornel_engine::sync::{
@@ -2594,10 +2594,14 @@ fn refused(failed: ritornel_sync::device::DeviceError) -> RpcError {
 
 /// Whether a condition names an artist, an album or a song by its ID.
 fn goes_by_id(condition: &Predicate) -> bool {
-    use PredicateName::{Albums, Artists, ByArtist, Tracks, WithArtist};
+    use Predicate as P;
     match condition {
-        Predicate::All { of } => of.iter().any(goes_by_id),
-        of => matches!(of.name(), ByArtist | WithArtist | Artists | Albums | Tracks),
+        P::All { of } => of.iter().any(goes_by_id),
+        P::ByArtist { .. } | P::WithArtist { .. } | P::Artists { .. } => true,
+        P::Albums { .. } | P::Tracks { .. } => true,
+        P::NoRecord | P::RatedAtLeast { .. } | P::AddedWithin { .. } => false,
+        P::PlayedWithin { .. } | P::Plays { .. } | P::PlayedDuring { .. } => false,
+        P::Released { .. } | P::OfKind { .. } | P::Match { .. } => false,
     }
 }
 
@@ -2816,6 +2820,30 @@ mod tests {
     }
 
     #[test]
+    fn conditions_that_hold_an_id_go_by_it() {
+        use serde_json::json;
+        let id = Id::from_bytes([7; 16]);
+        let artist = json!(ritornel_contract::ArtistId::from(id));
+        let album = json!(ritornel_contract::ReleaseGroupId::from(id));
+        let track = json!(ritornel_contract::TrackId::from(id));
+        let albums = json!([{ "type": "release_group", "id": album }]);
+        for (condition, holds_id) in [
+            (json!({ "type": "by_artist", "artistId": artist }), true),
+            (json!({ "type": "with_artist", "artistId": artist }), true),
+            (json!({ "type": "artists", "artistIds": [artist] }), true),
+            (json!({ "type": "albums", "albums": albums }), true),
+            (json!({ "type": "tracks", "trackIds": [track] }), true),
+            (json!({ "type": "added_within", "days": 7 }), false),
+        ] {
+            let all = json!({ "type": "all", "of": [{ "type": "no_record" }, condition] });
+            for condition in [condition, all] {
+                let read = serde_json::from_value(condition.clone()).unwrap();
+                assert_eq!(goes_by_id(&read), holds_id, "{condition}");
+            }
+        }
+    }
+
+    #[test]
     fn rule_by_an_id_waits_for_the_first_scan_alone() {
         use ritornel_contract::{CommandId, SyncRuleId};
         use ritornel_engine::{JobState, NewJob};
@@ -2836,13 +2864,15 @@ mod tests {
             rule(byte, json!({ "type": "all", "of": of }))
         };
         let recent = || rule(0x50, json!({ "type": "added_within", "days": 7 }));
+        let send = |key, rules: Value| {
+            let params = json!({
+                "deviceId": folder.device, "commandId": CommandId::from(id(key)), "rules": rules,
+            });
+            folder.outcome("devices.set", params)
+        };
         let keys = std::cell::Cell::new(0x80);
         let set = |rules: Value| {
-            let command = CommandId::from(id(keys.replace(keys.get() + 1)));
-            let params = json!({
-                "deviceId": folder.device, "commandId": command, "rules": rules,
-            });
-            let refused = folder.outcome("devices.set", params).err()?;
+            let refused = send(keys.replace(keys.get() + 1), rules).err()?;
             Some(refused.reason())
         };
         let scan = |byte| {
@@ -2865,7 +2895,13 @@ mod tests {
             });
             job.unwrap()
         };
-        assert_eq!(set(json!([album(0x51)])), None);
+        let receipt = || {
+            let mut done = send(0x70, json!([album(0x51)])).unwrap();
+            done.as_object_mut().unwrap().remove("device");
+            done
+        };
+        let done = receipt();
+        assert!(done["commandId"].is_string(), "{done}");
         let first = scan(0xb0);
         let running = Some(Some(ErrorReason::ScanRunning));
         assert_eq!(set(json!([album(0x51), album(0x52)])), running);
@@ -2875,6 +2911,8 @@ mod tests {
         // Those that are there stay, others are added, and any is taken away.
         assert_eq!(set(json!([recent(), album(0x51)])), None);
         assert_eq!(set(json!([])), None);
+        // The command that was carried out before the scan is answered again.
+        assert_eq!(receipt(), done);
         let ended = folder.core.with_stores(|stores| {
             let server = stores.server();
             server.finish_job(first, JobState::Succeeded, None)
