@@ -1434,7 +1434,7 @@ mod tests {
             }
             cx.notify();
         });
-        card.update(cx, |_, cx| cx.notify());
+        // In the one frame that draws it: a second would hide a gap in the first.
         cx.run_until_parked();
         let shown: Vec<usize> = built(cx).into_iter().map(|(index, _)| index).collect();
         assert_eq!(shown, [0, 1, 2, 3, 4, 5]);
@@ -1444,9 +1444,11 @@ mod tests {
     fn row_scrolled_from_under_the_pointer_is_let_go(cx: &mut gpui::TestAppContext) {
         let (_, card, cx) = long_card(cx);
         let none = gpui::Modifiers::none();
-        let at = row(&card, 2, cx);
+        // Where the space under the last row comes, so no other row takes over.
+        let sight = card.read_with(cx, |card, _| card.scroll.bounds());
+        let at = gpui::point(sight.center().x, sight.bottom() - px(6.));
         cx.simulate_mouse_move(at, None, none);
-        assert_eq!(card.read_with(cx, |card, _| card.hovered), Some(2));
+        assert!(card.read_with(cx, |card, _| card.hovered.is_some()));
         scroll_to(&card, 1., cx);
         cx.simulate_mouse_move(gpui::point(px(5.), px(5.)), None, none);
         scroll_to(&card, 0., cx);
