@@ -21,29 +21,27 @@ struct Bucket {
     scope: String,
 }
 
-/// A change of MusicBrainz mirror changes the quota, not the catalog.
-/// Do not store a private endpoint, path or credential in the bucket key.
-fn scope(providers: &Providers, key: &str) -> String {
-    if key == "musicbrainz"
-        && let Some(provider) = providers.inventory.iter().find(|of| of.key == key)
-        && let Some(address) = &provider.url.value
-        && let Ok(url) = url::Url::parse(address)
-    {
-        let origin = url.origin().ascii_serialization();
-        return format!("{key}/{}", blake3::hash(origin.as_bytes()));
-    }
-    key.to_owned()
-}
-
 /// Takes in what an operator paused and what failed before the server started.
 pub(crate) fn load(core: &Core) -> Result<(), ritornel_engine::Error> {
     let loaded = core.with_stores(|stores| {
         let server = stores.server();
         lock(&core.reconciler().availability).pauses = server.provider_pauses();
         let now_ms = core.clock_ms();
-        let failures = server.provider_failures(now_ms)?;
+        let providers = core.providers();
+        let mut failures = server.provider_failures(now_ms)?;
+        failures.retain_mut(|(key, _)| {
+            let Some(origin) = providers.origin_hash(&key.provider) else {
+                return true;
+            };
+            // Leave other origins and older, unscoped failures to expire in the store.
+            let Some(input) = key.input_version.strip_suffix(origin.as_bytes()) else {
+                return false;
+            };
+            key.input_version.truncate(input.len());
+            true
+        });
         core.reconciler().attempts.load(failures, now_ms);
-        bind(core, server, &core.providers())
+        bind(core, server, &providers)
     });
     loaded.ok_or(ritornel_engine::Error::Invalid("server store closed"))?
 }
@@ -59,7 +57,10 @@ pub(crate) fn bind(
         if gate.is_bound() {
             continue;
         }
-        let scope = scope(providers, service);
+        let scope = match providers.origin_hash(service) {
+            Some(origin) => format!("{service}/{origin}"),
+            None => service.to_owned(),
+        };
         let waits = server.provider_waits(&scope)?;
         let now = Instant::now();
         let clock = core.clock_ms();

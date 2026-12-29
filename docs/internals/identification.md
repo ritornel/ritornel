@@ -446,7 +446,8 @@ pace_ms = 0
 - **A server elsewhere may use plain HTTP,** since a mirror on a home network usually has no certificate. Anyone on the network between can then read and change what is sent and answered.
 - **A redirect is followed as the server gives it,** within the same server ([`docs/internals/plugins.md`](plugins.md), "The shared client"). MusicBrainz's, for a release that was merged into another, keeps the query. One that drops it leads to a release that cannot be read, which is a failure of that step.
 - **An address that cannot be asked stops the start** (`ConfigError::MusicBrainz`), and never falls back to musicbrainz.org. It is an `http` or `https` URL with a host, and with no space, user name, password, query or fragment. One that a parser would have to correct is refused, since the correction can name another host. A build without MusicBrainz checks neither setting but for its type.
-- **What is stored does not say which server answered.** A mirror's replies and the decisions made from them count as MusicBrainz's, and changing the address asks nothing again.
+- **Mirrors share a catalog.** Changing the address leaves MusicBrainz replies and identification decisions in place.
+- **Waits and failed lookups follow the origin.** A restart on the same scheme, host and port preserves the retry deadline, even if the path changes. A different origin can retry immediately. Switching back restores any unexpired wait. The hub uses the same BLAKE3 hash of the origin in the `provider_wait` bucket and the `provider_attempt` input version. Neither key stores the address. Diagnostics still name `musicbrainz`.
 
 ## The `identify` command
 
@@ -467,7 +468,7 @@ pace_ms = 0
 - **Retagging can change the best match.** A match can survive without another lookup when the files still name one release or support a stored exact-disc length waiver.
 - **A match that may still be right is shown as a suggestion meanwhile.** That is what it is, and it says more than nothing would.
 - **A changed policy counts at once.** Turning a step off, or its limits up, is how a listener gets rid of what it found, and that must not wait for a service.
-- **A failure has no table of its own.** The release is still pending, which says all that is needed.
+- **A failed lookup leaves the release pending.** The reconciler keeps the retry deadline in `server.db`. Failures saved without an origin expire as usual and do not delay a MusicBrainz lookup.
 - **The rules know no provider.** Schemes are words in the policy, and the domain takes a `Candidate` of its own, so `ritornel-domain` does not depend on `ritornel-source`.
 - **One set of limits, and one looser test for an ID.** Numbers for each step would let a release attach by its disc that its tag was refused by, and nobody could say what fits an album. What differs is whether an ID names the release. It is then evidence of its own, and a small difference between two databases is a likelier reason than another album.
 - **Tiers rather than one looser test.** Loosening the test alone would make ties of pressings and albums that the strict one tells apart. A looser fit is only used where nothing fits better, so it never takes the place of an exact one.

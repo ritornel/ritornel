@@ -283,6 +283,54 @@ async fn manual(core: &Core) -> Result<ritornel_source::Reply, SourceError> {
 }
 
 #[tokio::test]
+async fn failed_lookup_waits_only_at_the_same_origin() {
+    let scratch = tempfile::tempdir().unwrap();
+    let data = scratch.path();
+    let music = data.join("music");
+    write_tagged(&music, "Album 1", &release_id(1));
+    let first = FakeMusicBrainz::start();
+    let other = FakeMusicBrainz::start();
+    for mirror in [&first, &other] {
+        mirror.reply(&release_id(1), 400, "bad");
+    }
+    for (boot, mirror) in [&first, &first, &other, &first].into_iter().enumerate() {
+        std::fs::write(data.join("config.toml"), at(mirror)).unwrap();
+        let server = served(data, false, &[]).await;
+        if boot == 0 {
+            scanned(&server, &music).await;
+            until("asked the first mirror", || !first.seen().is_empty()).await;
+        }
+        settled(&server).await;
+        assert_eq!(mirror.seen().len(), 1, "boot {boot}");
+        server.stop().await.unwrap();
+    }
+
+    let path = data.join("server.db");
+    let db = std::fs::read(&path).unwrap();
+    for mirror in [&first, &other] {
+        let url = url::Url::parse(&mirror.base_url()).unwrap();
+        let origin = url.origin().ascii_serialization();
+        assert!(
+            !db.windows(origin.len())
+                .any(|bytes| bytes == origin.as_bytes())
+        );
+    }
+
+    let store = ritornel_engine::ServerStore::open(
+        &path,
+        Arc::new(SystemClock),
+        Arc::new(ritornel_engine::OsEntropy),
+    )
+    .unwrap();
+    let failures = store.provider_failures(0).unwrap();
+    assert_eq!(failures.len(), 2);
+    let subject = &failures[0].0.subject;
+    let subjects = [subject.clone()].into();
+    let last = store.last_failures(&subjects, &["identify"], Some("musicbrainz"));
+    assert_eq!(last.unwrap()[subject].0, "musicbrainz");
+}
+
+#[tokio::test]
 async fn manual_wait_survives_restart_but_does_not_follow_a_mirror() {
     use crate::dispatch::corrections::tests::DISC;
     let first = FakeMusicBrainz::start();
