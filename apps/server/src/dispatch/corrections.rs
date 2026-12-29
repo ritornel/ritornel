@@ -21,7 +21,7 @@ use super::{Core, Stores, command_write, fingerprint, lock, revision};
 use crate::providers::Providers;
 use crate::session::Session;
 
-fn scan_is_running() -> RpcError {
+pub(super) fn scan_is_running() -> RpcError {
     let why = "a scan is running: try again once it has finished";
     RpcError::new(ErrorCode::Unavailable, why).with_reason(ErrorReason::ScanRunning)
 }

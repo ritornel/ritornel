@@ -22,9 +22,9 @@ use ritornel_contract::{
     DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRoom, DeviceRow, DeviceSetup,
     DeviceSpeed, DeviceStart, DeviceStarted, DeviceSyncParams, DeviceTrackRow, DeviceUnmanaged,
     DeviceUnmanagedFile, DeviceUpdated, DeviceWhenFull, ErrorCode, ErrorReason, Id, ListKind,
-    MAX_SYNC_DEVICE_ROWS, Permission, Receipt, ResolveDeviceParams, RpcError, SetDeviceParams,
-    SyncActionError, SyncActionKind, SyncActionState, SyncActions, SyncActionsParams, SyncPlan,
-    SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunState,
+    MAX_SYNC_DEVICE_ROWS, Permission, Predicate, PredicateName, Receipt, ResolveDeviceParams,
+    RpcError, SetDeviceParams, SyncActionError, SyncActionKind, SyncActionState, SyncActions,
+    SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunState,
 };
 use ritornel_engine::sync::{
     ChooseSyncError, Eject, FolderRefused, MarkerState, NewTarget, Overlaps, PlanRow, Policy,
@@ -1784,6 +1784,14 @@ impl Core {
         }
         if let Some(rules) = &params.rules {
             check_rules(at.library, rules)?;
+            // What an ID names may be another album once the first scan has read the rest.
+            let added = rules.iter().filter(|rule| !target.rules.contains(rule));
+            let mut filters = added.filter_map(|rule| rule.query.filter.as_ref());
+            if filters.any(|filter| goes_by_id(&filter.predicate))
+                && at.server.is_first_scan_running().map_err(stored)?
+            {
+                return Err(super::corrections::scan_is_running());
+            }
             changes.rules = Some(rules.clone());
         }
         if let Some(expected) = params.expected_rules_revision {
@@ -2584,6 +2592,15 @@ fn refused(failed: ritornel_sync::device::DeviceError) -> RpcError {
     .with_reason(ErrorReason::EjectFailed)
 }
 
+/// Whether a condition names an artist, an album or a song by its ID.
+fn goes_by_id(condition: &Predicate) -> bool {
+    use PredicateName::{Albums, Artists, ByArtist, Tracks, WithArtist};
+    match condition {
+        Predicate::All { of } => of.iter().any(goes_by_id),
+        of => matches!(of.name(), ByArtist | WithArtist | Artists | Albums | Tracks),
+    }
+}
+
 /// Checks the rules of a device: each a list of albums or songs that the
 /// library can read.
 fn check_rules(library: &LibraryStore, rules: &[SyncRuleSpec]) -> Result<(), RpcError> {
@@ -2796,6 +2813,75 @@ mod tests {
         assert_eq!(error.data.details["field"], "rules");
         let detail = folder.call("devices.get", json!({"deviceId":folder.device}));
         assert_eq!(detail["rules"], json!([]));
+    }
+
+    #[test]
+    fn rule_by_an_id_waits_for_the_first_scan_alone() {
+        use ritornel_contract::{CommandId, SyncRuleId};
+        use ritornel_engine::{JobState, NewJob};
+        use serde_json::json;
+        let id = |byte| Id::from_bytes([byte; 16]);
+        let folder = rig::Folder::new();
+        let rule = |byte, condition: Value| {
+            json!({
+                "syncRuleId": SyncRuleId::from(id(byte)),
+                "role": "in_order", "list": "albums", "unit": "albums",
+                "query": { "filter": { "version": 1, "where": condition } },
+            })
+        };
+        let album = |byte| {
+            let album = ritornel_contract::ReleaseGroupId::from(id(byte));
+            let albums = json!([{ "type": "release_group", "id": album }]);
+            let of = json!([{ "type": "albums", "albums": albums }]);
+            rule(byte, json!({ "type": "all", "of": of }))
+        };
+        let recent = || rule(0x50, json!({ "type": "added_within", "days": 7 }));
+        let keys = std::cell::Cell::new(0x80);
+        let set = |rules: Value| {
+            let command = CommandId::from(id(keys.replace(keys.get() + 1)));
+            let params = json!({
+                "deviceId": folder.device, "commandId": command, "rules": rules,
+            });
+            let refused = folder.outcome("devices.set", params).err()?;
+            Some(refused.reason())
+        };
+        let scan = |byte| {
+            let scan = NewJob {
+                kind: "scan",
+                dedupe_key: "music".to_owned(),
+                target_kind: "source",
+                target: id(1),
+                params_json: "{}".to_owned(),
+                session: None,
+            };
+            let command = Command {
+                id: id(byte),
+                fingerprint: ritornel_engine::Fingerprint::of("scan", &[byte]),
+            };
+            let job = folder.core.with_stores(|stores| {
+                let started = stores.server().start_job(command, "library.scan", scan);
+                started.unwrap();
+                stores.server().claim_job(id(byte)).unwrap().unwrap().id
+            });
+            job.unwrap()
+        };
+        assert_eq!(set(json!([album(0x51)])), None);
+        let first = scan(0xb0);
+        let running = Some(Some(ErrorReason::ScanRunning));
+        assert_eq!(set(json!([album(0x51), album(0x52)])), running);
+        let mut changed = album(0x51);
+        changed["limit"] = json!(3);
+        assert_eq!(set(json!([changed])), running);
+        // Those that are there stay, others are added, and any is taken away.
+        assert_eq!(set(json!([recent(), album(0x51)])), None);
+        assert_eq!(set(json!([])), None);
+        let ended = folder.core.with_stores(|stores| {
+            let server = stores.server();
+            server.finish_job(first, JobState::Succeeded, None)
+        });
+        ended.unwrap().unwrap();
+        scan(0xb1);
+        assert_eq!(set(json!([album(0x52)])), None);
     }
 
     #[test]
