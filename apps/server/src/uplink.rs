@@ -685,8 +685,9 @@ impl Uplink {
             {
                 return Err(problem.clone());
             }
-            // Though the hub has been lost since: it is often found there again.
-            reach.route.as_deref().and_then(|route| route.parse().ok())
+            // Forgotten once the hub is lost: the network may be another, so
+            // each address gets its whole turn again.
+            route_of(&reach)
         };
         // Each route is resolved again at each dial, so a hub found by its
         // name is found wherever its address has moved, and the best way
@@ -1828,8 +1829,6 @@ pub(crate) mod wait_tests {
             image_sizes: Vec::new(),
         };
         uplink.seed_media_route_for_test(&last.to_string(), last, info);
-        // Lost since, as after a sleep: it is remembered all the same.
-        uplink.lost("the presence ping was not answered");
         let dialled = async {
             let _silent = home.accept().await.unwrap();
             tokio::time::advance(Duration::from_millis(100)).await;
@@ -1843,6 +1842,9 @@ pub(crate) mod wait_tests {
         let held = holding.await.unwrap();
         let let_go = std::sync::mpsc::RecvTimeoutError::Disconnected;
         assert_eq!(held, Err(let_go), "not dialled until the clock moved on");
+        // Once the hub is lost, there is no such address.
+        uplink.lost("the presence ping was not answered");
+        assert_eq!(uplink.route(), None);
     }
 
     #[tokio::test]
