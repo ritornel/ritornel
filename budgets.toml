@@ -583,7 +583,9 @@ shipped = true
 # Single-difference checks and ranking rejected releases add 322 lines (#1091).
 # The rules that join artists, copies and disc sets add 670 lines (#1092).
 # URL/email filtering and business/artwork company-suffix filtering add 131 lines (net +97 over cap, #1153).
-max_loc = 17097
+# Assistants whom editions word differently, one word for two that mean the same, and
+# mastering, artwork and business from editions that do not match add 31 (#1152).
+max_loc = 17128
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -738,7 +740,10 @@ shipped = true
 # Discogs supplies no release disambiguation, which adds one line.
 # Discogs gives no track counts by disc (+1).
 # Distinguishing 404 negative outcomes and passing SubjectKind into PictureSource::offers add 3 lines (#1153).
-max_loc = 989
+# Reading "Band" and an "Other" whose bracket is a whole role, an assistant
+# producer, and who coordinated a production, with work on a pressing going
+# before any one bracket, adds 31 (#1152).
+max_loc = 1020
 
 [crates."crates/ritornel-itunes"]
 baseline_loc = 0
