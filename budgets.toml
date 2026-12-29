@@ -411,7 +411,10 @@ shipped = true
 # count, and sending `focus` add 708.
 # Keep separate, Split and undo, other names and disc headings add 205 lines (#1092).
 # Wrapping the words for volume levels not read yet adds 1.
-max_loc = 65539
+# Keeping visible wall pages during artwork refreshes, coalescing album and
+# artist reloads, retrying player-bar covers on hub return, and preloading,
+# fading in and retaining credit portraits add 132 lines (#1154).
+max_loc = 65671
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

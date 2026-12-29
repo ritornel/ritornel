@@ -140,13 +140,24 @@ fn returning_to_the_first_scale_keeps_its_picture(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn below_the_viewport_waits_for_room(cx: &mut TestAppContext) {
+fn portraits_load_only_within_a_few_rows_of_the_viewport(cx: &mut TestAppContext) {
     let (pictures, address) = Pictures::start();
-    let mut open = with_pictures(address, cx);
+    let mut answer = credited(vec![section("performers", false, 21)], vec![]);
+    let mut open = Open::new(answer.clone(), cx);
+    set_pictures(&mut open, address);
+    open.click("all-Performers");
     let window = open.cx.window_handle();
     open.cx
         .simulate_window_resize(window, size(px(1100.), px(500.)));
-    open.plan("albums.credits", Ok(pictured()));
+    open.draw();
+    let top = open
+        .cx
+        .debug_bounds("initials-performers 21")
+        .unwrap_or_default()
+        .top();
+    assert!(top > px(860.), "{top:?}");
+    answer["sections"][0]["entries"][20]["imageId"] = json!(ImageId::from(FACE));
+    open.plan("albums.credits", Ok(answer));
     open.event(5, vec![Artwork]);
     open.finished();
     open.page.read_with(open.cx, |p, _| {
@@ -154,8 +165,17 @@ fn below_the_viewport_waits_for_room(cx: &mut TestAppContext) {
     });
     assert_eq!(pictures.all(), 0);
     open.cx
+        .simulate_window_resize(window, size(px(1100.), top - px(100.)));
+    open.until("read ahead of the grid", |p| p.portraits.contains(FACE, 56));
+    let circle = open
+        .cx
+        .debug_bounds("portrait-performers 21")
+        .unwrap_or_default();
+    assert_eq!(circle.top(), top);
+    open.cx
         .simulate_window_resize(window, size(px(1100.), px(2000.)));
-    open.until("see the grid", |p| p.portraits.contains(FACE, 56));
+    open.draw();
+    assert!(open.drawn("portrait-performers 21"));
     assert_eq!(pictures.all(), 1);
 }
 
@@ -170,6 +190,76 @@ fn missing_portrait(open: &mut Open<'_>, pictures: &Pictures) {
     open.draw();
     assert!(open.drawn("initials-performers 1"));
     open.plan("albums.credits", Ok(pictured()));
+}
+
+#[gpui::test]
+fn credits_retry_a_missing_portrait(cx: &mut TestAppContext) {
+    let (pictures, address) = Pictures::start();
+    let mut open = with_pictures(address, cx);
+    missing_portrait(&mut open, &pictures);
+    open.event(5, vec![Credits]);
+    open.until("replace the initials", |p| p.portraits.contains(FACE, 56));
+    assert_eq!(pictures.asked(FACE, 64), 2);
+}
+
+#[gpui::test]
+fn unresolved_credits_keep_the_decoded_portrait(cx: &mut TestAppContext) {
+    let (pictures, address) = Pictures::start();
+    let mut open = with_pictures(address, cx);
+    open.plan("albums.credits", Ok(pictured()));
+    open.change();
+    open.until("load the portrait", |p| p.portraits.contains(FACE, 56));
+    open.page.update(open.cx, |page, cx| {
+        let mut answer = page.credits.answer.take().unwrap_or_else(|| unreachable!());
+        page.arrange_credits(cx);
+        assert!(page.portraits.contains(FACE, 56));
+        answer.track_ids.clear();
+        page.credits.answer = Some(answer);
+        page.arrange_credits(cx);
+        assert!(page.credits.shown.as_ref().is_some_and(|s| s.stale));
+        assert!(page.portraits.contains(FACE, 56));
+    });
+    open.plan("albums.credits", Ok(pictured()));
+    open.change();
+    open.finished();
+    assert_eq!(pictures.asked(FACE, 64), 1);
+    assert!(open.drawn("portrait-performers 1"));
+    open.plan("albums.credits", Ok(cast()));
+    open.change();
+    open.finished();
+    assert_eq!(open.page.read_with(open.cx, |p, _| p.portraits.len()), 0);
+}
+
+#[gpui::test]
+fn artwork_burst_shares_one_album_follow_up(cx: &mut TestAppContext) {
+    let gate = Gate::on("albums.get", 0);
+    let mut open = Open::pending(cast(), [&gate], cx);
+    let asked = open.asked.clone();
+    open.until("ask for the album", |_| !asked.of("albums.get").is_empty());
+    open.plan("albums.get", Ok(page_of(release(), 8)));
+    open.plan("history.album", Ok(history_json(8, 1)));
+    open.plan("albums.credits", Ok(cast()));
+    for revision in 6..=8 {
+        open.event(revision, vec![Artwork]);
+    }
+    gate.release_and_flush(&open.client, open.cx);
+    open.finished();
+    assert_eq!(open.page.read_with(open.cx, |p, _| p.revision), 8);
+    assert_eq!(asked.of("albums.get").len(), 2);
+    assert_eq!(open.reads(), 2);
+}
+
+#[test]
+fn portraits_ease_in_over_the_initials() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let clock = crate::moves::PinGuard::at(start);
+    let opacity = || crate::album::picture_opacity(start);
+    assert_eq!(opacity(), 0.);
+    clock.set(start + Duration::from_millis(100));
+    assert!(opacity() > 0. && opacity() < 1.);
+    clock.set(start + Duration::from_millis(200));
+    assert_eq!(opacity(), 1.);
 }
 
 #[gpui::test]
