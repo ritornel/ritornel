@@ -1028,8 +1028,8 @@ async fn library_artist_portrait_is_reused_in_album_credits() {
     rig.stop().await;
 }
 
-/// Verified MusicBrainz -> Discogs links share the downloaded portrait offer so the
-/// image URL is fetched once instead of twice across the two person keys.
+/// Verified MusicBrainz -> Discogs links reuse the shown MusicBrainz portrait at read
+/// time so the Discogs image URL is fetched once instead of twice across the two keys.
 #[tokio::test]
 async fn shared_download_across_verified_mbid_and_discogs_fetches_once() {
     let fakes = Fakes::start();

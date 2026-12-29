@@ -1250,10 +1250,10 @@ fn tagged_artist_rows(connection: &Connection, mbid: &str) -> Result<Vec<i64>, E
         "SELECT DISTINCT coalesce(s.successor_id, k.artist_id) AS artist
          FROM artist_key k
          LEFT JOIN entity_successor s ON s.entity_id = k.artist_id AND s.kind = 'artist'
-         WHERE k.key_kind = 'mbid' AND lower(k.key_value) = ?1
+         WHERE k.key_kind = 'mbid' AND k.key_value = ?1
          ORDER BY artist",
     )?;
-    let rows = statement.query_map([mbid], |row| row.get("artist"))?;
+    let rows = statement.query_map([mbid.to_ascii_lowercase()], |row| row.get("artist"))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -1264,18 +1264,20 @@ fn has_untagged_artist_portrait(connection: &Connection) -> Result<bool, Error> 
         .prepare_cached(
             "SELECT EXISTS (
                SELECT 1 FROM (
-                 SELECT entity_id AS artist_id FROM artwork_display
-                 WHERE subject_kind = 'artist_portrait' AND entity_id IS NOT NULL
+                 SELECT coalesce(s.successor_id, ad.entity_id) AS artist_id
+                 FROM artwork_display ad
+                 LEFT JOIN entity_successor s ON s.entity_id = ad.entity_id AND s.kind = 'artist'
+                 WHERE ad.subject_kind = 'artist_portrait' AND ad.entity_id IS NOT NULL
                  UNION
                  SELECT coalesce(s.successor_id, ai.artist_id) AS artist_id
                  FROM artist_image ai
                  LEFT JOIN entity_successor s ON s.entity_id = ai.artist_id AND s.kind = 'artist'
                  WHERE ai.kind = 'portrait'
-               ) p
-               WHERE NOT EXISTS (
-                 SELECT 1 FROM artist_key k
+                 EXCEPT
+                 SELECT coalesce(s.successor_id, k.artist_id) AS artist_id
+                 FROM artist_key k
                  LEFT JOIN entity_successor s ON s.entity_id = k.artist_id AND s.kind = 'artist'
-                 WHERE k.key_kind = 'mbid' AND coalesce(s.successor_id, k.artist_id) = p.artist_id
+                 WHERE k.key_kind = 'mbid'
                )
              ) AS has_untagged",
         )?
@@ -1314,7 +1316,8 @@ pub(crate) fn person_portraits(
         .collect();
     let discogs_links = verified_discogs_links(connection, artists, &discogs_ids)?;
     let mut index = ArtistIndex::new(artists);
-    let mut has_untagged: Option<bool> = None;
+    let check_derived = (!mbid_strings.is_empty() || !discogs_links.is_empty())
+        && has_untagged_artist_portrait(connection)?;
     let mut one = connection.prepare_cached(
         "SELECT p.public_uuid, d.source, d.credit_line, d.credit_url
          FROM artwork_display d JOIN image p ON p.id = d.image_id
@@ -1354,14 +1357,6 @@ pub(crate) fn person_portraits(
         }
         if let Some(mbid) = &verified_mbid {
             let mut artist_rows = tagged_artist_rows(connection, mbid)?;
-            let check_derived = match has_untagged {
-                Some(flag) => flag,
-                None => {
-                    let flag = has_untagged_artist_portrait(connection)?;
-                    has_untagged = Some(flag);
-                    flag
-                }
-            };
             if check_derived {
                 for row in index.rows(connection, mbid)? {
                     if !artist_rows.contains(&row) {
