@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use ritornel_source::client::{Client, Habits};
 use ritornel_source::{
-    BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureSource,
-    Priority, is_mbid,
+    BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureOffers,
+    PictureSource, Priority, SubjectKind, is_mbid,
 };
 use serde::Deserialize;
 
@@ -244,9 +244,12 @@ impl PictureSource for CoverArtArchive {
     fn offers<'a>(
         &'a self,
         key: &'a PictureKey,
+        _expected: SubjectKind,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        self.client.operation(self.ask(key, priority))
+    ) -> BoxFuture<'a, Result<PictureOffers, Error>> {
+        self.client.operation(async move {
+            Ok(PictureOffers::from_offers(self.ask(key, priority).await?))
+        })
     }
 
     fn download<'a>(
@@ -323,7 +326,11 @@ mod tests {
         for (scheme, kind) in [(RELEASE, "release"), (RELEASE_GROUP, "release-group")] {
             fake.reply(format!("{kind}/{ID}"), 200, &JSON, list(&images));
             let key = key(scheme);
-            let offers = archive.offers(&key, Interactive).await.unwrap();
+            let offers = archive
+                .offers(&key, SubjectKind::Unknown, Interactive)
+                .await
+                .unwrap()
+                .into_offers();
             let offer = |id: &str, file: &str| PictureOffer {
                 kind: PictureKind::AlbumCover,
                 found_by: key.clone(),
@@ -511,7 +518,11 @@ mod tests {
         );
         let images = [image(json!(12), true, &["Front"], &["1200"])];
         fake.reply("0/index.json".to_owned(), 200, &JSON, list(&images));
-        let offers = archive.offers(&key(RELEASE), Interactive).await.unwrap();
+        let offers = archive
+            .offers(&key(RELEASE), SubjectKind::Unknown, Interactive)
+            .await
+            .unwrap()
+            .into_offers();
         assert_eq!(offers.len(), 1);
     }
 
@@ -521,12 +532,24 @@ mod tests {
         let path = format!("release/{ID}");
         let own = format!("<p>No cover art found for release {ID}</p>");
         fake.reply(path.clone(), 404, &PAGE, own);
-        let none = archive.offers(&key(RELEASE), Interactive).await;
-        assert_eq!(none, Ok(Vec::new()));
+        let none = archive
+            .offers(&key(RELEASE), SubjectKind::Unknown, Interactive)
+            .await;
+        assert_eq!(none.unwrap().into_offers(), Vec::new());
         fake.reply(path.clone(), 404, &PAGE, "<p>Sign in to the network</p>");
-        assert!(archive.offers(&key(RELEASE), Interactive).await.is_err());
+        assert!(
+            archive
+                .offers(&key(RELEASE), SubjectKind::Unknown, Interactive)
+                .await
+                .is_err()
+        );
         fake.reply(path, 200, &PAGE, "<p>Sign in to the network</p>");
-        assert!(archive.offers(&key(RELEASE), Interactive).await.is_err());
+        assert!(
+            archive
+                .offers(&key(RELEASE), SubjectKind::Unknown, Interactive)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -537,7 +560,7 @@ mod tests {
         for body in ["{}".to_owned(), "SENTINEL".to_owned(), list(&[image])] {
             fake.reply(format!("release/{ID}"), 200, &JSON, body);
             let failed = archive
-                .offers(&key(RELEASE), Interactive)
+                .offers(&key(RELEASE), SubjectKind::Unknown, Interactive)
                 .await
                 .unwrap_err();
             assert!(failed.is_unreadable(), "{failed}");
@@ -555,7 +578,13 @@ mod tests {
         let not_an_id = PictureKey::Id(ExternalId::new(RELEASE, "../release-group"));
         for key in [key("musicbrainz:recording"), not_an_id, names] {
             assert!(!archive.takes(&key), "{key:?}");
-            assert!(archive.offers(&key, Interactive).await.is_err(), "{key:?}");
+            assert!(
+                archive
+                    .offers(&key, SubjectKind::Unknown, Interactive)
+                    .await
+                    .is_err(),
+                "{key:?}"
+            );
         }
         assert_eq!(fake.seen(), []);
     }

@@ -789,6 +789,7 @@ mod tests {
             is_mbid: |_| true,
             is_placeholder: |_| false,
             read: |_| Vec::new(),
+            read_discogs: |_| None,
         };
         ResolverHandle::start(Arc::new(store), artists)
     }
@@ -844,6 +845,7 @@ mod tests {
             is_mbid: |_| true,
             is_placeholder: |_| false,
             read: |_| Vec::new(),
+            read_discogs: |_| None,
         };
         seed(WriteScope::Arbitrary, 0);
         let resolver = ResolverHandle::start(Arc::clone(&store), artists);

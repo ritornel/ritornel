@@ -75,6 +75,8 @@ const PAGE: usize = 100;
 /// Pages of rows kept in memory (20,000 rows).
 const KEEP_PAGES: usize = 200;
 const PAGES_IN_FLIGHT: usize = 4;
+/// How often to restart a refresh when its visible pages disagree.
+const PAGE_RETRIES: u8 = 2;
 /// After a read fails, nothing more is read for this long, doubled with each
 /// failure in a row up to `RETRY_MOST`: a server that answers every read with
 /// an error is asked a few times a minute, not once a frame.
@@ -460,7 +462,7 @@ impl Row {
 
 enum Page {
     Loading,
-    /// Could not be read: asked for again once the wait after it ends.
+    /// A failed read waits for backoff, a revision mismatch for the next refresh.
     Failed,
     Ready {
         rows: Vec<Option<Row>>,
@@ -526,6 +528,7 @@ async fn read_wall<M: Method<Params = ListParams, Result = ritornel_contract::Pa
     })
 }
 
+#[derive(Clone)]
 struct Query {
     kind: WallKind,
     sort: SortKey,
@@ -804,6 +807,7 @@ pub(crate) struct Wall {
     /// the last began: at most one a second.
     replacing: Option<gpui::Task<()>>,
     last_replace: Option<Instant>,
+    freshness: crate::stage::Freshness,
     replace_again: bool,
     /// A refresh that failed, tried again when the wait after it ends.
     replace_failed: bool,
@@ -893,9 +897,7 @@ impl Wall {
                 if (has_covers || wall.tracks_changes())
                     && event.library_revision > wall.library_revision
                 {
-                    if wall.open {
-                        wall.schedule_replace(cx);
-                    }
+                    wall.schedule_replace(cx);
                 } else if event.changed.is_empty()
                     || !event.changed.iter().all(|change| {
                         matches!(
@@ -1007,6 +1009,7 @@ impl Wall {
             revision: 0,
             replacing: None,
             last_replace: None,
+            freshness: Default::default(),
             replace_again: false,
             replace_failed: false,
             retrying: None,
@@ -1382,6 +1385,7 @@ impl Wall {
     fn forget_asks(&mut self) {
         self.opening += 1;
         self.replacing = None;
+        self.freshness.clear_missed();
         self.locating = None;
         self.selected = None;
         self.reveal_at = None;
@@ -1648,7 +1652,6 @@ impl Wall {
         if self.restored_from.take() == Some((visit.wall_id, visit.serial)) && self.net.is_some() {
             return;
         }
-        // The wall behind this page already follows catalog changes.
         let same_wall = self.wall_id == visit.wall_id;
         if same_wall && self.visit_serial == visit.serial {
             return;
@@ -2300,65 +2303,105 @@ impl Wall {
     /// on screen.
     fn heard_library(&mut self, catalog_revision: u64, cx: &mut Context<Self>) {
         self.heard_revision = self.heard_revision.max(catalog_revision);
-        if !self.open || catalog_revision <= self.revision {
+        if catalog_revision <= self.revision {
             return;
         }
         crate::debug(format_args!("list: catalog revision {catalog_revision}"));
         self.schedule_replace(cx);
     }
 
+    pub(crate) fn seen(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.freshness.shown(shown).is_some() {
+            self.schedule_replace(cx);
+        } else if !shown && self.replacing.take().is_some() {
+            self.opening += 1;
+            self.freshness.defer(false);
+        }
+    }
+
     fn schedule_replace(&mut self, cx: &mut Context<Self>) {
+        // Leaving the wall may cancel a refresh, never its initial open.
+        if !self.open || self.freshness.heard(false).is_none() {
+            return;
+        }
         if self.replacing.is_some() {
             self.replace_again = true;
             return;
         }
+        self.schedule_attempt(PAGE_RETRIES, cx);
+    }
+
+    fn schedule_attempt(&mut self, retries: u8, cx: &mut Context<Self>) {
         let wait = self.last_replace.map_or(Duration::ZERO, |last| {
             Duration::from_secs(1).saturating_sub(last.elapsed())
         });
         self.replacing = Some(cx.spawn(async move |wall, cx| {
             cx.background_executor().timer(wait).await;
-            let _ = wall.update(cx, |wall, cx| wall.replace(cx));
+            let _ = wall.update(cx, |wall, cx| wall.replace(retries, cx));
         }));
     }
 
     /// Refreshes the wall, keeping the top row in place; everything changes at
     /// once when its rows are in.
-    fn replace(&mut self, cx: &mut Context<Self>) {
+    fn replace(&mut self, retries: u8, cx: &mut Context<Self>) {
+        // This read already covers every event heard during the wait.
+        self.replace_again = false;
         self.last_replace = Some(Instant::now());
-        let Some(net) = self.net.clone() else {
+        let Some(net) = self.net.clone().filter(|_| self.open) else {
             self.replacing = None;
             return;
         };
-        if !self.open {
-            self.replacing = None;
-            return;
-        }
-        // Away, the hub's return refreshes the wall; after a failure, the
-        // wait's end does.
         if self.held_back() {
             self.replacing = None;
             self.replace_failed = true;
             return;
         }
-        if self.layout.is_none()
-            && self.selected.is_none()
-            && self.reveal.is_none()
-            && self.pending_anchor.is_none()
-        {
-            self.forget_asks();
-            self.open = false;
-            self.epoch += 1;
-            self.pages.clear();
-            self.pages_in_flight = 0;
-            self.open(cx);
-            return;
-        }
-        self.read_position(net, cx);
+        self.read_position(net, retries, cx);
+    }
+
+    fn layout_for(&self, width: f32, total: usize, sections: &[(String, usize)]) -> Layout {
+        layout::layout(
+            width,
+            total,
+            sections,
+            self.shape(),
+            self.style,
+            if self.kind == WallKind::Artists { 1 } else { 2 },
+            self.tile_plays(),
+        )
+    }
+
+    /// Pages intersecting the viewport, including partial grid lines. A shorter
+    /// list can bring rows above the anchor into view at the end of the wall.
+    fn visible_pages(&self, layout: &Layout, top: f32) -> std::ops::RangeInclusive<usize> {
+        let height = self.viewport - self.panel_height();
+        let start = top.min(layout.height + FOOT - height).max(-HEADER);
+        let first = layout.index_at(start + STRIP) / PAGE;
+        let lines = layout.lines_between(start + STRIP, start + height);
+        let last = lines
+            .last()
+            .map_or(first, |line| (line.first + line.count - 1) / PAGE);
+        first..=last
+    }
+
+    fn replacement_pages(
+        &self,
+        page: &WallPage,
+        anchor: Option<usize>,
+        screen: f32,
+    ) -> std::ops::RangeInclusive<usize> {
+        let Some(old) = self.layout.as_ref().filter(|_| self.open) else {
+            let number = anchor.unwrap_or(page.offset as usize) / PAGE;
+            return number..=number;
+        };
+        let layout = self.layout_for(old.width, page.total as usize, &page.sections);
+        let top = anchor.map_or(self.top - HEADER, |i| layout.y_of(i) - screen);
+        self.visible_pages(&layout, top)
     }
 
     /// Initial reads, refreshes and restored visits locate the anchor and keyboard target
     /// against the same revision as the list.
-    fn read_position(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
+    fn read_position(&mut self, net: Arc<Net>, retries: u8, cx: &mut Context<Self>) {
         let (index, anchor, screen) = self
             .anchor()
             .map_or((0, None, 0.), |a| (a.index, Some(a.subject), a.screen));
@@ -2366,6 +2409,9 @@ impl Wall {
         let now = crate::away::now_ms();
         let rules = self.rules.refreshed(now);
         let query = rules.query(self.kind, self.order.key.clone());
+        let live = query.live();
+        let nearby = query.clone();
+        let refreshing = self.open;
         self.opening += 1;
         let asked = self.opening;
         let heard_at_start = self.heard_revision;
@@ -2378,74 +2424,103 @@ impl Wall {
         let replaced = net.rt().spawn(async move {
             for attempt in 0..3 {
                 let page = query.list(&client, offset, PAGE as u64, true).await?;
-                let rev = page.catalog_revision;
-                let matches = |catalog, library| {
-                    rev == catalog && (!query.live() || page.library_revision == library)
-                };
-                // A failed read is tried again after a wait, as the selection's is.
-                let anchor_loc = match anchor {
-                    Some(subject) => query.locate(&client, Ok(subject)).await?,
-                    None => None,
-                };
-                let anchor_at = match anchor_loc {
-                    Some(loc) if !matches(loc.catalog_revision, loc.library_revision) => {
-                        Relocated::Unsettled
-                    }
-                    loc => loc
-                        .and_then(|loc| loc.index)
-                        .map_or(Relocated::Gone, Relocated::Found),
-                };
-                // The rows around the anchor, so that what replaces the old ones is there at once.
-                let near = match anchor_at {
-                    Relocated::Found(at) if at / PAGE as u64 * PAGE as u64 != offset => {
-                        let near_offset = at / PAGE as u64 * PAGE as u64;
-                        Some(query.list(&client, near_offset, PAGE as u64, false).await?)
-                    }
-                    _ => None,
-                };
-                // The selection, found again in the refreshed list.
-                let found_loc = match &selected {
-                    Some(selected) => query.locate(&client, Ok(selected.subject)).await?,
-                    None => None,
-                };
-                let mut max_rev = rev;
-                let mut drifted = false;
-                if let Some(loc) = anchor_loc {
+                let mut max_rev = page.catalog_revision;
+                let mut position = |loc: Option<Located>| {
+                    let Some(loc) = loc else { return Ok(None) };
                     max_rev = max_rev.max(loc.catalog_revision);
-                    drifted |= !matches(loc.catalog_revision, loc.library_revision);
-                }
-                if let Some(ref near_page) = near {
-                    max_rev = max_rev.max(near_page.catalog_revision);
-                    drifted |= !matches(near_page.catalog_revision, near_page.library_revision);
-                }
-                if let Some(loc) = found_loc {
-                    max_rev = max_rev.max(loc.catalog_revision);
-                    drifted |= !matches(loc.catalog_revision, loc.library_revision);
-                }
-                if drifted && attempt < 2 {
-                    continue;
-                }
-                let near = near.filter(|n| matches(n.catalog_revision, n.library_revision));
-                let found = match found_loc {
-                    Some(loc) if !matches(loc.catalog_revision, loc.library_revision) => Err(()),
-                    other => Ok(other.and_then(|loc| loc.index)),
+                    if loc.catalog_revision != page.catalog_revision
+                        || (live && loc.library_revision != page.library_revision)
+                    {
+                        return Err(());
+                    }
+                    Ok(loc.index)
                 };
-                return Ok::<_, ritornel_client::Error>((
-                    page, anchor_at, near, found, max_rev, drifted,
-                ));
+                let anchor_at = match anchor {
+                    Some(subject) => match position(query.locate(&client, Ok(subject)).await?) {
+                        Ok(Some(at)) => Relocated::Found(at),
+                        Ok(None) => Relocated::Gone,
+                        Err(()) => Relocated::Unsettled,
+                    },
+                    None => Relocated::Gone,
+                };
+                let found = match &selected {
+                    Some(s) => position(query.locate(&client, Ok(s.subject)).await?),
+                    None => Ok(None),
+                };
+                let drifted = matches!(anchor_at, Relocated::Unsettled) || found.is_err();
+                if !drifted || attempt == 2 {
+                    return Ok::<_, ritornel_client::Error>((
+                        page, anchor_at, found, max_rev, drifted,
+                    ));
+                }
             }
             unreachable!("bounded loop always returns on attempt == 2")
         });
         cx.spawn(async move |wall, cx| {
             let answer = replaced.await;
-            let for_hub = hub_unreachable(&answer);
+            let mut for_hub = hub_unreachable(&answer);
+            let mut position = answer.ok().and_then(Result::ok);
+            let mut pages = HashMap::new();
+            let mut mismatch = None;
+            if let Some((page, anchor_at, _, _, drifted)) = &mut position {
+                if page.offset == offset {
+                    pages.insert(index / PAGE, std::mem::take(&mut page.rows));
+                }
+                // Recheck the actual viewport after each round trip. A scroll
+                // while locating the anchor wins, just as it does at draw time.
+                loop {
+                    let Ok(Some(mut visible)) = wall.read_with(cx, |w, _| {
+                        let at = match *anchor_at {
+                            Relocated::Found(at) if w.moved == moved => Some(at as usize),
+                            _ => None,
+                        };
+                        (w.opening == asked).then(|| w.replacement_pages(page, at, screen))
+                    }) else {
+                        return;
+                    };
+                    // A long fling can cross many pages during a slow read.
+                    pages.retain(|n, _| *n == index / PAGE || visible.contains(n));
+                    let Some(number) = visible
+                        .find(|n| (n * PAGE) < page.total as usize && !pages.contains_key(n))
+                    else {
+                        break;
+                    };
+                    let at = (number * PAGE) as u64;
+                    let client = net.client.clone();
+                    let query = nearby.clone();
+                    let next = net
+                        .rt()
+                        .spawn(async move { query.list(&client, at, PAGE as u64, false).await })
+                        .await;
+                    let Ok(Ok(near)) = next else {
+                        for_hub = hub_unreachable(&next);
+                        position = None;
+                        break;
+                    };
+                    if near.offset != at
+                        || near.catalog_revision != page.catalog_revision
+                        || (live && near.library_revision != page.library_revision)
+                    {
+                        // An initial open can show its first page immediately.
+                        // During refresh, keep the old rows while retries remain.
+                        mismatch = Some(number);
+                        *drifted |= !refreshing;
+                        break;
+                    }
+                    pages.insert(number, near.rows);
+                }
+            }
             let _ = wall.update(cx, |wall, cx| {
                 // Asked for a wall, an order or a session since left.
                 if wall.opening != asked {
                     return;
                 }
                 wall.replacing = None;
-                if let Ok(Ok((page, anchor_at, near, found, max_rev, drifted))) = answer {
+                if mismatch.is_some() && retries > 0 {
+                    wall.schedule_attempt(retries - 1, cx);
+                    return;
+                }
+                if let Some((page, anchor_at, found, max_rev, drifted)) = position {
                     if wall.panel.pending.take().is_some() {
                         wall.top = 0.;
                     }
@@ -2455,28 +2530,17 @@ impl Wall {
                     wall.rules = rules;
                     wall.total = page.total as usize;
                     wall.sections = page.sections;
-                    wall.pages.clear();
+                    let used = wall.frame;
+                    wall.pages = pages
+                        .into_iter()
+                        .map(|(number, rows)| (number, Page::Ready { rows, used }))
+                        .collect();
+                    // After repeated drift, publish only the matching pages.
+                    // Retrying the same page on the next frame would start over.
+                    if let Some(number) = mismatch {
+                        wall.pages.insert(number, Page::Failed);
+                    }
                     wall.pages_in_flight = 0;
-                    // A list grown shorter than the rows asked for answers from
-                    // its end, not from the start of a page: those are read anew.
-                    if page.offset == offset {
-                        wall.pages.insert(
-                            page.offset as usize / PAGE,
-                            Page::Ready {
-                                rows: page.rows,
-                                used: wall.frame,
-                            },
-                        );
-                    }
-                    if let Some(near) = near {
-                        wall.pages.insert(
-                            near.offset as usize / PAGE,
-                            Page::Ready {
-                                rows: near.rows,
-                                used: wall.frame,
-                            },
-                        );
-                    }
                     // An anchor gone from the list is let go, and so is one the
                     // wall has been moved away from since it was asked. One
                     // found in another revision is kept for the refresh after.
@@ -2632,7 +2696,7 @@ impl Wall {
             cx.notify();
             return;
         }
-        self.read_position(net, cx);
+        self.read_position(net, 0, cx);
     }
 
     pub(crate) fn row(&mut self, index: usize) -> Option<Arc<TileRow>> {
@@ -2656,7 +2720,16 @@ impl Wall {
         let Some(net) = self.net.clone() else {
             return;
         };
-        if !self.open || self.replacing.is_some() || self.held_back() {
+        if !self.open || !self.freshness.is_shown() || self.held_back() {
+            return;
+        }
+        // Keep scrolling responsive, but leave speculative reads for the new list.
+        if self.replacing.is_some()
+            && !self.layout.as_ref().is_some_and(|layout| {
+                self.visible_pages(layout, self.top - HEADER)
+                    .contains(&page)
+            })
+        {
             return;
         }
         self.pages.insert(page, Page::Loading);
@@ -2687,7 +2760,9 @@ impl Wall {
                         {
                             // Catalog moved to a newer revision: discard stale page
                             // and trigger a full refresh so totals and pages align.
-                            wall.pages.remove(&page);
+                            // Do not request the same mismatched page every frame
+                            // while the replacement is still pending.
+                            wall.pages.insert(page, Page::Failed);
                             wall.heard_revision = wall.heard_revision.max(fetched.catalog_revision);
                             if wall.replacing.is_none() {
                                 wall.schedule_replace(cx);
@@ -3090,15 +3165,7 @@ impl Wall {
             }
         };
         if relayout && self.total > 0 {
-            let next = layout::layout(
-                wall_width,
-                self.total,
-                &self.sections,
-                self.shape(),
-                self.style,
-                if self.kind == WallKind::Artists { 1 } else { 2 },
-                self.tile_plays(),
-            );
+            let next = self.layout_for(wall_width, self.total, &self.sections);
             // A resize keeps the row at the top where it was on screen.
             if let Some(before) = &self.layout
                 && self.top + STRIP > HEADER
@@ -4452,6 +4519,7 @@ mod tests {
         locate_for: Arc<Mutex<HashMap<String, Option<u64>>>>,
         hold_locate: LocateGate,
         drift_locate: Arc<std::sync::atomic::AtomicBool>,
+        drift_second_page: Arc<std::sync::atomic::AtomicBool>,
         fail_locate: Arc<std::sync::atomic::AtomicBool>,
         album_year: Arc<std::sync::atomic::AtomicI64>,
         queries: Arc<Mutex<Vec<(String, Value)>>>,
@@ -4658,6 +4726,9 @@ mod tests {
                     let sections = flag("/includeSections").then(Vec::new);
                     let rev = self.catalog_revision.load(Ordering::SeqCst).max(1);
                     if method == "artists.list" {
+                        let drift =
+                            offset == PAGE as u64 && self.drift_second_page.load(Ordering::SeqCst);
+                        let rev = rev + u64::from(drift);
                         serde_json::to_value(ritornel_contract::Page {
                             items: artists(
                                 offset,
@@ -5079,6 +5150,189 @@ mod tests {
         assert_eq!(fake.asked_opens("artists.list"), asked);
     }
 
+    #[gpui::test]
+    fn leaving_with_filters_open_preserves_the_initial_read(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| {
+            assert!(!w.open);
+            let opening = w.opening;
+            w.heard_library_revision = 1;
+            w.toggle_filters(cx);
+            w.seen(false, cx);
+            assert_eq!(w.opening, opening);
+        });
+        until(&wall, &fake, cx, |w| w.open);
+        wall.update(cx, |w, cx| w.seen(true, cx));
+        until(&wall, &fake, cx, |w| w.replacing.is_none());
+        assert_eq!(fake.asked_opens("artists.list"), 1);
+    }
+
+    #[gpui::test]
+    fn persistent_page_drift_publishes_only_matching_rows(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        cx.simulate_resize(size(px(1100.), px(900.)));
+        until(&wall, &fake, cx, |w| read(w) == PAGES);
+        fake.catalog_revision.store(2, Ordering::SeqCst);
+        fake.drift_second_page.store(true, Ordering::SeqCst);
+        wall.update(cx, |w, cx| {
+            w.jump(95);
+            w.heard_library(2, cx);
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while wall.read_with(cx, |w, _| w.replacing.is_some()) {
+            assert!(
+                Instant::now() < deadline,
+                "the wall never published a revision"
+            );
+            assert!(fake.asked_opens("artists.list") <= 4, "unbounded refreshes");
+            cx.executor().advance_clock(Duration::from_secs(2));
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        draw(&wall, &fake, 3, cx);
+        assert_eq!(fake.asked_opens("artists.list"), 4);
+        wall.update(cx, |w, cx| {
+            assert_eq!(w.revision, 2);
+            assert!(w.row(99).is_some());
+            assert!(matches!(w.pages.get(&1), Some(Page::Failed)));
+            assert!(w.replacing.is_none());
+            fake.drift_second_page.store(false, Ordering::SeqCst);
+            fake.catalog_revision.store(3, Ordering::SeqCst);
+            w.heard_library(3, cx);
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |w| w.revision == 3 && read(w) == PAGES);
+    }
+
+    #[gpui::test]
+    fn artwork_swaps_both_visible_pages_together(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
+
+        let fake = Fake::default();
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        cx.simulate_resize(size(px(1100.), px(900.)));
+        until(&wall, &fake, cx, |w| read(w) == PAGES);
+        let epoch = wall.update(cx, |w, cx| {
+            let layout = w.layout.as_ref().unwrap_or_else(|| unreachable!());
+            w.top = HEADER + layout.y_of(95);
+            w.seen(false, cx);
+            w.epoch
+        });
+        *fake
+            .locate_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(95);
+        let artwork = |revision| {
+            LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: revision,
+                catalog_revision: 1,
+                changed: vec![LibraryChange::Artwork],
+            }))
+        };
+        link.update(cx, |_, cx| cx.emit(artwork(2)));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        wall.update(cx, |w, cx| {
+            assert!(w.freshness.is_stale() && w.replacing.is_none());
+            assert_eq!(w.epoch, epoch);
+            assert_eq!(read(w), PAGES);
+            w.last_replace = Some(Instant::now());
+            w.seen(true, cx);
+            assert!(w.replacing.is_some());
+            w.seen(false, cx);
+            assert!(w.replacing.is_none() && w.freshness.is_stale());
+            w.seen(true, cx);
+        });
+        // Both pages must be available before the refresh, and immediately
+        // after it, before rendering can request either page.
+        wall.update(cx, |w, _| {
+            assert!(w.row(99).is_some() && w.row(100).is_some());
+        });
+        let swaps = Rc::new(Cell::new(0));
+        let count = swaps.clone();
+        let _ready = cx.update(|_, cx| {
+            cx.subscribe(&wall, move |wall, _: &WallReady, cx| {
+                let w = wall.read(cx);
+                for number in [0, 1] {
+                    assert!(matches!(w.pages.get(&number), Some(Page::Ready { .. })));
+                }
+                assert!(!w.replace_again);
+                count.set(count.get() + 1);
+            })
+        });
+        fake.library_revision.store(4, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(artwork(3));
+            cx.emit(artwork(4));
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |w| w.library_revision == 4);
+        assert_eq!(swaps.get(), 1);
+        wall.read_with(cx, |w, _| {
+            assert!(w.replacing.is_none() && !w.replace_again);
+            assert_eq!(w.epoch, epoch + 1);
+        });
+    }
+
+    #[gpui::test]
+    fn scrolling_during_refresh_loads_the_new_viewport(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        cx.simulate_resize(size(px(1100.), px(900.)));
+        until(&wall, &fake, cx, |w| read(w) == PAGES);
+        let (release, hold) = tokio::sync::oneshot::channel();
+        *fake
+            .hold_locate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((String::new(), hold));
+        fake.library_revision.store(2, Ordering::SeqCst);
+        let epoch = wall.update(cx, |w, cx| {
+            w.jump(200);
+            w.schedule_replace(cx);
+            w.epoch
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while fake
+            .hold_locate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the refresh never located its anchor"
+            );
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        wall.update(cx, |w, cx| {
+            w.jump(595);
+            w.pages.remove(&6);
+            w.fetch_page(6, cx);
+            assert_eq!(w.pages_in_flight, 1);
+            w.schedule_replace(cx);
+            assert!(w.replace_again);
+        });
+        let _ready = cx.update(|_, cx| {
+            cx.subscribe(&wall, |wall, _: &WallReady, cx| {
+                let w = wall.read(cx);
+                for number in [5, 6] {
+                    assert!(matches!(w.pages.get(&number), Some(Page::Ready { .. })));
+                }
+            })
+        });
+        let _ = release.send(());
+        until(&wall, &fake, cx, |w| w.library_revision == 2);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |w| w.replacing.is_none());
+        wall.read_with(cx, |w, _| {
+            assert_eq!(w.epoch, epoch + 2);
+            assert!(!w.replace_again);
+        });
+    }
+
     /// The rows that are on their way may be from before the cover.
     #[gpui::test]
     fn artwork_is_not_missed_while_the_wall_opens(cx: &mut gpui::TestAppContext) {
@@ -5292,7 +5546,7 @@ mod tests {
         wall.update(cx, |wall, cx| {
             wall.replacing = None;
             wall.replace_again = false;
-            wall.replace(cx);
+            wall.replace(PAGE_RETRIES, cx);
         });
         until(&wall, &fake, cx, |wall| {
             wall.revision == 2 && wall.replacing.is_none()
@@ -5898,7 +6152,7 @@ mod tests {
             let top = w.top;
             w.reach(w.viewport).unwrap_or_else(|| unreachable!());
             assert_eq!(w.top, top);
-            w.replace(cx);
+            w.replace(PAGE_RETRIES, cx);
         });
         until(&wall, &fake, cx, |w| w.replacing.is_none());
         let calls = fake
@@ -6020,7 +6274,7 @@ mod tests {
         // First locate stays blocked across `replace()` so the refresh bumps epoch first.
         wall.update(cx, |wall, cx| wall.reveal(artist, cx));
         cx.run_until_parked();
-        wall.update(cx, |wall, cx| wall.replace(cx));
+        wall.update(cx, |wall, cx| wall.replace(PAGE_RETRIES, cx));
         let began = Instant::now();
         while !wall.read_with(cx, |wall, _| wall.revision == 2 && wall.replacing.is_none()) {
             assert!(
@@ -6067,7 +6321,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((anchor_wire, hold_rx));
         let (reveals, epoch) = wall.read_with(cx, |wall, _| (wall.moved, wall.epoch));
-        wall.update(cx, |wall, cx| wall.replace(cx));
+        wall.update(cx, |wall, cx| wall.replace(PAGE_RETRIES, cx));
         wall.update(cx, |wall, cx| wall.reveal(artist, cx));
         let began = Instant::now();
         while wall.read_with(cx, |wall, _| wall.moved == reveals) {
@@ -6797,7 +7051,7 @@ mod tests {
             {
                 // Not settled where it is: the anchor is kept, and looked for again.
                 flag(&fake).store(true, Ordering::SeqCst);
-                wall.update(cx, |wall, cx| wall.replace(cx));
+                wall.update(cx, |wall, cx| wall.replace(PAGE_RETRIES, cx));
                 until(&wall, &fake, cx, |wall| {
                     wall.revision == revision || wall.replace_failed
                 });
@@ -6810,7 +7064,7 @@ mod tests {
                     wall.revision == revision && wall.replacing.is_none() && !wall.replace_failed
                 });
             } else {
-                wall.update(cx, |wall, cx| wall.replace(cx));
+                wall.update(cx, |wall, cx| wall.replace(PAGE_RETRIES, cx));
                 until(&wall, &fake, cx, |wall| wall.revision == revision);
             }
             wall.read_with(cx, |wall, _| {
@@ -6879,7 +7133,7 @@ mod tests {
             wall.update(cx, |wall, _| wall.top = top);
             draw(&wall, &fake, 1, cx);
             fake.catalog_revision.store(revision, Ordering::SeqCst);
-            wall.update(cx, |wall, cx| wall.replace(cx));
+            wall.update(cx, |wall, cx| wall.replace(PAGE_RETRIES, cx));
             until(&wall, &fake, cx, |wall| {
                 wall.revision == revision && wall.replacing.is_none()
             });
@@ -6889,7 +7143,7 @@ mod tests {
         let top = boundary + 1.;
         wall.update(cx, |w, _| w.top = top);
         fake.catalog_revision.store(5, Ordering::SeqCst);
-        wall.update(cx, |w, cx| w.replace(cx));
+        wall.update(cx, |w, cx| w.replace(PAGE_RETRIES, cx));
         until(&wall, &fake, cx, |w| w.revision == 5);
         draw(&wall, &fake, 1, cx);
         wall.read_with(cx, |w, _| {
@@ -6926,7 +7180,7 @@ mod tests {
         // wall stays where it is and the anchor waits for the next refresh.
         fake.drift_locate.store(true, Ordering::SeqCst);
         fake.catalog_revision.store(2, Ordering::SeqCst);
-        wall.update(cx, |wall, cx| wall.replace(cx));
+        wall.update(cx, |wall, cx| wall.replace(PAGE_RETRIES, cx));
         until(&wall, &fake, cx, |wall| wall.revision == 2);
         draw(&wall, &fake, 1, cx);
         wall.read_with(cx, |wall, _| {
@@ -7014,7 +7268,7 @@ mod tests {
             fake.catalog_revision.store(revision, Ordering::SeqCst);
             let before = wall.read_with(cx, |wall, _| wall.top);
             let moved = wall.update_in(cx, |wall, window, cx| {
-                wall.replace(cx);
+                wall.replace(PAGE_RETRIES, cx);
                 moving(wall, window, cx);
                 wall.top
             });
@@ -7067,7 +7321,7 @@ mod tests {
             wall.reveal = Some(artist);
             wall.reveal_at = Some(500);
             fake.catalog_revision.store(2, Ordering::SeqCst);
-            wall.replace(cx);
+            wall.replace(PAGE_RETRIES, cx);
         });
         until(&wall, &fake, cx, |wall| {
             wall.revision == 2
@@ -7117,7 +7371,7 @@ mod tests {
         wall.update(cx, |wall, cx| {
             wall.replacing = None;
             wall.replace_again = false;
-            wall.replace(cx);
+            wall.replace(PAGE_RETRIES, cx);
         });
         until(&wall, &fake, cx, |wall| {
             wall.epoch >= 2 && wall.replacing.is_some()
@@ -7151,7 +7405,7 @@ mod tests {
         // Transient locate failure preserves selection and recovers on retry.
         fake.fail_locate.store(true, Ordering::SeqCst);
         fake.catalog_revision.store(3, Ordering::SeqCst);
-        wall.update(cx, |wall, cx| wall.replace(cx));
+        wall.update(cx, |wall, cx| wall.replace(PAGE_RETRIES, cx));
         until(&wall, &fake, cx, |wall| {
             wall.replace_failed && wall.replacing.is_none()
         });
@@ -7183,7 +7437,7 @@ mod tests {
             .locate_index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        wall.update(cx, |wall, cx| wall.replace(cx));
+        wall.update(cx, |wall, cx| wall.replace(PAGE_RETRIES, cx));
         until(&wall, &fake, cx, |wall| {
             wall.revision == 4 && wall.replacing.is_none()
         });

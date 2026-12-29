@@ -1954,6 +1954,7 @@ mod tests {
             is_mbid: |_| false,
             is_placeholder: |_| false,
             read: |_| vec![],
+            read_discogs: |_| None,
         };
         let library = Catalog::new(store, |_, _| Ok(0), |_, _| Ok(false), artists);
         library

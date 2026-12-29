@@ -268,7 +268,7 @@ impl Wall {
         }
         if self.rules.by_match() {
             self.heard_library_revision = self.heard_library_revision.max(revision);
-            if self.open && revision > self.library_revision {
+            if revision > self.library_revision {
                 self.schedule_replace(cx);
             }
         } else {
@@ -505,8 +505,7 @@ impl Wall {
                         {
                             wall.counts.values.insert(rules, page.total);
                             cx.notify();
-                        } else if wall.open
-                            && wall.replacing.is_none()
+                        } else if wall.replacing.is_none()
                             && (page.catalog_revision > wall.revision
                                 || page.library_revision > wall.library_revision)
                         {

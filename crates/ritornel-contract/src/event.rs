@@ -175,8 +175,9 @@ open_enum! {
         /// decides on its credits too, so `identification` may mean the same.
         /// Since contract 21.
         Credits = "credits",
-        /// Which downloaded cover shows for some album changed, wherever a call
-        /// gives an `imageId`, and nothing else did. A picture that was missing
+        /// Which downloaded album cover, artist portrait, or artist header shows
+        /// changed, wherever a call gives an `imageId`, and nothing else did
+        /// (credited-person portraits use `credits`). A picture that was missing
         /// may be there now. No device is synced by it. Since contract 23.
         Artwork = "artwork",
         /// What `artwork.offers` gives changed for an album that `artwork.look` was

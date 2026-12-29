@@ -445,6 +445,7 @@ impl Artist {
 
     fn reset_revision_line(&mut self) {
         self.reading = None;
+        self.freshness.clear_missed();
         self.revision = 0;
         self.catalog_revision = 0;
     }
@@ -522,6 +523,10 @@ impl Artist {
     /// Reads the page, or after a change of plays alone only their songs
     /// and your history with them.
     fn read(&mut self, plays_only: bool, cx: &mut Context<Self>) {
+        if self.reading.is_some() {
+            self.freshness.defer(plays_only);
+            return;
+        }
         let plays_only = plays_only && !self.whole_wanted;
         self.whole_wanted = !plays_only;
         if let Some(problem) = &mut self.problem {
@@ -599,6 +604,7 @@ impl Artist {
         self.reading = Some(cx.spawn(async move |this, cx| {
             let answer = read.await;
             this.update(cx, |page, cx| {
+                page.reading = None;
                 match answer {
                     Ok(Ok(read)) => {
                         // The records are what a whole read adds: until
@@ -611,6 +617,11 @@ impl Artist {
                     Ok(Err(error)) if crate::net::not_found(&error) => page.vanished(cx),
                     Ok(Err(error)) => page.unreadable(error.to_string()),
                     Err(error) => page.unreadable(error.to_string()),
+                }
+                if !page.gone
+                    && let Some(plays_only) = page.freshness.pending()
+                {
+                    page.read(plays_only, cx);
                 }
                 cx.notify();
             })
@@ -2770,6 +2781,26 @@ pub(crate) mod tests {
                 cx,
             );
         });
+    }
+
+    #[gpui::test]
+    fn artwork_burst_shares_one_follow_up(cx: &mut gpui::TestAppContext) {
+        let gate = crate::places::tests::Gate::on("artists.get", 0);
+        let answers = artist_read_answers(1, "First");
+        lock(&answers).append(&mut lock(&artist_read_answers(4, "Last")));
+        let (client, asked) = crate::places::tests::scripted(answers, Some(&gate));
+        let (page, link, cx) = open(Net::satellite(client.clone(), true), cx);
+        until(&page, cx, "started the read", |_| {
+            !asked.of("artists.get").is_empty()
+        });
+        for revision in 2..=4 {
+            changed(&link, revision, cx);
+        }
+        gate.release_and_flush(&client, cx);
+        until(&page, cx, "finished the follow-up", |p| p.reading.is_none());
+        assert_eq!(page.read_with(cx, |p, _| p.revision), 4);
+        assert_eq!(asked.of("artists.get").len(), 2);
+        assert_eq!(asked.of("albums.list").len(), 2);
     }
 
     #[gpui::test]

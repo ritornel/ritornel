@@ -292,11 +292,7 @@ mod tests {
         assert_eq!(rules(ArtworkRole::Header), headers);
         let portraits = [&headers[..], &["discogs.linked_artist"]].concat();
         assert_eq!(rules(ArtworkRole::Portrait), portraits);
-        let people = [
-            "wikimedia.wikidata",
-            "discogs.linked_artist",
-            "theaudiodb.artist",
-        ];
+        let people = ["wikimedia.wikidata", "discogs.linked_artist"];
         assert_eq!(rules(ArtworkRole::Person), people);
     }
 

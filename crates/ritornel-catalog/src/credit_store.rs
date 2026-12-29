@@ -12,8 +12,10 @@ use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions, 
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::artist_ids::ArtistReader;
 use crate::artwork_store::{
-    CoverMatch, PersonId, PersonPortraits, StoredLinks, hide_person, person_portraits,
+    ARTIST, CoverMatch, PersonId, PersonPortraits, StoredLinks, artist_links, hide_person,
+    person_portraits,
 };
 use crate::identification::{Releases, public_id};
 use crate::identification_store::{StoredDecision, decision_about};
@@ -364,6 +366,7 @@ fn asked(row: &Row<'_>) -> rusqlite::Result<Asked> {
 #[derive(Debug)]
 pub struct CreditsSnapshot<'a> {
     connection: &'a Connection,
+    artists: ArtistReader,
 }
 
 impl CreditsSnapshot<'_> {
@@ -417,6 +420,12 @@ impl CreditsSnapshot<'_> {
         }))
     }
 
+    /// What MusicBrainz said of these artists, each by their MusicBrainz ID. Those that
+    /// it was not asked about are left out.
+    pub fn artist_links(&self, mbids: &[&str]) -> Result<BTreeMap<String, StoredLinks>, Error> {
+        artist_links(self.connection, ARTIST, mbids)
+    }
+
     /// The portraits that show for these people. `may_have` says by what MusicBrainz
     /// said that somebody is whether they may have one.
     pub fn portraits(
@@ -424,7 +433,7 @@ impl CreditsSnapshot<'_> {
         people: &BTreeSet<PersonId>,
         may_have: impl Fn(&StoredLinks) -> bool,
     ) -> Result<PersonPortraits, Error> {
-        person_portraits(self.connection, people, may_have)
+        person_portraits(self.connection, self.artists, people, may_have)
     }
 }
 
@@ -511,7 +520,13 @@ impl Catalog {
         &self,
         work: impl FnOnce(&CreditsSnapshot<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        self.read_snapshot(|connection| work(&CreditsSnapshot { connection }))
+        let artists = self.artwork.artists;
+        self.read_snapshot(|connection| {
+            work(&CreditsSnapshot {
+                connection,
+                artists,
+            })
+        })
     }
 
     /// [`CreditsSnapshot::evidence`], of the library as it is now.
