@@ -13,7 +13,7 @@ use ritornel_contract::ProviderCredential;
 use ritornel_contract::{
     CoverageState, CredentialState, Provider, ProviderCapability, SetBy, Setting,
 };
-#[cfg(any(feature = "musicbrainz", feature = "itunes", feature = "lastfm"))]
+#[cfg(any(test, feature = "musicbrainz", feature = "itunes", feature = "lastfm"))]
 use ritornel_contract::{OptionalSetting, ProviderOptions};
 use ritornel_engine::identification::Policy;
 use ritornel_engine::provider_state::ProviderSettings;
@@ -183,6 +183,17 @@ impl Providers {
 
     fn provider(&self, key: &str) -> Option<&Provider> {
         self.inventory.iter().find(|provider| provider.key == key)
+    }
+
+    /// Quotas and failed attempts follow the configured origin. Keep private
+    /// addresses out of the keys stored in server.db.
+    pub(crate) fn origin_hash(&self, key: &str) -> Option<blake3::Hash> {
+        if key != "musicbrainz" {
+            return None;
+        }
+        let address = self.provider(key)?.url.value.as_deref()?;
+        let url = url::Url::parse(address).ok()?;
+        Some(blake3::hash(url.origin().ascii_serialization().as_bytes()))
     }
 
     /// Whether this build has a provider of this key, switched on or not.
@@ -643,7 +654,7 @@ impl Setup {
     }
 
     /// The switch of a provider: as the server was started with it, else as a call set it.
-    #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+    #[cfg(any(test, feature = "musicbrainz", feature = "itunes"))]
     fn switch(&self, key: &str, value: bool, origin: Option<crate::Origin>) -> Setting<bool> {
         let stored = self.stored.providers.get(key).and_then(|of| of.on);
         resolved(value, origin, stored)
@@ -662,6 +673,16 @@ impl Setup {
             ..Providers::nobody()
         };
         let enabled = providers.enabled.value;
+        // An injected catalogue needs a switch even when the real client is absent.
+        #[cfg(all(test, not(feature = "musicbrainz")))]
+        if let Some(catalogue) = &self.catalogue {
+            let of = catalogue.description();
+            let on = self.switch(of.key, switches.musicbrainz, origins.lookups_musicbrainz);
+            let can = [ProviderCapability::Identification];
+            providers
+                .inventory
+                .push(described(of, "https://example.invalid", &can, on));
+        }
         let is_on = providers.is_on("musicbrainz");
         providers.catalogue = self.catalogue.clone().filter(|_| is_on);
         let online = self.online.clone();
@@ -937,7 +958,7 @@ fn resolved(value: bool, origin: Option<crate::Origin>, stored: Option<bool>) ->
     }
 }
 
-#[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+#[cfg(any(test, feature = "musicbrainz", feature = "itunes"))]
 fn described(
     of: &ritornel_source::Description,
     url: &str,
@@ -948,7 +969,7 @@ fn described(
 }
 
 /// What is known of a provider before anything is asked of it, without a credential.
-#[cfg(any(feature = "musicbrainz", feature = "itunes", feature = "lastfm"))]
+#[cfg(any(test, feature = "musicbrainz", feature = "itunes", feature = "lastfm"))]
 pub(crate) fn provider(
     (key, name, pace): (&str, &str, std::time::Duration),
     url: &str,

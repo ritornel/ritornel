@@ -1784,7 +1784,6 @@ pub fn chains(listens: &[Listen]) -> Vec<Vec<usize>> {
     }
     // The successor each listen keeps, by the earliest claimant.
     let mut next: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut has_previous = vec![false; listens.len()];
     let mut claimants: Vec<(usize, usize)> = listens
         .iter()
         .enumerate()
@@ -1809,9 +1808,6 @@ pub fn chains(listens: &[Listen]) -> Vec<Vec<usize>> {
         if let std::collections::btree_map::Entry::Vacant(slot) = next.entry(previous) {
             slot.insert(index);
             previous_of.insert(index, previous);
-            if let Some(flag) = has_previous.get_mut(index) {
-                *flag = true;
-            }
         }
     }
     // Each listen has one successor and one predecessor at most, so what
@@ -1819,7 +1815,7 @@ pub fn chains(listens: &[Listen]) -> Vec<Vec<usize>> {
     // loop is cut before its earliest listen, which begins its chain.
     let mut reached = vec![false; listens.len()];
     for start in 0..listens.len() {
-        if !has_previous.get(start).copied().unwrap_or(false) {
+        if !previous_of.contains_key(&start) {
             let mut at = Some(start);
             while let Some(index) = at {
                 if let Some(seen) = reached.get_mut(index) {
@@ -1843,13 +1839,8 @@ pub fn chains(listens: &[Listen]) -> Vec<Vec<usize>> {
             .iter()
             .copied()
             .min_by_key(|index| listens.get(*index).map(order));
-        if let Some(earliest) = earliest {
-            if let Some(previous) = previous_of.remove(&earliest) {
-                next.remove(&previous);
-            }
-            if let Some(flag) = has_previous.get_mut(earliest) {
-                *flag = false;
-            }
+        if let Some(previous) = earliest.and_then(|earliest| previous_of.remove(&earliest)) {
+            next.remove(&previous);
         }
         for member in members {
             if let Some(seen) = reached.get_mut(member) {
@@ -1858,7 +1849,7 @@ pub fn chains(listens: &[Listen]) -> Vec<Vec<usize>> {
         }
     }
     let mut heads: Vec<usize> = (0..listens.len())
-        .filter(|index| !has_previous.get(*index).copied().unwrap_or(false))
+        .filter(|index| !previous_of.contains_key(index))
         .collect();
     heads.sort_by_key(|index| listens.get(*index).map(|listen| listen.observation));
     heads
@@ -2127,7 +2118,7 @@ fn derive_streams_of(
     overrides: &RecordingOverrides<'_>,
     plays: &mut Vec<Play>,
 ) -> BTreeSet<ObservationKey> {
-    use crate::streams::{Scrobble, Stream, Tier, Tiers, judge_alone, match_streams, pins};
+    use crate::streams::{Scrobble, Stream, Tier, judge_alone, match_streams, pins};
     let streams: Vec<Stream> = theirs
         .iter()
         .map(|stream| Stream {
@@ -2152,7 +2143,7 @@ fn derive_streams_of(
             .zip(&streams)
             .map(|(stored, stream)| (stored.observation, stream)),
     );
-    let matched = match_streams(&streams, &scrobbles, Tiers::ALL, &pins);
+    let matched = match_streams(&streams, &scrobbles, &pins);
     let mut joins: HashMap<usize, Vec<(usize, Option<Tier>, bool)>> = HashMap::new();
     let mut taken = BTreeSet::new();
     for join in &matched.joins {

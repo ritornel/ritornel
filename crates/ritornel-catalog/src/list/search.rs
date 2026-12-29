@@ -406,22 +406,11 @@ fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
         // Squashed titles like "A.B.C.", "Don't Stop", or "The Wall" (filed
         // under "wall") may miss word-0 FTS; probe `track_title` 1-char leads.
         let mut leads: Vec<char> = typed.squashed.chars().next().into_iter().collect();
-        let first_word = words.first().copied().unwrap_or("");
-        for rest in ["the ", "an ", "a "]
+        for rest in ["the", "an", "a"]
             .into_iter()
-            .filter_map(|p| typed.spaced.strip_prefix(p))
-            .chain(
-                ["the", "an", "a"]
-                    .into_iter()
-                    .filter_map(|p| first_word.strip_prefix(p)),
-            )
-            .chain(
-                ["the", "an", "a"]
-                    .into_iter()
-                    .filter_map(|p| typed.squashed.strip_prefix(p)),
-            )
+            .filter_map(|p| typed.squashed.strip_prefix(p))
         {
-            if let Some(ch) = rest.trim_start().chars().next()
+            if let Some(ch) = rest.chars().next()
                 && !leads.contains(&ch)
             {
                 leads.push(ch);

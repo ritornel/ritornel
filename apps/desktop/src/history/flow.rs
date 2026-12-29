@@ -214,16 +214,8 @@ impl CalendarDate {
 
     /// Approximate UTC noon instant for `self`, used only to pick the nearer
     /// server cursor (`older` vs. `newer`) when jumping to the nearest matching session.
-    pub(crate) fn noon_utc_ms(self) -> Option<i64> {
-        let d = jiff::civil::date(
-            i16::try_from(self.year).ok()?,
-            self.month.number() as i8,
-            self.day as i8,
-        );
-        jiff::tz::Offset::UTC
-            .to_timestamp(d.at(12, 0, 0, 0))
-            .ok()
-            .map(jiff::Timestamp::as_millisecond)
+    pub(crate) fn noon_utc_ms(self) -> i64 {
+        self.days_since_epoch() * 86_400_000 + 43_200_000
     }
 }
 
@@ -268,44 +260,9 @@ pub(crate) fn mix_rgba(from: Rgba, to: Rgba, t: f32) -> Rgba {
     }
 }
 
-/// A unitless progress value (`0..=1`) that can be sliced into sub-stages and eased.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Stage(f32);
-
-impl Stage {
-    pub(crate) fn at(t: f32) -> Self {
-        Self(t)
-    }
-
-    pub(crate) fn eased(self) -> Self {
-        let t = self.0.clamp(0., 1.);
-        Self(t * t * (3. - 2. * t))
-    }
-
-    pub(crate) fn value(self) -> f32 {
-        self.0
-    }
-}
-
-/// Spring response (seconds) and damping ratio.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Feel {
-    pub response: f32,
-    pub damping: f32,
-}
-
-impl Feel {
-    /// Continuous year opening and gliding across the river.
-    pub(crate) const SMOOTH: Self = Self {
-        response: 0.34,
-        damping: 1.,
-    };
-
-    fn config(self) -> SpringConfig {
-        let rate = TAU / self.response;
-        SpringConfig::new(rate * rate, 2. * self.damping * rate, 1.)
-    }
-}
+/// How long the river's springs take to respond, in seconds, as a year opens
+/// and the view glides across.
+const RESPONSE: f32 = 0.34;
 
 /// One animated scalar driven by a critically damped spring, storing distance
 /// to target so large targets settle cleanly without precision loss.
@@ -348,7 +305,7 @@ impl Spring {
     }
 
     /// Advances the spring to `now`, returning `(current_value, still_moving)`.
-    pub(crate) fn step_to(&mut self, feel: Feel, still: bool, now: Instant) -> (f32, bool) {
+    pub(crate) fn step_to(&mut self, still: bool, now: Instant) -> (f32, bool) {
         if still {
             self.left = SpringState::default();
             self.at = None;
@@ -359,7 +316,7 @@ impl Spring {
             .map_or(0., |prev| now.saturating_duration_since(prev).as_secs_f32())
             .min(0.05);
         self.at = Some(now);
-        self.step_dt(feel, dt);
+        self.step_dt(dt);
         let moving = !self.arrived();
         if !moving {
             self.at = None;
@@ -367,11 +324,13 @@ impl Spring {
         (self.value(), moving)
     }
 
-    fn step_dt(&mut self, feel: Feel, dt: f32) {
+    fn step_dt(&mut self, dt: f32) {
         if self.arrived() {
             return;
         }
-        let config = feel.config();
+        let rate = TAU / RESPONSE;
+        // Critically damped.
+        let config = SpringConfig::new(rate * rate, 2. * rate, 1.);
         self.left = config.step(self.left, 0., dt);
         if !self.left.position.is_finite() || config.is_settled(self.left, 0., SETTLED) {
             self.left = SpringState::default();
@@ -499,8 +458,6 @@ pub(crate) struct RiverPalette {
     pub seam_bed: Rgba,
     /// Single-colour ink for small charts on time rows.
     pub chart: Rgba,
-    /// Visibility factor for non-selected years when a year is open.
-    pub dim: f32,
 }
 
 impl RiverPalette {
@@ -536,7 +493,6 @@ impl RiverPalette {
             bands: (0..count).map(band).collect(),
             seam_bed: seam_bed_for(dark),
             chart,
-            dim: 0.44,
         }
     }
 
@@ -574,7 +530,6 @@ impl RiverPalette {
                 bands: vec![color],
                 seam_bed: seam_bed_for(dark),
                 chart: color,
-                dim: 0.44,
             };
         }
 
@@ -631,7 +586,6 @@ impl RiverPalette {
             bands,
             seam_bed: seam_bed_for(dark),
             chart,
-            dim: 0.44,
         }
     }
 }
@@ -681,9 +635,6 @@ fn smooth(values: &[f32], born: usize, width: f32, taper: bool) -> Vec<f32> {
                     weight + w,
                 )
             });
-            if weight <= 0. {
-                return 0.;
-            }
             sum / weight * alive(at, born, taper)
         })
         .collect()
@@ -693,9 +644,8 @@ fn alive(at: usize, born: usize, taper: bool) -> f32 {
     if !taper || born == 0 {
         return 1.;
     }
-    Stage::at(ramp(at as f32 + 1., born as f32, born as f32 + BIRTH))
-        .eased()
-        .value()
+    let t = ramp(at as f32 + 1., born as f32, born as f32 + BIRTH);
+    t * t * (3. - 2. * t)
 }
 
 /// Precomputed multi-band listening stream ready to pour into any [`Shape`].
@@ -892,9 +842,6 @@ impl Spread {
 
     pub(crate) fn column_at(&self, x: f32) -> usize {
         let columns = (self.steps / self.per.max(1.)) as usize;
-        if columns == 0 {
-            return 0;
-        }
         (1..columns)
             .take_while(|at| self.x(*at as f32 * self.per) <= x)
             .count()
@@ -914,14 +861,8 @@ impl Spread {
     }
 }
 
-/// Band seam parameters.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Seam {
-    pub gap: f32,
-}
-
 /// Evaluated stream edges for one frame, ready to emit GPUI paths and frost samples.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Poured {
     pub xs: Vec<f32>,
     pub edges: Vec<Vec<f32>>,
@@ -936,7 +877,7 @@ impl Poured {
         self
     }
 
-    pub(crate) fn outline(&self, at: usize, steps: Range<usize>, seam: Seam) -> Option<Path> {
+    pub(crate) fn outline(&self, at: usize, steps: Range<usize>, gap: f32) -> Option<Path> {
         let top = self.edges.get(at)?;
         let bottom = self.edges.get(at + 1)?;
         let born = self.born.get(at).copied()?;
@@ -947,7 +888,7 @@ impl Poured {
             if last {
                 return Some(to);
             }
-            let gap = (seam.gap * self.steep(bottom, step)).min((to - from) * 0.22);
+            let gap = (gap * self.steep(bottom, step)).min((to - from) * 0.22);
             Some(to - gap)
         });
         let place = |step: usize, y: f32| -> Option<Point<Pixels>> {
@@ -1002,9 +943,6 @@ impl Poured {
 
     /// Samples `(top, bottom)` edges of band `at` at `x` (stream points) for backdrop frost.
     pub(crate) fn sample_band_y(&self, at: usize, x: f32) -> Option<(f32, f32)> {
-        if self.xs.is_empty() {
-            return None;
-        }
         let top = self.edges.get(at)?;
         let bottom = self.edges.get(at + 1)?;
         let right = self.xs.partition_point(|&sx| sx < x);
@@ -1236,9 +1174,6 @@ impl CalendarStream {
             let mut l_months = vec![vec![0u64; steps]; n_layers];
             for &(m_idx, bucket) in &parsed {
                 let slot = (m_idx - first_year * 12) as usize;
-                if slot >= steps {
-                    continue;
-                }
                 let mut top_sum = 0u64;
                 for lp in &bucket.layers {
                     let idx = lp.series as usize;
@@ -1378,10 +1313,7 @@ pub(crate) fn group_span_years(span: &HistorySpan) -> Vec<YearRow> {
         else {
             continue;
         };
-        if let Some(last) = rows.last_mut().filter(|r| r.year == year) {
-            last.plays += bucket.plays;
-            last.days += bucket.days;
-        } else if let Some(existing) = rows.iter_mut().find(|r| r.year == year) {
+        if let Some(existing) = rows.iter_mut().find(|r| r.year == year) {
             existing.plays += bucket.plays;
             existing.days += bucket.days;
         } else {
@@ -2174,7 +2106,7 @@ mod tests {
         let mut s = Spring::settled(0.);
         s.aim(1., false, now);
         for _ in 0..300 {
-            s.step_dt(Feel::SMOOTH, 1. / 120.);
+            s.step_dt(1. / 120.);
         }
         assert!(s.arrived());
         assert_eq!(s.value(), 1.);

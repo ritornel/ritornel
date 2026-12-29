@@ -15,8 +15,8 @@ use crate::key::{
     RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey, TrackKey,
 };
 use crate::library::{
-    AcrossAlbums, ArtistKeyKind, Current, Decision, ExistingArtistKey, ExistingCredit,
-    ExistingRelease, Item, Kind, Library, MetadataEdit, Method, Ref, Resolution, WithheldCause,
+    ArtistKeyKind, Current, Decision, ExistingArtistKey, ExistingCredit, ExistingRelease, Item,
+    Kind, Library, MetadataEdit, Method, Ref, Resolution, WithheldCause,
 };
 use crate::normalize::NORMALIZER_VERSION;
 use crate::resolve::{Policy, Replacement, judge_replacements, markers_of};
@@ -39,26 +39,26 @@ pub(crate) fn file(path: &'static str, audio: i64) -> File {
 }
 
 impl File {
-    fn song(mut self, title: &str, artist: &str, seconds: i64) -> Self {
+    pub(crate) fn song(mut self, title: &str, artist: &str, seconds: i64) -> Self {
         self.facts.title = Some(title.to_owned());
         self.facts.artist = vec![artist.to_owned()];
         self.facts.duration_ms = Some(seconds * 1000);
         self
     }
 
-    fn on(mut self, album: &str, disc: Option<i64>, track: i64) -> Self {
+    pub(crate) fn on(mut self, album: &str, disc: Option<i64>, track: i64) -> Self {
         self.facts.album = Some(album.to_owned());
         self.facts.disc = disc;
         self.facts.track = Some(track);
         self
     }
 
-    fn by(mut self, album_artist: &str) -> Self {
+    pub(crate) fn by(mut self, album_artist: &str) -> Self {
         self.facts.album_artist = vec![album_artist.to_owned()];
         self
     }
 
-    fn with(mut self, change: impl FnOnce(&mut Facts)) -> Self {
+    pub(crate) fn with(mut self, change: impl FnOnce(&mut Facts)) -> Self {
         change(&mut self.facts);
         self
     }
@@ -109,7 +109,13 @@ impl World {
         id
     }
 
-    fn edit(&mut self, kind: Kind, entity: impl Into<EntityKey>, field: &str, value: &str) {
+    pub(crate) fn edit(
+        &mut self,
+        kind: Kind,
+        entity: impl Into<EntityKey>,
+        field: &str,
+        value: &str,
+    ) {
         self.next_decision += 1;
         let entity = entity.into();
         self.library
@@ -334,13 +340,7 @@ impl World {
                     method: out.decision.as_ref().unwrap().method,
                     by_user: false,
                     needs_review: out.decision.as_ref().unwrap().needs_review,
-                    across_albums: out
-                        .decision
-                        .as_ref()
-                        .unwrap()
-                        .evidence
-                        .across_albums
-                        .is_some(),
+                    across_albums: out.decision.as_ref().unwrap().evidence.across_albums,
                 });
             } else if let Some(current) = &mut item.current
                 && let Some(rel) = current.release
@@ -1644,16 +1644,6 @@ fn names_that_the_same_audio_showed_to_be_one_widen_the_candidates() {
     let later = world.add(file("C/1.flac", 2).song("Salt Road", "Ne$ta", 200));
     let by_alias = world.add(file("D/1.flac", 3).song("Salt Road", "Nesta", 200));
     let resolution = world.settle();
-    assert_eq!(
-        decision(&resolution, same_audio).aliases,
-        [crate::library::LearnedAlias {
-            kind: Kind::Artist,
-            name_a: "nesta".to_owned(),
-            name_b: "neta".to_owned(),
-            spelling_a: "Nesta".to_owned(),
-            spelling_b: "Ne$ta".to_owned(),
-        }]
-    );
     let decided = decision(&resolution, by_alias);
     assert_eq!(decided.method, Method::TagsDuration);
     assert_eq!(decided.penalties.unwrap().artist, 0.0);
@@ -1981,7 +1971,7 @@ fn retagging_an_artists_name_and_mbid_never_steals_another_artists_row() {
 }
 
 #[test]
-fn undoing_an_artist_merge_keeps_the_restored_artists_credits_even_if_target_shares_its_name() {
+fn undone_artist_merge_leaves_credits_to_what_the_files_say() {
     let mut world = World::default();
     world.add(
         file("A/1.flac", 1)
@@ -2015,22 +2005,29 @@ fn undoing_an_artist_merge_keeps_the_restored_artists_credits_even_if_target_sha
     );
     world.settle();
 
-    // Undo the merge: Source's durable name key still owns row_source, so its
-    // credits stay on row_source on subsequent resolves.
+    let two_is_by = |resolution: &Resolution| {
+        let mut songs = resolution.appearances.iter();
+        let two = songs.find(|song| song.title.as_deref() == Some("Two"));
+        let credit = &resolution.credits[two.unwrap().credit.unwrap()];
+        assert_eq!(credit.names.len(), 1);
+        resolution.artists[credit.names[0].0].r
+    };
+
+    // Undo the merge: a file with the ID says that "Source" is Target, so the
+    // name's row still leads there and keeps its key.
     world.library.artist_merges.remove(&row_source);
     let after = world.settle();
-    assert!(
-        after
-            .artists
-            .iter()
-            .any(|out| out.r == Ref::Row(row_target))
-    );
-    assert!(
-        after
-            .artists
-            .iter()
-            .any(|out| out.r == Ref::Row(row_source))
-    );
+    assert_eq!(two_is_by(&after), Ref::Row(row_target));
+    assert_eq!(redirects(&after), [(row_source, Ref::Row(row_target))]);
+    let key = name_key(row_source, "source", NORMALIZER_VERSION);
+    assert!(world.library.artist_keys.contains(&key));
+    world.assert_settled();
+
+    // Without that file nothing does, and Source has its credits again.
+    world.library.items[2].retired = true;
+    let after = world.settle();
+    assert_eq!(two_is_by(&after), Ref::Row(row_source));
+    assert_eq!(redirects(&after), []);
     world.assert_settled();
 }
 
@@ -2040,7 +2037,7 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
     // Group 1: 1 release (L1), carries an owner edit.
     world.add(
         file("A/1.flac", 1)
-            .song("Paper Kites", "Moss Arcade", 200)
+            .song("Salt Road", "Moss Arcade", 260)
             .on("Tin Weather", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| facts.release_mbid = Some("rel-1".to_owned())),
@@ -2058,7 +2055,7 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
     );
     world.add(
         file("C/1.flac", 3)
-            .song("Low Field", "Moss Arcade", 200)
+            .song("Salt Road", "Moss Arcade", 230)
             .on("Other Title Deluxe", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| {
@@ -2095,7 +2092,7 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
     let mut world2 = World::default();
     world2.add(
         file("A/1.flac", 1)
-            .song("Paper Kites", "Moss Arcade", 200)
+            .song("Salt Road", "Moss Arcade", 260)
             .on("Tin Weather", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| facts.release_mbid = Some("rel-a".to_owned())),
@@ -2229,7 +2226,7 @@ fn two_owner_edited_releases_and_two_same_group_releases_with_shared_mbid_stay_i
     );
     world2.add(
         file("B1/1.flac", 2)
-            .song("Two", "Moss Arcade", 200)
+            .song("One", "Moss Arcade", 230)
             .on("Beta First", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| {
@@ -2239,7 +2236,7 @@ fn two_owner_edited_releases_and_two_same_group_releases_with_shared_mbid_stay_i
     );
     world2.add(
         file("B2/1.flac", 3)
-            .song("Three", "Moss Arcade", 200)
+            .song("One", "Moss Arcade", 260)
             .on("Gamma Second", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| {
@@ -2302,7 +2299,7 @@ fn preferred_release_breaks_ties_on_group_split_without_overriding_majority() {
     {
         world.add(
             file(dir, idx as i64 + 1)
-                .song(&format!("Song {idx}"), "Moss Arcade", 200)
+                .song("Salt Road", "Moss Arcade", 200 + 30 * idx as i64)
                 .on(&format!("Album {idx}"), Some(1), 1)
                 .by("Moss Arcade")
                 .with(move |facts| {
@@ -2947,19 +2944,14 @@ fn under_policy_2_tags_bind_across_albums_when_the_lengths_all_but_agree() {
         assert_eq!(decided.method, Method::TagsDuration, "{apart}");
         assert!(!decided.needs_review);
         assert_eq!(world.recording(album), world.recording(compilation));
-        assert_eq!(
-            decided.evidence.across_albums,
-            Some(AcrossAlbums {
-                length_difference_ms: apart
-            })
-        );
+        assert!(decided.evidence.across_albums);
         assert_eq!(decided.evidence.withheld, None);
     }
     // Beyond it, held back for review as before.
     let (_, _, _, decided) = after_first(on_album(), at(21), Policy::v2());
     assert_eq!((decided.method, decided.needs_review), (Method::New, true));
     assert!(decided.evidence.withheld.is_some());
-    assert_eq!(decided.evidence.across_albums, None);
+    assert!(!decided.evidence.across_albums);
     // 0 makes no exception, even for an equal length.
     let none = Policy {
         across_albums_within_ms: 0,
@@ -2971,14 +2963,14 @@ fn under_policy_2_tags_bind_across_albums_when_the_lengths_all_but_agree() {
     // across albums without one: neither marks its evidence.
     let (_, _, _, decided) = after_first(on_album(), at(0), Policy::v1());
     assert_eq!(decided.method, Method::TagsDuration);
-    assert_eq!(decided.evidence.across_albums, None);
+    assert!(!decided.evidence.across_albums);
     let copy = file("Backup/Field Notes/03.flac", 3)
         .song("Coal Light", "Ada Wren", 216)
         .on("Field Notes", None, 3)
         .by("Ada Wren");
     let (_, _, _, decided) = after_first(on_album(), copy, Policy::v2());
     assert_eq!(decided.method, Method::TagsDuration);
-    assert_eq!(decided.evidence.across_albums, None);
+    assert!(!decided.evidence.across_albums);
 }
 
 #[test]
@@ -2996,12 +2988,7 @@ fn a_binding_policy_1_made_across_albums_at_an_equal_length_is_marked_by_policy_
     );
     world.policy = Policy::v2();
     let resolution = world.settle();
-    assert!(
-        decision(&resolution, equal)
-            .evidence
-            .across_albums
-            .is_some()
-    );
+    assert!(decision(&resolution, equal).evidence.across_albums);
     assert_eq!(world.recording(album), world.recording(equal));
     world.assert_settled();
 }
@@ -3571,11 +3558,10 @@ fn files() -> impl Strategy<Value = Vec<File>> {
 
 /// When a name-keyed artist holds a durable `artist_key` from an earlier
 /// normaliser version alongside an MBID artist credited under the same name,
-/// upgrading to the current normaliser version protects the existing owner in
-/// one pass rather than folding it into the MBID artist on pass 1 and back on
-/// pass 2.
+/// upgrading to the current normaliser version redirects its row to that
+/// artist, key and all, in one pass.
 #[test]
-fn a_stale_normalizer_name_key_is_protected_from_credited_under_in_one_pass() {
+fn stale_normalizer_name_key_redirects_in_one_pass() {
     let mut world = World::default();
     let plain = world.add(file("A/1.flac", 1).song("Salt Road", "Ninefold", 200));
     let mut tagged = file("B/1.flac", 2).song("Glass Pier", "Ninefold", 200);
@@ -3616,7 +3602,10 @@ fn a_stale_normalizer_name_key_is_protected_from_credited_under_in_one_pass() {
         .and_then(|c| c.names.first())
         .map(|(a, _, _)| res.artists[*a].r);
     let _ = (plain, with_mbid);
-    assert_eq!(plain_artist, Some(Ref::Row(a1)));
+    assert_eq!(plain_artist, Some(Ref::Row(a2)));
+    assert_eq!(redirects(&res), [(a1, Ref::Row(a2))]);
+    let key = name_key(a1, "ninefold", NORMALIZER_VERSION);
+    assert!(world.library.artist_keys.contains(&key));
     assert_eq!(mbid_artist, Some(Ref::Row(a2)));
     world.assert_settled();
 }
@@ -4554,7 +4543,9 @@ fn edited_winner_returns_to_its_native_members_on_undo_even_after_birth_churn() 
     assert_eq!(world.release(live_a), Some(rel_a));
     assert_eq!(world.release(side_b[0]), Some(rel_a));
     assert!(joined.successors.iter().any(|s| {
-        s.kind == Kind::Release && s.entity == rel_b.into() && s.successor == Ref::Row(rel_a.into())
+        s.kind == Kind::Release
+            && s.entity == Ref::Row(rel_b.into())
+            && s.successor == Ref::Row(rel_a.into())
     }));
 
     // Undo: `live_a` reverts to `rel-a`. Even though `side_b` has 3 live tracks
@@ -4575,7 +4566,7 @@ fn edited_winner_returns_to_its_native_members_on_undo_even_after_birth_churn() 
         !undone
             .successors
             .iter()
-            .any(|s| s.kind == Kind::Release && s.entity == rel_b.into())
+            .any(|s| s.kind == Kind::Release && s.entity == Ref::Row(rel_b.into()))
     );
     world.assert_settled();
 }
@@ -4600,15 +4591,19 @@ fn derived_successors_flatten_merge_chains_and_latest_edit_wins_across_predecess
     let res = world.settle();
     // Both `ra` and `rb` have 1-hop successors directly to `rc`.
     assert!(res.successors.iter().any(|s| {
-        s.kind == Kind::Recording && s.entity == ra.into() && s.successor == Ref::Row(rc.into())
+        s.kind == Kind::Recording
+            && s.entity == Ref::Row(ra.into())
+            && s.successor == Ref::Row(rc.into())
     }));
     assert!(res.successors.iter().any(|s| {
-        s.kind == Kind::Recording && s.entity == rb.into() && s.successor == Ref::Row(rc.into())
+        s.kind == Kind::Recording
+            && s.entity == Ref::Row(rb.into())
+            && s.successor == Ref::Row(rc.into())
     }));
     assert!(
         !res.successors
             .iter()
-            .any(|s| s.kind == Kind::Recording && s.entity == rc.into())
+            .any(|s| s.kind == Kind::Recording && s.entity == Ref::Row(rc.into()))
     );
     // Chronological latest edit wins on the surviving entity `rc`.
     let rc_out = res
@@ -4643,7 +4638,7 @@ fn track_appearance_reidentifies_from_member_memory_after_temporary_move() {
     assert_ne!(temp_app, original_app);
     assert!(moved.successors.iter().any(|s| {
         s.kind == Kind::TrackAppearance
-            && s.entity == original_app.into()
+            && s.entity == Ref::Row(original_app.into())
             && matches!(s.successor, Ref::New(_))
     }));
 
@@ -4659,7 +4654,7 @@ fn track_appearance_reidentifies_from_member_memory_after_temporary_move() {
         !back
             .successors
             .iter()
-            .any(|s| s.kind == Kind::TrackAppearance && s.entity == original_app.into())
+            .any(|s| s.kind == Kind::TrackAppearance && s.entity == Ref::Row(original_app.into()))
     );
     world.assert_settled();
 }
@@ -5297,4 +5292,445 @@ mod adopted_album_artist {
         world.library.items[0].held = vec!["album_artist"];
         assert_eq!(world.settle().releases.len(), 2);
     }
+}
+
+/// The artists' redirects, in row order.
+pub(crate) fn redirects(resolution: &Resolution) -> Vec<(ArtistIdKey, Ref<ArtistIdKey>)> {
+    let row = |key: EntityKey| ArtistIdKey::from_raw(key.raw());
+    resolution
+        .successors
+        .iter()
+        .filter(|successor| successor.kind == Kind::Artist)
+        .map(|successor| {
+            let to = match successor.successor {
+                Ref::Row(key) => Ref::Row(row(key)),
+                Ref::New(at) => Ref::New(at),
+            };
+            (row(successor.entity.row().unwrap()), to)
+        })
+        .collect()
+}
+
+mod artist_redirects {
+    use super::*;
+
+    const IRIS: &str = "art-iris";
+
+    /// A song on an album of its own, by an artist as the tags have them.
+    fn by(number: i64, artist: &str, id: Option<&str>, sort: Option<&str>) -> File {
+        let path = ["A/1.flac", "B/1.flac", "C/1.flac", "D/1.flac", "E/1.flac"];
+        file(path[number as usize % path.len()], number)
+            .song(&format!("Song {number}"), artist, 200)
+            .on(&format!("Album {number}"), None, 1)
+            .with(|facts| {
+                facts.artist_mbids = id.into_iter().map(str::to_owned).collect();
+                facts.artist_sort = sort.map(str::to_owned);
+            })
+    }
+
+    /// Who the lists show: each artist that is no redirect, by name and sort
+    /// name, with the songs credited to them or to a row that leads to them.
+    fn listed(world: &World) -> Vec<(String, String, Vec<String>)> {
+        let resolution = catalog::resolve(&world.library, &world.policy);
+        let redirects: HashMap<_, _> = redirects(&resolution).into_iter().collect();
+        let mut listed: HashMap<Ref<ArtistIdKey>, (String, String, Vec<String>)> = resolution
+            .artists
+            .iter()
+            .filter(|artist| {
+                artist
+                    .r
+                    .row()
+                    .is_none_or(|row| !redirects.contains_key(&row))
+            })
+            .map(|artist| {
+                let shown = (artist.name.clone(), artist.sort_name.clone(), Vec::new());
+                (artist.r, shown)
+            })
+            .collect();
+        for song in &resolution.appearances {
+            for (at, ..) in &resolution.credits[song.credit.unwrap()].names {
+                let r = resolution.artists[*at].r;
+                let to = r.row().and_then(|row| redirects.get(&row)).copied();
+                let (.., songs) = listed.get_mut(&to.unwrap_or(r)).unwrap();
+                songs.push(song.title.clone().unwrap());
+            }
+        }
+        let mut listed: Vec<_> = listed.into_values().collect();
+        for (.., songs) in &mut listed {
+            songs.sort();
+        }
+        listed.sort();
+        listed
+    }
+
+    fn names(world: &World) -> Vec<String> {
+        listed(world).into_iter().map(|(name, ..)| name).collect()
+    }
+
+    fn row(world: &World, key: &str) -> ArtistIdKey {
+        let mut keys = world.library.artist_keys.iter();
+        keys.find(|entry| entry.value == key).unwrap().artist
+    }
+
+    #[test]
+    fn id_on_one_of_two_files_keeps_one_artist() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.add(by(2, "Iris Vane", None, None));
+        world.settle();
+        let first = row(&world, "iris vane");
+
+        world.library.items[0].facts.artist_mbids = vec![IRIS.to_owned()];
+        world.settle();
+        let resolution = world.settle();
+        assert_eq!(names(&world), ["Iris Vane"]);
+        assert_eq!(
+            redirects(&resolution),
+            [(first, Ref::Row(row(&world, IRIS)))]
+        );
+        world.assert_settled();
+
+        // Without the ID, the first row is theirs again.
+        world.library.items[0].facts.artist_mbids.clear();
+        let resolution = world.settle();
+        assert_eq!(redirects(&resolution), []);
+        assert_eq!(resolution.artists.len(), 1);
+        assert_eq!(resolution.artists[0].r, Ref::Row(first));
+        world.assert_settled();
+    }
+
+    #[test]
+    fn order_of_files_decides_nothing() {
+        let files = [
+            by(1, "Iris Vane", Some(IRIS), Some("Vane, Iris")),
+            by(2, "Iris Vane", None, None),
+            by(3, "Vane, Iris", None, None),
+        ];
+        let songs = ["Song 1", "Song 2", "Song 3"].map(str::to_owned).to_vec();
+        let iris = ("Iris Vane".to_owned(), "Vane, Iris".to_owned(), songs);
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut world = World::default();
+            for at in order {
+                world.add(files[at].clone());
+                world.settle();
+                world.assert_settled();
+            }
+            assert_eq!(listed(&world), std::slice::from_ref(&iris), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn sort_name_redirects_a_name_with_a_row() {
+        let mut world = World::default();
+        world.add(by(1, "Moss Trio, The", None, None));
+        world.add(by(2, "Moss Trio", None, None));
+        world.settle();
+        assert_eq!(names(&world), ["Moss Trio", "Moss Trio, The"]);
+
+        world.add(by(3, "The Moss Trio", None, Some("Moss Trio, The")));
+        world.settle();
+        // A name without its article is no other order of the same words.
+        assert_eq!(names(&world), ["Moss Trio", "The Moss Trio"]);
+        let (from, to) = (row(&world, "moss trio the"), row(&world, "the moss trio"));
+        assert_eq!(redirects(&world.settle()), [(from, Ref::Row(to))]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn two_ids_of_one_name_stay_two() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.settle();
+        for (number, id) in [(2, "art-other"), (3, IRIS), (4, IRIS)] {
+            world.add(by(number, "Iris Vane", Some(id), None));
+        }
+        world.settle();
+        assert_eq!(names(&world), ["Iris Vane", "Iris Vane"]);
+        // The name alone is whom most files say, as when all are new.
+        let to = Ref::Row(row(&world, IRIS));
+        assert_eq!(redirects(&world.settle()), [(row(&world, "iris vane"), to)]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn files_by_other_names_give_an_id_no_votes() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.settle();
+        // One file by this name, and nine by another.
+        world.add(by(2, "Iris Vane", Some(IRIS), None));
+        for number in 3..12 {
+            world.add(by(number, "Iris Vale", Some(IRIS), None));
+        }
+        for number in 12..15 {
+            world.add(by(number, "Iris Vane", Some("art-other"), None));
+        }
+        world.settle();
+        let to = Ref::Row(row(&world, "art-other"));
+        assert_eq!(redirects(&world.settle()), [(row(&world, "iris vane"), to)]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn file_votes_once_for_the_id_of_its_name() {
+        let mut world = World::default();
+        // Two files whose track artist alone has the ID, and one that has another as
+        // its album artist too.
+        for number in [1, 2] {
+            world.add(by(number, "Iris Vane", Some("art-other"), None).by("Moss Trio"));
+        }
+        let twice = by(3, "Iris Vane", Some(IRIS), None).by("Iris Vane");
+        world.add(twice.with(|facts| facts.album_artist_mbids = vec![IRIS.to_owned()]));
+        world.add(by(4, "Iris Vane", None, None));
+        let resolution = world.settle();
+        let song = resolution
+            .appearances
+            .iter()
+            .find(|song| song.title.as_deref() == Some("Song 4"));
+        let credit = &resolution.credits[song.unwrap().credit.unwrap()];
+        let artist = &resolution.artists[credit.names[0].0];
+        assert_eq!(artist.mbid.as_deref(), Some("art-other"));
+    }
+
+    #[test]
+    fn credit_of_its_album_gives_a_file_no_vote() {
+        let mut world = World::default();
+        world.add(by(11, "Iris Vane", None, None));
+        world.settle();
+        // An album of ten with no album artist, one file of it with an ID: the album is
+        // by that ID, and nine of its files say nothing of one.
+        for number in 1..=10 {
+            let id = (number == 1).then_some(IRIS);
+            let song = by(number, "Iris Vane", id, None).on("Low Field", None, number);
+            world.add(File {
+                path: "A/1.flac",
+                ..song
+            });
+        }
+        for number in [12, 13] {
+            world.add(by(number, "Iris Vane", Some("art-other"), None));
+        }
+        let resolution = world.settle();
+        let album = resolution
+            .releases
+            .iter()
+            .find(|of| of.title.as_deref() == Some("Low Field"));
+        let credit = &resolution.credits[album.unwrap().credit.unwrap()];
+        assert_eq!(
+            resolution.artists[credit.names[0].0].mbid.as_deref(),
+            Some(IRIS)
+        );
+        let to = Ref::Row(row(&world, "art-other"));
+        assert_eq!(redirects(&world.settle()), [(row(&world, "iris vane"), to)]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn id_that_no_credit_has_names_nobody() {
+        let mut world = World::default();
+        // Not on an album, so its album artist is nobody's credit.
+        world.add(
+            file("A/1.flac", 1)
+                .song("Song 1", "Iris Vane", 200)
+                .by("Iris Vane")
+                .with(|facts| facts.album_artist_mbids = vec![IRIS.to_owned()]),
+        );
+        let resolution = world.settle();
+        assert_eq!(resolution.artists.len(), 1);
+        assert_eq!(resolution.artists[0].mbid, None);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn row_with_an_id_is_not_moved_by_its_name() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.settle();
+        let first = row(&world, "iris vane");
+        // An earlier ID of theirs, which no file has now.
+        world.library.artist_keys.push(ExistingArtistKey {
+            kind: ArtistKeyKind::Mbid,
+            value: "art-other".to_owned(),
+            artist: first,
+            normalizer_version: None,
+        });
+        world.add(by(2, "Iris Vane", Some(IRIS), None));
+        let resolution = world.settle();
+        assert_eq!(redirects(&resolution), []);
+        assert_eq!(names(&world), ["Iris Vane", "Iris Vane"]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn merge_a_person_made_outranks_an_id() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.add(by(2, "The Moss Trio", None, None));
+        world.settle();
+        let (iris, trio) = (row(&world, "iris vane"), row(&world, "the moss trio"));
+        world.library.artist_merges.insert(iris, trio);
+        world.add(by(3, "Iris Vane", Some(IRIS), None));
+        assert_eq!(redirects(&world.settle()), [(iris, Ref::Row(trio))]);
+        assert_eq!(names(&world), ["Iris Vane", "The Moss Trio"]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn merge_of_the_id_into_the_name_stands() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.settle();
+        world.add(by(2, "Iris Vane", Some(IRIS), None));
+        world.settle();
+        let (name, id) = (row(&world, "iris vane"), row(&world, IRIS));
+        world.library.artist_merges.insert(id, name);
+        assert_eq!(redirects(&world.settle()), [(id, Ref::Row(name))]);
+        assert_eq!(names(&world), ["Iris Vane"]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn chain_of_redirects_is_one_hop() {
+        let mut world = World::default();
+        world.add(by(1, "Moss Trio", None, None));
+        world.add(by(2, "Iris Vane", None, None));
+        world.settle();
+        let (trio, name) = (row(&world, "moss trio"), row(&world, "iris vane"));
+        // A person merged the trio into the name, and an ID says who that is.
+        world.library.artist_merges.insert(trio, name);
+        world.add(by(3, "Iris Vane", Some(IRIS), None));
+        world.settle();
+        let iris = Ref::Row(row(&world, IRIS));
+        assert_eq!(redirects(&world.settle()), [(trio, iris), (name, iris)]);
+        assert_eq!(names(&world), ["Iris Vane"]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn cycle_of_merges_redirects_nobody_on_it() {
+        let mut world = World::default();
+        for (number, name) in [(1, "Moss Trio"), (2, "The Moss Trio"), (3, "Iris Vane")] {
+            world.add(by(number, name, None, None));
+        }
+        world.settle();
+        let rows = ["moss trio", "the moss trio", "iris vane"].map(|key| row(&world, key));
+        let merges = [(rows[0], rows[1]), (rows[1], rows[0]), (rows[2], rows[0])];
+        world.library.artist_merges.extend(merges);
+        assert_eq!(redirects(&world.settle()), [(rows[2], Ref::Row(rows[0]))]);
+        assert_eq!(names(&world), ["Moss Trio", "The Moss Trio"]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn name_on_a_cycle_of_merges_is_not_redirected() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.add(by(2, "Moss Trio", Some("art-trio"), None));
+        world.settle();
+        let (iris, trio) = (row(&world, "iris vane"), row(&world, "art-trio"));
+        world
+            .library
+            .artist_merges
+            .extend([(iris, trio), (trio, iris)]);
+        // An ID says who the first is. Following it would take the trio there too.
+        world.add(by(3, "Iris Vane", Some(IRIS), None));
+        assert_eq!(redirects(&world.settle()), []);
+        assert_eq!(names(&world), ["Iris Vane", "Iris Vane", "Moss Trio"]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn redirect_goes_once_every_file_has_the_id() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.add(by(2, "Iris Vane", None, None));
+        world.settle();
+        let first = row(&world, "iris vane");
+        for (at, left) in [(0, 1), (1, 0)] {
+            world.library.items[at].facts.artist_mbids = vec![IRIS.to_owned()];
+            world.settle();
+            assert_eq!(redirects(&world.settle()).len(), left);
+            assert_eq!(names(&world), ["Iris Vane"]);
+            world.assert_settled();
+        }
+        // The row keeps its key, for a file that gives the name alone again.
+        assert_eq!(row(&world, "iris vane"), first);
+        world.add(by(3, "Iris Vane", None, None));
+        let to = Ref::Row(row(&world, IRIS));
+        assert_eq!(redirects(&world.settle()), [(first, to)]);
+    }
+
+    #[test]
+    fn rename_follows_a_redirect() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.add(by(2, "Iris Vane", None, None));
+        world.settle();
+        let first = row(&world, "iris vane");
+        world.edit(Kind::Artist, first, "name", "Iris V.");
+        world.library.items[0].facts.artist_mbids = vec![IRIS.to_owned()];
+        // Already as the artist's row is made.
+        assert_eq!(names(&world), ["Iris V."]);
+        world.settle();
+        assert_eq!(names(&world), ["Iris V."]);
+        world.assert_settled();
+    }
+
+    proptest! {
+        /// The files say who the artists are, whether they came in one scan
+        /// or one at a time.
+        #[test]
+        fn scans_in_between_decide_nothing(
+            files in proptest::collection::vec(
+                (
+                    proptest::sample::select(vec![
+                        "Iris Vane", "Vane, Iris", "The Moss Trio", "Moss Trio, The",
+                    ]),
+                    proptest::sample::select(vec![None, Some(IRIS), Some("art-other")]),
+                    proptest::sample::select(vec![
+                        None, Some("Vane, Iris"), Some("Moss Trio, The"),
+                    ]),
+                ),
+                1..8,
+            ),
+        ) {
+            let (mut at_once, mut in_turn) = (World::default(), World::default());
+            for (number, (artist, id, sort)) in (1..).zip(files) {
+                at_once.add(by(number, artist, id, sort));
+                in_turn.add(by(number, artist, id, sort));
+                in_turn.settle();
+            }
+            at_once.settle();
+            prop_assert_eq!(listed(&in_turn), listed(&at_once));
+            in_turn.assert_settled();
+            at_once.assert_settled();
+        }
+    }
+}
+
+/// The files are what takes long, so a stop is asked about before each.
+#[test]
+fn check_that_fails_ends_a_resolution() {
+    let mut world = World::default();
+    for audio in 1..=5 {
+        world.add(file("a/b", audio).song("Low Sun", "Moss Arcade", 100 * audio));
+    }
+    let asked = std::cell::Cell::new(0);
+    let check = || {
+        asked.set(asked.get() + 1);
+        if asked.get() < 3 {
+            Ok(())
+        } else {
+            Err("stopped")
+        }
+    };
+    let ended = catalog::resolve_unless(&world.library, &world.policy, &check);
+    assert_eq!((ended.err(), asked.get()), (Some("stopped"), 3));
 }

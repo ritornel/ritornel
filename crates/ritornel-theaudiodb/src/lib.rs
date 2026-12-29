@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use ritornel_source::client::{Client, Habits};
 use ritornel_source::{
-    BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureSource,
-    Priority,
+    BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureOffers,
+    PictureSource, Priority, SubjectKind,
 };
 use serde::Deserialize;
 
@@ -192,9 +192,12 @@ impl PictureSource for TheAudioDb {
     fn offers<'a>(
         &'a self,
         key: &'a PictureKey,
+        _expected: SubjectKind,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        self.client.operation(self.ask(key, priority))
+    ) -> BoxFuture<'a, Result<PictureOffers, Error>> {
+        self.client.operation(async move {
+            Ok(PictureOffers::from_offers(self.ask(key, priority).await?))
+        })
     }
 
     fn download<'a>(

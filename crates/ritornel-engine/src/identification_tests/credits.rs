@@ -23,7 +23,7 @@ fn release_of(value: &str) -> Identifier {
 
 /// The releases that albums are matched to.
 fn wanted(library: &LibraryStore) -> Vec<String> {
-    let Credited { albums, .. } = library.credited().unwrap();
+    let Credited { albums, .. } = library.credited(|_| true).unwrap();
     albums.into_iter().map(|of| of.to.value).collect()
 }
 
@@ -83,7 +83,7 @@ async fn album_with_a_small_cover_is_artless() {
     ] {
         let size = format!("UPDATE image SET width = {width}, height = {height}");
         tamper(&rig.library, &size);
-        let credited = rig.library.credited().unwrap();
+        let credited = rig.library.credited(|_| true).unwrap();
         assert_eq!(credited.albums.len(), 1);
         let is_so = !credited.artless.is_empty();
         assert_eq!(is_so, is_artless, "{width} x {height}");
@@ -103,7 +103,7 @@ async fn releases_of_one_match_are_one_album() {
     for (number, name) in [(1, "Tin Weather"), (2, "Tin Copy")] {
         choose(&rig.library, number, releases[name], "7").unwrap();
     }
-    let albums = rig.library.credited().unwrap().albums;
+    let albums = rig.library.credited(|_| true).unwrap().albums;
     let [album] = &albums[..] else {
         panic!("not one album: {albums:?}");
     };
@@ -135,7 +135,15 @@ fn found(title: &str) -> Said {
 async fn choice_takes_the_place_of_the_one_before() {
     let (rig, _) = attached_match().await;
     let library = &rig.library;
-    let read = || library.credited().unwrap().albums.pop().unwrap().choices;
+    let read = || {
+        library
+            .credited(|_| true)
+            .unwrap()
+            .albums
+            .pop()
+            .unwrap()
+            .choices
+    };
     assert!(read().is_empty());
     let store = |source: &str, documents: &[&str], basis: &str| {
         let choice = Choice {
@@ -200,7 +208,7 @@ async fn choice_by_a_release_that_was_replaced_is_not_stored() {
             .unwrap()
     };
     let basis = || {
-        let album = library.credited().unwrap().albums.pop().unwrap();
+        let album = library.credited(|_| true).unwrap().albums.pop().unwrap();
         album.choices["discogs"].basis.clone()
     };
     let first = ask("Tin");
@@ -241,7 +249,7 @@ async fn documents_of_a_choice_keep_their_stored_form() {
         library,
         &format!("UPDATE credit_album SET documents_json = '{with_more}'"),
     );
-    let album = library.credited().unwrap().albums.pop().unwrap();
+    let album = library.credited(|_| true).unwrap().albums.pop().unwrap();
     assert_eq!(album.choices["discogs"], choice);
 }
 
@@ -303,7 +311,11 @@ async fn what_was_found_stays_until_something_else_is() {
     };
     let there = || {
         let document = library.credit_document(&subject("2")).unwrap();
-        let asked = library.credited().unwrap().documents.remove(&subject("2"));
+        let asked = library
+            .credited(|_| true)
+            .unwrap()
+            .documents
+            .remove(&subject("2"));
         (document, asked.map(|asked| asked.version))
     };
     assert_eq!(there(), (None, None));
@@ -448,7 +460,7 @@ fn page_goes_by_the_titles_of_now() {
         ..Counted::default()
     };
     let on = |now: [&str; 2]| {
-        let mut sections = counted.page(&now, &words()).first.into_iter();
+        let mut sections = counted.page(&now, &[], &words()).first.into_iter();
         let writing = sections.find(|section| section.entries[0].name.ends_with('1'));
         writing.map(|section| section.entries[0].tracks.clone())
     };
@@ -557,7 +569,7 @@ async fn album_credits_cost() {
             let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
             let began = Instant::now();
             let matched = evidence.matched.unwrap();
-            let page = Counted::of(&matched, Some(&policy), |_, _| true).page(&titles, &words);
+            let page = Counted::of(&matched, Some(&policy), |_, _| true).page(&titles, &[], &words);
             let mut answer = AlbumCredits {
                 release_id: release.into(),
                 identification: evidence.identification,

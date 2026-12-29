@@ -15,15 +15,15 @@ use std::time::Duration;
 use ritornel_contract::methods::{
     self, CurationLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport,
     HistoryRebuild, ImportsStage, LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime,
-    PlaybackMove, ServerBackup,
+    PlaybackMove, PlaybackPause, PlaybackSet, PlaybackStop, ServerBackup,
 };
 use ritornel_contract::{
     Acknowledged, CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason,
     Event, Frame, FreeDisk, HelloParams, IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated,
     LibraryStatus, Limits, ListSupport, MAX_CLIENT_TEXT, MAX_MESSAGE_BYTES, MIN_CONTRACT_VERSION,
-    OnSatellite, Permission, PublicDescriptor, QueueEditParams, Receipt, Request, Response,
-    RpcError, ServerInfo, ServerRole, ServersEvent, Topic, Versions, capability, descriptor_proof,
-    hex,
+    MethodKind, OnSatellite, Permission, PublicDescriptor, QueueEditParams, Receipt, Request,
+    Response, RpcError, ServerInfo, ServerRole, ServersEvent, Topic, Versions, capability,
+    descriptor_proof, hex,
 };
 use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, MAX_PAGE_ROWS, Role, SQLITE_VERSION,
@@ -212,6 +212,49 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | OpsRuntime::NAME
             | OpsLogsCall::NAME
     )
+}
+
+/// Whether a call is a library or history read that can take tens of
+/// milliseconds on a large library, and so runs beside a session's ordered
+/// calls (docs/internals/contract.md, "Transport-neutral dispatcher"). A read
+/// of a player's state, such as its queue, is never one of these.
+pub(crate) fn is_heavy_read(method: &str) -> bool {
+    matches!(
+        method,
+        methods::LibraryStats::NAME
+            | methods::LibraryCoverage::NAME
+            | methods::LibraryCoverageSubjects::NAME
+            | methods::LibrarySearch::NAME
+            | methods::HistoryAlbums::NAME
+            | methods::HistoryArtists::NAME
+            | methods::HistorySearch::NAME
+            | methods::HistorySongs::NAME
+            | methods::HistorySpanCall::NAME
+            | methods::OpsIdentityReview::NAME
+    )
+}
+
+/// Whether a call to a hub waits for the reads beside it that were sent before
+/// it: every command but those for a player. So no read sent before a change is
+/// answered after it.
+fn waits_for_reads(method: &str) -> bool {
+    MethodId::from_name(method).is_some_and(|id| {
+        let row = id.info();
+        row.kind == MethodKind::Command && !row.needs.contains(&Permission::PlaybackControl)
+    })
+}
+
+/// Whether a command to a satellite's own player only pauses or stops it, or sets
+/// its volume or muting. No other passes the reads before it: it may ask the hub,
+/// or have a song fetched, over a connection that has died with a read on it.
+fn needs_no_hub(request: &Request) -> bool {
+    let method = request.method.as_str();
+    let params = request.params.as_ref().and_then(Value::as_object);
+    let known = |name: &String| matches!(&**name, "commandId" | "playerId" | "volume" | "muted");
+    matches!(
+        method,
+        PlaybackPause::NAME | PlaybackSet::NAME | PlaybackStop::NAME
+    ) && params.is_some_and(|params| params.keys().all(known))
 }
 
 /// Cloned database handles released from `Core.stores` and `Core.topology`
@@ -944,6 +987,7 @@ impl Core {
     /// Signals background server loops and media followers to wind down cleanly.
     pub(crate) fn begin_shutdown(&self) {
         self.shutdown.send_replace(true);
+        self.with_library(|_, library| library.stop_resolving());
         #[cfg(feature = "media-session")]
         self.unfollow();
     }
@@ -1331,6 +1375,13 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn hold_player(&self) -> MutexGuard<'_, Option<ritornel_playback::Player>> {
         lock(&self.own.player)
+    }
+
+    /// Links this server to a hub that is not there.
+    #[cfg(test)]
+    pub(crate) fn link_for_test(&self) {
+        let uplink = Arc::new(crate::uplink::wait_tests::uplink());
+        lock(&self.topology).topology = Topology::Satellite(uplink);
     }
 
     #[cfg(test)]
@@ -1783,6 +1834,31 @@ impl Core {
                 Received::Handled
             }
         }
+    }
+
+    /// Whether a call is a read that runs beside its session's ordered calls. A
+    /// hub's are the heavy ones. On a satellite every read may wait for the hub,
+    /// so all of them are, but for those that are slow calls.
+    pub(crate) fn reads_beside(&self, method: &str) -> bool {
+        if self.uplink().is_none() {
+            return is_heavy_read(method);
+        }
+        MethodId::from_name(method).is_some_and(|id| {
+            // `focus` changes nothing but what the hub knows is on screen, and is
+            // forwarded, so it may wait for the hub as well.
+            id == MethodId::Focus || (id.info().kind == MethodKind::Query && !is_slow_call(method))
+        })
+    }
+
+    /// Whether a call waits for the reads beside it that were sent before it. On a
+    /// satellite every call does but the few of its own player that need no hub.
+    pub(crate) fn follows_reads(&self, request: &Request) -> bool {
+        if self.uplink().is_none() {
+            return waits_for_reads(&request.method);
+        }
+        let player = request.params.as_ref().and_then(|p| p.get("playerId"));
+        let own = serde_json::json!(ritornel_contract::PlayerId::from(self.server_id));
+        !needs_no_hub(request) || player.is_some_and(|id| !id.is_null() && *id != own)
     }
 
     /// Answers one decoded request on a blocking thread and returns its
@@ -3634,6 +3710,40 @@ mod tests {
         );
         clock.set(at - 1);
         assert!(!active(), "both activity timestamps are ahead of the clock");
+    }
+
+    #[test]
+    fn heavy_reads_change_nothing_and_are_never_about_a_player() {
+        let heavy: Vec<_> = ritornel_contract::METHODS
+            .iter()
+            .filter(|row| is_heavy_read(row.name))
+            .collect();
+        assert_eq!(heavy.len(), 10);
+        for row in heavy {
+            assert_eq!(row.kind, MethodKind::Query, "{}", row.name);
+            assert_ne!(row.on_satellite, OnSatellite::Local, "{}", row.name);
+            assert!(
+                !row.player_routed && !is_slow_call(row.name),
+                "{}",
+                row.name
+            );
+        }
+    }
+
+    #[test]
+    fn library_changes_wait_for_reads_and_playback_does_not() {
+        for waits in ["library.setRating", "sources.add", "providers.set"] {
+            assert!(waits_for_reads(waits), "{waits}");
+        }
+        for goes in [
+            "playback.pause",
+            "queue.edit",
+            "playback.move",
+            "focus",
+            "no.such",
+        ] {
+            assert!(!waits_for_reads(goes), "{goes}");
+        }
     }
 
     #[test]

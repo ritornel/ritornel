@@ -116,7 +116,11 @@ impl Attempts {
     }
 }
 
-async fn record(core: &Arc<Core>, key: AttemptKey, failure: Option<Failure>) {
+async fn record(core: &Arc<Core>, mut key: AttemptKey, failure: Option<Failure>) {
+    // Scope both writes and clears without changing the provider shown in diagnostics.
+    if let Some(origin) = core.providers().origin_hash(&key.provider) {
+        key.input_version.extend_from_slice(origin.as_bytes());
+    }
     let done = core.run_in_flight(move |core| {
         core.with_stores(|stores| stores.server().record_attempt(key, failure))
     });

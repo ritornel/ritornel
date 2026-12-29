@@ -38,6 +38,8 @@ use super::support::{self, album, bounded, key};
 mod cache;
 /// Ending a link, joining again, and replacing a link's token.
 mod changes;
+/// A satellite's own controls beside what it waits for from its hub.
+mod controls;
 /// Masters played as they come from the hub.
 mod progressive;
 
@@ -2742,6 +2744,8 @@ async fn a_name_setting_wins_over_the_computers_name_and_the_stored_one() {
 struct Relay {
     address: std::net::SocketAddr,
     holding: Arc<std::sync::atomic::AtomicBool>,
+    /// The connections that no longer carry what the hub sends, and stay open.
+    stalled: Arc<std::sync::Mutex<Vec<usize>>>,
     /// What, once the hub has sent it and it has been passed on, holds back
     /// what follows on every connection.
     holds_after: Arc<std::sync::Mutex<Option<&'static [u8]>>>,
@@ -2776,6 +2780,8 @@ impl Relay {
         let address = listener.local_addr().unwrap();
         let holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let held = Arc::clone(&holding);
+        let stalled = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stalling = Arc::clone(&stalled);
         let holds_after = Arc::new(std::sync::Mutex::new(None::<&'static [u8]>));
         let holding_after = Arc::clone(&holds_after);
         let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2788,6 +2794,7 @@ impl Relay {
             while let Ok((satellite, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 let held = Arc::clone(&held);
+                let stalling = Arc::clone(&stalling);
                 let holding_after = Arc::clone(&holding_after);
                 let hearing = Arc::clone(&hearing);
                 let asking = Arc::clone(&asking);
@@ -2802,15 +2809,13 @@ impl Relay {
                     };
                     let (mut from_satellite, mut to_satellite) = tokio::io::split(satellite);
                     let (mut from_hub, mut to_hub) = tokio::io::split(hub);
+                    // One number for both, so with both held.
                     let connection = {
                         let mut asked = asking.lock().unwrap();
-                        asked.push(Vec::new());
-                        asked.len() - 1
-                    };
-                    let heard_connection = {
                         let mut heard = hearing.lock().unwrap();
+                        asked.push(Vec::new());
                         heard.push(Vec::new());
-                        heard.len() - 1
+                        asked.len() - 1
                     };
                     tokio::spawn(async move {
                         let mut chunk = vec![0; 16 * 1024];
@@ -2835,12 +2840,14 @@ impl Relay {
                     });
                     let mut chunk = vec![0; 16 * 1024];
                     while let Ok(read @ 1..) = from_hub.read(&mut chunk).await {
-                        while held.load(Ordering::SeqCst) {
+                        while held.load(Ordering::SeqCst)
+                            || stalling.lock().unwrap().contains(&connection)
+                        {
                             // sleep: the relay holds what the hub sends for as
                             // long as the test says.
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
-                        hearing.lock().unwrap()[heard_connection].extend_from_slice(&chunk[..read]);
+                        hearing.lock().unwrap()[connection].extend_from_slice(&chunk[..read]);
                         {
                             let mut after = holding_after.lock().unwrap();
                             if after.is_some_and(|after| {
@@ -2863,6 +2870,7 @@ impl Relay {
         Self {
             address,
             holding,
+            stalled,
             holds_after,
             heard,
             asked,
@@ -2905,6 +2913,24 @@ impl Relay {
     /// How many of the hub's library events have come through it.
     fn library_events(&self) -> usize {
         self.heard_count(br#""topic":"library""#)
+    }
+
+    /// Stalls the one connection on which the hub has sent `needle`, and returns
+    /// which it is.
+    fn stall(&self, needle: &[u8]) -> usize {
+        let heard = self.heard.lock().unwrap();
+        let has_sent = |sent: &Vec<u8>| sent.windows(needle.len()).any(|seen| seen == needle);
+        let carried: Vec<_> = (0..heard.len())
+            .filter(|&at| has_sent(&heard[at]))
+            .collect();
+        assert_eq!(carried.len(), 1, "one connection has carried it");
+        self.stalled.lock().unwrap().push(carried[0]);
+        carried[0]
+    }
+
+    /// How much the satellite has sent on a connection.
+    fn asked_on(&self, connection: usize) -> usize {
+        self.asked.lock().unwrap()[connection].len()
     }
 
     fn hold(&self, holding: bool) {
@@ -3367,14 +3393,14 @@ async fn a_streaming_download_survives_prune_and_releases_its_pin_at_shutdown() 
         let cache =
             TranscodeCache::open(&store, &root.join("cache"), TranscodeCache::DEFAULT_BUDGET)
                 .unwrap();
-        let pin = Pin { id: key(), owner: PinOwner::SyncBatch };
+        let pin = key();
         let entry = cache.derivative(&store, Derivative {
             asset:AudioAsset { scheme:1, hash:[81;32].into() },
             encoder: &FakeEncoder.probe().unwrap().unwrap(),
             profile:Profile { target:Target::Mp3 {mode:Mp3::V2}, dsp:Default::default() },
             gain_tags: Default::default()
         }, pin, |path,_| std::fs::File::create(path)?.set_len(64 << 20)).unwrap();
-        cache.release(&store, pin.id).unwrap();
+        cache.release(&store, pin).unwrap();
         store.close().unwrap();
 
         let hub = start(&scratch,"hub").await;

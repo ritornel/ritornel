@@ -46,9 +46,6 @@ use ritornel_store::history_record::ScrobbleRecord;
 /// What a write that records or settles deliveries is called.
 pub const DELIVERY_METHOD: &str = "history.deliver";
 
-/// The version of the eligibility rule.
-pub const ELIGIBILITY_VERSION: i64 = 2;
-
 /// The oldest a play may be and still be sent. Last.fm ignores a scrobble
 /// dated more than about two weeks back and documents no number, so a day
 /// is kept in hand.
@@ -1861,14 +1858,8 @@ fn any_held(connection: &Connection) -> Result<Option<Held>, Error> {
     let Some(taken_at_ms) = rows.iter().map(|(_, h)| h.taken_at_ms).min() else {
         return Ok(None);
     };
-    let since_ms = rows
-        .iter()
-        .map(|(_, h)| h.since_ms)
-        .try_fold(None, |acc: Option<i64>, s| {
-            let s = s?;
-            Some(Some(acc.map_or(s, |a| a.min(s))))
-        })
-        .flatten();
+    // `None` sorts first, so one hold without a time leaves the whole without.
+    let since_ms = rows.iter().map(|(_, h)| h.since_ms).min().flatten();
     Ok(Some(Held {
         taken_at_ms,
         since_ms,
@@ -2212,15 +2203,6 @@ fn prune_expired_restored_windows(connection: &Connection, now_ms: i64) -> Resul
         }
     }
     Ok(())
-}
-
-/// Reconciles one newly ingested listen against any active post-restore window.
-pub(crate) fn reconcile_late_listen(
-    write: &crate::library_store::Write<'_>,
-    observation: i64,
-    rule: PlayRule,
-) -> Result<(), Error> {
-    reconcile_late_listens(write, &[observation], rule)
 }
 
 /// Reconciles a batch of newly ingested listens or lines of a player's log
@@ -2580,16 +2562,7 @@ impl crate::History<'_> {
 
     /// As [`release_hold`](Self::release_hold), checking `cancel` inside
     /// `BEGIN IMMEDIATE` before any mutation.
-    pub fn release_hold_guarded(
-        &self,
-        account: Id,
-        read: Span,
-        cancel: crate::JobCancel,
-    ) -> Result<bool, Error> {
-        self.release_hold_with(account, read, Some(cancel))
-    }
-
-    fn release_hold_with(
+    pub fn release_hold_with(
         &self,
         account: Id,
         read: Span,
@@ -2752,4 +2725,36 @@ fn due_rows(connection: &Connection, rows: &[i64]) -> Result<Vec<Due>, Error> {
             })?)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_without_a_time_leaves_all_holds_without_one() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE library_setting (key TEXT, value_json TEXT);
+                 INSERT INTO library_setting VALUES
+                   ('{HELD_PREFIX}a', '{{\"takenAtMs\":20,\"sinceMs\":30}}'),
+                   ('{HELD_PREFIX}b', '{{\"takenAtMs\":10}}');"
+            ))
+            .unwrap();
+        let held = |since_ms| {
+            Some(Held {
+                taken_at_ms: 10,
+                since_ms,
+            })
+        };
+        assert_eq!(any_held(&connection).unwrap(), held(None));
+        connection
+            .execute(
+                "UPDATE library_setting SET value_json = ?1 WHERE value_json NOT LIKE '%since%'",
+                [r#"{"takenAtMs":10,"sinceMs":40}"#],
+            )
+            .unwrap();
+        assert_eq!(any_held(&connection).unwrap(), held(Some(30)));
+    }
 }

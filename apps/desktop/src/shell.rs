@@ -402,7 +402,7 @@ pub(crate) struct Shell {
     history: Entity<HistoryPage>,
     pub player: Entity<Player>,
     /// What the window says for a moment, over the player bar.
-    notices: Entity<Notices>,
+    pub(crate) notices: Entity<Notices>,
     pub(crate) artwork: Entity<crate::artwork::Artwork>,
     /// Where the music plays, and the bar's picker of places.
     places: Entity<crate::places::Places>,
@@ -719,6 +719,8 @@ impl Shell {
         cx.set_global(crate::menu::Here(here));
         cx.set_global(crate::menu::AppLink(link.clone()));
         crate::platform::main_window(window);
+        let on_wall = matches!(pages.current(), Page::Library { .. });
+        wall.update(cx, |wall, cx| wall.seen(on_wall, cx));
         let subject = pages.current().subject(cx);
         link.update(cx, |link, cx| link.focus(subject, cx));
         Self {
@@ -1110,6 +1112,8 @@ impl Shell {
 
     /// Tells the hub whose page is on screen.
     fn focus_page(&self, cx: &mut gpui::App) {
+        let on_wall = matches!(self.pages.current(), Page::Library { .. });
+        self.wall.update(cx, |wall, cx| wall.seen(on_wall, cx));
         let subject = self.pages.current().subject(cx);
         self.link.update(cx, |link, cx| link.focus(subject, cx));
     }

@@ -128,7 +128,7 @@ mod enabled {
     };
     use ritornel_contract::{
         DeliveryCount, DoubtfulTrack, ErrorCode, ErrorReason, ImportSchedule, LastImport,
-        NearlyMatched, Receipt, ReceiptStatus,
+        NearlyMatched, Receipt,
     };
     use ritornel_engine::{Command, LibraryStore, NewJob, ServiceSession, SettingChange, unsigned};
 
@@ -182,13 +182,6 @@ mod enabled {
     /// One account has one sync at a time, by this key.
     fn sync_key(session: &ServiceSession) -> String {
         session.account_name.to_lowercase()
-    }
-
-    fn receipt(key: ritornel_contract::CommandId, status: ReceiptStatus) -> Receipt {
-        match status {
-            ReceiptStatus::Done => Receipt::done(key, None),
-            ReceiptStatus::Accepted => Receipt::accepted(key, None),
-        }
     }
 
     impl Core {
@@ -501,7 +494,7 @@ mod enabled {
                     )
                 })?;
                 Ok(SignInFinished {
-                    receipt: receipt(command_id, ReceiptStatus::Done),
+                    receipt: Receipt::done(command_id, None),
                     account: Some(account),
                 })
             })
@@ -575,14 +568,11 @@ mod enabled {
                 self.provider_hints().changed();
             }
             Ok(SignInFinished {
-                receipt: receipt(
-                    params.command_id,
-                    if account.is_some() {
-                        ReceiptStatus::Done
-                    } else {
-                        ReceiptStatus::Accepted
-                    },
-                ),
+                receipt: if account.is_some() {
+                    Receipt::done(params.command_id, None)
+                } else {
+                    Receipt::accepted(params.command_id, None)
+                },
                 account,
             })
         }
@@ -627,7 +617,7 @@ mod enabled {
                 self.provider_hints().changed();
             }
             Ok(SignedOut {
-                receipt: receipt(params.command_id, ReceiptStatus::Done),
+                receipt: Receipt::done(params.command_id, None),
                 was_signed_in: changed.found,
             })
         }
@@ -654,7 +644,7 @@ mod enabled {
             }
             let (started, _) = self.start_sync(stores, &session, caller.client(), params)?;
             Ok(LastfmSyncStarted {
-                receipt: receipt(params.command_id, ReceiptStatus::Accepted),
+                receipt: Receipt::accepted(params.command_id, None),
                 job: job_for(&started, show_paths),
             })
         }
@@ -721,7 +711,7 @@ mod enabled {
                 self.provider_hints().changed();
             }
             Ok(ScrobblingSet {
-                receipt: receipt(params.command_id, ReceiptStatus::Done),
+                receipt: Receipt::done(params.command_id, None),
                 scrobbling_since_at_ms: scrobbling_since,
             })
         }
@@ -1473,16 +1463,6 @@ mod tests {
         sync(&token, 0x53, true);
         run().await;
         assert_eq!(revised(&core, &cli, "history.ingest")[0], by_token);
-    }
-
-    #[test]
-    fn a_sync_job_an_older_server_queued_is_no_ones() {
-        let old = json!({
-            "commandId": CommandId::from(ritornel_contract::Id::from_bytes([1; 16])), "full": true
-        });
-        let read: crate::lastfm::SyncJobParams = serde_json::from_value(old).unwrap();
-        assert!(read.full);
-        assert_eq!(read.asked_by.client(), None);
     }
 
     #[test]

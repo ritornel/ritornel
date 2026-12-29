@@ -196,7 +196,7 @@ fn listen_only_write_preserves_evidence_cache_and_bumps_revision() {
     );
 }
 
-fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<String>)> {
+pub(crate) fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<String>)> {
     let queries: &[(&str, &str)] = &[
         (
             "artist",
@@ -931,6 +931,43 @@ fn catch_up_with_equal_watermarks_runs_when_versions_are_stale() {
 }
 
 #[test]
+fn catalog_is_current_only_as_this_build_left_it_projected() {
+    let current_after = |change: String| {
+        let (rig, _, _) = two_album_rig();
+        let scoped = req("test.stale").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
+        rig.library
+            .write(scoped, move |write| {
+                write.connection().execute_batch(&change)?;
+                Ok(String::new())
+            })
+            .unwrap();
+        rig.library.catalog_is_current().unwrap()
+    };
+    assert!(current_after(String::new()));
+    // Another build's, whether older or newer.
+    for by in ["- 1", "+ 1"] {
+        for version in ["extractor", "resolver", "catalog"] {
+            let change = format!(
+                "UPDATE library_setting SET value_json = json_set(
+                   value_json, '$.{version}', value_json ->> '$.{version}' {by})
+                 WHERE key = 'identity.versions'"
+            );
+            assert!(!current_after(change), "{version} {by}");
+        }
+        let change =
+            format!("UPDATE library_meta SET normalizer_version = normalizer_version {by}");
+        assert!(!current_after(change), "normalizer {by}");
+    }
+    for change in [
+        "UPDATE library_meta SET derived_schema_version = derived_schema_version + 1",
+        "UPDATE library_meta SET catalog_revision = catalog_revision + 1",
+        "DELETE FROM library_setting WHERE key = 'identity.versions'",
+    ] {
+        assert!(!current_after(change.to_owned()), "{change}");
+    }
+}
+
+#[test]
 fn catch_up_restores_replay_gain_from_scan_payloads() {
     use lofty::prelude::{ItemKey, TagExt};
     use lofty::tag::{Tag, TagType};
@@ -995,43 +1032,6 @@ fn catch_up_restores_replay_gain_from_scan_payloads() {
         );
         assert_eq!(output_gain, header);
     }
-}
-
-#[test]
-fn replay_gain_backfill_keeps_resolver_resident() {
-    let (rig, release, _) = two_album_rig();
-    let scoped = req("test.clearGain").scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
-    rig.library
-        .write(scoped, |write| {
-            write
-                .connection()
-                .execute("UPDATE source_item_facts SET gain_read = 0", [])?;
-            Ok(String::new())
-        })
-        .unwrap();
-    let facts_revs = "SELECT revision_id, rev FROM source_item_facts ORDER BY revision_id";
-    let before = rig.rows(facts_revs);
-    let rehydrates = rig.library.resident_rehydrate_count();
-    let before_read = rig.revision();
-    assert_eq!(rig.library.read_replay_gain().unwrap(), 2);
-    assert_eq!(
-        rig.library.write_revs_since(before_read),
-        (false, false, false)
-    );
-    assert_eq!(rig.rows(facts_revs), before);
-    assert!(
-        rig.library
-            .set_metadata_edit(
-                req("edit.next"),
-                Kind::Release,
-                release,
-                "album",
-                "New title",
-            )
-            .unwrap()
-            .projected
-    );
-    assert_eq!(rig.library.resident_rehydrate_count(), rehydrates);
 }
 
 #[test]

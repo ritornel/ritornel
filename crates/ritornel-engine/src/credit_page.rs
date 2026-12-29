@@ -11,7 +11,9 @@ use ritornel_contract::{
     AlbumCredits, CreditEntry, CreditHeading, CreditRole, CreditSection, ImageId,
     MAX_CREDITS_BYTES, MAX_ENTRY_ROLES, TrackId, TrackSpan,
 };
-use ritornel_domain::credits::{Entry, EntryRole, Heading, Key, Release, Section, arrange, merge};
+use ritornel_domain::credits::{
+    Entry, EntryRole, Heading, Key, Release, Section, Verified, arrange, merge,
+};
 pub use ritornel_domain::credits::{Page, Words};
 use ritornel_domain::identify::{Identifier, Policy, shortened};
 use ritornel_source::{ReleaseCredits, is_placeholder};
@@ -139,13 +141,26 @@ impl Counted {
         all.map(|of| identifier(&of.edition))
     }
 
-    /// The page for tracks with these titles. For an album without editions the
-    /// release that it is matched to stands alone.
-    pub fn page(&self, titles: &[&str], words: &Words) -> Page {
+    /// The MusicBrainz ID of everybody whom a release that was read credits, or is
+    /// credited to.
+    pub fn artists(&self) -> BTreeSet<&str> {
+        let releases = self.release.iter().chain(&self.editions);
+        let people = releases.flat_map(|of| {
+            let credited = of.credits.iter().map(|credit| &credit.contributor);
+            credited.chain(&of.album_artists)
+        });
+        let ids = people.filter_map(|of| of.ids.first());
+        let ids = ids.filter(|id| id.scheme == ARTIST);
+        ids.map(|id| id.value.as_str()).collect()
+    }
+
+    /// The page for tracks with these titles, with what is verified of the artists.
+    /// For an album without editions the release that it is matched to stands alone.
+    pub fn page(&self, titles: &[&str], verified: &[Verified], words: &Words) -> Page {
         let recordings = self.release.as_ref().map(release);
         let recordings = recordings.as_ref();
         let editions: Vec<Release> = self.editions.iter().map(release).collect();
-        let credits = merge(titles, &editions, recordings);
+        let credits = merge(titles, &editions, recordings, verified);
         arrange(&credits, titles, &editions, recordings, words)
     }
 }
@@ -154,7 +169,7 @@ impl Counted {
 /// is not only credited as a company is.
 ///
 /// Where a source has them at MusicBrainz and another at Discogs, it is the MusicBrainz
-/// ID alone. That both are one person is only taken from their name, for this album
+/// ID alone. That both are one person may only be taken from their name, for this album
 /// ([`Credited::keys`](ritornel_domain::credits::Credited::keys)), and a picture is kept
 /// for all albums. Their ID at Discogs is then the one that MusicBrainz links to. That
 /// holds where the MusicBrainz ID is none that can be used as well: they get none then.
@@ -193,6 +208,9 @@ pub struct Filled {
     pub from: BTreeSet<Identifier>,
     /// Whoever in it may have a portrait and has none yet, each once, in order.
     pub without_portrait: Vec<PersonId>,
+    /// Subset of [`without_portrait`](Self::without_portrait) that are untyped
+    /// Discogs-only subjects credited solely under `Artwork` or `Business` on this page.
+    pub primary_face_only: BTreeSet<PersonId>,
 }
 
 /// Puts a page into the answer, which has neither tracks nor sections yet, as
@@ -228,7 +246,10 @@ fn fill_to(
         return Ok(filled);
     };
     let mut listed = 0;
+    // Track which people appear in any non-business/non-artwork heading on the page.
+    let mut has_creative_role = BTreeSet::new();
     for (Section { heading, entries }, secondary) in sections {
+        let is_business_or_artwork = matches!(heading, Heading::Artwork | Heading::Business);
         let mut section = CreditSection {
             heading: heading_of(heading),
             secondary,
@@ -243,6 +264,9 @@ fn fill_to(
             left = left.saturating_sub(more);
             if left == 0 {
                 break;
+            }
+            if !is_business_or_artwork && let Some(person) = person {
+                has_creative_role.insert(person);
             }
             section.entries.push(entry);
             people.push(person);
@@ -263,9 +287,15 @@ fn fill_to(
     let entries = answer.sections.iter_mut().flat_map(|of| &mut of.entries);
     for (entry, person) in entries.zip(people) {
         let Some(person) = person else { continue };
-        let Some((art, source)) = portraits.get(&person) else {
+        if portraits.suppressed.contains(&person) {
+            continue;
+        }
+        let Some((art, source)) = portraits.shown.get(&person) else {
             if !filled.without_portrait.contains(&person) {
                 filled.without_portrait.push(person);
+            }
+            if matches!(person, PersonId::Discogs(_)) && !has_creative_role.contains(&person) {
+                filled.primary_face_only.insert(person);
             }
             continue;
         };
@@ -425,7 +455,7 @@ mod tests {
                 "moreDormantChoices": 0, "refusals": [], "moreRefusals": 0},
         });
         let mut answer: AlbumCredits = serde_json::from_value(answer).unwrap();
-        let none = PersonPortraits::new();
+        let none = PersonPortraits::default();
         let filled = fill_to(&mut answer, track_ids(tracks), page, &none, most).unwrap();
         assert!(bytes(&answer).unwrap() <= most);
         (answer, filled.from.len())
@@ -588,7 +618,10 @@ mod tests {
             let art = Id::from_bytes(u128::from(number).to_be_bytes());
             (PersonId::Discogs(number), (art, source))
         };
-        people.map(portrait).collect()
+        PersonPortraits {
+            shown: people.map(portrait).collect(),
+            suppressed: BTreeSet::new(),
+        }
     }
 
     #[test]
@@ -603,7 +636,7 @@ mod tests {
         assert_eq!(filled.without_portrait, [PersonId::Discogs(4)]);
         for section in &answer.sections {
             let shown = section.entries.iter().map(|of| of.image_id);
-            let of = |number| Some(portraits[&PersonId::Discogs(number)].0.into());
+            let of = |number| Some(portraits.shown[&PersonId::Discogs(number)].0.into());
             let expected = [of(1), of(2), of(3), None];
             assert_eq!(shown.collect::<Vec<_>>(), expected);
         }
@@ -617,10 +650,10 @@ mod tests {
     fn portrait_without_a_credit_names_no_source() {
         let people = || page((1..=2).map(at_discogs).collect(), Vec::new());
         let mut portraits = portraits(1..3);
-        let (art, uncredited) = portraits.get_mut(&PersonId::Discogs(1)).unwrap();
+        let (art, uncredited) = portraits.shown.get_mut(&PersonId::Discogs(1)).unwrap();
         (uncredited.credit, uncredited.credit_url) = (None, None);
         let art = ImageId::from(*art);
-        let credited = portraits[&PersonId::Discogs(2)].1.clone();
+        let credited = portraits.shown[&PersonId::Discogs(2)].1.clone();
         let fill_to = |portraits: &PersonPortraits, most| {
             let mut answer = filled(page(Vec::new(), Vec::new()), 9, usize::MAX);
             fill_to(&mut answer, track_ids(9), people(), portraits, most).unwrap();
@@ -632,7 +665,7 @@ mod tests {
         assert!(entries[1].image_id.is_some());
         assert_eq!(both.portrait_sources, [credited]);
 
-        portraits.remove(&PersonId::Discogs(2));
+        portraits.shown.remove(&PersonId::Discogs(2));
         let shows = |most| fill_to(&portraits, most).sections[0].entries[0].image_id == Some(art);
         let least = (0..usize::MAX).find(|most| {
             let answer = fill_to(&portraits, *most);

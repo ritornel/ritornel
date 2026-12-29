@@ -9,10 +9,10 @@ use std::fmt;
 use ritornel_contract::{ArtworkSource, ArtworkSubject, ArtworkTarget};
 use ritornel_domain::artwork::{ArtworkRole, KeyKind, OwnArt, Picture, may_show};
 use ritornel_domain::identify::Identifier;
-use ritornel_store::{InvalidationSet, WriteScope, small_own_cover};
+use ritornel_store::{InvalidationSet, WriteScope, folder_portrait, small_own_cover};
 use rusqlite::{Connection, OptionalExtension, named_params};
 
-use crate::artist_ids::tagged;
+use crate::artist_ids::{ArtistIndex, ArtistReader, tagged};
 use crate::artwork_decisions::{awaits_offer, has_artist_choice, project_choices};
 use crate::covers::{FetchedPicture, HAS_A_FILE, image_id, image_row};
 use crate::credit_store::{MatchIds, cover_matches};
@@ -201,10 +201,7 @@ impl SubjectRow {
     pub(crate) fn own_image(self, connection: &Connection) -> Result<Option<i64>, Error> {
         let sql = match self.role {
             ArtworkRole::Cover => "SELECT display_image_id AS image FROM release WHERE id = ?1",
-            ArtworkRole::Portrait => {
-                "SELECT image_id AS image FROM artist_image
-                 WHERE artist_id = ?1 AND kind = 'portrait'"
-            }
+            ArtworkRole::Portrait => concat!("SELECT ", folder_portrait!("?1"), " AS image"),
             ArtworkRole::Header | ArtworkRole::Person => return Ok(None),
         };
         let own = connection
@@ -229,8 +226,16 @@ impl SubjectRow {
     }
 }
 
-/// The portraits of people who are credited, each with where it comes from.
-pub type PersonPortraits = BTreeMap<PersonId, (Id, ArtworkSource)>;
+/// What is known of the portraits of people credited on an album.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersonPortraits {
+    /// Portraits to display, each with where it comes from.
+    pub shown: BTreeMap<PersonId, (Id, ArtworkSource)>,
+    /// People who must not show a portrait and must not be looked up: either a
+    /// library artist whose portrait was explicitly hidden (`override_own = 1`
+    /// with no image) or a subject whose verified MusicBrainz kind forbids one.
+    pub suppressed: BTreeSet<PersonId>,
+}
 
 /// What the rows about the pictures of a subject have for it.
 struct Stored {
@@ -471,6 +476,9 @@ const SAME_PICTURE: &str = "status = 'pending'
       FROM artwork_offer WHERE rowid = ?1)";
 
 /// The release of this row, with its match.
+///
+/// This and [`record_with_links`] run for each of thousands. Their joins are by `+?`, as
+/// SQLite would compile one by a plain `?` again each time it comes from the cache.
 fn album(
     connection: &Connection,
     release: i64,
@@ -482,7 +490,7 @@ fn album(
             "SELECT r.public_uuid, coalesce(c.display_text, '') AS artist,
                     coalesce(r.display_title, '') AS title
              FROM release r LEFT JOIN artist_credit c ON c.id = r.display_artist_credit_id
-             WHERE r.id = ?1",
+             WHERE r.id = +?1",
         )?
         .query_row([release], |row| {
             Ok(SubjectState {
@@ -586,7 +594,7 @@ fn record_with_links(
          FROM artwork_lookup l
          LEFT JOIN artwork_offer o USING (subject_kind, subject_key, source, key_kind, lookup_key)
          LEFT JOIN image p ON p.id = o.image_id
-         WHERE l.subject_kind = ?1 AND l.subject_key = ?2
+         WHERE l.subject_kind = +?1 AND l.subject_key = +?2
          ORDER BY l.source, l.key_kind, l.lookup_key, o.source_order",
     )?;
     let mut stored = stored.query((stored_by.0, &stored_by.1))?;
@@ -640,7 +648,7 @@ fn record_with_links(
         .prepare_cached(
             "SELECT d.override_own, d.source, d.reference, d.edition_unsure, p.public_uuid
              FROM artwork_display d LEFT JOIN image p ON p.id = d.image_id AND d.source <> ?3
-             WHERE d.subject_kind = ?1 AND d.subject_key = ?2",
+             WHERE d.subject_kind = +?1 AND d.subject_key = +?2",
         )?
         .query_row((stored_by.0, stored_by.1, OWN), |row| {
             let shown = match row.get::<_, Option<_>>("public_uuid")? {
@@ -749,6 +757,15 @@ fn by_id(id: Identifier) -> CoverMatch {
     }
 }
 
+/// Which invalidation domain a display change for `subject_kind` belongs to.
+fn display_invalidation(subject_kind: &str) -> InvalidationSet {
+    if subject_kind == ArtworkRole::Person.name() {
+        InvalidationSet::CREDITS
+    } else {
+        InvalidationSet::ARTWORK
+    }
+}
+
 /// The same for what goes by these IDs now.
 fn settle_by(
     write: &Write<'_>,
@@ -815,7 +832,7 @@ fn settle_by(
         },
     )?;
     if cleared + updated > 0 {
-        write.touch(InvalidationSet::ARTWORK);
+        write.touch(display_invalidation(of.role));
     }
     Ok(())
 }
@@ -966,28 +983,34 @@ pub(crate) fn show(write: &Write<'_>, offer: i64) -> Result<bool, Error> {
     if !may_show_now(write.connection(), offer)? {
         return Ok(false);
     }
-    let changed = write.connection().execute(
-        "INSERT INTO artwork_display
-           (subject_kind, subject_key, entity_id, image_id, source, reference,
-            edition_unsure, credit_line, credit_url, shown_at_ms, rev)
-         SELECT subject_kind, subject_key, entity_id, image_id, source, reference,
-                edition_unsure, credit_line, credit_url, ?2, ?3
-         FROM artwork_offer WHERE rowid = ?1
-         ON CONFLICT (subject_kind, subject_key) DO UPDATE SET
-           image_id = excluded.image_id, source = excluded.source,
-           reference = excluded.reference, edition_unsure = excluded.edition_unsure,
-           credit_line = excluded.credit_line, credit_url = excluded.credit_url,
-           shown_at_ms = excluded.shown_at_ms, rev = excluded.rev
-         WHERE override_own = 0
-           AND (image_id, source, reference, edition_unsure, credit_line, credit_url)
-             IS NOT (excluded.image_id, excluded.source, excluded.reference,
-                     excluded.edition_unsure, excluded.credit_line, excluded.credit_url)",
-        (offer, write.now_ms(), write.rev()),
-    )?;
-    if changed > 0 {
-        write.touch(InvalidationSet::ARTWORK);
-    }
-    Ok(changed > 0)
+    let kind: Option<String> = write
+        .connection()
+        .query_row(
+            "INSERT INTO artwork_display
+               (subject_kind, subject_key, entity_id, image_id, source, reference,
+                edition_unsure, credit_line, credit_url, shown_at_ms, rev)
+             SELECT subject_kind, subject_key, entity_id, image_id, source, reference,
+                    edition_unsure, credit_line, credit_url, ?2, ?3
+             FROM artwork_offer WHERE rowid = ?1
+             ON CONFLICT (subject_kind, subject_key) DO UPDATE SET
+               image_id = excluded.image_id, source = excluded.source,
+               reference = excluded.reference, edition_unsure = excluded.edition_unsure,
+               credit_line = excluded.credit_line, credit_url = excluded.credit_url,
+               shown_at_ms = excluded.shown_at_ms, rev = excluded.rev
+             WHERE override_own = 0
+               AND (image_id, source, reference, edition_unsure, credit_line, credit_url)
+                 IS NOT (excluded.image_id, excluded.source, excluded.reference,
+                         excluded.edition_unsure, excluded.credit_line, excluded.credit_url)
+             RETURNING subject_kind",
+            (offer, write.now_ms(), write.rev()),
+            |row| row.get("subject_kind"),
+        )
+        .optional()?;
+    let Some(kind) = kind else {
+        return Ok(false);
+    };
+    write.touch(display_invalidation(&kind));
+    Ok(true)
 }
 
 /// Writes an answer in place of the one that this key had. An offer that is in both
@@ -1098,7 +1121,7 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
 }
 
 /// The links of one or many artists, once per distinct ID.
-fn artist_links(
+pub(crate) fn artist_links(
     connection: &Connection,
     scheme: &str,
     ids: &[&str],
@@ -1125,21 +1148,186 @@ fn links(connection: &Connection, id: &Identifier) -> Result<Option<StoredLinks>
     Ok(artist_links(connection, &id.scheme, &[&id.value])?.remove(&id.value))
 }
 
-/// The portraits that show for these people, with where each comes from. That of somebody
-/// who may have none, by what MusicBrainz said that they are, is left out.
+/// Unambiguous verified MusicBrainz links that point to any Discogs ID in `wanted`.
+/// A Discogs ID claimed by more than one MusicBrainz artist is omitted.
+fn verified_discogs_links(
+    connection: &Connection,
+    artists: ArtistReader,
+    wanted: &BTreeSet<u64>,
+) -> Result<BTreeMap<u64, (String, StoredLinks)>, Error> {
+    if wanted.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut stored = connection.prepare_cached(
+        "SELECT value, CAST(zstd_decompress(document_zstd) AS TEXT) AS body, fetched_at_ms
+         FROM credit_document
+         WHERE source = ?1 AND scheme = ?2 AND outcome = 'found'",
+    )?;
+    let mut rows = stored.query((LINKS_FROM, ARTIST))?;
+    let mut found: BTreeMap<u64, Option<(String, StoredLinks)>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let body: String = row.get("body")?;
+        let Some(discogs) = (artists.read_discogs)(&body) else {
+            continue;
+        };
+        if !wanted.contains(&discogs) {
+            continue;
+        }
+        let mbid = row.get::<_, String>("value")?.to_ascii_lowercase();
+        let entry = StoredLinks {
+            body,
+            asked_at_ms: row.get("fetched_at_ms")?,
+        };
+        match found.get_mut(&discogs) {
+            None => {
+                found.insert(discogs, Some((mbid, entry)));
+            }
+            Some(existing) if existing.as_ref().is_some_and(|(id, _)| *id != mbid) => {
+                *existing = None;
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(found
+        .into_iter()
+        .filter_map(|(id, value)| Some((id, value?)))
+        .collect())
+}
+
+/// State of a library artist's portrait for reuse in album credits.
+enum ArtistPortrait {
+    Shown(Id, ArtworkSource),
+    Hidden,
+    None,
+}
+
+/// The portrait currently shown for a library artist row, honouring `override_own`
+/// (including an explicit hide with `image_id IS NULL`), then picture-folder portrait,
+/// then downloaded `artist_portrait`.
+fn artist_portrait_shown(connection: &Connection, artist: i64) -> Result<ArtistPortrait, Error> {
+    let mut statement = connection.prepare_cached(concat!(
+        "SELECT ad.override_own AS is_override,
+                CASE WHEN ad.override_own = 1 THEN p_disp.public_uuid
+                     ELSE coalesce(p_fold.public_uuid, p_disp.public_uuid) END AS public_uuid,
+                CASE WHEN ad.override_own = 1 THEN ad.source
+                     WHEN p_fold.id IS NOT NULL THEN 'folder'
+                     ELSE ad.source END AS source,
+                CASE WHEN ad.override_own = 1 THEN ad.credit_line
+                     WHEN p_fold.id IS NOT NULL THEN NULL
+                     ELSE ad.credit_line END AS credit_line,
+                CASE WHEN ad.override_own = 1 THEN ad.credit_url
+                     WHEN p_fold.id IS NOT NULL THEN NULL
+                     ELSE ad.credit_url END AS credit_url
+         FROM artist a
+         LEFT JOIN artwork_display ad
+           ON ad.subject_kind = 'artist_portrait' AND ad.entity_id = a.id
+         LEFT JOIN image p_disp ON p_disp.id = ad.image_id
+         LEFT JOIN image p_fold ON p_fold.id = ",
+        folder_portrait!("a.id"),
+        " WHERE a.id = ?1"
+    ))?;
+    let shown = statement
+        .query_row([artist], |row| {
+            let is_override: Option<bool> = row.get("is_override")?;
+            let Some(uuid) = row.get::<_, Option<[u8; 16]>>("public_uuid")? else {
+                return Ok(if is_override == Some(true) {
+                    ArtistPortrait::Hidden
+                } else {
+                    ArtistPortrait::None
+                });
+            };
+            let source = ArtworkSource {
+                source: row.get("source")?,
+                credit: row.get("credit_line")?,
+                credit_url: row.get("credit_url")?,
+            };
+            Ok(ArtistPortrait::Shown(Id::from_bytes(uuid), source))
+        })
+        .optional()?;
+    Ok(shown.unwrap_or(ArtistPortrait::None))
+}
+
+/// Canonical library artist rows tagged directly with `mbid` in `artist_key`.
+fn tagged_artist_rows(connection: &Connection, mbid: &str) -> Result<Vec<i64>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT DISTINCT coalesce(s.successor_id, k.artist_id) AS artist
+         FROM artist_key k
+         LEFT JOIN entity_successor s ON s.entity_id = k.artist_id AND s.kind = 'artist'
+         WHERE k.key_kind = 'mbid' AND k.key_value = ?1
+         ORDER BY artist",
+    )?;
+    let rows = statement.query_map([mbid.to_ascii_lowercase()], |row| row.get("artist"))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Whether any library artist row that has a portrait or explicit hide lacks an
+/// `mbid` tag in `artist_key`, requiring derived-MBID lookup via [`ArtistIndex`].
+fn has_untagged_artist_portrait(connection: &Connection) -> Result<bool, Error> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS (
+               SELECT 1 FROM (
+                 SELECT coalesce(s.successor_id, ad.entity_id) AS artist_id
+                 FROM artwork_display ad
+                 LEFT JOIN entity_successor s ON s.entity_id = ad.entity_id AND s.kind = 'artist'
+                 WHERE ad.subject_kind = 'artist_portrait' AND ad.entity_id IS NOT NULL
+                 UNION
+                 SELECT coalesce(s.successor_id, ai.artist_id) AS artist_id
+                 FROM artist_image ai
+                 LEFT JOIN entity_successor s ON s.entity_id = ai.artist_id AND s.kind = 'artist'
+                 WHERE ai.kind = 'portrait'
+                 EXCEPT
+                 SELECT coalesce(s.successor_id, k.artist_id) AS artist_id
+                 FROM artist_key k
+                 LEFT JOIN entity_successor s ON s.entity_id = k.artist_id AND s.kind = 'artist'
+                 WHERE k.key_kind = 'mbid'
+               )
+             ) AS has_untagged",
+        )?
+        .query_row([], |row| row.get("has_untagged"))?)
+}
+
+/// The portraits that show for these people, with where each comes from, plus any
+/// people suppressed by an explicit library-artist hide or a verified MusicBrainz
+/// kind that forbids a portrait. Reuses an existing library artist portrait matched
+/// via verified MBID or an unambiguous verified MusicBrainz -> Discogs link before
+/// falling back to `person_portrait` rows.
 pub(crate) fn person_portraits(
     connection: &Connection,
+    artists: ArtistReader,
     people: &BTreeSet<PersonId>,
     may_have: impl Fn(&StoredLinks) -> bool,
 ) -> Result<PersonPortraits, Error> {
+    if people.is_empty() {
+        return Ok(PersonPortraits::default());
+    }
+    let mbid_strings: Vec<String> = people
+        .iter()
+        .filter_map(|person| match person {
+            PersonId::MusicBrainz(id) => Some(id.to_string()),
+            PersonId::Discogs(_) => None,
+        })
+        .collect();
+    let mbid_refs: Vec<&str> = mbid_strings.iter().map(String::as_str).collect();
+    let mb_links = artist_links(connection, ARTIST, &mbid_refs)?;
+    let discogs_ids: BTreeSet<u64> = people
+        .iter()
+        .filter_map(|person| match person {
+            PersonId::Discogs(num) => Some(*num),
+            PersonId::MusicBrainz(_) => None,
+        })
+        .collect();
+    let discogs_links = verified_discogs_links(connection, artists, &discogs_ids)?;
+    let mut index = ArtistIndex::new(artists);
+    let check_derived = (!mbid_strings.is_empty() || !discogs_links.is_empty())
+        && has_untagged_artist_portrait(connection)?;
     let mut one = connection.prepare_cached(
         "SELECT p.public_uuid, d.source, d.credit_line, d.credit_url
          FROM artwork_display d JOIN image p ON p.id = d.image_id
          WHERE d.subject_kind = 'person_portrait' AND d.subject_key = ?1",
     )?;
-    let mut portraits = BTreeMap::new();
-    for person in people {
-        let shown = one.query_row([person.to_string()], |row| {
+    let mut person_display = |subject_key: &str| -> Result<Option<(Id, ArtworkSource)>, Error> {
+        let shown = one.query_row([subject_key], |row| {
             let source = ArtworkSource {
                 source: row.get("source")?,
                 credit: row.get("credit_line")?,
@@ -1147,12 +1335,75 @@ pub(crate) fn person_portraits(
             };
             Ok((Id::from_bytes(row.get("public_uuid")?), source))
         });
-        let Some(shown) = shown.optional()? else {
-            continue;
+        Ok(shown.optional()?)
+    };
+    let mut portraits = PersonPortraits::default();
+    for person in people {
+        let (verified_mbid, stored_links) = match person {
+            PersonId::MusicBrainz(id) => {
+                let mbid = id.to_string();
+                let stored = mb_links.get(&mbid);
+                (Some(mbid), stored)
+            }
+            PersonId::Discogs(num) => match discogs_links.get(num) {
+                Some((mbid, stored)) => (Some(mbid.clone()), Some(stored)),
+                None => (None, None),
+            },
         };
-        let links = links(connection, &person.identifier())?;
-        if links.as_ref().is_none_or(&may_have) {
-            portraits.insert(*person, shown);
+        if stored_links.is_some_and(|stored| !may_have(stored)) {
+            let stale_row = matches!(person, PersonId::MusicBrainz(_))
+                && person_display(&person.to_string())?.is_some();
+            if !stale_row {
+                portraits.suppressed.insert(*person);
+            }
+            continue;
+        }
+        if let Some(mbid) = &verified_mbid {
+            let mut artist_rows = tagged_artist_rows(connection, mbid)?;
+            if check_derived {
+                for row in index.rows(connection, mbid)? {
+                    if !artist_rows.contains(&row) {
+                        artist_rows.push(row);
+                    }
+                }
+            }
+            let mut library_portrait = ArtistPortrait::None;
+            for artist_row in artist_rows {
+                match artist_portrait_shown(connection, artist_row)? {
+                    ArtistPortrait::Hidden => {
+                        library_portrait = ArtistPortrait::Hidden;
+                        break;
+                    }
+                    ArtistPortrait::Shown(art, source) => {
+                        if matches!(library_portrait, ArtistPortrait::None) {
+                            library_portrait = ArtistPortrait::Shown(art, source);
+                        }
+                    }
+                    ArtistPortrait::None => {}
+                }
+            }
+            match library_portrait {
+                ArtistPortrait::Hidden => {
+                    portraits.suppressed.insert(*person);
+                    continue;
+                }
+                ArtistPortrait::Shown(art, source) => {
+                    portraits.shown.insert(*person, (art, source));
+                    continue;
+                }
+                ArtistPortrait::None => {}
+            }
+        }
+        let own_key = person.to_string();
+        let shown = match person_display(&own_key)? {
+            Some(shown) => Some(shown),
+            None => match (person, &verified_mbid) {
+                (PersonId::Discogs(_), Some(mbid)) => person_display(&format!("{ARTIST}:{mbid}"))?,
+                _ => None,
+            },
+        };
+        if let Some(shown) = shown {
+            portraits.shown.insert(*person, shown);
         }
     }
     Ok(portraits)
@@ -1166,14 +1417,14 @@ pub(crate) fn hide_person(write: &Write<'_>, person: PersonId) -> Result<(), Err
         [person.to_string()],
     )?;
     if hidden > 0 {
-        write.touch(InvalidationSet::ARTWORK);
+        write.touch(InvalidationSet::CREDITS);
     }
     Ok(())
 }
 
 /// The artists that a picture is wanted for: see [`Catalog::artwork_wanted`].
 fn artists_wanted(connection: &Connection, role: ArtworkRole) -> Result<Vec<i64>, Error> {
-    let mut wanted = connection.prepare_cached(
+    let mut wanted = connection.prepare_cached(concat!(
         "SELECT a.id FROM artist a
          LEFT JOIN (
            SELECT s.artist_id, sum(r.plays) AS plays, max(r.added_at_ms) AS added_at_ms
@@ -1183,17 +1434,19 @@ fn artists_wanted(connection: &Connection, role: ArtworkRole) -> Result<Vec<i64>
            AND NOT EXISTS (
              SELECT 1 FROM artwork_display d
              WHERE d.subject_kind = ?1 AND d.entity_id = a.id AND d.override_own = 1)
-           AND (?1 <> 'artist_portrait' OR NOT EXISTS (
-             SELECT 1 FROM artist_image ap WHERE ap.artist_id = a.id AND ap.kind = 'portrait'))
-         ORDER BY coalesce(own.plays, 0) DESC, own.added_at_ms DESC, a.id DESC",
-    )?;
+           AND (?1 <> 'artist_portrait' OR ",
+        folder_portrait!("a.id"),
+        " IS NULL)
+         ORDER BY coalesce(own.plays, 0) DESC, own.added_at_ms DESC, a.id DESC"
+    ))?;
     let wanted = wanted.query_map((role.name(), discography::APPEARS_ON), |row| row.get("id"))?;
     Ok(wanted.collect::<Result<_, _>>()?)
 }
 
 impl Catalog {
     /// Runs `work` as one write of what is stored of these pictures. It says itself where
-    /// that changes which one shows, as [`InvalidationSet::ARTWORK`]. The catalog
+    /// that changes which one shows, as [`InvalidationSet::ARTWORK`] (or
+    /// [`InvalidationSet::CREDITS`] for a credited person's portrait). The catalog
     /// reads none of it, so its revision stays. `None` where `work` found nothing
     /// to change, and nothing is written.
     pub(crate) fn write_artwork(
@@ -1373,7 +1626,7 @@ impl Catalog {
             if hidden == 0 {
                 return Ok(None);
             }
-            write.touch(InvalidationSet::ARTWORK);
+            write.touch(display_invalidation(subject.role));
             Ok(Some(String::new()))
         })?;
         Ok(())
@@ -1495,12 +1748,13 @@ impl Catalog {
                     ),
                     (image, PICKED),
                 )?;
-                let hidden = connection.execute(
-                    "DELETE FROM artwork_display WHERE image_id = ?1 AND override_own = 0",
-                    [image],
+                let mut hide = connection.prepare_cached(
+                    "DELETE FROM artwork_display
+                     WHERE image_id = ?1 AND override_own = 0
+                     RETURNING subject_kind",
                 )?;
-                if hidden > 0 {
-                    write.touch(InvalidationSet::ARTWORK);
+                for kind in hide.query_map([image], |row| row.get::<_, String>("subject_kind"))? {
+                    write.touch(display_invalidation(&kind?));
                 }
                 connection.execute(
                     "UPDATE artwork_offer
@@ -1585,5 +1839,110 @@ impl Catalog {
                 .filter_map(Result::transpose)
                 .collect::<Result<_, _>>()?)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use ritornel_store::{SystemClock, migrate};
+    use rusqlite::StatementStatus;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    use super::*;
+
+    /// Twenty releases and twenty artists, each with a stored answer and a picture.
+    fn pictured() -> Connection {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate::run(&mut connection, migrate::LIBRARY, &SystemClock).unwrap();
+        let rows = "
+            CREATE TEMP TABLE subject AS
+              WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 40)
+              SELECT id, iif(id <= 20, 'release', 'artist') AS kind,
+                     iif(id <= 20, 'album_cover', 'artist_portrait') AS role,
+                     unhex(printf('%032x', id)) AS uuid
+              FROM n;
+            INSERT INTO entity (id, kind, public_uuid, rev) SELECT id, kind, uuid, 1 FROM subject;
+            INSERT INTO release (id, public_uuid, release_group_id, rev)
+              SELECT id, uuid, 1, 1 FROM subject WHERE kind = 'release';
+            INSERT INTO artist (id, public_uuid, rev)
+              SELECT id, uuid, 1 FROM subject WHERE kind = 'artist';
+            INSERT INTO artist_key (key_kind, key_value, artist_id, rev)
+              SELECT 'mbid', printf('00000000-0000-4000-8000-%012x', id), id, 1
+              FROM subject WHERE kind = 'artist';";
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        connection.execute_batch(rows).unwrap();
+        let subjects = (1..=40).map(|id| {
+            let role = if id <= 20 {
+                ArtworkRole::Cover
+            } else {
+                ArtworkRole::Portrait
+            };
+            let subject = SubjectRow { role, id };
+            (id, role.name(), subject.of(&connection).unwrap().key())
+        });
+        for (id, role, key) in subjects {
+            let stored = [
+                "INSERT INTO artwork_lookup (subject_kind, subject_key, entity_id, source, key_kind,
+                   lookup_key, outcome, asked_at_ms, rev)
+                 VALUES (?2, ?3, ?1, 'fake', 'barcode', '1', 'there', 1, 1)",
+                "INSERT INTO artwork_offer (subject_kind, subject_key, entity_id, source, key_kind,
+                   lookup_key, reference, source_order, edition_unsure, cassette_only, status,
+                   updated_at_ms, rev)
+                 VALUES (?2, ?3, ?1, 'fake', 'barcode', '1', 'one', 0, 0, 0, 'pending', 1, 1)",
+                "INSERT INTO artwork_display (subject_kind, subject_key, entity_id, image_id,
+                   source, reference, edition_unsure, shown_at_ms, rev)
+                 VALUES (?2, ?3, ?1, 1, 'fake', 'one', 0, 1, 1)",
+            ];
+            for sql in stored {
+                connection.execute(sql, (id, role, &key)).unwrap();
+            }
+        }
+        connection
+    }
+
+    #[test]
+    fn subjects_are_found_by_key_with_statements_compiled_once() {
+        let mut connection = pictured();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&ran);
+        let tell = move |event: TraceEvent<'_>| {
+            if let TraceEvent::Profile(statement, _) = event {
+                let of = |status| statement.get_status(status);
+                let costs = (
+                    of(StatementStatus::RePrepare),
+                    of(StatementStatus::FullscanStep),
+                );
+                told.lock()
+                    .unwrap()
+                    .push((statement.sql().into_owned(), costs));
+            }
+        };
+        connection
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(tell))
+            .unwrap();
+        for id in 1..=40 {
+            let state = if id <= 20 {
+                album(&connection, id, CoverMatch::default()).unwrap()
+            } else {
+                let role = ArtworkRole::Portrait;
+                SubjectState {
+                    of: SubjectRow { role, id }.of(&connection).unwrap(),
+                    known_by: KnownBy::Artist(None),
+                    own_art: OwnArt::None,
+                }
+            };
+            let record = record_with_links(&connection, state, None).unwrap();
+            assert_eq!(record.answers.len(), 1);
+            assert_eq!(record.ids.len(), usize::from(id > 20));
+        }
+        let ran = ran.lock().unwrap();
+        assert!(ran.len() >= 40 * 2, "{ran:#?}");
+        for (sql, costs) in &*ran {
+            assert_eq!(*costs, (0, 0), "compiled again or scanned: {sql}");
+        }
     }
 }

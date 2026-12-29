@@ -570,9 +570,6 @@ pub enum ConfigError {
     /// A switch's environment variable, named here, is not `1`, `true`,
     /// `0` or `false`.
     Switch(&'static str),
-    /// A `v0.1` environment variable, named first, is set; the second
-    /// replaced it.
-    Renamed(&'static str, &'static str),
 }
 
 impl fmt::Display for ConfigError {
@@ -622,7 +619,6 @@ impl fmt::Display for ConfigError {
             Self::Policy(section, error) => write!(f, "{section} in config.toml: {error}"),
             Self::MusicBrainz(why) => write!(f, "config.toml: musicbrainz.{why}"),
             Self::Switch(variable) => write!(f, "{variable} must be 1, true, 0 or false"),
-            Self::Renamed(old, new) => write!(f, "{old} is no longer read: set {new} instead"),
         }
     }
 }
@@ -642,8 +638,7 @@ impl std::error::Error for ConfigError {
             | Self::CacheBudget(_)
             | Self::VolumeCurve(_)
             | Self::MusicBrainz(_)
-            | Self::Switch(_)
-            | Self::Renamed(..) => None,
+            | Self::Switch(_) => None,
         }
     }
 }
@@ -708,17 +703,6 @@ fn resolve(
         .map_err(ConfigError::File)?
         .unwrap_or_default();
 
-    for (old, new) in [
-        ("RITORNEL_CACHE_SIZE", CACHE_BUDGET_VAR),
-        (
-            "RITORNEL_TRANSCODE_CACHE_SIZE",
-            "RITORNEL_TRANSCODE_CACHE_BUDGET",
-        ),
-    ] {
-        if env(old).is_some() {
-            return Err(ConfigError::Renamed(old, new));
-        }
-    }
     let mut origins = Origins::default();
     let transcode = transcode_settings(flags, &mut file, &mut origins, env)?;
     let log_level = match chosen(
@@ -1450,41 +1434,6 @@ mod tests {
     }
 
     #[test]
-    fn old_cache_size_key_is_refused() {
-        let error = cache_bytes(None, None, Some("cache_size = \"8 GiB\"\n")).unwrap_err();
-        assert!(
-            error.starts_with("config.toml: unknown field `cache_size`"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn old_transcode_cache_size_key_is_refused() {
-        let file = "transcode_cache_size = \"8 GiB\"\n";
-        let error = cache_bytes(None, None, Some(file)).unwrap_err();
-        assert!(
-            error.starts_with("config.toml: unknown field `transcode_cache_size`"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn old_cache_size_variables_stop_the_start() {
-        for (old, new) in [
-            ("RITORNEL_CACHE_SIZE", "RITORNEL_CACHE_BUDGET"),
-            (
-                "RITORNEL_TRANSCODE_CACHE_SIZE",
-                "RITORNEL_TRANSCODE_CACHE_BUDGET",
-            ),
-        ] {
-            let error = resolve(Path::new(ROOT), &Flags::default(), &env(&[(old, "")]), None)
-                .unwrap_err()
-                .to_string();
-            assert_eq!(error, format!("{old} is no longer read: set {new} instead"));
-        }
-    }
-
-    #[test]
     fn the_name_follows_the_same_order_and_is_unset_until_given() {
         const FILE: &str = "name = \"Workbench Speakers\"\n";
         let named = |name: &str| Ok(Some(name.to_owned()));
@@ -1719,12 +1668,12 @@ mod tests {
         let policy = resolved.unwrap().identification.policy().unwrap();
         let names: Vec<_> = policy.steps().map(|step| step.name()).collect();
         assert_eq!(names, ["toc", "disc_id", "file_identifier", "search"]);
-        // No setting has what is found by name attached.
-        let file = "[identification.policy]\nsearch.outcome = \"attach\"";
+        let file = "[identification.policy]\nsearch.outcome = \"ask\"";
         let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
-        let refused = resolved.and_then(|of| of.identification.policy().map(drop));
-        let refused = refused.unwrap_err().to_string();
-        assert!(refused.contains("unknown field `outcome`"), "{refused}");
+        let policy = resolved.unwrap().identification.policy().unwrap();
+        let expected = "search.outcome = \"ask\"".parse().unwrap();
+        assert_eq!(policy, Policy::effective(&expected).unwrap());
+        assert_ne!(policy, Policy::shipped().unwrap());
     }
 
     #[test]

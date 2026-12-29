@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ritornel_domain::identify::{Identifier, is_placeholder_artist};
+pub use ritornel_domain::library::CreditedArtist;
 use ritornel_domain::normalize::normalize;
 use rusqlite::Connection;
 
@@ -24,19 +25,8 @@ pub struct ArtistReader {
     pub is_placeholder: fn(&str) -> bool,
     /// One entry per release artist, including those with no usable ID.
     pub read: fn(&str) -> Vec<CreditedArtist>,
-}
-
-/// An artist of a release as the source credits them.
-#[derive(Debug)]
-pub struct CreditedArtist {
-    /// The credited name.
-    pub name: String,
-    /// The artist's own name, where different.
-    pub own_name: Option<String>,
-    /// Whether the source or the ID marks this as a placeholder.
-    pub placeholder: bool,
-    /// Their MusicBrainz ID, if usable.
-    pub mbid: Option<String>,
+    /// The verified Discogs artist number stored inside an artist-links document.
+    pub read_discogs: fn(&str) -> Option<u64>,
 }
 
 fn identifier(value: String) -> Identifier {
@@ -68,12 +58,13 @@ const PREDECESSORS: &str = "SELECT ?1 UNION ALL
     SELECT entity_id FROM entity_successor WHERE successor_id = ?1 AND kind = 'artist'";
 
 /// Every ID in the tags of an artist and of their predecessors, whichever of them is used.
+/// It is read for thousands in a row: `+?` as in `album` in `artwork_store.rs`.
 pub(crate) fn tagged(db: &Connection, artist: Id) -> Result<Vec<Identifier>, Error> {
     let mut keys = db.prepare_cached(
         "SELECT k.key_value FROM artist a
          LEFT JOIN entity_successor s ON s.successor_id = a.id AND s.kind = 'artist'
          JOIN artist_key k ON k.artist_id IN (a.id, s.entity_id)
-         WHERE a.public_uuid = ?1 AND k.key_kind = 'mbid'",
+         WHERE a.public_uuid = +?1 AND k.key_kind = 'mbid'",
     )?;
     let keys = keys.query_map([artist.as_bytes()], |row| row.get::<_, String>("key_value"))?;
     let ids = keys.map(|value| Ok(Identifier::given(ARTIST, &value?)));

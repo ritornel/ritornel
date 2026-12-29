@@ -12,9 +12,13 @@ use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions, 
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::artist_ids::ArtistReader;
 use crate::artwork_store::{
-    CoverMatch, PersonId, PersonPortraits, StoredLinks, hide_person, person_portraits,
+    ARTIST, CoverMatch, PersonId, PersonPortraits, StoredLinks, artist_links, hide_person,
+    person_portraits,
 };
+use crate::identification::{Releases, public_id};
+use crate::identification_store::{StoredDecision, decision_about};
 use crate::library_store::Write;
 use crate::list::pages::{group_and_release, tracks_of};
 use crate::match_decisions::{by_hand, by_hand_about};
@@ -164,6 +168,10 @@ pub struct Credited {
     /// The albums, the most played first, and of those played alike the one that
     /// came into the library last.
     pub albums: Vec<Matched>,
+    /// The releases that others are only [suggested](StoredDecision::is_held_as_part) to be
+    /// discs of. Nothing is credited by them, but what a release has on each disc is wanted
+    /// to put them together.
+    pub parts: Vec<Matched>,
     /// What those are matched to that are on the wall without a cover, or with only a small
     /// one of their own, where no listener wants it so.
     pub artless: BTreeSet<Identifier>,
@@ -230,6 +238,33 @@ impl From<Summary> for MatchIds {
 pub(crate) fn matches(connection: &Connection) -> Result<BTreeMap<i64, MatchIds>, Error> {
     let matches = cover_matches(connection, SuggestedCovers(false))?.into_iter();
     Ok(matches.map(|(release, of)| (release, of.ids)).collect())
+}
+
+/// What each release is [suggested](StoredDecision::is_held_as_part) to be a disc of,
+/// where that is `wanted`, with what that rests on. A listener has neither refused it nor
+/// chosen another, its files have the disc to the sector whatever was stored as the
+/// reason, and by `stands` it would be attached otherwise.
+pub(crate) fn held_parts(
+    connection: &Connection,
+    stands: impl Fn(&StoredDecision) -> bool,
+    wanted: impl Fn(&MatchIds) -> bool,
+) -> Result<BTreeMap<i64, MatchIds>, Error> {
+    let mut parts = BTreeMap::new();
+    for (row, of) in cover_matches(connection, SuggestedCovers(true))? {
+        if of.is_suggested
+            && wanted(&of.ids)
+            && let Some((decision, _)) = decision_about(connection, row)?
+            && decision.is_held_as_part()
+            && stands(&decision)
+        {
+            let files = Releases::read_of(connection, Some(row))?;
+            let evidence = files.evidence(public_id(connection, row)?);
+            if evidence.is_some_and(|of| of.has_exact_discs()) {
+                parts.insert(row, of.ids);
+            }
+        }
+    }
+    Ok(parts)
 }
 
 /// The same with what is only suggested, where covers are looked for by that.
@@ -306,6 +341,16 @@ fn choice(row: &Row<'_>) -> rusqlite::Result<Option<(String, (Choice, i64))>> {
 /// The columns that `asked` reads.
 const ASKED: &str = "asked_version, outcome, rev";
 
+/// SQL: whether the release `r` is on the wall without a cover, or with only a small one of
+/// its own, where no listener wants it so.
+pub(crate) const IS_ARTLESS: &str = concat!(
+    "(tile_key IS NOT NULL AND (display_image_id IS NULL OR ",
+    small_own_cover!("r"),
+    ") AND NOT EXISTS (
+        SELECT 1 FROM artwork_display d
+        WHERE d.subject_kind = 'album_cover' AND d.entity_id = r.id))"
+);
+
 /// What was asked, by its document.
 fn asked(row: &Row<'_>) -> rusqlite::Result<Asked> {
     let outcome: String = row.get("outcome")?;
@@ -321,6 +366,7 @@ fn asked(row: &Row<'_>) -> rusqlite::Result<Asked> {
 #[derive(Debug)]
 pub struct CreditsSnapshot<'a> {
     connection: &'a Connection,
+    artists: ArtistReader,
 }
 
 impl CreditsSnapshot<'_> {
@@ -374,6 +420,12 @@ impl CreditsSnapshot<'_> {
         }))
     }
 
+    /// What MusicBrainz said of these artists, each by their MusicBrainz ID. Those that
+    /// it was not asked about are left out.
+    pub fn artist_links(&self, mbids: &[&str]) -> Result<BTreeMap<String, StoredLinks>, Error> {
+        artist_links(self.connection, ARTIST, mbids)
+    }
+
     /// The portraits that show for these people. `may_have` says by what MusicBrainz
     /// said that somebody is whether they may have one.
     pub fn portraits(
@@ -381,15 +433,17 @@ impl CreditsSnapshot<'_> {
         people: &BTreeSet<PersonId>,
         may_have: impl Fn(&StoredLinks) -> bool,
     ) -> Result<PersonPortraits, Error> {
-        person_portraits(self.connection, people, may_have)
+        person_portraits(self.connection, self.artists, people, may_have)
     }
 }
 
 impl Catalog {
-    /// The albums that credits are wanted of, and what there is of them.
-    pub fn credited(&self) -> Result<Credited, Error> {
+    /// The albums that credits are wanted of, and what there is of them. `stands` is as for
+    /// [`Catalog::set_parts`].
+    pub fn credited(&self, stands: impl Fn(&StoredDecision) -> bool) -> Result<Credited, Error> {
         self.read_snapshot(|connection| {
             let mut matches = matches(connection)?;
+            let mut held = held_parts(connection, stands, |_| true)?;
             let stored = rows(
                 connection,
                 &format!("SELECT match_scheme, match_value, {CHOICE} FROM credit_album"),
@@ -418,16 +472,10 @@ impl Catalog {
             let sources: BTreeSet<&str> = documents.keys().map(|of| &*of.source).collect();
             let by_plays = rows(
                 connection,
-                concat!(
-                    "SELECT id, public_uuid, display_title,
-                        tile_key IS NOT NULL AND (display_image_id IS NULL OR ",
-                    small_own_cover!("r"),
-                    ") AND NOT EXISTS (
-                          SELECT 1 FROM artwork_display d
-                          WHERE d.subject_kind = 'album_cover' AND d.entity_id = r.id)
-                          AS is_artless
-                 FROM release r
-                 ORDER BY plays DESC, added_at_ms DESC, id DESC"
+                &format!(
+                    "SELECT id, public_uuid, display_title, {IS_ARTLESS} AS is_artless
+                     FROM release r
+                     ORDER BY plays DESC, added_at_ms DESC, id DESC"
                 ),
                 |row| {
                     let of = (Id::from_bytes(row.get(1)?), row.get(2)?);
@@ -436,7 +484,10 @@ impl Catalog {
             )?;
             let mut albums: Vec<Matched> = Vec::new();
             let (mut known, mut artless) = (BTreeSet::new(), BTreeSet::new());
+            let mut parts = Vec::new();
             for (row, of, is_artless) in by_plays {
+                let part = held.remove(&row).and_then(|ids| ids.to().cloned());
+                parts.extend(part.map(|to| (to, of.clone())));
                 let Some(to) = matches.remove(&row).and_then(|ids| ids.to().cloned()) else {
                     continue;
                 };
@@ -448,7 +499,13 @@ impl Catalog {
                     albums.push(album_of(to, of, choices, &documents, &sources));
                 }
             }
+            parts.retain(|(to, _)| known.insert(to.clone()));
+            let parts = parts.into_iter().map(|(to, of)| {
+                let choices = choices.remove(&to).unwrap_or_default();
+                album_of(to, of, choices, &documents, &sources)
+            });
             Ok(Credited {
+                parts: parts.collect(),
                 albums,
                 artless,
                 revisions: list_catalog_revisions(connection)?,
@@ -463,7 +520,13 @@ impl Catalog {
         &self,
         work: impl FnOnce(&CreditsSnapshot<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        self.read_snapshot(|connection| work(&CreditsSnapshot { connection }))
+        let artists = self.artwork.artists;
+        self.read_snapshot(|connection| {
+            work(&CreditsSnapshot {
+                connection,
+                artists,
+            })
+        })
     }
 
     /// [`CreditsSnapshot::evidence`], of the library as it is now.
@@ -477,10 +540,17 @@ impl Catalog {
         self.credits_snapshot(|at| at.evidence(album, automatic_lookups, sources, links))
     }
 
-    /// Whether any release of the library is matched to this one.
-    pub fn is_matched_to(&self, to: &Identifier) -> Result<bool, Error> {
+    /// Whether any release of the library is matched to this one, or suggested to be a
+    /// disc of it. `stands` is as for [`Catalog::set_parts`].
+    pub fn is_matched_to(
+        &self,
+        to: &Identifier,
+        stands: impl Fn(&StoredDecision) -> bool,
+    ) -> Result<bool, Error> {
         self.read_snapshot(|connection| {
-            Ok(matches(connection)?.values().any(|of| of.to() == Some(to)))
+            let is_it = |of: &MatchIds| of.to() == Some(to);
+            Ok(matches(connection)?.values().any(is_it)
+                || !held_parts(connection, stands, is_it)?.is_empty())
         })
     }
 

@@ -268,15 +268,6 @@ impl Core {
                     outcome,
                 })
                 .collect();
-            let unknown = |item: &TranscodeItem| match &item.outcome {
-                TranscodeOutcome::Blocked { reason } => !reason.is_known(),
-                _ => false,
-            };
-            if items.iter().any(unknown) {
-                return Err(
-                    Error::Corrupt("a reason this server does not know is not kept").into(),
-                );
-            }
             progress.step = 1;
             progress.checkpoint_json = Some(serde_json::to_string(&items).map_err(Error::Json)?);
             self.with_stores(|stores| stores.server().save_progress(job.id, progress))

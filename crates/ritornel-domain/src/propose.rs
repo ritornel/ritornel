@@ -756,11 +756,7 @@ pub fn proposal_id(kind: &str, anchor: Option<&[u8; 16]>) -> [u8; 16] {
     hash.update(kind.as_bytes());
     hash.update([0]);
     hash.update(anchor.copied().unwrap_or_default());
-    let digest = hash.finalize();
-    let mut id = [0u8; 16];
-    for (to, from) in id.iter_mut().zip(digest.iter()) {
-        *to = *from;
-    }
+    let [id @ .., _, _, _, _]: [u8; 20] = hash.finalize().into();
     id
 }
 

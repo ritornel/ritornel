@@ -1,6 +1,7 @@
 use super::*;
 
 mod compare;
+mod review;
 mod search;
 mod tiers;
 
@@ -68,6 +69,7 @@ fn release(count: usize) -> Candidate {
         artists: texts(&[MOSS]),
         tracks: tracks
             .map(|(place, title)| CandidateTrack {
+                artists: Vec::new(),
                 hidden: false,
                 title: (*title).to_owned(),
                 length_ms: length(place),
@@ -75,12 +77,17 @@ fn release(count: usize) -> Candidate {
             .collect(),
         media: Vec::new(),
         edition_track_count: None,
+        composers: Vec::new(),
+        non_audio: Vec::new(),
+        barcode: None,
+        relaxed: false,
     }
 }
 
 /// A track that is none of the files.
 fn extra(place: usize) -> CandidateTrack {
     CandidateTrack {
+        artists: Vec::new(),
         hidden: false,
         title: "Weather Report".to_owned(),
         length_ms: length(place),
@@ -662,6 +669,7 @@ fn summary_counts_the_numbered_tracks() {
     candidate.tracks.insert(
         0,
         CandidateTrack {
+            artists: Vec::new(),
             hidden: true,
             ..extra(9)
         },
@@ -813,6 +821,54 @@ fn says(album: &str, edition: &str) -> Result<(String, String), Unmatched> {
     Ok((album.to_owned(), edition.to_owned()))
 }
 
+/// The files of each of these places of an album of ten.
+fn parts(of: &[&[usize]]) -> Vec<Album> {
+    let all = files(10);
+    let part = |places: &&[usize]| Album {
+        files: places.iter().map(|at| all.files[*at].clone()).collect(),
+        ..all.clone()
+    };
+    of.iter().map(part).collect()
+}
+
+#[test]
+fn sets_of_files_are_the_media_they_fit_together() {
+    let policy = policy("");
+    let on = |parts: &[Album], media: &[usize]| {
+        let release = Candidate {
+            media: media.to_vec(),
+            ..release(10)
+        };
+        joint_media(parts, &release, policy.limits())
+    };
+    let (main, bonus): (&[usize], &[usize]) = (&[0, 1, 2, 3, 4, 5, 6], &[7, 8, 9]);
+    assert_eq!(on(&parts(&[main, bonus]), &[7, 3]), Some(vec![0, 1]));
+    assert_eq!(on(&parts(&[bonus, main]), &[7, 3]), Some(vec![1, 0]));
+    // Two of three media, and a medium with nothing to hear.
+    let three: [&[usize]; 2] = [&[0, 1, 2], &[7, 8, 9]];
+    assert_eq!(on(&parts(&three), &[3, 4, 3]), Some(vec![0, 2]));
+    assert_eq!(on(&parts(&[main, bonus]), &[7, 0, 3]), Some(vec![0, 2]));
+    // A bonus disc with a title of its own is known by the first disc's.
+    let mut named = parts(&[main, bonus]);
+    named[1].names = texts(&["Copper Hours"]);
+    assert_eq!(on(&named, &[7, 3]), Some(vec![0, 1]));
+
+    // Divided otherwise, one disc twice, a disc with a track missing, a release of
+    // one medium or of media that are not known, and a set alone.
+    assert_eq!(on(&parts(&[main, bonus]), &[5, 5]), None);
+    assert_eq!(on(&parts(&[main, main]), &[7, 3]), None);
+    assert_eq!(on(&parts(&[main, &[7, 8]]), &[7, 3]), None);
+    assert_eq!(on(&parts(&[main, bonus]), &[10]), None);
+    assert_eq!(on(&parts(&[main, bonus]), &[]), None);
+    assert_eq!(on(&parts(&[main]), &[7, 3]), None);
+    // Other names altogether.
+    let mut other = parts(&[main, bonus]);
+    for part in &mut other {
+        part.names = texts(&["Copper Hours"]);
+    }
+    assert_eq!(on(&other, &[7, 3]), None);
+}
+
 #[test]
 fn release_that_does_not_fit_is_none_of_a_discs() {
     let one = on_disc(("5", "a", None));
@@ -876,9 +932,9 @@ fn edition_is_told_of_in_one_way() {
         (|of| of.version_notes.push("Live".to_owned()), Err(Unusable)),
         (|of| of.tracks[3].length_ms = length(4), Err(Unusable)),
         (|of| of.media = vec![3, 1], Err(Unusable)),
+        (|of| of.formats = texts(&["CD"]), Err(Unusable)),
         // What is only shown does not contradict it.
         (|of| of.country = Some("JP".to_owned()), Ok(())),
-        (|of| of.formats = texts(&["CD"]), Ok(())),
         (|of| of.link = Some(String::new()), Ok(())),
     ];
     for (change, expected) in changes {
@@ -998,7 +1054,14 @@ fn files_tell_enough_or_none_is_asked_for() {
             Step::FileIdentifier(_) => Ok(()),
             _ => Err(Misfit::TooFewFiles),
         };
-        assert_eq!(tells(&files(2)), short);
+        assert_eq!(
+            tells(&files(2)),
+            if matches!(step, Step::DiscId(_)) {
+                Ok(())
+            } else {
+                short
+            }
+        );
         assert_eq!(tells(&files(1)), short);
         let mut album = files(3);
         album.files[1].length_ms = None;

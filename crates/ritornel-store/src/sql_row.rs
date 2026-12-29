@@ -167,103 +167,36 @@ macro_rules! sql_row {
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident {
-            $($body:tt)*
+            $( $(#[$fmeta:meta])* $fvis:vis $fname:ident : $fty:ty $(= $expr:expr)? ),+ $(,)?
         }
-    ) => {
-        $crate::sql_row!(@parse
-            [$(#[$meta])*] [$vis] [$name]
-            []
-            $($body)*
-        );
-    };
-
-    (
-        @parse
-        [$($meta:tt)*] [$vis:vis] [$name:ident]
-        [$($parsed:tt)*]
-        $(#[$fmeta:meta])* $fvis:vis $fname:ident : $fty:ty = $expr:expr , $($rest:tt)*
-    ) => {
-        $crate::sql_row!(@parse
-            [$($meta)*] [$vis] [$name]
-            [$($parsed)* ($(#[$fmeta])* $fvis $fname : $fty = $expr)]
-            $($rest)*
-        );
-    };
-    (
-        @parse
-        [$($meta:tt)*] [$vis:vis] [$name:ident]
-        [$($parsed:tt)*]
-        $(#[$fmeta:meta])* $fvis:vis $fname:ident : $fty:ty = $expr:expr
-    ) => {
-        $crate::sql_row!(@emit
-            [$($meta)*] [$vis] [$name]
-            [$($parsed)* ($(#[$fmeta])* $fvis $fname : $fty = $expr)]
-        );
-    };
-
-    (
-        @parse
-        [$($meta:tt)*] [$vis:vis] [$name:ident]
-        [$($parsed:tt)*]
-        $(#[$fmeta:meta])* $fvis:vis $fname:ident : $fty:ty , $($rest:tt)*
-    ) => {
-        $crate::sql_row!(@parse
-            [$($meta)*] [$vis] [$name]
-            [$($parsed)* ($(#[$fmeta])* $fvis $fname : $fty = stringify!($fname))]
-            $($rest)*
-        );
-    };
-    (
-        @parse
-        [$($meta:tt)*] [$vis:vis] [$name:ident]
-        [$($parsed:tt)*]
-        $(#[$fmeta:meta])* $fvis:vis $fname:ident : $fty:ty
-    ) => {
-        $crate::sql_row!(@emit
-            [$($meta)*] [$vis] [$name]
-            [$($parsed)* ($(#[$fmeta])* $fvis $fname : $fty = stringify!($fname))]
-        );
-    };
-
-    (
-        @parse
-        [$($meta:tt)*] [$vis:vis] [$name:ident]
-        [$($parsed:tt)*]
-    ) => {
-        $crate::sql_row!(@emit
-            [$($meta)*] [$vis] [$name]
-            [$($parsed)*]
-        );
-    };
-
-    (@join $first:expr $(, $rest:expr)*) => {
-        concat!($first $(, ", ", $rest)*)
-    };
-
-    (
-        @emit
-        [$(#[$meta:meta])*] [$vis:vis] [$name:ident]
-        [ $( ( $(#[$fmeta:meta])* $fvis:vis $fname:ident : $fty:ty = $expr:expr ) )+ ]
     ) => {
         $(#[$meta])*
         $vis struct $name {
             $(
                 $(#[$fmeta])*
                 $fvis $fname: $fty,
-            )*
+            )+
         }
 
         impl $crate::sql_row::SelectSpec for $name {
-            const COLUMNS: &'static str = $crate::sql_row!(@join $($expr),+);
+            const COLUMNS: &'static str =
+                $crate::sql_row!(@join $($crate::sql_row!(@column $fname $(= $expr)?)),+);
             const COLUMN_COUNT: usize = 0usize $( + { let _ = stringify!($fname); 1usize } )+;
 
             fn decode(row: &$crate::rusqlite::Row<'_>) -> $crate::rusqlite::Result<Self> {
                 let mut cursor = $crate::sql_row::RowCursor::new(row, Self::COLUMN_COUNT)?;
                 Ok(Self {
-                    $( $fname: cursor.next_col()?, )*
+                    $( $fname: cursor.next_col()?, )+
                 })
             }
         }
+    };
+
+    (@column $fname:ident) => { stringify!($fname) };
+    (@column $fname:ident = $expr:expr) => { $expr };
+
+    (@join $first:expr $(, $rest:expr)*) => {
+        concat!($first $(, ", ", $rest)*)
     };
 }
 

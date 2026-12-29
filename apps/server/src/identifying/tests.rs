@@ -281,21 +281,7 @@ impl Rig {
 
     /// Has the running worker scan the folder again, to its end.
     async fn rescan(&self) {
-        let sources = self.call("sources.list", json!({}));
-        let command = CommandId::from(ritornel_engine::new_id(1, &OsEntropy).unwrap());
-        let params = json!({"commandId": command, "sourceId": sources["sources"][0]["sourceId"]});
-        let started = self.call("library.scan", params);
-        let job = started["job"]["jobId"].as_str().unwrap();
-        let id: ritornel_contract::JobId = job.parse().unwrap();
-        until("scanned", || {
-            let job = self
-                .core
-                .with_stores(|stores| stores.server().job(id.into()).unwrap());
-            let job = job.flatten().unwrap();
-            assert_ne!(job.state, JobState::Failed, "{:?}", job.error);
-            job.state == JobState::Succeeded && !self.core.is_scanning()
-        })
-        .await;
+        rescan(&self.core, |method, params| self.call(method, params)).await;
     }
 
     fn folder(&self) -> std::path::PathBuf {
@@ -316,6 +302,23 @@ impl Rig {
             .unwrap();
         self.scratch
     }
+}
+
+/// Has the running worker of this core scan its only folder again, to its end.
+pub(crate) async fn rescan(core: &Core, call: impl Fn(&str, Value) -> Value) {
+    let sources = call("sources.list", json!({}));
+    let command = CommandId::from(ritornel_engine::new_id(1, &OsEntropy).unwrap());
+    let params = json!({"commandId": command, "sourceId": sources["sources"][0]["sourceId"]});
+    let started = call("library.scan", params);
+    let job = started["job"]["jobId"].as_str().unwrap();
+    let id: ritornel_contract::JobId = job.parse().unwrap();
+    until("scanned", || {
+        let job = core.with_stores(|stores| stores.server().job(id.into()).unwrap());
+        let job = job.flatten().unwrap();
+        assert_ne!(job.state, JobState::Failed, "{:?}", job.error);
+        job.state == JobState::Succeeded && !core.is_scanning()
+    })
+    .await;
 }
 
 /// Opens the databases of a core that has ended again, for one that is yet to
@@ -352,21 +355,25 @@ pub(crate) fn reopened(
 }
 
 /// Waits until nothing is asked for a stage, nor about to be.
-pub(crate) async fn idle(core: &Arc<Core>) {
-    let is_quiet = || {
-        let looked = *core.in_flight_rx().borrow();
-        let is_stored = core.identifying().stores_at(true).is_none()
-            || lock(&core.identifying().decided).retry_at.is_some()
-            || core.is_scanning();
-        looked == 0 && is_stored && core.providers().gates().values().all(|gate| gate.is_idle())
-    };
-    let mut looks = 0;
-    // The first look has it take up what it was woken for.
-    while looks < 2 {
-        until("idle", is_quiet).await;
-        pass_time(core, Duration::ZERO).await;
-        looks = if is_quiet() { looks + 1 } else { 0 };
-    }
+pub(crate) async fn idle(core: &Core) {
+    wait_for_plan(core, true).await;
+}
+
+/// A held request can span a clock jump, but must finish before the rig settles.
+async fn wait_for_plan(core: &Core, require_idle: bool) {
+    let mut waiting = core.reconciler().waiting.subscribe();
+    let ready = waiting.wait_for(|plan| {
+        plan.as_ref().is_some_and(|plan| {
+            (!require_idle || plan.idle)
+                && !plan.wakes.has_changed().unwrap()
+                && !plan.looks.has_changed().unwrap()
+                && plan.again.is_none_or(|at| at > Instant::now())
+        })
+    });
+    tokio::time::timeout(WAIT, ready)
+        .await
+        .expect("reconciler never finished planning")
+        .unwrap();
 }
 
 /// When it is this time by the clock of the machine, by that of the timers.
@@ -375,18 +382,14 @@ fn at_ms(at_ms: i64) -> Instant {
     Instant::now() + Duration::from_millis(ahead.max(0).unsigned_abs())
 }
 
-/// Lets `time` pass while the reconciler waits and nothing is under way.
+/// Advance only after the reconciler has finished planning. Resume before waiting
+/// for the next plan so Tokio cannot skip ahead to a second deadline.
 pub(crate) async fn pass_time(core: &Core, time: Duration) {
-    let looked = core.in_flight_rx();
-    until("rested", || *looked.borrow() == 0).await;
+    wait_for_plan(core, false).await;
     tokio::time::pause();
-    // sleep: on the paused clock, which passes only once the reconciler waits for its next
-    // turn, so that it has looked at all it was woken for.
-    tokio::time::sleep(Duration::from_millis(1)).await;
     tokio::time::advance(time).await;
-    // sleep: the same, so that what the time has woken has begun.
-    tokio::time::sleep(Duration::from_millis(1)).await;
     tokio::time::resume();
+    wait_for_plan(core, false).await;
 }
 
 /// Looks until `done`, and says what never happened.
@@ -461,6 +464,18 @@ async fn tie_and_nothing_are_not_asked_about_again() {
             (decision.outcome, decision.reason.as_deref()),
             (outcome, reason)
         );
+        if outcome == DecisionOutcome::Tie {
+            let list = rig.call("identification.list", json!({}));
+            let id = &list["identifications"][0]["releaseId"];
+            let compare = rig.call("identification.compare", json!({"releaseId":id}));
+            let candidates = compare["comparisons"].as_array().unwrap();
+            assert_eq!(candidates.len(), 2);
+            assert!(
+                candidates
+                    .iter()
+                    .all(|of| of["rows"].as_array().unwrap().len() == 3)
+            );
+        }
         let asked = rig.asked();
         // Nor by the next run of the server, which looks at it all again.
         rig.crash().await;
@@ -485,7 +500,7 @@ async fn nothing_is_asked_with_lookups_off() {
 }
 
 #[tokio::test]
-async fn name_search_skips_toc_suggestions_on_scan_and_upgrade() {
+async fn upgrade_rechecks_toc_suggestions_before_searching_by_name() {
     let previous = "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf";
     for count in [1, 0] {
         let mut rig = Rig::new("search.on = true");
@@ -511,6 +526,10 @@ async fn name_search_skips_toc_suggestions_on_scan_and_upgrade() {
         rig.crash().await;
         let read = rig.read();
         let (id, evidence) = &read.releases[0];
+        if count == 1 {
+            assert_eq!(decision.outcome, DecisionOutcome::Attached);
+            decision.outcome = DecisionOutcome::Suggested;
+        }
         decision.versions.policy = previous.to_owned();
         decision.evidence = evidence.hashes_for(previous).unwrap();
         let stored = Arc::new(BTreeMap::from([(*id, decision)]));
@@ -519,12 +538,10 @@ async fn name_search_skips_toc_suggestions_on_scan_and_upgrade() {
             .with_library(|_, db| db.store_decisions(read.mark, stored));
         assert!(wrote.unwrap().unwrap());
         rig.start();
-        if count == 0 {
-            rig.settled().await;
-            assert_eq!(rig.asked(), [requests.clone(), requests].concat());
-        } else {
-            rig.look_again().await;
-            assert_eq!(rig.asked(), requests);
+        rig.settled().await;
+        assert_eq!(rig.asked(), [requests.clone(), requests].concat());
+        if count == 1 {
+            assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
         }
         rig.stop().await;
     }
@@ -571,8 +588,7 @@ async fn failure_holds_back_no_other_files() {
     rig.stop().await;
 }
 
-/// On a paused clock, which moves once every task waits, so that the hour is
-/// over at once. No request is under way then: the first has failed.
+/// Only the timer wakes the reconciler once the first request has failed.
 #[tokio::test]
 async fn timer_tries_again_what_failed_after_an_hour() {
     let mut rig = Rig::new("");
@@ -614,19 +630,8 @@ async fn service_that_is_down_is_left_alone() {
 }
 
 impl Rig {
-    /// Lets `time` pass while the task waits and nothing is under way.
     async fn pass_time(&self, time: Duration) {
-        let looked = self.core.in_flight_rx();
-        until("rested", || *looked.borrow() == 0).await;
-        tokio::time::pause();
-        // sleep: on the paused clock, which passes only once the task waits
-        // for its next turn, so that it has looked at all it was woken for.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        tokio::time::advance(time).await;
-        // sleep: the same, so that what the time has woken has started its
-        // job, or has none to start.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        tokio::time::resume();
+        pass_time(&self.core, time).await;
     }
 }
 
@@ -640,7 +645,6 @@ async fn releases_left_by_a_refusing_service_are_tried_each_hour() {
     }
     rig.start();
     let hour = Duration::from_secs(3_601);
-    rig.settled().await;
     rig.settled().await;
     let mut asked = rig.asked().len();
     for _ in 1..=3 {
@@ -791,10 +795,12 @@ async fn retag_that_does_not_fit_withdraws_the_match() {
     write_disc_as(&rig.folder(), "Copper Hours");
     rig.rescan().await;
     until("withdrawn", || rig.stored().is_empty()).await;
-    // It is pending again.
+    // A fresh lookup finds just one difference.
     rig.restart(true).await;
     rig.settled().await;
-    assert_eq!(rig.only().outcome, DecisionOutcome::Nothing);
+    let decision = rig.only();
+    assert_eq!(decision.outcome, DecisionOutcome::Suggested);
+    assert_eq!(decision.reason.as_deref(), Some("album"));
     assert_eq!(rig.asked().len(), 2);
     rig.stop().await;
 }
@@ -1007,11 +1013,10 @@ async fn only_the_decisions_are_written() {
         .filter(|(before, after)| before != after)
         .map(|(_, after)| after.0.as_str())
         .collect();
-    // The library's own count of its writes, and the log of them.
-    assert_eq!(
-        changed,
-        ["library_meta", "library_revision", "release_identification"]
-    );
+    // The library's own count of its writes, the log of them, and how far artists and
+    // albums were joined.
+    let own = ["library_meta", "library_revision", "library_setting"];
+    assert_eq!(changed, [&own[..], &["release_identification"]].concat());
     assert_eq!(shown(&rig), albums);
     rig.stop().await;
 }
@@ -1659,7 +1664,7 @@ impl Rig {
         for _ in 0..3 {
             for stage in stages {
                 self.core.reconciler().wake(*stage);
-                self.pass_time(Duration::ZERO).await;
+                wait_for_plan(&self.core, false).await;
             }
         }
     }
@@ -1975,7 +1980,7 @@ async fn list_says_what_was_decided_a_page_at_a_time() {
                 "edition": {"scheme": "musicbrainz:release",
                             "value": "00000000-0000-4000-8000-0000000000c1"},
                 "title": "Tin Weather", "artist": "Moss Arcade", "year": 2004,
-                "country": "XW", "formats": ["CD"], "trackCount": 3,
+                "formats": [], "trackCount": 3,
                 "link": "https://musicbrainz.org/release/00000000-0000-4000-8000-0000000000c1",
             },
             "tied": [], "dormantChoices": [], "moreDormantChoices": 0,

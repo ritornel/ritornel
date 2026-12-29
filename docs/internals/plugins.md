@@ -62,7 +62,7 @@ One loop in the server (`apps/server/src/reconciler.rs`) has all of it asked. It
 - **A lane for each service in each stage.** One lane does one thing after another. A service that is slow or left alone keeps no other waiting, and [the shared client](#the-shared-client) decides between the lanes that ask it.
 - **A need is checked twice.** Before anything is sent, the lane looks whether it still stands, as another answer may have met it. Before what came is stored, it is checked that the subject still has the same input, in the transaction that writes it or under the lock that the next check takes.
 - **Reads are shared.** While a release is on its way, whoever else wants it waits for the same request (`SharedReads`), unless theirs is more urgent. Each makes its own use of the reply. The request ends once nobody waits for it any more, whoever was first. A listener who waits has one of their own, which goes first and is given up after 20 seconds.
-- **What failed is tried again in an hour** (`RETRY_AFTER`), after all that did not fail. The failure is kept by the whole `Need` in `provider_attempt`, so a restart asks no sooner, and a subject whose input has changed is asked about at once. The server reads the failures as it opens, before anything is asked. An answer removes the failure, also one that there is nothing. The first of several failures alike is logged as a warning, without what it was about.
+- **What failed is tried again in an hour** (`RETRY_AFTER`), after all that did not fail. The failure is kept by the whole `Need` in `provider_attempt`, so a restart asks no sooner, and a subject whose input has changed is asked about at once. For MusicBrainz the stored key also includes a hash of the [configured origin](identification.md#the-musicbrainz-server). The server reads the failures as it opens, before anything is asked. An answer removes the failure, also one that there is nothing. The first of several failures alike is logged as a warning, without what it was about.
 - **A service that gives no usable answer to five requests in a row is left alone for an hour,** whoever asked (`Availability`). Every usable answer starts the count again. A pause, a refused credential and a rest that the service asks for stop it as well. All but the refusal survive a restart. What a cooldown stops has not failed, and is asked for when that ends.
 - **No album is identified and no picture is looked for while a scan runs,** as the scan has yet to say what there is. Credits go on, as they go by matches that stand.
 
@@ -167,7 +167,7 @@ The server stores each reply as it is read (["What is stored" in `docs/internals
 - **Version notes:** the group's secondary types, such as `Live`.
 - **Disambiguation:** the release's own, where it has one.
 
-`MusicBrainz::subject_links` asks about an artist by their MusicBrainz ID, within the same limits. It says what they are (`SubjectKind`: a person, a group, something else, or not stated) and gives their Wikidata item and their number at Discogs, by which those services can be asked for pictures. A link that has ended is passed over, and the first of a kind is taken.
+`SubjectSource::links` asks MusicBrainz about an artist by their MusicBrainz ID, within the same limits. It says what they are (`SubjectKind`: a person, a group, something else, or not stated) and gives their Wikidata item and their number at Discogs, by which those services can be asked for pictures. A link that has ended is passed over, and the first of a kind is taken.
 
 #### Discogs
 
@@ -226,7 +226,7 @@ Requests are 3.2 seconds apart, as Apple takes about 20 a minute. It refuses wit
 
 The pictures are those of the release's stored credits (`ReleaseCredits::details`), so no request is made. The offer is the picture that Discogs marks as the main one, or the first where it marks none. Discogs does not say which picture is of the front. The release to read is the one that MusicBrainz links to and that credits found to be the same album (`Choice::linked`, see ["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). An album that is linked to a master alone has no such release.
 
-An artist's pictures are asked for by their Discogs ID, which is the only key that `takes` accepts. The credit links to the artist that the reply names, which is another than was asked for where Discogs merged the two, and to the one asked for where the reply names none.
+An artist's pictures are asked for by their Discogs ID, which is the only key that `takes` accepts. `offers` distinguishes an HTTP 404 (`EmptyOffers::NotFound`) from an existing artist with no images (`EmptyOffers::NoPictures`) as negative lookup outcomes without treating 404 as a transient failure. The credit links to the artist that the reply names, which is another than was asked for where Discogs merged the two, and to the one asked for where the reply names none.
 
 #### Fanart.tv
 
@@ -238,9 +238,10 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 
 #### Wikimedia Commons
 
-`Wikimedia` asks Wikidata for the pictures of an item (`P18`) and Commons about each file, five at most. The two clients share one quota bucket with half a second between requests. Neither takes a key.
+`Wikimedia` asks Wikidata for the pictures of an item (`P18`) and, when `offers` receives a known `SubjectKind::Person` or `SubjectKind::Group`, checks `P31` (`instance of`) before asking Commons about each file, five at most. The two clients share one quota bucket with half a second between requests. Neither takes a key.
 
-- **Which files:** those of the preferred rank, or else those of the normal one, and never a deprecated one. A value that cannot be a file's name is passed over before the ranks are compared.
+- **Entity-type guard:** Direct Wikidata `P31` (`instance of`) claims — preferring `preferred`-rank statements over `normal`-rank ones and ignoring `deprecated` statements — classify an item as `SubjectKind::Person` (`Q5` human without a group/organization class), `SubjectKind::Group` (canonical musical group, ensemble, band, orchestra, choir, or organization classes without `Q5`), or `SubjectKind::Unknown` when absent or ambiguous. When the subject's known `SubjectKind` explicitly conflicts with the Wikidata item's kind, `offers` rejects the item with `EmptyOffers::KindMismatch` without querying Commons so the lookup falls through to the next source. Ambiguous or unknown items are not rejected.
+- **Which files:** those of the preferred rank, or else those of the normal one, and never a deprecated one. A value that cannot be a file's name is passed over before the ranks are compared. `no-such-entity` returns `EmptyOffers::NotFound`.
 - **Only JPEG and PNG files** are offered, as nothing else decodes. The address is that of a copy 1,280 pixels wide, or of the file itself where it is no wider.
 - **A header** is a file at least 1,280 pixels wide and at least 1.3 times as wide as it is high.
 - **The credit** is read from the HTML that Commons gives (`credit.rs`), without comments, tags and elements that a page would not show.
@@ -279,7 +280,7 @@ Portraits, headers and the portraits of people that an album credits have a poli
 | Rule | Asked by | Portrait | Header | Somebody credited |
 |---|---|---|---|---|
 | `fanarttv.artist` | The artist's MusicBrainz ID | First, with the next | First | Never |
-| `theaudiodb.artist` | The same | First, with the one before | Second | Last |
+| `theaudiodb.artist` | The same | First, with the one before | Second | Never |
 | `wikimedia.wikidata` | The Wikidata item that MusicBrainz links to | Second | Third | First |
 | `discogs.linked_artist` | The Discogs artist that MusicBrainz links to, or that a credit names whom only Discogs knows | Last | Never, as it has none | Second |
 
@@ -294,7 +295,7 @@ Portraits, headers and the portraits of people that an album credits have a poli
 - **Without a credential.** No picture request carries one, wherever it goes. Nor does any other request that is redirected to one of these hosts.
 - **At the source's pace.** It takes its turns from the same gate as the source's other requests, rests when they do, and is sent again as they are. Discogs has one gate for credits and pictures.
 - **Of 20 MiB at most.** One whose `Content-Length` is larger is refused before any of it is read, and one without that header as soon as more has come.
-- **What came is not taken for a picture.** A `Download` does not give its bytes. `Download::decode` does, once they have decoded as a JPEG or a PNG of no more than 8,192 pixels a side and 64 MiB in memory, which is what the library's own covers may have. Its width and height are those of the picture as it is shown, turned as its EXIF says. Decoding takes a while, so it is left to the caller, who can do it off the async workers.
+- **What came is not taken for a picture.** A `Download` does not give its bytes. `Download::decode` does, once they have decoded as a JPEG or a PNG of no more than 8,192 pixels a side and 64 MiB in memory, which is what the library's own covers may have. Decoding takes a while, so it is left to the caller, who can do it off the async workers.
 
 #### Switches
 
@@ -357,7 +358,7 @@ Each `DiscRelease` has the release's ID and its album's, by which its other pres
 
 `ritornel-musicbrainz` sends the disc lookup that its `Catalogue` sends, with every page of a long answer, and nothing for each release. `read_disc` reads the reply with no network and no clock, and `reader_version` goes up when it would read the same reply differently. A reply without a field that it reads is a failure, and never a release that says less, and so is one with a release or an album whose ID is no MusicBrainz ID. IDs are read in lower case. For a disc, as for a release, only MusicBrainz's own `Not Found` means that it has none: any other 404 is a failure. For a table of contents it sends the same lookup with `toc` in place of the ID, over media of every format and without CD stubs. MusicBrainz compares track lengths and can report a `release-count` that grows with the offset. `read_close` reads one page. The client advances by the number returned and accepts only distinct releases, the requested offset and a non-decreasing count. A page may be short, but cannot exceed the page size or count, or be empty with more to fetch. A full page of 25 can reach the count even when more releases follow. The client asks again until a shorter page reaches the count. If the last release fills a page, the next page is empty. If the 100-page or 16 MiB limit cuts the lookup short, the complete pages already read are returned with `complete: false`. An oversized first page or a malformed reply is a failure. A table of contents that no CD can have is refused before anything is sent. What `ritornel-domain` reads from the same reply for corrections (`read_disc_reply`) is apart from it.
 
-An `AlbumSource` answers with one request each. A search tells of each release (`FoundRelease`) its album, title, artists, year, kinds and number of tracks, and no track. `album_releases` gives editions as `DiscRelease`s, none of whose media is a disc that was asked about, and `AlbumReleases::count` says how many there are in all, as one request may not give every one. MusicBrainz's search is a query of the names as phrases, with every character that its query language uses escaped.
+An `AlbumSource` makes one request per page. `SearchPage` carries the offset, advertised total and raw hit count so the engine can account for entries without a release group. A search tells of each release (`FoundRelease`) its album, title, artists, year, kinds and number of tracks, and no track. `album_releases` gives editions as `DiscRelease`s, none of whose media is a disc that was asked about, and `AlbumReleases::count` says how many there are in all, as one request may not give every one. MusicBrainz's search is a query of the names as phrases, with every character that its query language uses escaped.
 
 ## Shipped crates and Cargo features
 

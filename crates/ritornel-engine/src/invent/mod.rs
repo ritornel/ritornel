@@ -345,7 +345,6 @@ fn plan_library(plan: &Plan) -> (Vec<Artist>, Vec<Album>) {
     let mut rng = Rng::new(plan.seed);
     let mut artists = Vec::new();
     let mut albums = Vec::new();
-    let year_ms: i64 = 365 * 86_400_000;
     let mut taken = std::collections::HashSet::new();
     while albums.len() < plan.albums {
         // Two made-up acts of one name would be one artist, so a name that
@@ -376,11 +375,11 @@ fn plan_library(plan: &Plan) -> (Vec<Artist>, Vec<Album>) {
             if albums.len() >= plan.albums {
                 break;
             }
-            albums.push(plan_album(&mut rng, Some(artist), debut, plan, year_ms));
+            albums.push(plan_album(&mut rng, Some(artist), debut, plan));
         }
         // Now and then, a compilation of several artists.
         if rng.chance(0.03) && albums.len() < plan.albums && artists.len() > 3 {
-            let mut album = plan_album(&mut rng, None, 1975, plan, year_ms);
+            let mut album = plan_album(&mut rng, None, 1975, plan);
             let count = artists.len() as u64;
             for recording in &mut album.recordings {
                 recording.2 = usize::try_from(rng.below(count)).ok();
@@ -391,13 +390,7 @@ fn plan_library(plan: &Plan) -> (Vec<Artist>, Vec<Album>) {
     (artists, albums)
 }
 
-fn plan_album(
-    rng: &mut Rng,
-    artist: Option<usize>,
-    debut: i64,
-    plan: &Plan,
-    year_ms: i64,
-) -> Album {
+fn plan_album(rng: &mut Rng, artist: Option<usize>, debut: i64, plan: &Plan) -> Album {
     let kind = match rng.below(100) {
         0..=77 => Kind::Album,
         78..=89 => Kind::Ep,
@@ -466,7 +459,7 @@ fn plan_album(
         i64::try_from(rng.below(6 * 86_400_000)).unwrap_or_default()
     } else {
         let spread = rng.float().powi(2) * 10.0;
-        (spread * year_ms as f32) as i64
+        (spread * (365_i64 * 86_400_000) as f32) as i64
     };
     let (low, high) = plan.cover_sides;
     let cover = (!rng.chance(0.06)).then(|| {
@@ -1206,10 +1199,11 @@ impl<'a> Statements<'a> {
                     payload_zstd, audio_asset_id, observed_at_ms, rev, container)
                  VALUES (?1, ?2, 1, ?3, zstd_compress(?4), ?5, ?6, ?7, ?8)")?,
             source_item_facts: connection.prepare(
+                // Its tags hold no ReplayGain, so it counts as read.
                 "INSERT INTO source_item_facts
                    (revision_id, extractor_version, claims_json, has_mbid,
-                    has_original_date_year, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    has_original_date_year, rev, gain_read)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
             )?,
             placement: connection.prepare(
                 "INSERT INTO placement
@@ -1540,7 +1534,7 @@ impl Churn {
             let batch: Vec<(usize, Album, String)> = (0..count)
                 .map(|_| {
                     let artist = usize::try_from(rng.below(self.artists.len() as u64)).ok();
-                    let mut album = plan_album(&mut rng, artist, 1990, &plan, 365 * 86_400_000);
+                    let mut album = plan_album(&mut rng, artist, 1990, &plan);
                     album.added_ms = now_ms;
                     let index = 1_000_000_000 + self.made;
                     self.made += 1;
@@ -1797,6 +1791,17 @@ mod tests {
         assert!(albums.iter().any(|album| album.cover.is_none()));
         let tracks: usize = albums.iter().map(|album| album.recordings.len()).sum();
         assert!((3_000..5_500).contains(&tracks), "{tracks}");
+    }
+
+    /// Or a server would write the whole catalog anew soon after it starts, while a test
+    /// reads it.
+    #[test]
+    fn showcase_is_grouped_as_the_resolver_has_it() {
+        let lib = testing::library(0);
+        let root = lib.scratch.path().join("root");
+        seed_showcase(&lib.store, &lib.servers, &root, testing::NOW).unwrap();
+        let policy = crate::identification::Policy::shipped().unwrap();
+        assert!(!crate::reconciliation::reconcile(&lib.store, &policy).unwrap());
     }
 
     #[test]

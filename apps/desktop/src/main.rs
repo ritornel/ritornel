@@ -48,6 +48,7 @@ mod sandbox;
 #[cfg(feature = "dev-tools")]
 mod script;
 mod search;
+mod separate;
 #[cfg(test)]
 mod server_tests;
 mod settings;
@@ -907,7 +908,7 @@ mod reopen_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::places::tests::until;
-        use crate::shell::reopen_tests::{close_window, draw_window, flush_client, setup_hub};
+        use crate::shell::reopen_tests::{close_window, draw_window, setup_hub};
         use ritornel_contract::{Id, LibraryId};
 
         let lib = LibraryId::from(Id::from_bytes([51; 16]));
@@ -979,19 +980,24 @@ mod reopen_tests {
             s.locate_index = Some(28);
         });
 
-        let locates_before = fake.asked.of("albums.locate").len();
         let presenting = Rc::new(Cell::new(false));
-        cx.update(|cx| reopen_main(test_opening(), &state, &presenting, true, cx));
-        // Let the pre-loaded wall finish list + anchor/selection locates before stepping the wait.
-        until(cx, "pre-loaded wall finished list and locates", |_| {
-            wall_opens() > opens_before
-                && fake.asked.of("albums.locate").len() >= locates_before + 2
+        let preloaded = Rc::new(RefCell::new(None));
+        let made = preloaded.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe_new(move |_: &mut Wall, _, cx| {
+                *made.borrow_mut() = Some(cx.weak_entity());
+            })
         });
-        let net = state
-            .link
-            .read_with(cx, |l, _| l.net())
-            .unwrap_or_else(|| unreachable!("connected net"));
-        flush_client(&net.client, cx);
+        cx.update(|cx| reopen_main(test_opening(), &state, &presenting, true, cx));
+        // The clock stands still until the wall has its rows, so the wait finds
+        // them the first time it looks again, however late they came.
+        until(cx, "read the pre-loaded wall's rows", |cx| {
+            let wall = preloaded
+                .borrow()
+                .as_ref()
+                .and_then(gpui::WeakEntity::upgrade);
+            wall.is_some_and(|w| w.read_with(cx, |w, _| w.listed()))
+        });
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(10));
         cx.run_until_parked();
