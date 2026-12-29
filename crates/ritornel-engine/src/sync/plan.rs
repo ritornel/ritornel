@@ -7,13 +7,13 @@ use ritornel_contract::{
     DeviceCounts, DeviceFigures, DeviceHow, DeviceRoom, DeviceSpace, DeviceWhenFull, Format,
     SyncActionKind as Kind, SyncActionReason as Reason,
 };
-use ritornel_device::mounted::folded;
+use ritornel_device::mounted::{folded, on_disk as takes};
 use ritornel_device::{
     MetadataMode, Object, ObjectKey, ObjectKeyKind, ObjectPath, Signature, Storage,
 };
 use unicode_normalization::UnicodeNormalization;
 
-use super::estimate::{FileSize, Speed, takes};
+use super::estimate::{FileSize, Speed};
 use super::names::{Allocator, Names, Naming, file_name};
 use super::subset::Unit;
 use crate::Id;
@@ -152,7 +152,7 @@ impl Seen {
     ///   file in `self.objects` shares its folded key (e.g. managed `Maße.mp3`
     ///   removed and unrelated `Masse.mp3` present).
     pub fn ambiguous_folded_paths(&self, baselines: &[Baseline]) -> BTreeSet<String> {
-        let mut by_folded: HashMap<String, Option<&str>> = HashMap::new();
+        let mut by_folded: HashMap<String, &str> = HashMap::new();
         let mut ambiguous = BTreeSet::new();
         for object in &self.objects {
             let ObjectKey::Path(path) = &object.key else {
@@ -160,15 +160,8 @@ impl Seen {
             };
             let raw = path.as_str();
             let key = folded(raw);
-            match by_folded.get(&key) {
-                None => {
-                    by_folded.insert(key, Some(raw));
-                }
-                Some(Some(first)) if *first == raw => {}
-                Some(_) => {
-                    by_folded.insert(key.clone(), None);
-                    ambiguous.insert(key);
-                }
+            if *by_folded.entry(key.clone()).or_insert(raw) != raw {
+                ambiguous.insert(key);
             }
         }
         let listed = Listed::of(&self.objects);
@@ -809,33 +802,17 @@ impl<'a> Making<'a> {
 
     /// The objects Ritornel did not write, or no longer manages.
     fn unmanaged(&self) -> Vec<&'a Object> {
-        let mut managed_keys: HashSet<&ObjectKey> = HashSet::new();
-        let mut managed_paths: HashSet<String> = HashSet::new();
-        for (baseline, standing) in &self.standing {
-            if matches!(standing, Standing::Dropped) {
-                continue;
-            }
-            managed_keys.insert(&baseline.object_key);
-            if let ObjectKey::Path(path) = &baseline.object_key {
-                managed_paths.insert(path.as_str().nfc().collect());
-            }
-        }
-        self.inputs
-            .seen
-            .objects
+        // Two spellings of a path that compose to one text are one file.
+        let text = |key: &ObjectKey| -> String { key.to_storage().nfc().collect() };
+        let managed: HashSet<String> = self
+            .standing
             .iter()
-            .filter(|object| {
-                if managed_keys.contains(&object.key) {
-                    return false;
-                }
-                if let ObjectKey::Path(path) = &object.key {
-                    let composed: String = path.as_str().nfc().collect();
-                    if managed_paths.contains(&composed) {
-                        return false;
-                    }
-                }
-                true
-            })
+            .filter(|(_, standing)| !matches!(standing, Standing::Dropped))
+            .map(|(baseline, _)| text(&baseline.object_key))
+            .collect();
+        let objects = self.inputs.seen.objects.iter();
+        objects
+            .filter(|object| !managed.contains(&text(&object.key)))
             .collect()
     }
 
