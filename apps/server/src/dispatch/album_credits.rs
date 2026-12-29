@@ -111,18 +111,27 @@ impl Core {
         })
     }
 
-    /// Whoever `albums.credits` names of an album without a portrait, who may have one.
+    /// Whoever `albums.credits` names of an album without a portrait, who may have one,
+    /// paired with whether they are an untyped Discogs-only credit appearing solely under
+    /// `Artwork` or `Business`.
     pub(crate) fn people_without_portrait(
         &self,
         library: &LibraryStore,
         album: AlbumRef,
-    ) -> Result<Vec<PersonId>, Error> {
+    ) -> Result<Vec<(PersonId, bool)>, Error> {
         let Some((evidence, Some(read))) = self.read_credits(library, album)? else {
             return Ok(Vec::new());
         };
         let (mut answer, tracks) = answer_of(evidence);
         let filled = fill(&mut answer, tracks, read.page, &read.portraits)?;
-        Ok(filled.without_portrait)
+        Ok(filled
+            .without_portrait
+            .into_iter()
+            .map(|person| {
+                let primary_only = filled.primary_face_only.contains(&person);
+                (person, primary_only)
+            })
+            .collect())
     }
 
     /// `albums.credits`: who made one album, by what is stored. It has nothing asked.

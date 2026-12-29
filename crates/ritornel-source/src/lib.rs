@@ -57,7 +57,10 @@ pub use credits::{
     TrackKind, class, is_mbid,
 };
 pub use discs::{CloseReleases, DiscRelease, DiscSource, Medium, Toc};
-pub use pictures::{Download, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureSource};
+pub use pictures::{
+    Download, EmptyOffers, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureOffers,
+    PictureSource,
+};
 pub use subjects::{SubjectKind, SubjectLinks, SubjectSource, is_placeholder, is_wikidata_id};
 
 /// A boxed `Send` future returned by async plugin trait methods.

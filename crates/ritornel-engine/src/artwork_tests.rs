@@ -998,7 +998,7 @@ fn portrait_of_somebody_credited_is_kept_while_it_shows() {
         let shown = rig
             .library
             .credits_snapshot(|at| at.portraits(&people, |_| true));
-        shown.unwrap().into_keys().collect::<Vec<_>>()
+        shown.unwrap().shown.into_keys().collect::<Vec<_>>()
     };
     for (person, colour) in people.into_iter().zip([[200, 30, 30], [30, 200, 30]]) {
         let of = ArtworkOf::Person(person);
@@ -1298,4 +1298,196 @@ fn person_portrait_display_mutations_touch_credits_not_artwork() {
         take(),
         [InvalidationSet::CREDITS | InvalidationSet::ARTWORK]
     );
+}
+
+/// `person_portraits` reuses a library artist's folder portrait (without spurious credit),
+/// suppresses explicit library-artist hides (even when a `person_portrait` row is cached),
+/// suppresses verified `Other` subjects (including linked Discogs-only credits), and reuses
+/// a shown MBID `person_portrait` for an unambiguously linked Discogs ID.
+#[test]
+fn person_portraits_reuse_folder_portrait_and_respect_override_and_may_have() {
+    use std::collections::BTreeSet;
+
+    use crate::artist_links::{may_have_portrait, store_links};
+    use crate::artwork::ARTIST;
+    use crate::identification::Identifier;
+    use ritornel_source::{SubjectKind, SubjectLinks};
+    use ritornel_store::{InvalidationSet, WriteScope};
+
+    let (rig, release) = album();
+    let covers = covers(&rig);
+    let mbid = Id::from_bytes([11; 16]);
+    let write_req = |method| {
+        crate::WriteRequest {
+            method,
+            command: None,
+            client: None,
+        }
+        .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+    };
+    let (artist_id, artist_uuid): (i64, Id) = rig
+        .library
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id, public_uuid FROM artist ORDER BY id LIMIT 1",
+                [],
+                |row| Ok((row.get("id")?, Id::from_bytes(row.get("public_uuid")?))),
+            )?)
+        })
+        .unwrap();
+    answer(&rig.library, release, KeyKind::Names, &["folder-src"]);
+    let folder_art = store(
+        &rig,
+        &covers,
+        &offer(release, KeyKind::Names, "folder-src"),
+        png(90, [10, 140, 210]),
+    )
+    .unwrap();
+    rig.library
+        .write(write_req("test.artist_setup"), move |write| {
+            let db = write.connection();
+            db.execute(
+                "INSERT INTO artist_key (key_kind, key_value, artist_id, rev)
+                 VALUES ('mbid', ?1, ?2, ?3)",
+                (mbid.to_string(), artist_id, write.rev()),
+            )?;
+            db.execute(
+                "INSERT INTO artist_image
+                   (artist_id, kind, image_id, folder_id, path, matched_by, rev)
+                 SELECT ?1, 'portrait', id, (SELECT min(id) FROM source),
+                        'portrait.png', 'mbid', ?3
+                 FROM image WHERE public_uuid = ?2",
+                (artist_id, folder_art.as_bytes(), write.rev()),
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+    store_links(
+        &rig.library,
+        "musicbrainz",
+        Identifier::given(ARTIST, &mbid.to_string()),
+        Some(SubjectLinks {
+            kind: SubjectKind::Person,
+            wikidata: None,
+            discogs: Some("88".to_owned()),
+        }),
+    )
+    .unwrap();
+
+    // Also cache a `person_portrait` row for `mbid` to verify hide suppresses fallback too.
+    let mb_person = ArtworkOf::Person(PersonId::MusicBrainz(mbid));
+    let mb_state = rig.library.artwork_record(mb_person).unwrap().unwrap().of;
+    let cached_by = AskedBy {
+        source: "discogs".to_owned(),
+        kind: KeyKind::LinkedArtist,
+        value: "88".to_owned(),
+    };
+    assert!(
+        rig.library
+            .store_artwork_answer(ArtworkAnswer {
+                of: mb_state.clone(),
+                by: cached_by.clone(),
+                cassette_only: false,
+                offers: vec![ArtworkOffer {
+                    reference: "https://pictures.invalid/88.png".to_owned(),
+                    address: Some("https://pictures.invalid/88.png".to_owned()),
+                    size: Some((80, 80)),
+                    credit: None,
+                }],
+            })
+            .unwrap()
+    );
+    let cached_offer = OfferId {
+        of: mb_person,
+        by: cached_by,
+        reference: "https://pictures.invalid/88.png".to_owned(),
+    };
+    let cached_art = covers
+        .store_fetched_picture(
+            &rig.library,
+            &rig.server,
+            &mb_state,
+            cached_offer.clone(),
+            &FetchedPicture::decode(png(80, [200, 40, 40])).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        covers
+            .show_fetched_picture(&rig.library, &rig.server, cached_offer)
+            .unwrap()
+    );
+
+    let people = BTreeSet::from([PersonId::MusicBrainz(mbid), PersonId::Discogs(88)]);
+    let read = || {
+        rig.library
+            .credits_snapshot(|at| at.portraits(&people, may_have_portrait))
+            .unwrap()
+    };
+
+    // Folder portrait is reused for both the MBID and verified Discogs ID without credit.
+    let found = read();
+    assert!(found.suppressed.is_empty());
+    for person in &people {
+        let (art, source) = &found.shown[person];
+        assert_eq!(*art, folder_art);
+        assert_eq!(source.credit, None);
+    }
+
+    // Explicit `override_own = 1` hide (`image_id = NULL`) suppresses BOTH the folder
+    // portrait and the cached `person_portrait`, marking both keys suppressed.
+    rig.library
+        .write(write_req("test.hide_artist"), move |write| {
+            write.connection().execute(
+                "INSERT INTO artwork_display
+                   (subject_kind, subject_key, entity_id, override_own, edition_unsure,
+                    shown_at_ms, rev)
+                 VALUES ('artist_portrait', ?1, ?2, 1, 0, ?3, ?4)",
+                (
+                    artist_uuid.to_string(),
+                    artist_id,
+                    write.now_ms(),
+                    write.rev(),
+                ),
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+    let hidden = read();
+    assert!(hidden.shown.is_empty());
+    assert_eq!(hidden.suppressed, people);
+
+    // Without the hide or folder portrait, Discogs 88 reuses MBID's cached `person_portrait`.
+    rig.library
+        .write(write_req("test.clear_artist_art"), move |write| {
+            let db = write.connection();
+            db.execute(
+                "DELETE FROM artwork_display WHERE subject_kind = 'artist_portrait'",
+                [],
+            )?;
+            db.execute("DELETE FROM artist_image", [])?;
+            Ok(String::new())
+        })
+        .unwrap();
+    let reused = read();
+    assert!(reused.suppressed.is_empty());
+    for person in &people {
+        assert_eq!(reused.shown[person].0, cached_art);
+    }
+
+    // Marking the entity as `Other` hides the stale MBID row and suppresses both IDs.
+    store_links(
+        &rig.library,
+        "musicbrainz",
+        Identifier::given(ARTIST, &mbid.to_string()),
+        Some(SubjectLinks {
+            kind: SubjectKind::Other,
+            wikidata: None,
+            discogs: Some("88".to_owned()),
+        }),
+    )
+    .unwrap();
+    let forbidden = read();
+    assert!(forbidden.shown.is_empty());
+    assert_eq!(forbidden.suppressed, people);
 }

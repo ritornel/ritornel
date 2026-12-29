@@ -391,8 +391,9 @@ mod tests {
         fn offers<'a>(
             &'a self,
             _key: &'a PictureKey,
+            _expected: SubjectKind,
             _priority: Priority,
-        ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
+        ) -> BoxFuture<'a, Result<ritornel_source::PictureOffers, Error>> {
             Box::pin(async { panic!("asked for a cover") })
         }
 

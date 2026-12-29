@@ -240,7 +240,19 @@ pub fn arrange(
         });
         Section {
             heading,
-            entries: people.into_iter().map(|(_, entry)| entry).collect(),
+            entries: people
+                .into_iter()
+                .map(|(_, mut entry)| {
+                    let has_mbid = entry
+                        .keys
+                        .iter()
+                        .any(|key| matches!(key, Key::Id(id) if id.scheme == "musicbrainz:artist"));
+                    if company::is_company_name(&entry.name, heading, has_mbid) {
+                        entry.is_company = true;
+                    }
+                    entry
+                })
+                .collect(),
         }
     });
     let (first, later) = sections.partition(|of| of.heading.is_first());

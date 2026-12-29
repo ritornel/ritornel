@@ -582,7 +582,8 @@ shipped = true
 # Disc coverage, version and performer checks and pressing selection add 437 (#1090).
 # Single-difference checks and ranking rejected releases add 322 lines (#1091).
 # The rules that join artists, copies and disc sets add 670 lines (#1092).
-max_loc = 17000
+# URL/email filtering and business/artwork company-suffix filtering add 131 lines (net +97 over cap, #1153).
+max_loc = 17097
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -628,7 +629,8 @@ shipped = true
 # Storing disc sets, reconciling, merges and splits add 984 lines (#1092).
 # Counting the library in one read of its files and one of what they are bound to, and
 # looking for a file to review before reading the library for it, adds 20.
-max_loc = 21987
+# Library artist portrait reuse, three-state portrait suppression, and indexed MBID/untagged checks add 224 lines (net +158 over cap, #1153).
+max_loc = 22145
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -735,7 +737,8 @@ shipped = true
 # `ritornel-source`: 43 fewer.
 # Discogs supplies no release disambiguation, which adds one line.
 # Discogs gives no track counts by disc (+1).
-max_loc = 986
+# Distinguishing 404 negative outcomes and passing SubjectKind into PictureSource::offers add 3 lines (#1153).
+max_loc = 989
 
 [crates."crates/ritornel-itunes"]
 baseline_loc = 0
@@ -745,28 +748,32 @@ shipped = true
 # Titles that end in a format, those last in a search, and artists as they are sorted add
 # 42. Taking a list of artists as it is adds 4.
 # Turning the search by names on and off while it runs adds 10.
-max_loc = 299
+# Passing SubjectKind and PictureOffers through PictureSource::offers adds 3 lines (#1153).
+max_loc = 302
 
 [crates."crates/ritornel-fanarttv"]
 baseline_loc = 0
 shipped = true
 # One request, the reader of its reply, and where its two keys are found.
 # Reading a key that a call has set adds 6.
-max_loc = 241
+# Passing SubjectKind and PictureOffers through PictureSource::offers adds 3 lines (#1153).
+max_loc = 244
 
 [crates."crates/ritornel-theaudiodb"]
 baseline_loc = 0
 shipped = true
 # One request, the reader of its reply, and where its key is found.
 # Reading a key that a call has set adds 7.
-max_loc = 199
+# Passing SubjectKind and PictureOffers through PictureSource::offers adds 3 lines (#1153).
+max_loc = 202
 
 [crates."crates/ritornel-wikimedia"]
 baseline_loc = 0
 shipped = true
 # The requests to Wikidata and Commons, the readers of their replies, and the
 # credit, whose author comes as HTML.
-max_loc = 448
+# Wikidata P31 entity-type classification and conflict rejection add 86 lines (#1153).
+max_loc = 534
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -812,7 +819,8 @@ shipped = true
 # any more, add 65.
 # Search page totals and per-medium identification evidence add 13 (#1090).
 # The titles of media add 1 line (#1092).
-max_loc = 1700
+# SubjectKind conflict checks, PictureOffers, and EmptyOffers add 44 lines (net +14 over cap, #1153).
+max_loc = 1714
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

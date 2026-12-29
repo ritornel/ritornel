@@ -226,7 +226,7 @@ Requests are 3.2 seconds apart, as Apple takes about 20 a minute. It refuses wit
 
 The pictures are those of the release's stored credits (`ReleaseCredits::details`), so no request is made. The offer is the picture that Discogs marks as the main one, or the first where it marks none. Discogs does not say which picture is of the front. The release to read is the one that MusicBrainz links to and that credits found to be the same album (`Choice::linked`, see ["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). An album that is linked to a master alone has no such release.
 
-An artist's pictures are asked for by their Discogs ID, which is the only key that `takes` accepts. The credit links to the artist that the reply names, which is another than was asked for where Discogs merged the two, and to the one asked for where the reply names none.
+An artist's pictures are asked for by their Discogs ID, which is the only key that `takes` accepts. `offers` distinguishes an HTTP 404 (`EmptyOffers::NotFound`) from an existing artist with no images (`EmptyOffers::NoPictures`) as negative lookup outcomes without treating 404 as a transient failure. The credit links to the artist that the reply names, which is another than was asked for where Discogs merged the two, and to the one asked for where the reply names none.
 
 #### Fanart.tv
 
@@ -238,9 +238,10 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 
 #### Wikimedia Commons
 
-`Wikimedia` asks Wikidata for the pictures of an item (`P18`) and Commons about each file, five at most. The two clients share one quota bucket with half a second between requests. Neither takes a key.
+`Wikimedia` asks Wikidata for the pictures of an item (`P18`) and, when `offers` receives a known `SubjectKind::Person` or `SubjectKind::Group`, checks `P31` (`instance of`) before asking Commons about each file, five at most. The two clients share one quota bucket with half a second between requests. Neither takes a key.
 
-- **Which files:** those of the preferred rank, or else those of the normal one, and never a deprecated one. A value that cannot be a file's name is passed over before the ranks are compared.
+- **Entity-type guard:** Direct Wikidata `P31` (`instance of`) claims — preferring `preferred`-rank statements over `normal`-rank ones and ignoring `deprecated` statements — classify an item as `SubjectKind::Person` (`Q5` human without a group/organization class), `SubjectKind::Group` (canonical musical group, ensemble, band, orchestra, choir, or organization classes without `Q5`), or `SubjectKind::Unknown` when absent or ambiguous. When the subject's known `SubjectKind` explicitly conflicts with the Wikidata item's kind, `offers` rejects the item with `EmptyOffers::KindMismatch` without querying Commons so the lookup falls through to the next source. Ambiguous or unknown items are not rejected.
+- **Which files:** those of the preferred rank, or else those of the normal one, and never a deprecated one. A value that cannot be a file's name is passed over before the ranks are compared. `no-such-entity` returns `EmptyOffers::NotFound`.
 - **Only JPEG and PNG files** are offered, as nothing else decodes. The address is that of a copy 1,280 pixels wide, or of the file itself where it is no wider.
 - **A header** is a file at least 1,280 pixels wide and at least 1.3 times as wide as it is high.
 - **The credit** is read from the HTML that Commons gives (`credit.rs`), without comments, tags and elements that a page would not show.
@@ -279,7 +280,7 @@ Portraits, headers and the portraits of people that an album credits have a poli
 | Rule | Asked by | Portrait | Header | Somebody credited |
 |---|---|---|---|---|
 | `fanarttv.artist` | The artist's MusicBrainz ID | First, with the next | First | Never |
-| `theaudiodb.artist` | The same | First, with the one before | Second | Last |
+| `theaudiodb.artist` | The same | First, with the one before | Second | Never |
 | `wikimedia.wikidata` | The Wikidata item that MusicBrainz links to | Second | Third | First |
 | `discogs.linked_artist` | The Discogs artist that MusicBrainz links to, or that a credit names whom only Discogs knows | Last | Never, as it has none | Second |
 
