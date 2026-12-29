@@ -735,15 +735,9 @@ fn rows_from_history_search(results: &HistorySearchResults) -> Vec<FinderRow> {
     ];
 
     let rank = |row: &FinderRow, kind_idx: usize| (Reverse(row.plays), kind_idx);
-    let mut leaders: Vec<(usize, FinderRow)> = Vec::with_capacity(queues.len());
-    for (kind_idx, queue) in queues.iter_mut().enumerate() {
-        if let Some(first) = queue.pop_front() {
-            leaders.push((kind_idx, first));
-        }
-    }
-    leaders.sort_by_key(|(kind_idx, row)| rank(row, *kind_idx));
-
-    let mut rows: Vec<FinderRow> = leaders.into_iter().map(|(_, row)| row).collect();
+    let mut rows: Vec<FinderRow> = queues.iter_mut().filter_map(VecDeque::pop_front).collect();
+    // The sort keeps the order of the kinds where the plays are the same.
+    rows.sort_by_key(|row| Reverse(row.plays));
 
     while rows.len() < MAX_HITS {
         let next_kind = queues

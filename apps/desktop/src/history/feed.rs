@@ -2201,7 +2201,7 @@ impl DayFeed {
 
     /// Best landing offset for `date`: prefers `DayHeading(date)`, or else a
     /// `MidnightDivider(date)` / first `PlayRow` on `date` (when an overnight
-    /// session is the only session touching `date`), or `EmptyDayNotice(date)`.
+    /// session is the only session touching `date`).
     pub(super) fn landing_offset_for_date(&self, date: CalendarDate) -> Option<f32> {
         if let Some(y) = self.offset_of(&FeedAnchorKey::Day(date)) {
             return Some(y);
@@ -2224,7 +2224,7 @@ impl DayFeed {
         let date_at = |at: usize| self.items.get(at).and_then(FeedItem::date);
         let date = date_at(idx)
             .or_else(|| (0..idx).rev().find_map(date_at))
-            .or_else(|| (idx..self.items.len()).find_map(date_at));
+            .or_else(|| (idx + 1..self.items.len()).find_map(date_at));
         let frac = self
             .items
             .iter()
@@ -2698,6 +2698,33 @@ mod tests {
             .unwrap();
         assert_eq!(feed.reading_state((y_dec31 - 40.).max(0.)).0, Some(dec31));
         assert_eq!(feed.reading_state((y_jan01 - 20.).max(0.)).0, Some(jan01));
+    }
+
+    #[test]
+    fn visible_range_holds_every_row_the_view_touches_and_no_other() {
+        let date = CalendarDate::parse_ymd("2024-05-01").unwrap();
+        let feed = DayFeed {
+            items: vec![FeedItem::MidnightDivider { date }; 4],
+            offsets: vec![0., 20., 50., 90., 100.],
+            total_height: 100.,
+            ..DayFeed::default()
+        };
+        for (top, viewport, overscan, rows) in [
+            (0., 10., 0., 0..1),
+            // A row begins where the one before it ends.
+            (19., 30., 0., 0..2),
+            (20., 29., 0., 1..2),
+            (20., 30., 0., 1..3),
+            (50., 100., 0., 2..4),
+            (50., 10., 30., 1..4),
+            (500., 10., 0., 3..4),
+        ] {
+            assert_eq!(
+                feed.visible_range(top, viewport, overscan),
+                rows,
+                "{top} {viewport} {overscan}"
+            );
+        }
     }
 
     #[test]

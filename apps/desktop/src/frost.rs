@@ -513,10 +513,9 @@ fn lay(
             };
             if let Some(cell) = field.get_mut(row * columns + column) {
                 let alpha = color[3] * covered;
-                *cell = std::array::from_fn(|i| {
-                    cell.get(i).copied().unwrap_or(0.) * (1. - alpha)
-                        + color.get(i).copied().unwrap_or(0.) * 255. * covered
-                });
+                for (under, over) in cell.iter_mut().zip(color) {
+                    *under = *under * (1. - alpha) + over * 255. * covered;
+                }
             }
         }
     }
