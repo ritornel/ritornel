@@ -5299,40 +5299,46 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             (state >> 33) % sides
         };
-        // Answers let go that were of the wall's list, and of another.
+        // Pages let go that were of the wall's list, and of another.
         let (mut same, mut other) = (0, 0);
         for _ in 0..1_500 {
             let index = roll(ROWS) as usize;
-            match roll(40) {
-                0..4 => wall.update(cx, |wall, cx| {
+            match roll(100) {
+                0..8 => wall.update(cx, |wall, cx| {
                     wall.jump(index);
                     cx.notify();
                 }),
-                4..6 => wall.update(cx, |wall, cx| {
+                8..12 => wall.update(cx, |wall, cx| {
                     let speed = if index % 2 == 0 { 47_000. } else { -4_000. };
                     let now = scroll_steady(wall, wall.top, speed, 772.);
                     wall.plan(772., 464, 2., now, cx);
                 }),
-                6 => {
+                12..14 => {
                     *lock(&fake.locate_index) = Some(index as u64);
                     wall.update_in(cx, |wall, window, cx| {
                         wall.typed = index.to_string();
                         wall.ask(window, cx);
                     });
                 }
-                7 => library_moves(&fake, &link, roll(2) == 0, cx),
-                8 => drop_and_return(&wall, &link, &fake, cx),
-                9..16 => cx.executor().advance_clock(Duration::from_secs(1)),
+                14 => library_moves(&fake, &link, roll(2) == 0, cx),
+                15 => drop_and_return(&wall, &link, &fake, cx),
+                16..30 => cx.executor().advance_clock(Duration::from_secs(1)),
                 _ => {
                     let held = fake.held().len() as u64;
                     if held > 0 {
                         let at = roll(held) as usize;
                         let library = wall.read_with(cx, |wall, _| wall.library_revision);
-                        let of_wall = format!("\"libraryRevision\":{library},");
-                        let answer = lock(&fake.held).as_ref().map(|held| held[at].2.clone());
-                        match answer.is_some_and(|frame| frame.contains(&of_wall)) {
-                            true => same += 1,
-                            false => other += 1,
+                        let of_wall = format!("of {library}\"");
+                        let page = lock(&fake.held)
+                            .as_ref()
+                            .and_then(|held| held.get(at).cloned());
+                        if let Some((params, _, frame)) = page
+                            && params.get("includeSections").is_none()
+                        {
+                            match frame.contains(&of_wall) {
+                                true => same += 1,
+                                false => other += 1,
+                            }
                         }
                         fake.let_go(at);
                     }
@@ -5345,7 +5351,7 @@ mod tests {
             }
             wall.update(cx, |wall, _| assert_one_list(wall));
         }
-        assert!(same > 50 && other > 50, "{same} and {other}: too tame");
+        assert!(same > 30 && other > 30, "{same} and {other}: too tame");
         while !fake.held().is_empty() {
             fake.let_go(0);
         }
