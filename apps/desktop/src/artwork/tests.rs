@@ -1050,3 +1050,47 @@ fn tile_links_never_pick_a_picture(cx: &mut TestAppContext) {
     }
     assert!(Asked(calls).of("artwork.choose").is_empty());
 }
+
+#[gpui::test]
+fn commons_details_leave_the_tile_unselected(cx: &mut TestAppContext) {
+    let mut found = offers("commons", &["a", "b", "c"]);
+    for (tile, url) in
+        found
+            .tiles
+            .iter_mut()
+            .zip([None, Some("file:///a"), Some("https://example.org/a")])
+    {
+        tile.image_id = Some(Id::from_bytes([3; 16]).into());
+        let source = tile.sources.first_mut().unwrap_or_else(|| unreachable!());
+        source.key = "wikimedia".into();
+        source.credit = Some("Wren — CC BY 4.0 (Wikimedia Commons)".into());
+        source.credit_url = url.map(str::to_owned);
+    }
+    let (net, calls) = gated_hub(
+        vec![reply("artwork.offers", json!(found))],
+        Some(descriptor()),
+    );
+    let (art, _, _, cx) = host(net, cx);
+    menu(&art, "Choose Cover", cx);
+    ready(&art, "commons", cx);
+    for id in ["tile-credit-a-0", "tile-credit-b-0", "tile-credit-c-0"] {
+        click(id, cx);
+    }
+    assert!(cx.refresh().is_ok());
+    let mut height = |id| {
+        cx.debug_bounds(id)
+            .unwrap_or_else(|| unreachable!())
+            .size
+            .height
+    };
+    let plain = height("tile-credit-a-0-details");
+    assert_eq!(plain, height("tile-credit-b-0-details"));
+    assert!(plain < height("tile-credit-c-0-details"));
+    assert!(cx.debug_bounds("tile-credit-a-0-file").is_none());
+    assert!(cx.debug_bounds("tile-credit-b-0-file").is_none());
+    assert!(cx.debug_bounds("tile-credit-c-0-file").is_some());
+    click("tile-credit-a-0-details", cx);
+    cx.run_until_parked();
+    assert!(art.read_with(cx, |art, _| art.chooser().is_some()));
+    assert!(Asked(calls).of("artwork.choose").is_empty());
+}

@@ -498,7 +498,7 @@ impl Banner {
             banner = banner.group(group).child(
                 div()
                     .absolute()
-                    .right(px(right.min(40.)))
+                    .right(px(right))
                     .top(px(offset + theme::space::LG))
                     .flex()
                     .gap(px(theme::space::MD))
@@ -640,6 +640,7 @@ pub(crate) mod tests {
     pub(crate) struct Scrolled {
         top: f32,
         played: Vec<Doing>,
+        rail: f32,
         header: Option<Arc<RenderImage>>,
         disabled: bool,
     }
@@ -670,7 +671,8 @@ pub(crate) mod tests {
                 }),
             };
             let width = f32::from(window.viewport_size().width);
-            let (banner, _) = banner.render(self.top, width, 40., 40., &actions, window, cx);
+            let (banner, _) =
+                banner.render(self.top, width, 40., 40. + self.rail, &actions, window, cx);
             div().relative().size_full().child(banner)
         }
     }
@@ -688,6 +690,24 @@ pub(crate) mod tests {
             assert!(contrast(brightest, over(brightest, color)) >= 4.5);
         }
         assert!(contrast(on_media::dark(), on_media::ink()) >= 4.5);
+    }
+
+    #[gpui::test]
+    fn picture_choices_clear_docked_up_next(cx: &mut gpui::TestAppContext) {
+        let rail = 340.;
+        let (_, cx) = cx.add_window_view(|_, _| Scrolled {
+            rail,
+            header: Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+                RgbaImage::new(300, 100),
+            )]))),
+            ..Default::default()
+        });
+        cx.simulate_resize(gpui::size(px(1400.), px(640.)));
+        assert!(cx.refresh().is_ok());
+        for id in ["Choose Header", "Choose Portrait"] {
+            let button = cx.debug_bounds(id).unwrap_or_else(|| unreachable!());
+            assert!(button.right() <= px(1400. - rail));
+        }
     }
 
     #[gpui::test]

@@ -523,6 +523,33 @@ fn lead_and_preview_share_the_large_image(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn preview_credits_a_featured_performer_in_a_folded_row(cx: &mut TestAppContext) {
+    let (_pictures, address) = Pictures::start();
+    let mut open = with_pictures(address, cx);
+    let mut answer = credited(vec![section("performers", false, 10)], vec![]);
+    let guest = &mut answer["sections"][0]["entries"][9];
+    guest["roles"][0]["text"] = json!("Featured");
+    guest["imageId"] = json!(ImageId::from(FACE));
+    guest["portraitSource"] = json!({
+        "source":"wikimedia", "credit":"Wren — CC BY 4.0 (Wikimedia Commons)",
+        "creditUrl":"https://example.org/File:Wren"
+    });
+    open.plan("albums.credits", Ok(answer));
+    open.change();
+    open.until("show the guest", |page| page.portraits.contains(FACE, 56));
+    assert!(open.drawn("portrait-preview-0-9") && !open.drawn("credit-0-9"));
+    assert!(open.drawn("credits-portraits"));
+    open.click("person-credit-0");
+    open.click("person-credit-0-file");
+    assert_eq!(
+        open.cx.opened_url().as_deref(),
+        Some("https://example.org/File:Wren")
+    );
+    open.click("all-Performers");
+    assert!(open.drawn("credit-0-9") && !open.drawn("person-credit-1"));
+}
+
+#[gpui::test]
 fn footer_follows_both_folds_and_the_lineup(cx: &mut TestAppContext) {
     let mut answer = cast();
     answer["lead"] = people("Lead", 1);

@@ -61,10 +61,7 @@ impl Credit {
         url: &Option<String>,
     ) -> Option<Self> {
         Some(Self {
-            commons: source == "wikimedia"
-                || text
-                    .as_ref()
-                    .is_some_and(|s| s.ends_with("(Wikimedia Commons)")),
+            commons: source == "wikimedia",
             id: id.into(),
             text: text
                 .as_ref()
@@ -73,93 +70,47 @@ impl Credit {
             url: url.clone().filter(|s| web_url(s)),
         })
     }
+
+    fn inline(self) -> gpui::Div {
+        if self.url.is_some() {
+            return link(self.id, self.text, self.url);
+        }
+        div()
+            .debug_selector(move || self.id.to_string())
+            .child(self.text)
+    }
 }
 
-/// Old replies may still contain wiki signatures and addresses. A file
-/// credit has the form "author — license (Wikimedia Commons)".
-fn commons(text: &str) -> (String, String) {
-    let text = text.trim_end_matches("(Wikimedia Commons)").trim();
-    if text == "Wikimedia Commons" {
-        return Default::default();
+/// Split the hub's credit for disclosure. A single field can be either
+/// the author or a license.
+fn commons(text: &str) -> (&str, &str) {
+    let text = text.strip_suffix(" (Wikimedia Commons)").unwrap_or(text);
+    if let Some(pair) = text.rsplit_once(" — ") {
+        return pair;
     }
-    let (author, license) = text.rsplit_once(" — ").unwrap_or_else(|| {
-        if ["CC ", "CC0", "Public domain", "GFDL"]
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
-        {
-            ("", text)
-        } else {
-            (text, "")
-        }
-    });
-    let mut plain = String::new();
-    let mut tag = false;
-    for ch in author.chars() {
-        match ch {
-            '<' => tag = true,
-            '>' => tag = false,
-            _ if !tag => plain.push(ch),
-            _ => {}
-        }
+    match text.split_whitespace().next() {
+        _ if text == "Wikimedia Commons" => ("", ""),
+        Some("CC" | "CC0" | "GFDL" | "GPL" | "FAL" | "Attribution") => ("", text),
+        _ if text.starts_with("Public domain") => ("", text),
+        _ => (text, ""),
     }
-    let mut words = Vec::new();
-    for word in plain.split_whitespace() {
-        let word = word.trim_matches(['[', ']']);
-        let lower = word.to_ascii_lowercase();
-        if lower.contains("://")
-            || lower.starts_with("//")
-            || lower.contains(".com/")
-            || lower.contains(".org/")
-            || lower.contains('@')
-        {
-            words.pop_if(|w| matches!(*w, "at" | "from" | "on" | "via"));
-            continue;
-        }
-        if matches!(
-            lower.trim_matches(['(', ')', '.']),
-            "talk" | "contribs" | "contributions" | "discussion" | "uploads" | "|"
-        ) {
-            continue;
-        }
-        let name = if lower.contains("user:") || lower.starts_with("commons:") {
-            word.rsplit(':').next().unwrap_or_default()
-        } else {
-            word
-        };
-        if !name.is_empty() {
-            words.push(name);
-        }
-    }
-    let name = words.join(" ").replace("&amp;", "&");
-    (
-        name.trim_matches([' ', '·', ',', '—', '-']).to_owned(),
-        license.to_owned(),
-    )
 }
 
 impl RenderOnce for Credit {
     fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
-        let Self {
-            id,
-            text,
-            url,
-            commons: wiki,
-        } = self;
         let line = div().max_w_full().text_size(px(theme::text::LABEL));
-        if !wiki {
-            let plain = url.is_none();
-            return line
-                .when(plain, |line| {
-                    let selector = id.clone();
-                    line.debug_selector(move || selector.to_string())
-                })
-                .child(link(id, text, url));
+        if !self.commons {
+            return line.child(self.inline());
         }
+        let Self { id, text, url, .. } = self;
         let (kind, text) = ["Portrait: ", "Header: "]
             .into_iter()
             .find_map(|kind| text.strip_prefix(kind).map(|text| (kind, text)))
             .unwrap_or(("", &text));
         let (author, license) = commons(text);
+        if author.is_empty() && license.is_empty() && url.is_none() {
+            return line.child(format!("{kind}Wikimedia Commons"));
+        }
         let state = window.use_keyed_state(
             SharedString::from(format!("details-{id}-{url:?}")),
             cx,
@@ -169,7 +120,7 @@ impl RenderOnce for Credit {
         let title = if author.is_empty() {
             "Wikimedia Commons"
         } else {
-            &author
+            author
         };
         let selector = id.clone();
         let toggle = div()
@@ -191,19 +142,34 @@ impl RenderOnce for Credit {
                     cx.notify();
                 });
             })
-            .child(format!("{kind}{title}  {}", if open { "▴" } else { "▾" }));
+            .flex()
+            .items_center()
+            .gap(px(theme::space::SM))
+            .child(format!("{kind}{title}"))
+            .child(crate::icons::disclosure(open));
         line.child(ritornel_ui::reveal_focus(toggle))
             .when(open, |line| {
+                let details = SharedString::from(format!("{id}-details"));
                 line.child(
                     div()
+                        .id(details.clone())
+                        .debug_selector(move || details.to_string())
                         .mt(px(theme::space::SM))
+                        .cursor_default()
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .when(!author.is_empty(), |d| {
                             d.child(div().child(format!("Author  {author}")))
                         })
                         .when(!license.is_empty(), |d| {
                             d.child(div().child(format!("License  {license}")))
                         })
-                        .child(link(format!("{id}-file"), "File on Wikimedia Commons", url)),
+                        .when_some(url, |d, url| {
+                            d.child(link(
+                                format!("{id}-file"),
+                                "File on Wikimedia Commons",
+                                Some(url),
+                            ))
+                        }),
                 )
             })
     }
@@ -227,7 +193,7 @@ pub(crate) fn cover(source: &CoverSource) -> Option<gpui::Div> {
         &source.credit,
         &source.credit_url,
     )?;
-    Some(caption().child(link(credit.id, credit.text, credit.url)))
+    Some(caption().child(credit.inline()))
 }
 
 pub(crate) fn caption() -> gpui::Div {
@@ -371,17 +337,34 @@ mod tests {
     }
 
     #[test]
-    fn old_commons_signatures_leave_the_author_and_license() {
-        let text = "<b>User:Ink</b> (talk | contribs) at https://ink.example/1";
-        assert_eq!(
-            commons(&format!("{text} — CC BY 4.0 (Wikimedia Commons)")),
-            ("Ink".into(), "CC BY 4.0".into())
-        );
-        assert_eq!(
-            commons("Public domain (Wikimedia Commons)"),
-            ("".into(), "Public domain".into())
-        );
-        assert_eq!(commons("Wikimedia Commons"), Default::default());
+    fn commons_preserves_the_named_author() {
+        for name in [
+            "Wren (talk show host)",
+            "Talk Talk",
+            "wren@home",
+            "Wren — Bram",
+        ] {
+            let line = format!("{name} — CC BY 4.0 (Wikimedia Commons)");
+            assert_eq!(commons(&line), (name, "CC BY 4.0"));
+        }
+        assert_eq!(commons("Wren (Wikimedia Commons)"), ("Wren", ""));
+    }
+
+    #[test]
+    fn commons_recognizes_a_license_without_an_author() {
+        for license in [
+            "CC BY 4.0",
+            "Public domain",
+            "GPL",
+            "FAL",
+            "Attribution",
+            "GFDL",
+            "CC0",
+        ] {
+            let line = format!("{license} (Wikimedia Commons)");
+            assert_eq!(commons(&line), ("", license));
+        }
+        assert_eq!(commons("Wikimedia Commons"), ("", ""));
     }
 
     #[test]

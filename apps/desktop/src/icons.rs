@@ -7,6 +7,14 @@ pub(crate) use ritornel_ui::icons::icon;
 
 use crate::devices::drawings;
 
+pub(crate) fn disclosure(open: bool) -> gpui::Svg {
+    icon(
+        if open { "down" } else { "right" },
+        12.,
+        crate::theme::dim(),
+    )
+}
+
 pub(crate) struct Icons;
 
 impl AssetSource for Icons {

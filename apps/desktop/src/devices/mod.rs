@@ -2352,11 +2352,6 @@ fn measure_y(report: impl Fn(f32) + 'static) -> impl IntoElement {
     .w_full()
 }
 
-/// A chevron that points at what it opens.
-fn chevron(open: bool) -> gpui::Svg {
-    icon(if open { "down" } else { "right" }, 12., theme::dim())
-}
-
 /// Builds checked setting menu entries for `options`.
 pub(super) fn setting_entries<T: Copy + PartialEq + 'static>(
     devices: &Entity<Devices>,

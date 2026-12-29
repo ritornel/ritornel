@@ -66,6 +66,7 @@ pub(super) struct Credits {
     open: Vec<&'static str>,
     /// Whether the headings of less interest are open.
     later: bool,
+    editions: HashSet<SharedString>,
     expanded: HashSet<SharedString>,
     bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     back: Option<f32>,
@@ -177,7 +178,7 @@ impl Match {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Priority {
     Lead,
     Member,
@@ -309,25 +310,25 @@ impl Shown {
     }
 
     fn preview(&self) -> Vec<&Entry> {
+        let mut candidates: Vec<_> = self.people().filter(|e| e.preview.is_some()).collect();
+        candidates.sort_by_key(|e| e.preview);
         let mut preview: Vec<&Entry> = Vec::new();
-        for priority in [
-            Priority::Lead,
-            Priority::Member,
-            Priority::Guest,
-            Priority::Producer,
-        ] {
-            for entry in self.people().filter(|e| e.preview == Some(priority)) {
-                let duplicate = preview.iter().any(|other| {
-                    entry.image_id.is_some() && entry.image_id == other.image_id
-                        || !entry.same_name && !other.same_name && entry.name == other.name
-                });
-                if duplicate {
-                    continue;
-                }
-                preview.push(entry);
-                if preview.len() == 4 || priority == Priority::Producer {
-                    return preview;
-                }
+        for entry in candidates {
+            // A member can recur under Artwork. Without a picture the strip
+            // would show the very same initials twice, even for a shared name.
+            if preview.iter().any(|other| {
+                let member = entry.preview == Some(Priority::Member)
+                    && other.preview == Some(Priority::Lead)
+                    && entry.image_id.is_none()
+                    && other.image_id.is_none();
+                entry.image_id.is_some() && entry.image_id == other.image_id
+                    || entry.name == other.name && (member || !entry.same_name && !other.same_name)
+            }) {
+                continue;
+            }
+            preview.push(entry);
+            if preview.len() == 4 || entry.preview == Some(Priority::Producer) {
+                break;
             }
         }
         preview
@@ -425,15 +426,26 @@ struct Travel {
 }
 
 impl Credits {
+    fn destination(&self, scroll: &ritornel_ui::ScrollState) -> Option<f32> {
+        let top = f32::from(self.bounds.get()?.top()) - scroll.head()?;
+        Some((top - crate::banner::STRIP - theme::space::XL).clamp(0., scroll.max()))
+    }
+
     /// A wheel, key or scrollbar move takes over at once.
     pub(super) fn advance(&mut self, scroll: &mut ritornel_ui::ScrollState, now: Instant) -> bool {
+        if self.travel.as_ref().is_some_and(|t| t.last != scroll.top()) {
+            self.travel = None;
+        }
         let Some(travel) = &mut self.travel else {
+            if self.back.is_some()
+                && self
+                    .destination(scroll)
+                    .is_some_and(|y| scroll.top() + 1. < y)
+            {
+                self.back = None;
+            }
             return false;
         };
-        if scroll.top() != travel.last {
-            self.travel = None;
-            return false;
-        }
         let elapsed = now.duration_since(travel.start).as_secs_f32() * 1000.;
         let t = (elapsed / theme::motion::SETTLE_MS).min(1.);
         let next = travel.to + (travel.from - travel.to) * (1. - t).powi(3);
@@ -472,16 +484,33 @@ fn load_when_near(id: ImageId, pixels: u32, cx: &Context<Album>) -> gpui::Canvas
 }
 
 #[derive(Clone, Copy)]
+enum PortraitSize {
+    Preview,
+    Card,
+    Lineup(f32),
+}
+
+#[derive(Clone, Copy)]
 struct Grid<'a> {
     columns: usize,
     entry_width: f32,
-    side: f32,
+    size: PortraitSize,
     window: &'a gpui::Window,
 }
 
 impl Album {
-    fn portrait(&self, entry: &Entry, side: f32, window: &gpui::Window, cx: &Context<Self>) -> Div {
-        let preview = side == PREVIEW;
+    fn portrait(
+        &self,
+        entry: &Entry,
+        size: PortraitSize,
+        window: &gpui::Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let side = match size {
+            PortraitSize::Preview => PREVIEW,
+            PortraitSize::Card => PORTRAIT,
+            PortraitSize::Lineup(side) => side,
+        };
         let large = entry.preview == Some(Priority::Lead);
         let pixels = ((if large { LEAD } else { PORTRAIT }) * window.scale_factor()).ceil() as u32;
         let mut circle = div()
@@ -489,7 +518,7 @@ impl Album {
             .size(px(side))
             .rounded_full()
             .flex_shrink_0();
-        let name = if preview {
+        let name = if matches!(size, PortraitSize::Preview) {
             SharedString::from(format!("preview-{}", entry.key))
         } else {
             entry.key.clone()
@@ -546,21 +575,22 @@ impl Album {
     fn person(&self, entry: &Entry, grid: Grid<'_>, cx: &Context<Self>) -> Div {
         let key = entry.key.clone();
         let selector = key.clone();
-        let lead = grid.side != PORTRAIT;
+        let lead = matches!(grid.size, PortraitSize::Lineup(_));
         let open = self.credits.expanded.contains(&key);
         let expandable = !entry.breakdown.is_empty();
-        let title = if expandable {
-            let arrow = if open { "▴" } else { "▾" };
-            SharedString::from(format!("{}  {arrow}", entry.name))
-        } else {
-            entry.name.clone()
-        };
         let name = div()
             .text_size(px(theme::text::ROW_TITLE))
             .line_height(px(19.))
             .font_weight(theme::text::WEIGHT_MEDIUM)
             .text_color(theme::ink())
-            .child(title);
+            .flex()
+            .items_center()
+            .gap(px(theme::space::SM))
+            .when(lead, |name| name.justify_center())
+            .child(div().min_w_0().child(entry.name.clone()))
+            .when(expandable, |name| {
+                name.child(crate::icons::disclosure(open))
+            });
         let words = div()
             .min_w_0()
             .flex()
@@ -600,7 +630,7 @@ impl Album {
             .items_start()
             .when(lead, |card| card.flex_col().items_center())
             .gap(px(theme::space::LG))
-            .child(self.portrait(entry, grid.side, grid.window, cx))
+            .child(self.portrait(entry, grid.size, grid.window, cx))
             .child(words);
         let card = card.when(expandable, |card| {
             let label = format!("{} · {} · Tracks", entry.name, entry.roles);
@@ -631,12 +661,16 @@ impl Album {
         div().flex().flex_col().gap(px(DOWN)).children(rows)
     }
 
-    pub(super) fn credits_preview(&self, window: &gpui::Window, cx: &Context<Self>) -> Option<Div> {
-        let shown = self.credits.shown.as_ref().filter(|of| of.has_credits())?;
+    pub(super) fn credits_preview(&self, window: &gpui::Window, cx: &Context<Self>) -> Div {
+        // The tracks keep their place as credits arrive or change.
+        let row = div().flex().h(px(PREVIEW + theme::space::LG));
+        let Some(shown) = self.credits.shown.as_ref().filter(|of| of.has_credits()) else {
+            return row;
+        };
         let preview = shown
             .preview()
             .into_iter()
-            .map(|entry| self.portrait(entry, PREVIEW, window, cx));
+            .map(|entry| self.portrait(entry, PortraitSize::Preview, window, cx));
         let button = div()
             .id("credits-preview")
             .debug_selector(|| "credits-preview".into())
@@ -655,21 +689,15 @@ impl Album {
             .children(preview)
             .child(div().mx(px(theme::space::SM)).child("Credits ↓"))
             .on_click(cx.listener(|page, _, _, cx| {
-                let Some(bounds) = page.credits.bounds.get() else {
-                    return;
-                };
                 let scroll = page.scroll.read(cx);
-                let Some(head) = scroll.head() else { return };
-                page.credits.back = Some(scroll.top());
-                let target = f32::from(bounds.top()) - head - crate::banner::STRIP;
-                page.move_to(target - theme::space::XL, cx);
+                if let Some(target) = page.credits.destination(scroll)
+                    && target > scroll.top()
+                {
+                    page.credits.back = Some(scroll.top());
+                    page.move_to(target, cx);
+                }
             }));
-        Some(
-            div()
-                .flex()
-                .mb(px(theme::space::LG))
-                .child(ritornel_ui::reveal_focus(button)),
-        )
+        row.items_start().child(ritornel_ui::reveal_focus(button))
     }
 
     fn move_to(&mut self, to: f32, cx: &mut Context<Self>) {
@@ -725,6 +753,7 @@ impl Album {
                         page.credits.back = None;
                         page.credits.travel = None;
                         page.credits.expanded.clear();
+                        page.credits.editions.clear();
                     }
                     page.credits.answer = Some(answer);
                     page.arrange_credits(cx);
@@ -984,7 +1013,7 @@ impl Album {
         let grid = Grid {
             columns,
             entry_width: ((width - gaps) / columns as f32).floor(),
-            side: PORTRAIT,
+            size: PortraitSize::Card,
             window,
         };
         Some(
@@ -1136,6 +1165,7 @@ impl Album {
         let mut portraits: Vec<_> = shown
             .lead
             .iter()
+            .chain(shown.preview())
             .filter_map(|e| e.source.as_ref())
             .collect();
         let first = shown.sections.iter().filter(|section| !section.later);
@@ -1158,15 +1188,7 @@ impl Album {
                 heading(section.heading, None).child(people)
             })
             .collect::<Vec<_>>();
-        if portraits.is_empty() && !shown.portrait_sources.is_empty() {
-            let legacy = self.net.client.descriptor().is_some_and(|desc| {
-                desc.server.contract_version < 28
-                    || desc.hub_contract_version.is_some_and(|v| v < 28)
-            });
-            if legacy {
-                portraits.extend(&shown.portrait_sources);
-            }
-        }
+        portraits.extend(&shown.portrait_sources);
         let portrait_discogs = portraits.iter().any(|source| {
             source.source == "discogs"
                 && source.credit.as_ref().is_some_and(|s| !s.trim().is_empty())
@@ -1204,7 +1226,7 @@ impl Album {
                 let (columns, side) = lineup(width, shown.lead.len());
                 let lead = Grid {
                     columns,
-                    side,
+                    size: PortraitSize::Lineup(side),
                     entry_width: side,
                     ..grid
                 };
@@ -1239,7 +1261,13 @@ impl Album {
             .children(left_out.map(|words| quiet("credits-left-out").child(words)))
             .children(state.map(|words| quiet("credits-state").child(words)))
             .when(!shown.sources.is_empty(), |all| {
-                all.child(sources(shown, quiet("credits-sources"), portrait_discogs))
+                all.child(sources(
+                    shown,
+                    quiet("credits-sources"),
+                    portrait_discogs,
+                    &self.credits.editions,
+                    cx,
+                ))
             })
             .when(shown.people().next().is_some(), |all| {
                 let line = quiet("credits-portraits").when(!shown.sources.is_empty(), |line| {
@@ -1295,7 +1323,13 @@ fn heading(name: &'static str, button: Option<Button>) -> Div {
     )
 }
 
-fn sources(shown: &Shown, line: Div, portrait_discogs: bool) -> Div {
+fn sources(
+    shown: &Shown,
+    line: Div,
+    portrait_discogs: bool,
+    editions: &HashSet<SharedString>,
+    cx: &Context<Album>,
+) -> Div {
     let mut line = line
         .flex()
         .flex_wrap()
@@ -1308,6 +1342,31 @@ fn sources(shown: &Shown, line: Div, portrait_discogs: bool) -> Div {
             source.name.clone(),
             source.pages.first().cloned(),
         ));
+        if source.pages.len() > 3 {
+            let name = source.name.clone();
+            let open = editions.contains(&name);
+            let label = if open {
+                "Hide editions".to_owned()
+            } else {
+                format!("{} more editions", source.pages.len() - 1)
+            };
+            let id = SharedString::from(format!("editions-{at}"));
+            line = line.child(
+                Button::new(id, label, Role::Quiet)
+                    .compact()
+                    .expanded(open)
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        let editions = &mut page.credits.editions;
+                        if !editions.remove(&name) {
+                            editions.insert(name.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+            if !open {
+                continue;
+            }
+        }
         for (index, url) in source.pages.iter().enumerate().skip(1) {
             line = line.child(credit::link(
                 format!("edition-{at}-{index}"),

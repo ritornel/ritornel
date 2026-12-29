@@ -12,7 +12,7 @@ use gpui::{
 use ritornel_contract::{SyncActionKind, SyncActionReason};
 use ritornel_ui::InteractiveExt as _;
 
-use super::{chevron, words};
+use super::words;
 use crate::theme;
 
 /// How wide what leads a row is: a cover's side.
@@ -154,7 +154,7 @@ impl Row {
 
     /// A group's chevron, which points at what it opens.
     pub(super) fn chevron(mut self, open: bool) -> Self {
-        self.end = Some(chevron(open).into_any_element());
+        self.end = Some(crate::icons::disclosure(open).into_any_element());
         self
     }
 

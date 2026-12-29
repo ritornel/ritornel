@@ -502,6 +502,25 @@ fn source_opens_each_edition(cx: &mut TestAppContext) {
     assert_eq!(open.cx.opened_url().as_deref(), Some(pages[1]));
 }
 
+#[gpui::test]
+fn many_editions_open_together(cx: &mut TestAppContext) {
+    let mut discogs = provider("Discogs", "fetched");
+    discogs["pages"] = (1..=8)
+        .map(|n| json!({"url":format!("https://discogs.example/{n}")}))
+        .collect();
+    let mut open = Open::new(credited(vec![], vec![discogs]), cx);
+    assert!(open.drawn("credits-source-0") && !open.drawn("edition-0-1"));
+    open.click("editions-0");
+    assert!(open.drawn("edition-0-1"));
+    open.click("edition-0-7");
+    assert_eq!(
+        open.cx.opened_url().as_deref(),
+        Some("https://discogs.example/8")
+    );
+    open.click("editions-0");
+    assert!(!open.drawn("edition-0-7"));
+}
+
 /// The address comes from a service, which has no say in what else is opened.
 #[gpui::test]
 fn only_web_addresses_are_opened(cx: &mut TestAppContext) {
@@ -1235,6 +1254,48 @@ fn preview_prioritizes_the_lineup_then_guests_and_one_producer() {
     assert_eq!(keys(answer), ["1-0"]);
 }
 
+#[test]
+fn unpictured_member_appears_once_even_with_a_namesake() {
+    let mut answer = credited(vec![section("artwork", true, 1)], vec![]);
+    let member = &mut answer["sections"][0]["entries"][0];
+    member["sameName"] = json!(true);
+    member["bandMember"] = json!(true);
+    answer["lead"] = json!([member]);
+    let shown = shown_of(answer);
+    assert_eq!(shown.preview().len(), 1);
+    assert_eq!(shown.preview()[0].key, "lead-0");
+}
+
+#[gpui::test]
+fn late_credits_leave_the_first_track_in_place(cx: &mut TestAppContext) {
+    let gate = Gate::on("albums.credits", 0);
+    let mut answer = credited(vec![], vec![]);
+    answer["lead"] = people("Band", 4);
+    let mut open = Open::pending(answer, [&gate], cx);
+    open.until("show the tracks", |page| page.page.is_some());
+    open.page
+        .update(open.cx, |page, cx| page.mark(track_id(0).into(), cx));
+    let y = |open: &mut Open<'_>, width| {
+        open.cx.simulate_resize(size(px(width), px(1400.)));
+        open.draw();
+        open.page.read_with(open.cx, |page, cx| {
+            page.tracks
+                .read(cx)
+                .marked
+                .take()
+                .unwrap_or_else(|| panic!("first track missing"))
+                .origin
+                .y
+        })
+    };
+    assert!(!open.drawn("credits-preview"));
+    let before = [860., 1400.].map(|width| y(&mut open, width));
+    gate.release_and_flush(&open.client, open.cx);
+    open.finished();
+    assert!(open.drawn("credits-preview"));
+    assert_eq!(before, [860., 1400.].map(|width| y(&mut open, width)));
+}
+
 #[gpui::test]
 fn lineup_fits_the_page_at_each_width(cx: &mut TestAppContext) {
     let mut answer = credited(vec![section("pressing", true, 10)], vec![]);
@@ -1324,5 +1385,13 @@ fn preview_restores_the_exact_track_offset(cx: &mut TestAppContext) {
     open.click("back-to-tracks");
     finish(&mut open);
     assert_eq!(top(&open), before);
+    assert!(!open.drawn("back-to-tracks"));
+
+    open.click("credits-preview");
+    finish(&mut open);
+    assert!(open.drawn("back-to-tracks"));
+    state.update(open.cx, |s, cx| s.jump(-s.top(), 452., cx));
+    open.draw();
+    assert_eq!(top(&open), 0.);
     assert!(!open.drawn("back-to-tracks"));
 }

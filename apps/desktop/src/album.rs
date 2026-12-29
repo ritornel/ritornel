@@ -1513,7 +1513,7 @@ impl Render for Album {
                 .debug_selector(|| "album-tracks".into())
                 .relative()
                 .w(px(tracks_width))
-                .children(self.credits_preview(window, cx))
+                .child(self.credits_preview(window, cx))
                 .child(
                     div()
                         .relative()
@@ -2643,6 +2643,7 @@ mod tests {
         page.update(cx, |page, cx| {
             if let Some(source) = page.page.as_mut().and_then(|p| p.cover_source.as_mut()) {
                 source.edition_unsure = true;
+                source.credit_url = None;
             }
             cx.notify();
         });

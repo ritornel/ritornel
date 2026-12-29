@@ -112,9 +112,7 @@ pub(crate) fn choose(subject: ArtworkSubject, window: &mut Window, cx: &mut App)
         return;
     };
     let artwork = shell.read(cx).artwork.clone();
-    artwork.update(cx, |state, cx| {
-        state.open(subject, labels(subject), window, cx)
-    });
+    artwork.update(cx, |state, cx| state.open(subject, window, cx));
 }
 
 /// The same action as the picture menu, also reachable by tab.
@@ -266,7 +264,7 @@ impl Artwork {
             entries.push(SEPARATOR);
         }
         entries.push(item(labels.choose, move |window, cx| {
-            open.update(cx, |state, cx| state.open(subject, labels, window, cx));
+            open.update(cx, |state, cx| state.open(subject, window, cx));
         }));
         if let Some(&(_, id)) = undo {
             entries.push(item(labels.undo, move |_, cx| {
@@ -275,13 +273,7 @@ impl Artwork {
         }
     }
 
-    fn open(
-        &mut self,
-        subject: ArtworkSubject,
-        labels: Labels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open(&mut self, subject: ArtworkSubject, window: &mut Window, cx: &mut Context<Self>) {
         let Some(net) = self.available(cx) else {
             return;
         };
@@ -291,7 +283,7 @@ impl Artwork {
         self.notices.update(cx, |n, cx| n.clear_undo(cx));
         ritornel_ui::OverlayHost::dismiss(window, cx);
         let saved = window.focused(cx);
-        let card = cx.new(|cx| Chooser::new(net, &self.link, subject, labels, window, cx));
+        let card = cx.new(|cx| Chooser::new(net, &self.link, subject, window, cx));
         let focus = card.read(cx).focus.clone();
         window.focus(&focus, cx);
         ritornel_ui::set_modal(Some(focus), window, cx);
@@ -442,7 +434,6 @@ impl Chooser {
         net: Arc<Net>,
         link: &Entity<Link>,
         subject: ArtworkSubject,
-        labels: Labels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -468,7 +459,7 @@ impl Chooser {
             revealed: Rc::default(),
             focus,
             subject,
-            labels,
+            labels: labels(subject),
             offers: None,
             pictures: ImageCache::scans(),
             reading: None,
