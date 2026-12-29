@@ -108,15 +108,7 @@ pub(crate) fn acceptor(signer: Arc<Signer>) -> Result<TlsAcceptor, rustls::Error
 /// it presents must be that one, as a raw public key alone, and its
 /// handshake must be signed by it with Ed25519.
 #[derive(Debug)]
-pub(crate) struct Pinned {
-    key: [u8; 32],
-}
-
-impl Pinned {
-    pub(crate) fn new(key: [u8; 32]) -> Self {
-        Self { key }
-    }
-}
+pub(crate) struct Pinned([u8; 32]);
 
 impl ServerCertVerifier for Pinned {
     fn verify_server_cert(
@@ -129,7 +121,7 @@ impl ServerCertVerifier for Pinned {
     ) -> Result<ServerCertVerified, rustls::Error> {
         if intermediates.is_empty()
             && ocsp_response.is_empty()
-            && end_entity.as_ref() == spki(&self.key).as_slice()
+            && end_entity.as_ref() == spki(&self.0).as_slice()
         {
             Ok(ServerCertVerified::assertion())
         } else {
@@ -158,9 +150,9 @@ impl ServerCertVerifier for Pinned {
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
         let signature = <[u8; 64]>::try_from(dss.signature()).ok();
         let valid = dss.scheme == SignatureScheme::ED25519
-            && cert.as_ref() == spki(&self.key).as_slice()
+            && cert.as_ref() == spki(&self.0).as_slice()
             && signature.is_some_and(|signature| {
-                ritornel_engine::verify_signature(&self.key, message, &signature)
+                ritornel_engine::verify_signature(&self.0, message, &signature)
             });
         if valid {
             Ok(HandshakeSignatureValid::assertion())
@@ -185,7 +177,7 @@ fn connector(key: [u8; 32]) -> Result<TlsConnector, rustls::Error> {
     let mut config = ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned::new(key)))
+        .with_custom_certificate_verifier(Arc::new(Pinned(key)))
         .with_no_client_auth();
     // A resumed handshake would not be checked against the key.
     config.resumption = Resumption::disabled();
@@ -368,7 +360,7 @@ mod tests {
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(Pinned::new(hub.public_key())))
+                .with_custom_certificate_verifier(Arc::new(Pinned(hub.public_key())))
                 .with_no_client_auth(),
         ));
         let hubs = serve_tls(acceptor(Arc::clone(&hub)).unwrap()).await;
@@ -465,7 +457,7 @@ mod tests {
     #[test]
     fn a_certificate_chain_or_a_stapled_answer_is_refused() {
         let key = signer(7).public_key();
-        let pinned = Pinned::new(key);
+        let pinned = Pinned(key);
         assert_eq!(
             pinned.supported_verify_schemes(),
             vec![SignatureScheme::ED25519]

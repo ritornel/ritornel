@@ -320,9 +320,13 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
             .into_inner();
         let cover = async |art: ImageId, size: u32| {
             let path = format!("{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={token}", route::IMAGES);
-            let answer = ritornel_client::get_media(desk.endpoint(), &path, None, 1 << 20)
+            let stream = tokio::net::TcpStream::connect(desk.endpoint())
                 .await
                 .unwrap();
+            let mut connection = ritornel_client::Connection::over(stream, desk.endpoint())
+                .await
+                .unwrap();
+            let answer = connection.get_media(&path, None, 1 << 20).await.unwrap();
             answer.status
         };
 

@@ -227,9 +227,9 @@ pub(crate) fn run(
             let items = outbox_listens(&store, export.quarantined)?;
             let mut skipped = 0usize;
             for item in &items {
-                let (observation_id, record) = match (item.listen_id, item.record.as_ref()) {
-                    (Some(id), Ok(record)) => (ObservationId::from(id), record),
-                    (_, Err(why)) => {
+                let record = match &item.record {
+                    Ok(record) => record,
+                    Err(why) => {
                         skipped += 1;
                         let _ = writeln!(
                             err,
@@ -238,17 +238,8 @@ pub(crate) fn run(
                         );
                         continue;
                     }
-                    (None, Ok(_)) => {
-                        skipped += 1;
-                        let _ = writeln!(
-                            err,
-                            "ritornel-server: skipping corrupt outbox listen {}: \
-                             corrupt observation_uuid",
-                            display_label(item)
-                        );
-                        continue;
-                    }
                 };
+                let observation_id = record.observation_id;
                 let row = ExportRow {
                     observation_id,
                     status: item.status.as_str(),
@@ -274,19 +265,20 @@ pub(crate) fn run(
             let selection = selection_of(discard)?;
             let (_held, store) = open_existing(discard.data_dir.as_deref(), env)?;
             let ids = discard_outbox_listens(&store, selection)?;
-            write_mutation("discard", ids, discard.json, out)
+            write_mutation("discard", "discarded", ids, discard.json, out)
         }
         OutboxCommand::Retry(retry) => {
             let selection = selection_of(retry)?;
             let (_held, store) = open_existing(retry.data_dir.as_deref(), env)?;
             let ids = retry_outbox_listens(&store, selection)?;
-            write_mutation("retry", ids, retry.json, out)
+            write_mutation("retry", "queued for retry", ids, retry.json, out)
         }
     }
 }
 
 fn write_mutation(
     action: &'static str,
+    done: &str,
     targets: Vec<Option<Id>>,
     json: bool,
     out: &mut dyn Write,
@@ -302,13 +294,8 @@ fn write_mutation(
         .map_err(|error| Error::Output(std::io::Error::other(error)))?;
         writeln!(out, "{encoded}").map_err(Error::Output)?;
     } else {
-        let verb = match action {
-            "discard" => "discarded",
-            "retry" => "queued for retry",
-            other => other,
-        };
         let noun = if affected == 1 { "listen" } else { "listens" };
-        writeln!(out, "{verb} {affected} {noun}").map_err(Error::Output)?;
+        writeln!(out, "{done} {affected} {noun}").map_err(Error::Output)?;
     }
     Ok(())
 }

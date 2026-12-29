@@ -712,9 +712,7 @@ impl Core {
             .entry(peer)
             .or_insert_with(|| PeerPlayer::away(name.clone(), false, now));
         p.last_seen_at_ms = Some(now);
-        if p.version != version {
-            p.version = version;
-        }
+        p.version = version;
     }
 
     pub(super) fn peer_seen(&self, peer: Id) {

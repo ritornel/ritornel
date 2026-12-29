@@ -152,12 +152,7 @@ fn with_new_players(
                 (name, identity, forgotten)
             }
             Attachment::Mtp(endpoint) => {
-                let Some(serial) = endpoint
-                    .serial
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|serial| !serial.is_empty())
-                else {
+                let Some(serial) = &endpoint.serial else {
                     continue;
                 };
                 let forgotten = super::lock(&devices.forgotten)
@@ -267,18 +262,10 @@ fn is_player_on(
             .identities
             .iter()
             .any(|one| one.mtp.is_none() && one.volume == volume.identity),
-        Attachment::Mtp(endpoint) => endpoint
-            .serial
-            .as_deref()
-            .map(str::trim)
-            .filter(|serial| !serial.is_empty())
-            .is_some_and(|serial| {
-                target.identities.iter().any(|one| {
-                    one.mtp
-                        .as_ref()
-                        .is_some_and(|mtp| mtp.serial.trim() == serial)
-                })
-            }),
+        Attachment::Mtp(endpoint) => target.identities.iter().any(|one| {
+            let known = one.mtp.as_ref().map(|mtp| mtp.serial.trim());
+            known.is_some() && known == endpoint.serial.as_deref()
+        }),
     }
 }
 
