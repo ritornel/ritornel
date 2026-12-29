@@ -1145,6 +1145,34 @@ fn person_portrait_display_mutations_touch_credits_not_artwork() {
     );
     assert_eq!(take(), [InvalidationSet::CREDITS]);
 
+    // Refreshing a displayed crop also changes only the credits.
+    let old = rig
+        .library
+        .artwork_record(person)
+        .unwrap()
+        .unwrap()
+        .shown
+        .unwrap();
+    let refresh = OfferId {
+        of: person,
+        by: person_by.clone(),
+        reference: "p1".to_owned(),
+    };
+    let replacement = FetchedPicture::decode(png(224, [80, 70, 60])).unwrap();
+    let new = covers
+        .replace_crop(
+            &rig.library,
+            &rig.server,
+            person_state.clone(),
+            refresh,
+            old.image,
+            Some(&replacement),
+        )
+        .unwrap()
+        .unwrap();
+    assert_ne!(old.image, new);
+    assert_eq!(take(), [InvalidationSet::CREDITS]);
+
     // 2. Replacing the answer without "p1" clears display via settle_by -> CREDITS only.
     assert!(
         rig.library
@@ -1426,6 +1454,7 @@ fn person_portraits_reuse_folder_portrait_and_respect_override_and_may_have() {
     // Folder portrait is reused for both the MBID and verified Discogs ID without credit.
     let found = read();
     assert!(found.suppressed.is_empty());
+    assert_eq!(found.reused, people);
     for person in &people {
         let (art, source) = &found.shown[person];
         assert_eq!(*art, folder_art);
@@ -1467,10 +1496,11 @@ fn person_portraits_reuse_folder_portrait_and_respect_override_and_may_have() {
             Ok(String::new())
         })
         .unwrap();
-    let reused = read();
-    assert!(reused.suppressed.is_empty());
+    let cached = read();
+    assert!(cached.suppressed.is_empty());
+    assert_eq!(cached.reused, BTreeSet::from([PersonId::Discogs(88)]));
     for person in &people {
-        assert_eq!(reused.shown[person].0, cached_art);
+        assert_eq!(cached.shown[person].0, cached_art);
     }
 
     // Marking the entity as `Other` hides the stale MBID row and suppresses both IDs.

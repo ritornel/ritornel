@@ -714,15 +714,13 @@ impl Core {
             warn!(%error, "the downloaded covers could not be checked");
         }
         #[cfg(feature = "artist-pictures")]
-        if let Topology::Hub(library) = &topology
-            && let Some(artwork) = &registry.now().artwork
-            && let Err(error) = covers.refresh_crops(
-                library,
-                ritornel_crop::CROP_RULE_VERSION,
-                |role, source, kind| artwork.can_refresh(role, source, kind),
-            )
-        {
-            warn!(%error, "older artist pictures could not be queued for download");
+        if let Topology::Hub(library) = &topology {
+            match covers.old_crops(library, ritornel_crop::CROP_RULE_VERSION) {
+                Ok(old) => {
+                    let _ = reconciler.artwork.old_crops.set(old);
+                }
+                Err(error) => warn!(%error, "older artist pictures could not be checked"),
+            }
         }
         let core = Arc::new_cyclic(|me| Self {
             me: me.clone(),

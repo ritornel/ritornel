@@ -231,6 +231,8 @@ impl SubjectRow {
 pub struct PersonPortraits {
     /// Portraits to display, each with where it comes from.
     pub shown: BTreeMap<PersonId, (Id, ArtworkSource)>,
+    /// Portraits borrowed from a library artist or another verified credit.
+    pub reused: BTreeSet<PersonId>,
     /// People who must not show a portrait and must not be looked up: either a
     /// library artist whose portrait was explicitly hidden (`override_own = 1`
     /// with no image) or a subject whose verified MusicBrainz kind forbids one.
@@ -1392,6 +1394,7 @@ pub(crate) fn person_portraits(
                     continue;
                 }
                 ArtistPortrait::Shown(art, source) => {
+                    portraits.reused.insert(*person);
                     portraits.shown.insert(*person, (art, source));
                     continue;
                 }
@@ -1402,7 +1405,13 @@ pub(crate) fn person_portraits(
         let shown = match person_display(&own_key)? {
             Some(shown) => Some(shown),
             None => match (person, &verified_mbid) {
-                (PersonId::Discogs(_), Some(mbid)) => person_display(&format!("{ARTIST}:{mbid}"))?,
+                (PersonId::Discogs(_), Some(mbid)) => {
+                    let portrait = person_display(&format!("{ARTIST}:{mbid}"))?;
+                    if portrait.is_some() {
+                        portraits.reused.insert(*person);
+                    }
+                    portrait
+                }
                 _ => None,
             },
         };
@@ -1724,72 +1733,81 @@ impl Catalog {
         })
     }
 
-    /// At startup, return outdated automatic offers to the download queue.
-    /// Read the files outside the transaction. A pick can share the same bytes,
-    /// so leave its offer, display and cache file intact.
-    pub(crate) fn requeue_crops(
+    /// Settle a refresh only after evaluating the original. The old picture
+    /// stays held until this write switches or rejects it. A listener who picked
+    /// the same picture while the download ran keeps the original bytes.
+    pub(crate) fn replace_crop(
         &self,
-        can_fetch: impl Fn(ArtworkRole, &str, KeyKind) -> bool,
-        outdated: impl Fn(&ContentHash) -> bool,
-    ) -> Result<(), Error> {
-        let candidates = self.read(|db| {
-            let mut query = db.prepare(
-                "SELECT o.rowid AS offer, o.image_id, p.content_hash,
-                        o.subject_kind, o.source, o.key_kind
-                 FROM artwork_offer o JOIN image p ON p.id = o.image_id
-                 WHERE o.subject_kind <> 'album_cover' AND o.key_kind <> ?1
-                   AND o.address IS NOT NULL",
-            )?;
-            let mut rows = query.query([PICKED])?;
-            let mut candidates = Vec::new();
-            while let Some(row) = rows.next()? {
-                let role = ArtworkRole::from_name(&row.get::<_, String>("subject_kind")?);
-                let key = KeyKind::from_name(&row.get::<_, String>("key_kind")?);
-                let source: String = row.get("source")?;
-                if let Some((role, key)) = role.zip(key)
-                    && can_fetch(role, &source, key)
-                {
-                    let offer: i64 = row.get("offer")?;
-                    let image: i64 = row.get("image_id")?;
-                    candidates.push((offer, image, row.get("content_hash")?));
-                }
-            }
-            Ok(candidates)
-        })?;
-        let mut stale = Vec::new();
-        for (offer, image, hash) in candidates {
-            if outdated(&hash) {
-                stale.push((offer, image));
-            }
-        }
-        if stale.is_empty() {
-            return Ok(());
-        }
-        self.write_artwork(move |write| {
+        state: SubjectState,
+        of: OfferId,
+        old: Id,
+        replacement: Option<&FetchedPicture>,
+    ) -> Result<Option<Id>, Error> {
+        let rules = self.artwork;
+        let replacement = replacement.map(|p| (p.facts().clone(), p.cut_from()));
+        let art = self.write_artwork(move |write| {
             let db = write.connection();
-            let mut hide = db.prepare(
+            if !is_still(db, &state, rules)? {
+                return Ok(None);
+            }
+            let Some(row) = offer_row(db, &of, "stored")? else {
+                return Ok(None);
+            };
+            let previous: Option<i64> = db
+                .query_row(
+                    "SELECT i.id FROM artwork_offer o JOIN image i ON i.id = o.image_id
+                     WHERE o.rowid = ?1 AND i.public_uuid = ?2",
+                    (row, old.as_bytes()),
+                    |r| r.get("id"),
+                )
+                .optional()?;
+            let Some(previous) = previous else {
+                return Ok(None);
+            };
+            let (image, size) = match replacement {
+                Some((picture, size)) => (Some(image_row(write, &picture)?), size),
+                None => (None, None),
+            };
+            let (width, height) = size.unzip();
+            db.execute(
+                "UPDATE artwork_offer SET image_id = ?3, updated_at_ms = ?4, rev = ?5,
+                    status = iif(?3 IS NULL, 'dropped', 'stored'),
+                    width = coalesce(?6, width), height = coalesce(?7, height)
+                 WHERE image_id = ?2 AND key_kind <> ?8
+                   AND (subject_kind, subject_key, source, reference, address) IN (
+                     SELECT subject_kind, subject_key, source, reference, address
+                     FROM artwork_offer WHERE rowid = ?1)",
+                (
+                    row,
+                    previous,
+                    image,
+                    write.now_ms(),
+                    write.rev(),
+                    width,
+                    height,
+                    PICKED,
+                ),
+            )?;
+            let shown = db.execute(
                 "DELETE FROM artwork_display WHERE override_own = 0 AND image_id = ?2
                    AND (subject_kind, subject_key, source, reference) IN (
                      SELECT subject_kind, subject_key, source, reference FROM artwork_offer
-                     WHERE rowid = ?1 AND image_id = ?2)",
+                     WHERE rowid = ?1)",
+                (row, previous),
             )?;
-            let mut reset = db.prepare(
-                "UPDATE artwork_offer SET status = 'pending', image_id = NULL,
-                         updated_at_ms = ?3, rev = ?4
-                 WHERE rowid = ?1 AND image_id = ?2 AND key_kind <> ?5",
-            )?;
-            let mut images = BTreeSet::new();
-            for (offer, image) in stale {
-                if hide.execute((offer, image))? > 0 {
-                    write.touch(InvalidationSet::ARTWORK);
+            if shown > 0 {
+                write.touch(display_invalidation(of.of.role().name()));
+                if image.is_some() {
+                    show(write, row)?;
                 }
-                reset.execute((offer, image, write.now_ms(), write.rev(), PICKED))?;
-                images.insert(image);
             }
-            prune(db, &images)?;
-            Ok(Some(String::new()))
+            prune(db, &BTreeSet::from([previous]))?;
+            let id = image.map(|id| image_id(db, id)).transpose()?;
+            Ok(Some(id.map_or_else(String::new, |id| id.to_string())))
         })?;
-        Ok(())
+        art.filter(|id| !id.is_empty())
+            .map(|id| id.parse().map_err(|_| Error::Corrupt("a picture's ID")))
+            .transpose()
     }
 
     /// Takes these pictures from every offer and subject that has them, in one

@@ -12,13 +12,12 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{DynamicImage, ImageEncoder as _, ImageFormat};
 use ritornel_contract::{DominantColor, IMAGE_SIZES, Id, hex};
-use ritornel_domain::artwork::{ArtworkRole, KeyKind};
 use rusqlite::OptionalExtension;
 use tracing::warn;
 
 use super::{CoverError, Covers, NewImage, color_of, decode, pack_color};
 use crate::artwork_decisions::MissingPick;
-use crate::artwork_store::{ContentHash, OfferId, SubjectState};
+use crate::artwork_store::{ContentHash, OfferId, PICKED, SubjectState};
 use crate::{Catalog, Error, ServerStore};
 
 /// How many bytes of pictures that nothing shows are kept, unless
@@ -436,30 +435,61 @@ impl Covers {
         self.project_picks(library, servers)
     }
 
-    /// Re-fetch only crops stamped by an earlier rule, from sources still enabled.
-    /// Both encoders write our single EXIF entry before the pixels. Leave unreadable
-    /// files to normal cache reconciliation and never invalidate a newer version.
-    pub fn refresh_crops(
-        &self,
-        library: &Catalog,
-        version: u32,
-        can_fetch: impl Fn(ArtworkRole, &str, KeyKind) -> bool,
-    ) -> Result<(), CoverError> {
-        let _changing = self.pictures.changing()?;
+    /// Find old crops without changing any offers or displays. Each image has a
+    /// unique content hash. Read its header once, outside the database snapshot.
+    pub fn old_crops(&self, library: &Catalog, version: u32) -> Result<HashSet<Id>, CoverError> {
+        let _using = self.pictures.using()?;
+        let images = library.read(|db| {
+            let mut query = db.prepare(
+                "SELECT public_uuid, content_hash FROM image WHERE id IN (
+                   SELECT image_id FROM artwork_offer WHERE subject_kind <> 'album_cover'
+                     AND key_kind <> ?1 AND address IS NOT NULL AND image_id IS NOT NULL)",
+            )?;
+            let rows = query.query_map([PICKED], |row| {
+                Ok((
+                    Id::from_bytes(row.get("public_uuid")?),
+                    row.get("content_hash")?,
+                ))
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })?;
+        // Both encoders write our single EXIF entry before the pixels.
         let previous: Vec<_> = (1..version)
             .map(|rule| software(&format!("ritornel-crop {rule}")))
             .collect();
-        library.requeue_crops(can_fetch, |hash| {
-            let Ok(file) = std::fs::File::open(self.pictures.path(hash)) else {
-                return false;
+        let mut old = HashSet::new();
+        for (id, hash) in images {
+            let Ok(file) = std::fs::File::open(self.pictures.path(&hash)) else {
+                continue;
             };
             let mut header = Vec::new();
-            file.take(4096).read_to_end(&mut header).is_ok()
+            if file.take(4096).read_to_end(&mut header).is_ok()
                 && previous
                     .iter()
                     .any(|tag| header.windows(tag.len()).any(|part| part == tag))
-        })?;
-        Ok(())
+            {
+                old.insert(id);
+            }
+        }
+        Ok(old)
+    }
+
+    /// A replacement is on disk before it can show. A missing replacement
+    /// means the original failed the face check, never a failed download.
+    pub fn replace_crop(
+        &self,
+        library: &Catalog,
+        servers: &ServerStore,
+        state: SubjectState,
+        offer: OfferId,
+        old: Id,
+        replacement: Option<&FetchedPicture>,
+    ) -> Result<Option<Id>, CoverError> {
+        let settle = || library.replace_crop(state, offer, old, replacement);
+        match replacement {
+            Some(picture) => self.store_picture(library, servers, picture, settle),
+            None => Ok(settle()?),
+        }
     }
 
     /// The bytes of the picture `art`, if it was downloaded and is held. When the

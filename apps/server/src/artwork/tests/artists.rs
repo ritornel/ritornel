@@ -434,68 +434,153 @@ mod crops {
         rig.stop().await;
     }
 
-    #[tokio::test]
-    async fn startup_replaces_old_crops_but_preserves_picks() {
+    /// Install an earlier crop through the normal cache and display writes.
+    pub(super) fn show_old(rig: &Rig, of: ArtworkOf, format: image::ImageFormat) -> Id {
         use ritornel_engine::covers::FetchedPicture;
 
+        let covers = rig.core.covers();
+        rig.core
+            .with_library(|server, library| {
+                let record = library.artwork_record(of).unwrap().unwrap();
+                let answer = record
+                    .answers
+                    .iter()
+                    .find(|a| a.by.source == "fanarttv")
+                    .unwrap();
+                let id = OfferId {
+                    of,
+                    by: answer.by.clone(),
+                    reference: answer.offers[0].offer.reference.clone(),
+                };
+                let width = if of.role() == ArtworkRole::Header {
+                    480
+                } else {
+                    160
+                };
+                let crop = DynamicImage::ImageRgb8(RgbImage::from_pixel(width, 160, Rgb(RED)));
+                let mut file = std::io::Cursor::new(Vec::new());
+                crop.write_to(&mut file, format).unwrap();
+                let old =
+                    FetchedPicture::cut_out(file.get_ref(), &crop, (1500, 900), "ritornel-crop 1")
+                        .unwrap();
+                assert_eq!(image::guess_format(old.bytes()).unwrap(), format);
+                let image = covers
+                    .store_fetched_picture(library, server, &record.of, id.clone(), &old)
+                    .unwrap()
+                    .unwrap();
+                assert!(covers.show_fetched_picture(library, server, id).unwrap());
+                image
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_old_crops_through_outage_and_offline_restart() {
         assert_eq!(ritornel_crop::CROP_RULE_VERSION, 2);
-        for picked in [false, true] {
+        for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg] {
             let fakes = Fakes::start();
             fakes.is_a(json!("Group"), None, None);
-            fakes.has_fanart(&[face()], &[]);
-            fakes.fanarttv.reply("thumb/0.png".to_owned(), 503, &[], "");
-            let mut rig = started(fakes).await;
-            let of = ArtworkOf::Portrait(rig.artist().artist.artist_id.into());
-            let covers = rig.core.covers();
-            let old = rig
-                .core
-                .with_library(|server, library| {
-                    let record = library.artwork_record(of).unwrap().unwrap();
-                    let answer = record
-                        .answers
-                        .iter()
-                        .find(|a| a.by.source == "fanarttv")
-                        .unwrap();
-                    let id = OfferId {
-                        of,
-                        by: answer.by.clone(),
-                        reference: answer.offers[0].offer.reference.clone(),
-                    };
-                    let crop = DynamicImage::new_rgb8(160, 160);
-                    let original = if picked { Vec::new() } else { face() };
-                    let old =
-                        FetchedPicture::cut_out(&original, &crop, (1500, 900), "ritornel-crop 1")
-                            .unwrap();
-                    let image = covers
-                        .store_fetched_picture(library, server, &record.of, id.clone(), &old)
-                        .unwrap()
-                        .unwrap();
-                    assert!(covers.show_fetched_picture(library, server, id).unwrap());
-                    image
-                })
-                .unwrap();
-            let kind = "artist_portrait";
-            if picked {
-                let tile = rig.artist_offers(kind)["tiles"][0]["tileId"].clone();
-                rig.chooses_for(kind, json!({"type":"tile","tileId":tile}));
+            fakes.has_fanart(&[face()], &[square(900, GREEN)]);
+            for path in ["thumb/0.png", "background/0.png"] {
+                fakes.fanarttv.reply(path.to_owned(), 503, &[], "");
             }
+            let mut rig = started(fakes).await;
+            let artist = rig.artist().artist.artist_id.into();
+            let portrait = show_old(&rig, ArtworkOf::Portrait(artist), format);
+            let header = show_old(&rig, ArtworkOf::Header(artist), format);
+            let displayed = |rig: &Rig| {
+                let page = rig.artist();
+                (
+                    page.artist.image_id.map(Id::from),
+                    page.header_image_id.map(Id::from),
+                )
+            };
+            let old = (Some(portrait), Some(header));
+            let seen = rig.fakes.fanarttv.seen().len();
+            rig.reopen(ON, "").await;
+            assert_eq!(displayed(&rig), old);
+            rig.start();
+            rig.settled().await;
+            let requests = rig.fakes.fanarttv.seen();
+            for path in ["thumb/0.png", "background/0.png"] {
+                assert!(
+                    requests[seen..].iter().any(|r| r.path.contains(path)),
+                    "{path}"
+                );
+            }
+            assert_eq!(displayed(&rig), old);
             rig.reopen(OFF, "").await;
-            assert_eq!(rig.sizes(kind), ["160 x 160"]);
-            rig.fakes.has_fanart(&[face()], &[]);
+            assert_eq!(displayed(&rig), old);
+            assert!(is_near(rig.middle().await, RED));
+            assert_eq!(rig.header(2048).await.unwrap().dimensions(), (480, 160));
+
+            rig.fakes.has_fanart(&[face()], &[square(900, GREEN)]);
+            rig.reopen(ON, "").await;
+            assert_eq!(displayed(&rig), old);
+            rig.start();
+            rig.settled().await;
+            let current = displayed(&rig);
+            assert_ne!(current.0, old.0);
+            assert_ne!(current.1, old.1);
+            assert_eq!(rig.sizes("artist_portrait"), ["900 x 900"]);
+            assert_eq!(rig.sizes("artist_header"), ["900 x 300"]);
+            rig.reopen(ON, "").await;
+            assert_eq!(displayed(&rig), current);
+            assert_eq!(rig.rows("SELECT count(*) || '' FROM image"), ["2"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn old_crop_survives_a_missing_original_until_a_new_one_is_evaluated() {
+        for (kind, side, status) in [("Person", 400, "dropped"), ("Group", 111, "stored")] {
+            let fakes = Fakes::start();
+            fakes.is_a(json!(kind), None, None);
+            fakes.has_fanart(&[square(side, RED), face()], &[]);
+            let path = "thumb/0.png".to_owned();
+            fakes.fanarttv.reply(path.clone(), 503, &[], "");
+            let mut rig = started(fakes).await;
+            let artist = rig.artist().artist.artist_id.into();
+            let of = ArtworkOf::Portrait(artist);
+            let old = show_old(&rig, of, image::ImageFormat::Png);
+            rig.fakes.fanarttv.reply(path.clone(), 404, &[], "");
             rig.reopen(ON, "").await;
             rig.start();
             rig.settled().await;
-            if picked {
-                assert_eq!(rig.sizes(kind), ["160 x 160"]);
-                assert_eq!(rig.artist_offers(kind)["inForce"], "picked");
-            } else {
-                assert_eq!(rig.sizes(kind), ["900 x 900"]);
-            }
-            let current = rig.artist().artist.image_id.unwrap();
-            assert_eq!(Id::from(current) == old, picked);
-            rig.reopen(ON, "").await;
-            assert_eq!(rig.artist().artist.image_id, Some(current));
+            assert_eq!(rig.artist().artist.image_id.map(Id::from), Some(old));
+            rig.fakes.fanarttv.reply(path, 200, &[], square(side, RED));
+            rig.pass_time(HOUR + Duration::from_secs(60)).await;
+            rig.settled().await;
+            assert_eq!(
+                rig.rows("SELECT status FROM artwork_offer ORDER BY source_order"),
+                [status, "stored"]
+            );
+            assert!(rig.artist().artist.portrait);
+            assert_ne!(rig.artist().artist.image_id.map(Id::from), Some(old));
+            assert!(!is_near(rig.middle().await, RED));
+            rig.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn picked_old_crop_keeps_its_bytes() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Group"), None, None);
+        fakes.has_fanart(&[face()], &[]);
+        fakes.fanarttv.reply("thumb/0.png".to_owned(), 503, &[], "");
+        let mut rig = started(fakes).await;
+        let of = ArtworkOf::Portrait(rig.artist().artist.artist_id.into());
+        let old = show_old(&rig, of, image::ImageFormat::Jpeg);
+        let kind = "artist_portrait";
+        let tile = rig.artist_offers(kind)["tiles"][0]["tileId"].clone();
+        rig.chooses_for(kind, json!({"type":"tile","tileId":tile}));
+        rig.fakes.has_fanart(&[face()], &[]);
+        rig.reopen(ON, "").await;
+        rig.start();
+        rig.settled().await;
+        assert_eq!(rig.artist_offers(kind)["inForce"], "picked");
+        assert_eq!(rig.artist().artist.image_id.map(Id::from), Some(old));
+        assert!(is_near(rig.middle().await, RED));
+        rig.stop().await;
     }
 
     /// A camera writes the picture as its sensor lies, and says how to turn it.

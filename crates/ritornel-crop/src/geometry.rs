@@ -23,6 +23,8 @@ pub enum Framing {
 const LARGER: f64 = 1.2;
 /// How far the middle of YuNet's box is above the face's own, in face sizes.
 const ABOVE: f64 = 0.057;
+/// Ignore background faces below this fraction of a known person's largest box.
+const LIKE: f64 = 0.4;
 /// The side of a portrait, in face sizes: room for the hair and the chin.
 const ROOM: f64 = 2.5;
 /// How many times as wide as it is tall a header is.
@@ -76,8 +78,8 @@ pub fn has_face(faces: &[Face]) -> bool {
     faces.iter().any(Face::counts)
 }
 
-/// Only a lone face can set the zoom. A second detection at the face threshold
-/// is enough to keep the whole scene, even when the first is much larger.
+/// A lone face sets the zoom. Only for a known person can a much smaller
+/// face be discounted as a spectator or part of the background.
 #[must_use]
 pub fn portrait_crop(
     width: u32,
@@ -89,13 +91,17 @@ pub fn portrait_crop(
     if shorter == 0 {
         return None;
     }
-    let mut detected = faces.iter().filter(|face| face.counts());
+    let (across, down) = (f64::from(width), f64::from(height));
+    let size = |face: &Face| (f64::from(face.width) * across).max(f64::from(face.height) * down);
+    let faces = faces.iter().filter(|face| face.counts());
+    let largest = faces.clone().map(size).fold(0.0, f64::max);
+    let mut detected =
+        faces.filter(|face| framing != Framing::Person || size(face) >= LIKE * largest);
     let (side, x, y) = match (framing, detected.next(), detected.next()) {
         (Framing::Person | Framing::Unknown, Some(face), None) => {
-            let (across, down) = (f64::from(width), f64::from(height));
             let w = f64::from(face.width) * across;
             let h = f64::from(face.height) * down;
-            let side = (ROOM * w.max(h) / LARGER).round() as u32;
+            let side = (ROOM * size(face) / LARGER).round() as u32;
             let side = side.clamp(MIN_PORTRAIT_SIDE.min(shorter), shorter);
             let start = |middle: f64| (middle - f64::from(side) / 2.0).round() as u32;
             let x = start(f64::from(face.x) * across + w / 2.0);
@@ -121,20 +127,31 @@ pub fn header_crop(width: u32, height: u32, faces: &[Face]) -> Option<CropRect> 
     }
     let crop_width = (f64::from(width).min(f64::from(height) * HEADER_ASPECT)) as u32;
     let crop_height = ((f64::from(width) / HEADER_ASPECT).round() as u32).clamp(1, height);
-    let span = faces
-        .iter()
-        .filter(|face| face.counts())
-        .map(|face| {
-            let top = f64::from(face.y) * f64::from(height);
-            (top, top + f64::from(face.height) * f64::from(height))
-        })
+    let band = f64::from(crop_height);
+    let boxes = faces.iter().filter(|face| face.counts()).map(|face| {
+        let top = f64::from(face.y) * f64::from(height);
+        (top, top + f64::from(face.height) * f64::from(height))
+    });
+    let span = boxes
+        .clone()
         .reduce(|(top, bottom), (a, b)| (top.min(a), bottom.max(b)));
     let spare = height - crop_height;
-    let y = match span {
-        // Give more of the spare room to hair than to shoulders. If the faces
-        // do not fit, keep the middle of their combined span.
+    // When rows are too far apart, frame the tallest face that fits, then
+    // the uppermost on a tie. Even an oversized face beats the gap between rows.
+    let focus = span
+        .filter(|(top, bottom)| bottom - top <= band)
+        .or_else(|| {
+            boxes.max_by(|(a, b), (c, d)| {
+                let (h, k) = (b - a, d - c);
+                (h <= band)
+                    .cmp(&(k <= band))
+                    .then(h.total_cmp(&k))
+                    .then(c.total_cmp(a))
+            })
+        });
+    let y = match focus {
         Some((top, bottom)) => {
-            let room = f64::from(crop_height) - (bottom - top);
+            let room = band - (bottom - top);
             top - room * if room >= 0.0 { 0.6 } else { 0.5 }
         }
         None => f64::from(spare) * HEADER_TOP_SHARE,
@@ -226,16 +243,60 @@ mod tests {
     }
 
     #[test]
-    fn second_face_prevents_zoom_even_when_small_or_unsure() {
+    fn second_face_at_threshold_prevents_zoom() {
         for framing in [Framing::Person, Framing::Unknown] {
             let cut = |score| {
-                let faces = [solo(0.95), face(0.8, 0.1, 0.02, score)];
+                let faces = [solo(0.95), face(0.8, 0.1, 0.08, score)];
                 portrait_crop(1000, 1000, &faces, framing)
             };
             assert_eq!(cut(0.59), Some(rect(175, 281, 250, 250)));
             assert_eq!(cut(0.6), Some(rect(0, 0, 1000, 1000)));
             assert_eq!(cut(0.95), Some(rect(0, 0, 1000, 1000)));
         }
+    }
+
+    #[test]
+    fn spectator_does_not_displace_a_known_person() {
+        let prominent = Face {
+            x: 80.0 / 1920.0,
+            y: 0.35,
+            width: 260.0 / 1920.0,
+            height: 260.0 / 1080.0,
+            score: 0.95,
+        };
+        let spectator = Face {
+            x: 0.85,
+            y: 0.5,
+            width: 25.0 / 1920.0,
+            height: 25.0 / 1080.0,
+            score: 0.61,
+        };
+        let alone = portrait_crop(1920, 1080, &[prominent], Framing::Person).unwrap();
+        assert_eq!((alone.x, alone.width), (0, 542));
+        for faces in [[prominent, spectator], [spectator, prominent]] {
+            let cut = |kind| portrait_crop(1920, 1080, &faces, kind).unwrap();
+            assert_eq!(cut(Framing::Person), alone);
+            assert_eq!(cut(Framing::Unknown), rect(420, 0, 1080, 1080));
+            assert_eq!(cut(Framing::Group), rect(420, 0, 1080, 1080));
+        }
+    }
+
+    #[test]
+    fn header_keeps_a_whole_face_instead_of_the_gap() {
+        let high = face(0.2, 0.05, 0.15, 0.95);
+        let low = face(0.3, 0.8, 0.15, 0.9);
+        let cut = |faces: &[Face]| header_crop(900, 900, faces).unwrap();
+        assert_eq!(cut(&[low, high]), cut(&[high]));
+        assert_eq!(cut(&[high, low]), rect(0, 0, 900, 300));
+        let large = face(0.6, 0.68, 0.25, 0.9);
+        assert_eq!(cut(&[high, large]), cut(&[large]));
+        assert_eq!(
+            cut(&[high, low, large, face(0.7, 0.05, 0.15, 0.9)]),
+            cut(&[large])
+        );
+        let large_high = face(0.1, 0.1, 0.24, 0.9);
+        assert_eq!(cut(&[large_high, low]), cut(&[large_high]));
+        assert_eq!(cut(&[face(0.4, 0.0, 0.5, 0.9), low]), cut(&[low]));
     }
 
     #[test]
@@ -331,6 +392,9 @@ mod tests {
                 .unwrap();
                 assert!(crop.width >= 1 && crop.width == crop.height);
                 assert!(crop.x <= width - crop.width && crop.y <= height - crop.height);
+                let band = header_crop(width, height, &[face(value, value, value, 0.9)]).unwrap();
+                assert!(band.width > 0 && band.height > 0);
+                assert!(band.x <= width - band.width && band.y <= height - band.height);
             }
         }
     }
