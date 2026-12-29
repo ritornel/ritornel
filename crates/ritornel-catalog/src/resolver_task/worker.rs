@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ritornel_domain::Policy;
 
@@ -18,10 +18,6 @@ use crate::{Error, WriteRequest, Written};
 
 /// Default timeout interactive writers wait for `ResolverTask` to project.
 pub(super) const INTERACTIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long the resident catalog is kept after its last use. It takes gigabytes in a large
-/// library, and a listener who corrects one album after another should not wait for it.
-const RESIDENT_KEPT: Duration = Duration::from_secs(5 * 60);
 
 /// Maximum retries to pair a SQLite snapshot with a consistent resident catalog.
 const CONSISTENCY_ATTEMPTS: usize = 4;
@@ -84,8 +80,6 @@ struct Control {
     last_failed_cycle: u64,
     paused_for_failure: bool,
     last_resolved: Resolved,
-    /// When the resident catalog is let go, if there is one.
-    lets_go_at: Option<Instant>,
     progress: Option<ProgressSink>,
     #[cfg(feature = "test-helpers")]
     test_hooks: TestHooks,
@@ -476,18 +470,13 @@ fn sync_resident<'a>(
     guard: &'a mut Option<ResidentCatalog>,
     check: Check<'_>,
 ) -> Result<&'a mut ResidentCatalog, Error> {
-    let lets_go_at = Instant::now() + RESIDENT_KEPT;
-    if shared.ctrl()?.lets_go_at.replace(lets_go_at).is_none() {
-        // The worker waits for as long now.
-        shared.wake_worker.notify_one();
-    }
     match guard {
         None => {
             let read = ResidentCatalog::hydrate(&shared.store, shared.artists, check)?;
             Ok(guard.insert(read))
         }
         Some(state) => {
-            let (_, _, rehydrated) = state.sync_durable(&shared.store)?;
+            let (_, _, rehydrated) = state.sync_durable(&shared.store, check)?;
             #[cfg(feature = "test-helpers")]
             if rehydrated {
                 shared.ctrl()?.test_hooks.rehydrate_count += 1;
@@ -504,33 +493,6 @@ struct CycleJob {
     cancel: Option<crate::JobCancel>,
     wipe_display: bool,
     explicit: bool,
-}
-
-/// Waits until the worker is woken, or until the resident catalog was let go as nothing
-/// used it for a while.
-fn wait_for_work<'a>(
-    shared: &'a ResolverShared,
-    mut ctrl: MutexGuard<'a, Control>,
-) -> Result<MutexGuard<'a, Control>, Error> {
-    let wake = &shared.wake_worker;
-    let Some(at) = ctrl.lets_go_at else {
-        return wake.wait(ctrl).map_err(|_| Error::WriterPanicked);
-    };
-    let left = at.saturating_duration_since(Instant::now());
-    if !left.is_zero() {
-        let woken = wake.wait_timeout(ctrl, left);
-        return Ok(woken.map_err(|_| Error::WriterPanicked)?.0);
-    }
-    // Whoever uses it has it locked, and may wait for `ctrl`.
-    let Ok(mut resident) = shared.resident.try_lock() else {
-        ctrl.lets_go_at = Some(Instant::now() + RESIDENT_KEPT);
-        return Ok(ctrl);
-    };
-    ctrl.lets_go_at = None;
-    let unused = resident.take();
-    drop((resident, ctrl));
-    drop(unused);
-    shared.ctrl()
 }
 
 fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
@@ -555,7 +517,10 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                     ctrl.force_pass = false;
                     break (None, ctrl.requested_catalog_rev);
                 }
-                ctrl = wait_for_work(&shared, ctrl)?;
+                ctrl = shared
+                    .wake_worker
+                    .wait(ctrl)
+                    .map_err(|_| Error::WriterPanicked)?;
             }
         };
 
@@ -830,52 +795,72 @@ mod tests {
         assert!(shared.resident.is_poisoned());
     }
 
-    /// Has the time come for the catalog to be let go, and waits until the worker has
-    /// looked.
-    fn let_go(shared: &ResolverShared) {
-        let due = Some(Instant::now());
-        shared.ctrl().unwrap().lets_go_at = due;
-        shared.wake_worker.notify_one();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while shared.ctrl().unwrap().lets_go_at == due {
-            assert!(Instant::now() < deadline, "the worker never looked");
-            #[expect(clippy::disallowed_methods, reason = "test pacing")]
-            // sleep: the worker tells nobody.
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
+    /// A scan that found a large folder is cancelled while its files are read into the
+    /// catalog in memory, at each of them: that is as it was, and is whole the next time.
     #[test]
-    fn unused_resident_is_let_go() {
-        let resolver = resolver();
-        let is_loaded = || resolver.shared.resident().unwrap().is_some();
-        let load = || resolver.with_resident(|_| Ok(())).unwrap();
-        load();
-        assert!(is_loaded());
-        let_go(&resolver.shared);
-        assert!(!is_loaded());
-        // It is read again for the next who asks, also once a scan had it unloaded.
-        load();
-        resolver.unload();
-        load();
-        assert!(is_loaded());
-        resolver.unload();
-        let_go(&resolver.shared);
-        assert_eq!(resolver.shared.ctrl().unwrap().lets_go_at, None);
-    }
-
-    /// Whoever uses the catalog has it locked, and keeps it.
-    #[test]
-    fn resident_in_use_is_kept() {
-        let resolver = resolver();
+    fn load_that_is_cut_off_leaves_the_resident_as_it_was() {
+        use crate::resolver_task::evidence::tests::{seed_folder_with_audio, test_store};
+        use ritornel_store::{InvalidationSet, WriteScope};
+        let (_dir, _db, store) = test_store();
+        let seed = |scope, folder: i64| {
+            let request = WriteRequest {
+                method: "test.seed",
+                command: None,
+                client: None,
+            };
+            let scoped = request.scoped(scope, InvalidationSet::NONE);
+            let written = store.write(scoped, move |write| {
+                let (connection, rev) = (write.connection(), write.rev());
+                if folder == 0 {
+                    connection.execute_batch(
+                        "INSERT INTO source
+                             (id, role, public_uuid, server_id, kind, name, created_at_ms, rev)
+                         VALUES (10, 'root', randomblob(16), (SELECT id FROM server LIMIT 1),
+                                 'master', 'main', 1000, 1);
+                         INSERT INTO source
+                             (id, role, public_uuid, kind, name, root_id, created_at_ms, rev)
+                         VALUES (1, 'items', randomblob(16), 'folder', 'main', 10, 1000, 1);",
+                    )?;
+                }
+                seed_folder_with_audio(connection, 1, &folder.to_string(), folder * 10 + 1, rev);
+                Ok(String::new())
+            });
+            written.unwrap();
+        };
+        let artists = ArtistReader {
+            is_mbid: |_| true,
+            is_placeholder: |_| false,
+            read: |_| Vec::new(),
+        };
+        seed(WriteScope::Arbitrary, 0);
+        let resolver = ResolverHandle::start(Arc::clone(&store), artists);
         let shared = &resolver.shared;
-        let used = resolver.with_resident(|_| {
-            let_go(shared);
-            Ok(())
-        });
-        used.unwrap();
-        assert!(shared.ctrl().unwrap().lets_go_at.is_some());
-        assert!(shared.resident().unwrap().is_some());
+        let mut resident = shared.resident().unwrap();
+        let synced = |of: &ResidentCatalog| (of.library.items.len(), of.hydrated_rev);
+        let mut before = synced(sync_resident(shared, &mut resident, &|| Ok(())).unwrap());
+        assert_eq!(before.0, 3);
+        // The new files alone, and the whole library, as a write of any scope has it.
+        for (scope, folder) in [(WriteScope::ItemsOnly, 1), (WriteScope::Arbitrary, 2)] {
+            seed(scope, folder);
+            let mut asks = 0;
+            loop {
+                let left = std::cell::Cell::new(asks);
+                let check = || match left.replace(left.get() - 1) {
+                    0 => Err(Error::WriterStopped),
+                    _ => Ok(()),
+                };
+                let ended = sync_resident(shared, &mut resident, &check).map(|of| synced(of));
+                asks += 1;
+                if let Ok(after) = ended {
+                    assert_eq!(after.0, before.0 + 3);
+                    before = after;
+                    break;
+                }
+                assert!(matches!(ended, Err(Error::WriterStopped)));
+                assert_eq!(synced(resident.as_ref().unwrap()), before);
+            }
+            assert!(asks > 3, "each of the files is asked before: {asks}");
+        }
     }
 
     #[test]

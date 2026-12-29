@@ -704,7 +704,17 @@ async fn restore_matches(shows: Cover) {
             ..Run::default()
         };
         idle.artwork.changes.suggested_covers = shows == Cover::Suggested;
+        let library = read_only(&library_db);
+        let looked = count(&library, "SELECT rev FROM library_meta");
+        drop(library);
         let (server, client) = start(&source_dir, idle).await;
+        // Idle is also that the look for joins that the decision has due is over. The
+        // restored copy makes it otherwise, and takes a revision for it.
+        let noted = format!(
+            "SELECT count(*) FROM library_setting
+             WHERE key = 'identity.reconciled' AND rev > {looked}"
+        );
+        until_counts(&library_db, &noted, 1).await;
         let startup_scans = "SELECT count(*) FROM job WHERE kind = 'scan'
                              AND json_extract(params_json, '$.trigger') = 'start'";
         let before = count(&read_only(&source_dir.join("server.db")), startup_scans);

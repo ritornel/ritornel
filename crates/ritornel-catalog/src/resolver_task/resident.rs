@@ -1009,12 +1009,14 @@ impl ResidentCatalog {
 
     /// Incrementally syncs committed durable writes since `self.hydrated_rev`.
     ///
-    /// Returns `(catalog_rev, projected_catalog_rev, rehydrated)`.
+    /// Returns `(catalog_rev, projected_catalog_rev, rehydrated)`. Where `check` fails,
+    /// this stays as it was, and the next sync reads it all again.
     pub(super) fn sync_durable(
         &mut self,
         store: &Arc<ritornel_store::LibraryStore>,
+        check: Check<'_>,
     ) -> Result<(i64, i64, bool), Error> {
-        let synced = self.sync_library(store)?;
+        let synced = self.sync_library(store, check)?;
         self.sync_evidence(store)?;
         Ok(synced)
     }
@@ -1022,6 +1024,7 @@ impl ResidentCatalog {
     fn sync_library(
         &mut self,
         store: &Arc<ritornel_store::LibraryStore>,
+        check: Check<'_>,
     ) -> Result<(i64, i64, bool), Error> {
         let since = self.hydrated_rev;
         let synced = store.read_snapshot(|conn| {
@@ -1091,13 +1094,7 @@ impl ResidentCatalog {
             }
             let mut new_facts = Vec::new();
             let item_updates = if check_items {
-                load_items(
-                    conn,
-                    Which::Since(Some(since)),
-                    None,
-                    &mut new_facts,
-                    &|| Ok(()),
-                )?
+                load_items(conn, Which::Since(Some(since)), None, &mut new_facts, check)?
             } else {
                 Vec::new()
             };
@@ -1125,7 +1122,7 @@ impl ResidentCatalog {
 
         match synced {
             SyncDelta::Rehydrate => {
-                *self = Self::hydrate(store, self.artists, &|| Ok(()))?;
+                *self = Self::hydrate(store, self.artists, check)?;
                 Ok((
                     self.shown.catalog_revision,
                     self.shown.projected_catalog_revision,

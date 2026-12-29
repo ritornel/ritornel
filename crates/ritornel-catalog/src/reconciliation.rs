@@ -8,7 +8,7 @@ use ritornel_contract::Id;
 use ritornel_domain::identify::{Candidate, Identifier, Policy as MatchPolicy};
 use ritornel_domain::key::{ReleaseKey, SourceItemKey};
 use ritornel_domain::library::{CreditedArtist, DiscSet, Library, Matched, Ref};
-use ritornel_domain::{Policy, RESOLVER_VERSION, reconcile};
+use ritornel_domain::{Policy, reconcile};
 use ritornel_store::{InvalidationSet, WriteScope, active_curation_rows};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -22,15 +22,15 @@ use crate::identification::{Evidence, Releases, public_id};
 use crate::identification_store::{StoredDecision, decision_about};
 use crate::library_store::Write;
 use crate::match_decisions::by_hand;
-use crate::resolver_task::{Plan, ResidentCatalog, load_files, reset_answers_for_undo, versions};
+use crate::resolver_task::{Plan, ResidentCatalog, load_files, reset_answers_for_undo};
 use crate::scan_store::VERSIONS_SETTING;
 use crate::{Catalog, Error, WriteRequest};
 
 /// The scheme of an album at MusicBrainz.
 const RELEASE_GROUP: &str = "musicbrainz:release-group";
 
-/// The setting that holds the last [`Looked`], so that a start need not look again.
-const LOOKED_SETTING: &str = "identity.reconciled";
+/// The setting that holds the last [`Note`].
+const NOTE_SETTING: &str = "identity.reconciled";
 
 /// How far everything that is read here had come: another count or revision of
 /// any of it is another mark. The files are among it, as where they are, what they are
@@ -38,10 +38,11 @@ const LOOKED_SETTING: &str = "identity.reconciled";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct EvidenceMark([i64; 7]);
 
-/// The [`EvidenceMark`] that artists and albums were joined at, and the rules they were
-/// joined by, as JSON. Every release of the program counts as other rules.
+/// What a look for joins found nothing to do for: how far all that they are made from had
+/// come, and the rules they are made by, as JSON. It is kept in the library, so that a
+/// start need not look again. Every release of the program counts as other rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Looked(String);
+pub struct Note(String);
 
 pub(crate) fn evidence_mark(connection: &Connection) -> Result<EvidenceMark, Error> {
     let mark = connection
@@ -402,53 +403,54 @@ impl Catalog {
         Ok(found.filter(|document| matches!(document.said, Said::Found(_))))
     }
 
-    /// How far everything that artists and albums are joined by has come, if that or a rule
-    /// is another than when [`Catalog::reconcile`] last found nothing to do.
-    pub fn unreconciled(&self, policy: &MatchPolicy) -> Result<Option<Looked>, Error> {
+    /// The note to keep of a look now, unless it is the one that [`Catalog::reconcile`]
+    /// kept last: then nothing has changed that artists and albums are joined by.
+    pub fn unreconciled(&self, policy: &MatchPolicy) -> Result<Option<Note>, Error> {
         // To catch up looks at every file, also where there is nothing to catch up with.
-        if self.beyond_last_look(policy)?.is_none() {
+        if self.other_note(policy)?.is_none() {
             return Ok(None);
         }
         let _ = self.catch_up_catalog()?;
-        self.beyond_last_look(policy)
+        self.other_note(policy)
     }
 
-    fn beyond_last_look(&self, policy: &MatchPolicy) -> Result<Option<Looked>, Error> {
-        let (EvidenceMark(evidence), (catalog, last)) = self.read_snapshot(|connection| {
-            // Another version projects the catalog again at no other revision of it, and
-            // records its versions as it does.
-            let catalog_and_last: ([i64; 2], Option<String>) = connection.query_row(
+    fn other_note(&self, policy: &MatchPolicy) -> Result<Option<Note>, Error> {
+        let (EvidenceMark(evidence), (catalog, kept)) = self.read_snapshot(|connection| {
+            // A build with other versions projects the catalog first, which moves no
+            // revision of it, and records its versions as it does.
+            let catalog_and_kept: ([i64; 2], Option<String>) = connection.query_row(
                 "SELECT catalog_revision,
                         coalesce((SELECT rev FROM library_setting WHERE key = ?1), 0),
                         (SELECT value_json FROM library_setting WHERE key = ?2)
                  FROM library_meta WHERE id = 1",
-                [VERSIONS_SETTING, LOOKED_SETTING],
+                [VERSIONS_SETTING, NOTE_SETTING],
                 |row| Ok(([row.get(0)?, row.get(1)?], row.get(2)?)),
             )?;
-            Ok((evidence_mark(connection)?, catalog_and_last))
+            Ok((evidence_mark(connection)?, catalog_and_kept))
         })?;
+        let program = env!("CARGO_PKG_VERSION");
+        let policy = policy.recorded_version();
         let now = format!(
-            r#"{{"program":"{}","policy":"{}","versions":{},"catalog":{catalog:?},"evidence":{evidence:?}}}"#,
-            env!("CARGO_PKG_VERSION"),
-            policy.recorded_version(),
-            versions(RESOLVER_VERSION),
+            "{{\"program\":\"{program}\",\"policy\":\"{policy}\",\
+             \"catalog\":{catalog:?},\"evidence\":{evidence:?}}}"
         );
-        Ok((last.as_ref() != Some(&now)).then_some(Looked(now)))
+        Ok((kept.as_ref() != Some(&now)).then_some(Note(now)))
     }
 
     /// Keeps these disc sets, takes away those whose release a listener has refused
     /// since, and shows the catalog as all matches have it now. Says whether these put
-    /// anything together or apart. Otherwise only `looked_at` is kept, also where what is
-    /// shown is not what the files say, which is for the next change of those.
+    /// anything together or apart. Otherwise only `note` is kept, also where what is shown
+    /// is not what the files say, which is for the next change of those. None is kept while
+    /// the catalog is behind, nor for a library without files, where a look costs nothing.
     ///
-    /// `looked_at` is what [`Catalog::unreconciled`] said before the sets were looked for.
+    /// `note` is what [`Catalog::unreconciled`] gave before the sets were looked for.
     /// What was stored since then is left for the next time. So is all of it once
     /// [`Catalog::stop_resolving`] was called, with [`Error::WriterStopped`].
-    pub fn reconcile(&self, found: Vec<StoredSet>, looked_at: Looked) -> Result<bool, Error> {
+    pub fn reconcile(&self, found: Vec<StoredSet>, note: Note) -> Result<bool, Error> {
         let _ = self.catch_up_catalog()?;
         let policy = Policy::current();
         // A set that a person's word or edits leave without effect is not kept.
-        let (found, parted, regroups, is_empty) = self.resolver.with_resident(|resident| {
+        let (found, parted, regroups, is_noted) = self.resolver.with_resident(|resident| {
             let library = &resident.library;
             let check = || self.resolver.check();
             let resolved = ritornel_domain::resolve_unless(library, &policy, &check)?;
@@ -460,7 +462,10 @@ impl Catalog {
             let parted: Vec<DiscSet> = parted.cloned().collect();
             let found = resident.effective_sets(found, &policy, &check)?;
             let plan = Plan::new(resolved, library, &resident.shown, policy.version);
-            Ok((found, parted, plan.regroups(), library.items.is_empty()))
+            let shown = &resident.shown;
+            let is_behind = shown.projected_catalog_revision < shown.catalog_revision;
+            let is_noted = !is_behind && !library.items.is_empty();
+            Ok((found, parted, plan.regroups(), is_noted))
         })?;
         let (sets, gone) = self.read_snapshot(move |connection| {
             let stored = stored_sets(connection)?;
@@ -493,8 +498,7 @@ impl Catalog {
         })?;
         self.resolver.check()?;
         let is_settled = !regroups && sets.is_empty() && gone.is_empty();
-        if is_settled && is_empty {
-            // To look at no file costs nothing, and a new library stays as it was made.
+        if is_settled && !is_noted {
             return Ok(false);
         }
         let scope = match is_settled {
@@ -515,7 +519,7 @@ impl Catalog {
                     "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, ?2, ?3)
                      ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json,
                                                      rev = excluded.rev",
-                    (LOOKED_SETTING, looked_at.0, write.rev()),
+                    (NOTE_SETTING, note.0, write.rev()),
                 )?;
                 return Ok(String::new());
             }

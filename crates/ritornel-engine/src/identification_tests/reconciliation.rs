@@ -380,12 +380,41 @@ mod disc_sets {
         assert_eq!(titles(&rig), ["Tin Weather"]);
     }
 
+    /// The next start projects the catalog, and looks at what is shown then.
+    #[tokio::test]
+    async fn look_is_not_noted_while_the_catalog_is_behind() {
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        rig.library.fail_next_catalog_projections(10);
+        let release = releases(&rig)[0];
+        let edited = rig.library.set_metadata_edit(
+            request(),
+            Kind::Release,
+            release,
+            "album",
+            "Tin Weather, Again",
+        );
+        assert!(!edited.unwrap().projected);
+        let kept = "SELECT rev FROM library_setting WHERE key = 'identity.reconciled'";
+        let before = rig.one(kept);
+        assert!(!reconcile(&rig.library, &attaching("")).unwrap());
+        assert_eq!(rig.one(kept), before);
+        rig.restart();
+        let policy = attaching("");
+        assert!(rig.library.unreconciled(&policy).unwrap().is_some());
+        assert!(!join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather, Again"]);
+    }
+
     #[tokio::test]
     async fn other_rules_have_a_start_look_again() {
         let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
         assert!(join(&rig));
         let other = attaching("disc_id.outcome = \"ask\"");
         assert!(rig.library.unreconciled(&other).unwrap().is_some());
+        let program = "SELECT json_extract(value_json, '$.program') FROM library_setting
+             WHERE key = 'identity.reconciled'";
+        assert_eq!(rig.one(program), env!("CARGO_PKG_VERSION"));
         // What an earlier or a later release of the program looked at.
         let of_other = "UPDATE library_setting
              SET value_json = json_set(value_json, '$.program', '0.0.1')

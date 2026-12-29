@@ -507,8 +507,8 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
     );
     // The files were recorded at revision 3 and resolved at 4, and the
     // library topic said so. That there is nothing to join is noted at 5,
-    // which is no change to tell of.
-    assert!(said(&mut client, revisions, 4).await.last() >= Some(&4));
+    // which sends no event.
+    assert_eq!(said(&mut client, revisions, 4).await.last(), Some(&4));
     loop {
         let status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
         if status.library.unwrap().revision == 5 {

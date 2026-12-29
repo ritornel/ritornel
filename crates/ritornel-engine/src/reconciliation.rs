@@ -19,10 +19,10 @@ use crate::{Error, LibraryStore};
 /// Works the disc sets out again where any match has changed, and has the catalog
 /// show what the matches say. Says whether anything changed.
 pub fn reconcile(library: &LibraryStore, policy: &Policy) -> Result<bool, Error> {
-    let Some(looked_at) = library.unreconciled(policy)? else {
+    let Some(note) = library.unreconciled(policy)? else {
         return Ok(false);
     };
-    library.reconcile(disc_sets(library, policy)?, looked_at)
+    library.reconcile(disc_sets(library, policy)?, note)
 }
 
 /// The folders that are together the discs of one release, as far as the matches say.
@@ -48,6 +48,10 @@ pub fn would_attach(policy: &Policy, decision: &StoredDecision) -> bool {
 
 /// The releases of an album that were kept as one here, by where their files are or
 /// what they are called, and whose audio is of one source.
+///
+/// A change to this or to [`set_of`] raises `CATALOG_VERSION`. Otherwise, up to the next
+/// release of the program, a library that was looked at is not looked at again for it, not
+/// even by a start.
 fn packages(album: &SetParts) -> Vec<Vec<&SetPart>> {
     let mut packages: Vec<Vec<&SetPart>> = Vec::new();
     for part in &album.parts {
