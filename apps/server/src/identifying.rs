@@ -352,7 +352,7 @@ pub(crate) fn plan(core: &Core, policy: &Policy) -> Result<Plan, Error> {
             }
         }
     }
-    // Stable, so the most played come first of those that are alike.
+    // Stable, so those that are alike stay in the order of the catalog.
     ready.sort_by_key(|(place, _)| *place);
     for (_, release) in ready {
         plan.push(online.key(), Task::Identify(Box::new(release)));

@@ -236,26 +236,17 @@ impl Core {
             .server
             .inspect_outbox(params.offset, params.limit, show_paths)
             .map_err(map_inspect_error)?;
-        let (ingest_conflicts_total, ingest_conflicts, stuck_deliveries_total, stuck_deliveries) =
-            match self.library_in(stores) {
-                Some(lib) => {
-                    let lib_conflicts = lib
-                        .inspect_conflicts(params.offset, params.limit)
-                        .map_err(map_inspect_error)?;
-                    (
-                        lib_conflicts.ingest_conflicts_total,
-                        lib_conflicts.ingest_conflicts,
-                        lib_conflicts.stuck_deliveries_total,
-                        lib_conflicts.stuck_deliveries,
-                    )
-                }
-                None => (0, Vec::new(), 0, Vec::new()),
-            };
+        let library = match self.library_in(stores) {
+            Some(library) => library
+                .inspect_conflicts(params.offset, params.limit)
+                .map_err(map_inspect_error)?,
+            None => ritornel_engine::LibraryConflicts::default(),
+        };
         Ok(ConflictsReport {
-            ingest_conflicts_total,
-            ingest_conflicts,
-            stuck_deliveries_total,
-            stuck_deliveries,
+            ingest_conflicts_total: library.ingest_conflicts_total,
+            ingest_conflicts: library.ingest_conflicts,
+            stuck_deliveries_total: library.stuck_deliveries_total,
+            stuck_deliveries: library.stuck_deliveries,
             outbox_total: outbox.total,
             outbox: outbox.items,
         })

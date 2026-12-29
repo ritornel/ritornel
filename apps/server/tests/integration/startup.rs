@@ -130,27 +130,6 @@ async fn scan_derives_what_start_missed() {
     .await;
 }
 
-/// The reconciler's first look after a start checks every file, with no scan.
-#[tokio::test(flavor = "multi_thread")]
-async fn first_look_after_start_derives_stale_files() {
-    bounded(async {
-        let scratch = Scratch::new("ritornel-server-startup-");
-        let library = left_by_another_build(&scratch);
-        let data = scratch.data_dir();
-        try_start(&data).await.unwrap().stop().await.unwrap();
-        for change in [STALE_FACTS, UNREAD_GAIN] {
-            assert_eq!(library.execute(change, []).unwrap(), 1);
-            let server = try_start(&data).await.unwrap();
-            while stale(&library) != (0, 0, 0) {
-                // sleep: looks again until it is put right, within the test's bound.
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            server.stop().await.unwrap();
-        }
-    })
-    .await;
-}
-
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {

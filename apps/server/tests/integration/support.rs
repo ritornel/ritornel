@@ -126,6 +126,30 @@ pub(crate) struct Running {
     hello: HelloParams,
 }
 
+/// Waits until the server on `data_dir` has noted that nothing is left to join, which takes
+/// a library revision and sends no event. It asks as `docs/internals/cutover.md` has its
+/// reader ask, and only for a library that has files.
+pub(crate) async fn looked_for_joins(data_dir: &Path) {
+    let guide = include_str!("../../../../docs/internals/cutover.md").replace('\r', "");
+    let (_, asked) = guide.split_once("```sql\n").unwrap();
+    let (asked, _) = asked.split_once(";\n```").unwrap();
+    assert!(asked.contains("has_looked"), "{asked}");
+    let asked = format!("SELECT count(*) FROM ({asked}) WHERE has_looked");
+    let library = rusqlite::Connection::open_with_flags(
+        data_dir.join("library.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    while library
+        .query_row(&asked, [], |row| row.get::<_, i64>(0))
+        .unwrap()
+        == 0
+    {
+        // sleep: no event tells of it. The test's bound ends it.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 impl Running {
     /// Starts a server on a port the system picks.
     pub(crate) async fn start(prefix: &str) -> Self {

@@ -57,6 +57,8 @@ impl Stage {
 pub(crate) struct Reconciler {
     /// How often each stage was woken.
     wakes: watch::Sender<BTreeMap<Stage, u64>>,
+    #[cfg(all(test, feature = "musicbrainz"))]
+    pub(crate) waiting: watch::Sender<Option<Waiting>>,
     /// The last catalog that a commit showed.
     catalog: AtomicI64,
     /// Who may be asked now.
@@ -68,6 +70,16 @@ pub(crate) struct Reconciler {
     pub(crate) identifying: Identifying,
     pub(crate) crediting: Crediting,
     pub(crate) artwork: Artwork,
+}
+
+/// What the loop is waiting for. The receivers retain the versions it planned against.
+#[cfg(all(test, feature = "musicbrainz"))]
+#[derive(Debug)]
+pub(crate) struct Waiting {
+    pub(crate) wakes: watch::Receiver<BTreeMap<Stage, u64>>,
+    pub(crate) looks: watch::Receiver<usize>,
+    pub(crate) again: Option<Instant>,
+    pub(crate) idle: bool,
 }
 
 impl Reconciler {
@@ -215,8 +227,10 @@ async fn join(core: &Arc<Core>, policy: &Arc<Policy>) {
             Ok(!server.running("scan")? && reconciliation::reconcile(library, &policy)?)
         })
     });
-    let joined = async { done.await.flatten().transpose() };
-    if let Err(error) = joined.await {
+    // One that a stop ended is left to the next start.
+    if let Some(Some(Err(error))) = done.await
+        && !matches!(error, Error::WriterStopped)
+    {
         warn!(%error, "artists and albums could not be joined by their matches");
     }
 }
@@ -237,6 +251,8 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     let mut lanes: HashMap<tokio::task::Id, Lane> = HashMap::new();
     let mut joins_at = Instant::now();
     while !*stop.borrow() {
+        #[cfg(all(test, feature = "musicbrainz"))]
+        reconciler.waiting.send_replace(None);
         // A listener who looks at pictures goes first.
         let is_looking = *looks.borrow_and_update() > 0;
         let woken = wakes.borrow_and_update().clone();
@@ -292,6 +308,15 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
         let again = plans.values().filter_map(Plan::again);
         let again = again.chain(core.identifying().stores_at(false));
         let again = again.chain(is_matching.then_some(joins_at)).min();
+        // Tests can advance time once the deadline is fixed. Even if select! yields
+        // before polling the timer, sleep_until still uses that absolute deadline.
+        #[cfg(all(test, feature = "musicbrainz"))]
+        reconciler.waiting.send_replace(Some(Waiting {
+            wakes: wakes.clone(),
+            looks: looks.clone(),
+            again,
+            idle: running.is_empty(),
+        }));
         tokio::select! {
             biased;
             () = stopped(&mut stop) => break,
@@ -324,5 +349,25 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     while running.join_next().await.is_some() {}
     if let Err(error) = identifying::store_decided(&core).await {
         warn!(%error, "what albums were identified as could not be stored");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_leaves_a_look_to_the_next_start() {
+        let policy = Policy::shipped().unwrap();
+        for stops in [false, true] {
+            let (core, _scratch) = crate::testing::core();
+            crate::testing::create_library(&core);
+            if stops {
+                core.begin_shutdown();
+            }
+            let look = |_: &_, library: &_| reconciliation::reconcile(library, &policy);
+            let is_stopped = matches!(core.with_library(look), Some(Err(Error::WriterStopped)));
+            assert_eq!(is_stopped, stops);
+        }
     }
 }

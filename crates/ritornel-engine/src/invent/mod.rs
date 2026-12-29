@@ -345,7 +345,6 @@ fn plan_library(plan: &Plan) -> (Vec<Artist>, Vec<Album>) {
     let mut rng = Rng::new(plan.seed);
     let mut artists = Vec::new();
     let mut albums = Vec::new();
-    let year_ms: i64 = 365 * 86_400_000;
     let mut taken = std::collections::HashSet::new();
     while albums.len() < plan.albums {
         // Two made-up acts of one name would be one artist, so a name that
@@ -376,11 +375,11 @@ fn plan_library(plan: &Plan) -> (Vec<Artist>, Vec<Album>) {
             if albums.len() >= plan.albums {
                 break;
             }
-            albums.push(plan_album(&mut rng, Some(artist), debut, plan, year_ms));
+            albums.push(plan_album(&mut rng, Some(artist), debut, plan));
         }
         // Now and then, a compilation of several artists.
         if rng.chance(0.03) && albums.len() < plan.albums && artists.len() > 3 {
-            let mut album = plan_album(&mut rng, None, 1975, plan, year_ms);
+            let mut album = plan_album(&mut rng, None, 1975, plan);
             let count = artists.len() as u64;
             for recording in &mut album.recordings {
                 recording.2 = usize::try_from(rng.below(count)).ok();
@@ -391,13 +390,7 @@ fn plan_library(plan: &Plan) -> (Vec<Artist>, Vec<Album>) {
     (artists, albums)
 }
 
-fn plan_album(
-    rng: &mut Rng,
-    artist: Option<usize>,
-    debut: i64,
-    plan: &Plan,
-    year_ms: i64,
-) -> Album {
+fn plan_album(rng: &mut Rng, artist: Option<usize>, debut: i64, plan: &Plan) -> Album {
     let kind = match rng.below(100) {
         0..=77 => Kind::Album,
         78..=89 => Kind::Ep,
@@ -466,7 +459,7 @@ fn plan_album(
         i64::try_from(rng.below(6 * 86_400_000)).unwrap_or_default()
     } else {
         let spread = rng.float().powi(2) * 10.0;
-        (spread * year_ms as f32) as i64
+        (spread * (365_i64 * 86_400_000) as f32) as i64
     };
     let (low, high) = plan.cover_sides;
     let cover = (!rng.chance(0.06)).then(|| {
@@ -1541,7 +1534,7 @@ impl Churn {
             let batch: Vec<(usize, Album, String)> = (0..count)
                 .map(|_| {
                     let artist = usize::try_from(rng.below(self.artists.len() as u64)).ok();
-                    let mut album = plan_album(&mut rng, artist, 1990, &plan, 365 * 86_400_000);
+                    let mut album = plan_album(&mut rng, artist, 1990, &plan);
                     album.added_ms = now_ms;
                     let index = 1_000_000_000 + self.made;
                     self.made += 1;

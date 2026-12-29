@@ -74,11 +74,9 @@ def check_rgba_png_header(data: bytes, expected_size: int, label: str) -> None:
         )
 
 
-def decode_rgba_png(data: bytes, label: str) -> tuple[int, int, bytes]:
-    if data[:8] != PNG_SIG:
-        raise ValueError(f"{label}: not a PNG file")
+def decode_rgba_png(data: bytes, size: int, label: str) -> bytes:
+    check_rgba_png_header(data, size, label)
     pos = 8
-    width = height = 0
     idat = bytearray()
     while pos + 12 <= len(data):
         length, kind = struct.unpack_from(">I4s", data, pos)
@@ -86,29 +84,20 @@ def decode_rgba_png(data: bytes, label: str) -> tuple[int, int, bytes]:
             raise ValueError(f"{label}: truncated PNG chunk {kind!r}")
         chunk = data[pos + 8 : pos + 8 + length]
         pos += 12 + length
-        if kind == b"IHDR":
-            width, height, depth, color, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk)
-            if (depth, color, comp, filt, interlace) != (8, 6, 0, 0, 0):
-                raise ValueError(
-                    f"{label}: expected non-interlaced 8-bit RGBA PNG, "
-                    f"got depth={depth} color={color} interlace={interlace}"
-                )
-        elif kind == b"IDAT":
+        if kind == b"IDAT":
             idat.extend(chunk)
         elif kind == b"IEND":
             break
-    if width <= 0 or height <= 0:
-        raise ValueError(f"{label}: missing IHDR")
 
     raw = zlib.decompress(bytes(idat))
-    stride = width * 4
-    expected = height * (1 + stride)
+    stride = size * 4
+    expected = size * (1 + stride)
     if len(raw) != expected:
         raise ValueError(f"{label}: decoded {len(raw)} bytes, expected {expected}")
 
-    out = bytearray(height * stride)
+    out = bytearray(size * stride)
     prev = bytes(stride)
-    for y in range(height):
+    for y in range(size):
         row_start = y * (1 + stride)
         ftype = raw[row_start]
         src_row = raw[row_start + 1 : row_start + 1 + stride]
@@ -136,7 +125,7 @@ def decode_rgba_png(data: bytes, label: str) -> tuple[int, int, bytes]:
             raise ValueError(f"{label}: unknown PNG filter {ftype}")
         out[y * stride : (y + 1) * stride] = cur
         prev = bytes(cur)
-    return width, height, bytes(out)
+    return bytes(out)
 
 
 def encode_dib_32(size: int, rgba: bytes) -> bytes:
@@ -263,10 +252,7 @@ def build_ico(resvg: str, source_svg: bytes) -> bytes:
             check_rgba_png_header(png, size, f"icon.svg@{size}")
             payload = png
         else:
-            w, h, rgba = decode_rgba_png(png, f"icon.svg@{size}")
-            if (w, h) != (size, size):
-                raise ValueError(f"icon.svg@{size}: rendered {w}x{h}, expected {size}x{size}")
-            payload = encode_dib_32(size, rgba)
+            payload = encode_dib_32(size, decode_rgba_png(png, size, f"icon.svg@{size}"))
         images.append((size, payload))
 
     header = struct.pack("<HHH", 0, 1, len(images))

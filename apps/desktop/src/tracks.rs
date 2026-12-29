@@ -262,22 +262,20 @@ impl Tracks {
     }
 
     /// One song's row.
-    fn row(
-        &self,
-        at: usize,
-        song: &TrackRow,
-        playing_id: Option<Id>,
-        stars: u32,
-        can_rate: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn row(&self, at: usize, song: &TrackRow, cx: &mut Context<Self>) -> Div {
         let by = song
             .artist_credit
             .as_ref()
             .map(|credit| credit.text.clone())
             .filter(|text| self.credit.as_ref().is_some_and(|credit| credit != text));
         let number = number(song).map_or_else(|| "·".to_owned(), |number| number.to_string());
-        let current = playing_id == Some(song.track_id.into());
+        let player = self.player.read(cx);
+        let current = player.appearance() == Some(song.track_id.into());
+        let can_rate = player.can_rate();
+        let stars = stars_of(
+            player.own(song.recording_id.into(), song.rating, Some(self.revision)),
+            song.loved,
+        );
         let added = self.added.contains_key(&Id::from(song.track_id));
         let group: SharedString = format!("track-{at}").into();
         // The song playing is marked where its number was; on the pointer,
@@ -290,7 +288,7 @@ impl Tracks {
                 .flex()
                 .items_center()
                 .justify_end()
-                .child(self.player.read(cx).equalizer(cx).draw(theme::acc()))
+                .child(player.equalizer(cx).draw(theme::acc()))
         } else {
             div()
                 .relative()
@@ -548,19 +546,6 @@ impl Tracks {
 
 impl Render for Tracks {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let player = self.player.read(cx);
-        let playing_id = player.appearance();
-        let can_rate = player.can_rate();
-        let stars: Vec<u32> = self
-            .songs
-            .iter()
-            .map(|song| {
-                stars_of(
-                    player.own(song.recording_id.into(), song.rating, Some(self.revision)),
-                    song.loved,
-                )
-            })
-            .collect();
         self.menued = crate::menu::marked(window, cx).filter(|(key, _)| key.starts_with("song:"));
         let mut list = div()
             .id("tracks")
@@ -569,7 +554,7 @@ impl Render for Tracks {
             .w(px(self.width))
             .flex()
             .flex_col();
-        let songs = self.songs.clone();
+        let songs = &self.songs;
         if self.columns > 1 {
             // In several columns, running down each in turn.
             let rows = songs.len().div_ceil(self.columns);
@@ -578,14 +563,7 @@ impl Render for Tracks {
                 let mut each = div().flex_1().min_w_0().flex().flex_col();
                 for at in column * rows..((column + 1) * rows).min(songs.len()) {
                     if let Some(song) = songs.get(at) {
-                        let row = self.row(
-                            at,
-                            song,
-                            playing_id,
-                            stars.get(at).copied().unwrap_or(0),
-                            can_rate,
-                            cx,
-                        );
+                        let row = self.row(at, song, cx);
                         each = each.child(row);
                     }
                 }
@@ -594,7 +572,7 @@ impl Render for Tracks {
             list = list.child(columns);
         } else {
             let mut discs: Vec<i64> = Vec::new();
-            for song in &songs {
+            for song in songs {
                 let disc = disc(song);
                 if !discs.contains(&disc) {
                     discs.push(disc);
@@ -618,14 +596,7 @@ impl Render for Tracks {
                     .enumerate()
                     .filter(|(_, song)| self::disc(song) == *disc)
                 {
-                    let row = self.row(
-                        at,
-                        song,
-                        playing_id,
-                        stars.get(at).copied().unwrap_or(0),
-                        can_rate,
-                        cx,
-                    );
+                    let row = self.row(at, song, cx);
                     list = list.child(row);
                 }
             }

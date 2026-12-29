@@ -83,11 +83,9 @@ struct Observation {
 }
 
 async fn probe(c: &Candidate, known: &watch::Sender<Devices>) -> Result<Observation, Error> {
-    let desc = match fetch_description(c.url.clone()).await {
-        Err(Error::Unreachable) if c.fallback.is_some() => {
-            fetch_description(c.fallback.clone().ok_or(Error::Invalid)?).await?
-        }
-        result => result?,
+    let desc = match (fetch_description(c.url.clone()).await, &c.fallback) {
+        (Err(Error::Unreachable), Some(fallback)) => fetch_description(fallback.clone()).await?,
+        (result, _) => result?,
     };
     let id = external_player_id(&desc.udn);
     Ok(Observation {
