@@ -1466,16 +1466,6 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_job_an_older_server_queued_is_no_ones() {
-        let old = json!({
-            "commandId": CommandId::from(ritornel_contract::Id::from_bytes([1; 16])), "full": true
-        });
-        let read: crate::lastfm::SyncJobParams = serde_json::from_value(old).unwrap();
-        assert!(read.full);
-        assert_eq!(read.asked_by.client(), None);
-    }
-
-    #[test]
     fn a_sync_job_keeps_its_row_shape_and_reads_what_it_does_not_know() {
         let command = CommandId::from(ritornel_contract::Id::from_bytes([1; 16]));
         let session = ritornel_contract::Id::from_bytes([2; 16]);

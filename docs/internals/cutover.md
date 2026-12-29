@@ -2,20 +2,7 @@
 
 This guide documents how a backup is restored, and how `ritornel-diff` checks a restored copy against what it was taken from. See [`docs/internals/server.md`](server.md) for how backups are taken and [`docs/internals/history.md`](history.md) for what a restore does to scrobbling.
 
-A backup is restored by stopping the server, putting the backup's `server.db`, `library.db` and `config.toml` (when present) into an empty data directory, and starting the server on it, as each backup's `README.txt` says. Last.fm API credentials are never in a backup: set `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET`, or place `lastfm.env`, in the restored data directory. A backup copies `library.db` whole, derived tables included (`"includesDerivedTables": true` in its manifest), and copies `server.db` with the tables `schema/tables.toml` marks `backup = false` cleared and scrobbling unbound (`copy_durable_server` in `crates/ritornel-engine/src/backup.rs`, which calls `service_session::unbind_copy`; pre-migration snapshots use `unbind_scrobbling`). A restored server has scrobbling off and bound to no place, and each Last.fm account waits under `scrobbling.held_until_import.<account>` in `library_setting` until its next import ("Copied and restored data directories" and "Last.fm" in `docs/internals/history.md`).
-
-`ritornel-diff restore` (`crates/ritornel-diff`) checks a restore offline. It checks durable-only backups, whose `backup = false` tables are empty or left out. No shipped command produces such a backup today: an on-demand `ritornelctl backup` keeps `library.db` whole (`"includesDerivedTables": true`), so `ritornel-diff restore` cannot pass against it. Use `ritornel-diff on-demand` for that format, as described below. The tool reads three folders of stopped databases with no `-wal`, `-shm` or `-journal` file beside them:
-
-```text
-ritornel-diff restore --source <dir> --backup <dir> --restored <dir> [--expected <dir>] [--format json]
-```
-
-- `--source` is a copy of the data directory's databases taken after the server stopped, with nothing written between the backup and the stop. An on-demand backup cannot meet this: the server records it in `server_setting` under `backup.last` after the copy is taken.
-- `--backup` is the backup folder.
-- `--restored` is a scratch data directory restored from the backup, started once with `--backup-dir <scratch-folder> --no-volumes --no-media-session --no-watch --no-lookups --listen 127.0.0.1:0 --output none` and Last.fm credentials unset, then stopped.
-- `--expected`, where given, holds the derived tables the restore should rebuild in place of the source's.
-
-For every table `schema/tables.toml` marks `backup = true`, it compares the source with the backup, after applying the backup's own changes (the per-account holds and the unbound scrobbling), and the backup with the restored copy. Tables marked `backup = false` must be empty in the backup or absent from it, and the restored copy's rebuilt derived tables must match the source or `--expected`. A restored data directory has no `credential` file, so its first start revokes the local owner's `session` and issues a new one (`apps/server/src/credential.rs`), and `session` differs from the backup by that rotation. It also checks every input's schema against the shipped migrations and, on Unix, that the backup's and the restored copy's databases are `0600`. It exits 0 only when every check passes, and prints up to twenty mismatched keys per table.
+A backup is restored by stopping the server, putting the backup's `server.db`, `library.db` and `config.toml` (when present) into an empty data directory, and starting the server on it, as each backup's `README.txt` says. Last.fm API credentials and the providers' tokens and keys are never in a backup. For Last.fm, set `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET`, or place `lastfm.env` in the restored data directory. A backup copies `library.db` whole, derived tables included (`"includesDerivedTables": true` in its manifest), and copies `server.db` with the tables `schema/tables.toml` marks `backup = false` cleared and scrobbling unbound (`copy_durable_server` in `crates/ritornel-engine/src/backup.rs`, which calls `service_session::unbind_copy`; pre-migration snapshots use `unbind_scrobbling`). A restored server has scrobbling off and bound to no place, and each Last.fm account waits under `scrobbling.held_until_import.<account>` in `library_setting` until its next import ("Copied and restored data directories" and "Last.fm" in `docs/internals/history.md`).
 
 ## Comparing an on-demand backup
 
@@ -70,6 +57,21 @@ The report counts the rows that differ for each allowance observed. All other co
 The restored server issues the owner credential, opens the library, then prunes receipts older than 30 days. It keeps link renewals, receipts referenced by handoff or move markers, and receipts for queued, running or canceling jobs. The server records no prune time. The verifier allows up to five minutes after the new owner session's `created_at_ms` for the library to open. A receipt that expires later still has to be present, however long after the restore the comparison runs.
 
 `hold_sending` writes the holds and removes the post-restore windows in the backup's copy without touching `history_delivery` or adding a revision of its own; marks to send again are cleared per account (`unmark_restored`) when `release_hold` lifts that account's hold. The restored server's first start stamps the holds in one write (`opened_restored`), which is the first added revision. The one after it takes away the downloaded covers (["Lost pictures" in `docs/internals/artwork.md`](artwork.md#lost-pictures)). `restore_diff` in `apps/server/tests/integration/restore_diff.rs` builds a hub with two Last.fm accounts, scrobbling on, accepted and re-marked deliveries, a dormant hold, a post-restore window, a receipt that expires before the restore, an earlier backup, a failed one after it and a downloaded cover, and checks this list exactly.
+
+## Checking a durable-only backup
+
+`ritornel-diff restore` (`crates/ritornel-diff`) checks a restore offline. It checks durable-only backups, whose `backup = false` tables are empty or left out. No shipped command produces such a backup today: an on-demand `ritornelctl backup` keeps `library.db` whole (`"includesDerivedTables": true`), so `ritornel-diff restore` cannot pass against it. Use `ritornel-diff on-demand` for that format, as described above. The tool reads three folders of stopped databases with no `-wal`, `-shm` or `-journal` file beside them:
+
+```text
+ritornel-diff restore --source <dir> --backup <dir> --restored <dir> [--expected <dir>] [--format json]
+```
+
+- `--source` is a copy of the data directory's databases taken after the server stopped, with nothing written between the backup and the stop. An on-demand backup cannot meet this: the server records it in `server_setting` under `backup.last` after the copy is taken.
+- `--backup` is the backup folder.
+- `--restored` is a scratch data directory restored from the backup, started once with `--backup-dir <scratch-folder> --no-volumes --no-media-session --no-watch --no-lookups --listen 127.0.0.1:0 --output none` and Last.fm credentials unset, then stopped.
+- `--expected`, where given, holds the derived tables the restore should rebuild in place of the source's.
+
+For every table `schema/tables.toml` marks `backup = true`, it compares the source with the backup, after applying the backup's own changes (the per-account holds and the unbound scrobbling), and the backup with the restored copy. Tables marked `backup = false` must be empty in the backup or absent from it, and the restored copy's rebuilt derived tables must match the source or `--expected`. A restored data directory has no `credential` file, so its first start revokes the local owner's `session` and issues a new one (`apps/server/src/credential.rs`), and `session` differs from the backup by that rotation. It also checks every input's schema against the shipped migrations and, on Unix, that the backup's and the restored copy's databases are `0600`. It exits 0 only when every check passes, and prints up to twenty mismatched keys per table.
 
 ## Decisions
 

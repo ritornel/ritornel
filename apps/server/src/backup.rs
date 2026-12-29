@@ -368,12 +368,19 @@ fn to_place(
     let claimed = claim(place, &resolved(dir.root()))?;
     write(dir, place, at_ms, reason, about).inspect_err(|_| {
         if claimed {
-            // The place is left as it was found, with no file naming
-            // whose it is.
-            let _ = std::fs::remove_file(place.join(OWNER_FILE));
-            let _ = sync_dir(place);
+            give_up(place);
         }
     })
+}
+
+/// Leaves a place claimed for a backup that failed as it was found, with no
+/// file naming whose it is. Where that backup could not be removed, the file
+/// stays: without it, the place would be in doubt.
+fn give_up(place: &Path) {
+    if matches!(has_backup(place), Ok(false)) {
+        let _ = std::fs::remove_file(place.join(OWNER_FILE));
+        let _ = sync_dir(place);
+    }
 }
 
 /// Makes sure `place` holds the backups of the data directory `ours`, as
@@ -423,7 +430,7 @@ fn unclear(place: &Path, why: String) -> BackupError {
 /// place that is no one's.
 fn owner(place: &Path) -> Result<Option<PathBuf>, BackupError> {
     // Looked for before the file, which a first backup makes before its
-    // folder: a backup seen here with no file then is not one just taken.
+    // folder: with no file then, a backup seen here is not one just taken.
     let has_backup = has_backup(place);
     let file = place.join(OWNER_FILE);
     match std::fs::symlink_metadata(&file) {
@@ -442,8 +449,8 @@ fn owner(place: &Path) -> Result<Option<PathBuf>, BackupError> {
     Ok(None)
 }
 
-/// Whether anything but a plain file in `place` is named as a backup is,
-/// also a link that leads nowhere.
+/// Whether `place` has an entry named as a backup is, other than a plain
+/// file. A link that leads nowhere counts.
 fn has_backup(place: &Path) -> std::io::Result<bool> {
     for entry in std::fs::read_dir(place)? {
         let entry = entry?;
@@ -497,7 +504,7 @@ struct BackupIdentity {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Manifest {
-    // Older manifests can still identify their source path without both IDs.
+    // Absent where the server's ID could not be read.
     #[serde(flatten)]
     identity: Option<BackupIdentity>,
     format: String,
@@ -513,21 +520,12 @@ struct Manifest {
 
 /// When the backup in `folder` was taken, from which data directory, and
 /// why, as its `backup.json` says.
-fn taken_from(folder: &Path) -> Result<(i64, PathBuf, BackupReason), String> {
-    let bytes = read_regular_in_dir(folder, "backup.json", 1_048_576)
-        .map_err(|error| format!("cannot read backup.json: {error}"))?;
-    let m: Manifest = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("backup.json is not JSON: {error}"))?;
-    let at_ms = m
-        .taken_at_ms
-        .ok_or("backup.json does not say when it was taken")?;
-    let from = m
-        .canonical_from
-        .or(m.from)
-        .map(PathBuf::from)
-        .filter(|from| from.is_absolute())
-        .ok_or("backup.json does not name the data directory it was taken from")?;
-    Ok((at_ms, from, BackupReason::parse(&m.reason)))
+fn taken_from(folder: &Path) -> Option<(i64, PathBuf, BackupReason)> {
+    let bytes = read_regular_in_dir(folder, "backup.json", 1_048_576).ok()?;
+    let m: Manifest = serde_json::from_slice(&bytes).ok()?;
+    let from = PathBuf::from(m.canonical_from.or(m.from)?);
+    from.is_absolute()
+        .then_some((m.taken_at_ms?, from, BackupReason::parse(&m.reason)))
 }
 
 /// Whether `path`, as the system resolves it now, is the data directory
@@ -738,7 +736,7 @@ impl MigrationBackup {
                 .join("backup.json")
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_file())
-            && taken_from(&self.path).is_ok_and(|(at, from, reason)| {
+            && taken_from(&self.path).is_some_and(|(at, from, reason)| {
                 at == self.at_ms
                     && reason == BackupReason::BeforeMigration
                     && same_dir(&from, &resolved(dir.root()))
@@ -2726,7 +2724,21 @@ mod tests {
     }
 
     #[test]
-    fn backups_with_no_file_naming_their_owner_are_written_past_by_none() {
+    fn failed_first_backup_that_stays_keeps_its_owner_file() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let place = elsewhere(&scratch);
+        assert!(claim(&place, &resolved(dir.root())).unwrap());
+        let left = place.join("ritornel-backup-2025-01-01-000000");
+        std::fs::create_dir(&left).unwrap();
+        give_up(&place);
+        assert!(place.join(OWNER_FILE).is_file());
+        // So the next one is not refused.
+        backup(&dir, &place, About::default()).unwrap();
+    }
+
+    #[test]
+    fn missing_owner_file_blocks_backups() {
         let scratch = Scratch::new();
         let dir = data(&scratch);
         let place = elsewhere(&scratch);

@@ -722,7 +722,10 @@ mod tests {
         for wrong in [
             String::new(),
             text.replace("ritornel://link/", "http://"),
-            text.replace("server_", ""),
+            text.replace(
+                "server_11111111111111111111111111111111",
+                "11111111-1111-1111-1111-111111111111",
+            ),
             text.replace('#', "&"),
             text.replace("key=22", "key=zz"),
             text.replace("&route=192.168.1.20:4747&route=100.101.7.3:4747", ""),
