@@ -4,7 +4,7 @@
 //! downloaded again. See "The picture cache" in docs/internals/artwork.md.
 
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -12,6 +12,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{DynamicImage, ImageEncoder as _, ImageFormat};
 use ritornel_contract::{DominantColor, IMAGE_SIZES, Id, hex};
+use ritornel_domain::artwork::{ArtworkRole, KeyKind};
 use rusqlite::OptionalExtension;
 use tracing::warn;
 
@@ -433,6 +434,32 @@ impl Covers {
         self.let_go(library, servers, lost.into_iter().collect())?;
         library.settle_suggested_covers()?;
         self.project_picks(library, servers)
+    }
+
+    /// Re-fetch only crops stamped by an earlier rule, from sources still enabled.
+    /// Both encoders write our single EXIF entry before the pixels. Leave unreadable
+    /// files to normal cache reconciliation and never invalidate a newer version.
+    pub fn refresh_crops(
+        &self,
+        library: &Catalog,
+        version: u32,
+        can_fetch: impl Fn(ArtworkRole, &str, KeyKind) -> bool,
+    ) -> Result<(), CoverError> {
+        let _changing = self.pictures.changing()?;
+        let previous: Vec<_> = (1..version)
+            .map(|rule| software(&format!("ritornel-crop {rule}")))
+            .collect();
+        library.requeue_crops(can_fetch, |hash| {
+            let Ok(file) = std::fs::File::open(self.pictures.path(hash)) else {
+                return false;
+            };
+            let mut header = Vec::new();
+            file.take(4096).read_to_end(&mut header).is_ok()
+                && previous
+                    .iter()
+                    .any(|tag| header.windows(tag.len()).any(|part| part == tag))
+        })?;
+        Ok(())
     }
 
     /// The bytes of the picture `art`, if it was downloaded and is held. When the

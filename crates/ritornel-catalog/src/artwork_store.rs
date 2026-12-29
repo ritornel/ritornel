@@ -300,8 +300,7 @@ pub struct ArtworkOffer {
     pub reference: String,
     /// Where it is downloaded from, if that is known.
     pub address: Option<String>,
-    /// How many pixels wide and high it is, where that is known: as the source says, or as
-    /// what was downloaded was. The size of a crop is that of what it was cut from.
+    /// Stored dimensions after cropping, or the offer dimensions while pending.
     pub size: Option<(u32, u32)>,
     /// The line to show with it, where the source asks for one, and the page that
     /// it links to, if it has one. Neither is empty.
@@ -588,8 +587,8 @@ fn record_with_links(
     let mut answers: Vec<StoredAnswer> = Vec::new();
     let mut stored = connection.prepare_cached(
         "SELECT l.source, l.key_kind, l.lookup_key, l.asked_at_ms, o.reference, o.address,
-                coalesce(iif(l.subject_kind = 'album_cover', p.width, NULL), o.width) AS width,
-                coalesce(iif(l.subject_kind = 'album_cover', p.height, NULL), o.height) AS height,
+                coalesce(p.width, o.width) AS width,
+                coalesce(p.height, o.height) AS height,
                 o.credit_line, o.credit_url, o.status, p.public_uuid
          FROM artwork_lookup l
          LEFT JOIN artwork_offer o USING (subject_kind, subject_key, source, key_kind, lookup_key)
@@ -960,21 +959,26 @@ fn waiting_row(
 /// Whether the picture of the stored offer of this row [may show](may_show) by itself, by
 /// what its subject has of its own now.
 fn may_show_now(connection: &Connection, offer: i64) -> Result<bool, Error> {
-    let cover: Option<(i64, Option<_>, Option<_>)> = connection
+    let (kind, entity, width, height) = connection
         .prepare_cached(
-            "SELECT o.entity_id, p.width, p.height
+            "SELECT o.subject_kind, o.entity_id, p.width, p.height
              FROM artwork_offer o JOIN image p ON p.id = o.image_id
-             WHERE o.rowid = ?1 AND o.subject_kind = 'album_cover'",
+             WHERE o.rowid = ?1",
         )?
         .query_row([offer], |row| {
-            Ok((row.get("entity_id")?, row.get("width")?, row.get("height")?))
-        })
-        .optional()?;
-    let Some((release, width, height)) = cover else {
-        return Ok(true);
+            Ok((
+                row.get::<_, String>("subject_kind")?,
+                row.get::<_, Option<i64>>("entity_id")?,
+                row.get::<_, Option<u32>>("width")?,
+                row.get("height")?,
+            ))
+        })?;
+    let role = ArtworkRole::from_name(&kind).ok_or(Error::Corrupt("artwork role"))?;
+    let own = match (role, entity) {
+        (ArtworkRole::Cover, Some(id)) => SubjectRow::cover(id).own_art(connection)?,
+        _ => OwnArt::None,
     };
-    let own = SubjectRow::cover(release).own_art(connection)?;
-    Ok(may_show(ArtworkRole::Cover, width.zip(height), own))
+    Ok(may_show(role, width.zip(height), own))
 }
 
 /// Has the stored offer of this row show for its subject, unless a listener said
@@ -1718,6 +1722,74 @@ impl Catalog {
                 |row| row.get("shows"),
             )?)
         })
+    }
+
+    /// At startup, return outdated automatic offers to the download queue.
+    /// Read the files outside the transaction. A pick can share the same bytes,
+    /// so leave its offer, display and cache file intact.
+    pub(crate) fn requeue_crops(
+        &self,
+        can_fetch: impl Fn(ArtworkRole, &str, KeyKind) -> bool,
+        outdated: impl Fn(&ContentHash) -> bool,
+    ) -> Result<(), Error> {
+        let candidates = self.read(|db| {
+            let mut query = db.prepare(
+                "SELECT o.rowid AS offer, o.image_id, p.content_hash,
+                        o.subject_kind, o.source, o.key_kind
+                 FROM artwork_offer o JOIN image p ON p.id = o.image_id
+                 WHERE o.subject_kind <> 'album_cover' AND o.key_kind <> ?1
+                   AND o.address IS NOT NULL",
+            )?;
+            let mut rows = query.query([PICKED])?;
+            let mut candidates = Vec::new();
+            while let Some(row) = rows.next()? {
+                let role = ArtworkRole::from_name(&row.get::<_, String>("subject_kind")?);
+                let key = KeyKind::from_name(&row.get::<_, String>("key_kind")?);
+                let source: String = row.get("source")?;
+                if let Some((role, key)) = role.zip(key)
+                    && can_fetch(role, &source, key)
+                {
+                    let offer: i64 = row.get("offer")?;
+                    let image: i64 = row.get("image_id")?;
+                    candidates.push((offer, image, row.get("content_hash")?));
+                }
+            }
+            Ok(candidates)
+        })?;
+        let mut stale = Vec::new();
+        for (offer, image, hash) in candidates {
+            if outdated(&hash) {
+                stale.push((offer, image));
+            }
+        }
+        if stale.is_empty() {
+            return Ok(());
+        }
+        self.write_artwork(move |write| {
+            let db = write.connection();
+            let mut hide = db.prepare(
+                "DELETE FROM artwork_display WHERE override_own = 0 AND image_id = ?2
+                   AND (subject_kind, subject_key, source, reference) IN (
+                     SELECT subject_kind, subject_key, source, reference FROM artwork_offer
+                     WHERE rowid = ?1 AND image_id = ?2)",
+            )?;
+            let mut reset = db.prepare(
+                "UPDATE artwork_offer SET status = 'pending', image_id = NULL,
+                         updated_at_ms = ?3, rev = ?4
+                 WHERE rowid = ?1 AND image_id = ?2 AND key_kind <> ?5",
+            )?;
+            let mut images = BTreeSet::new();
+            for (offer, image) in stale {
+                if hide.execute((offer, image))? > 0 {
+                    write.touch(InvalidationSet::ARTWORK);
+                }
+                reset.execute((offer, image, write.now_ms(), write.rev(), PICKED))?;
+                images.insert(image);
+            }
+            prune(db, &images)?;
+            Ok(Some(String::new()))
+        })?;
+        Ok(())
     }
 
     /// Takes these pictures from every offer and subject that has them, in one

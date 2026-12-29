@@ -713,6 +713,17 @@ impl Core {
         {
             warn!(%error, "the downloaded covers could not be checked");
         }
+        #[cfg(feature = "artist-pictures")]
+        if let Topology::Hub(library) = &topology
+            && let Some(artwork) = &registry.now().artwork
+            && let Err(error) = covers.refresh_crops(
+                library,
+                ritornel_crop::CROP_RULE_VERSION,
+                |role, source, kind| artwork.can_refresh(role, source, kind),
+            )
+        {
+            warn!(%error, "older artist pictures could not be queued for download");
+        }
         let core = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             shutdown: tokio_watch::Sender::new(false),

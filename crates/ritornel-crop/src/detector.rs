@@ -8,7 +8,7 @@ use image::{DynamicImage, imageops::FilterType};
 use rten::{Model, ModelOptions, NodeId, RunOptions, ThreadPool};
 use rten_tensor::{NdTensor, prelude::*};
 
-use crate::geometry::{CropRect, Face, has_face, portrait_crop};
+use crate::geometry::Face;
 
 static YUNET: &[u8] = include_bytes!("../models/face_detection_yunet_2026may.onnx");
 
@@ -54,15 +54,6 @@ impl std::error::Error for Error {
 
 fn model_error(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::Model(Box::new(error))
-}
-
-/// What a picture is as a portrait.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PortraitAnalysis {
-    /// Whether it has a face at all.
-    pub has_face: bool,
-    /// The square to show of it.
-    pub crop: CropRect,
 }
 
 /// A face detector. Making one reads the model, so make it once and keep it.
@@ -112,7 +103,7 @@ impl Detector {
     }
 
     /// Where the faces are, the largest first. Some score too little to count
-    /// for [`has_face`].
+    /// for [`crate::has_face`].
     pub fn detect(&self, image: &DynamicImage) -> Result<Vec<Face>, Error> {
         if image.width() == 0 || image.height() == 0 {
             return Err(Error::EmptyImage);
@@ -122,16 +113,6 @@ impl Detector {
             faces.extend(self.look(image, longest)?);
         }
         Ok(separate(faces))
-    }
-
-    /// Whether the picture has a face, and the square to show of it.
-    pub fn analyze_portrait(&self, image: &DynamicImage) -> Result<PortraitAnalysis, Error> {
-        let faces = self.detect(image)?;
-        let crop = portrait_crop(image.width(), image.height(), &faces);
-        Ok(PortraitAnalysis {
-            has_face: has_face(&faces),
-            crop: crop.ok_or(Error::EmptyImage)?,
-        })
     }
 
     /// One look, with the picture in the top left corner of the smallest input
@@ -240,7 +221,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::geometry::FRAMING_THRESHOLD;
+    use crate::{Framing, has_face, portrait_crop};
 
     /// A plain picture with drawn faces, each 240 by 320 pixels around its middle.
     fn drawn(width: u32, height: u32, middles: &[(f32, f32)]) -> DynamicImage {
@@ -299,9 +280,12 @@ mod tests {
             let shaded = RgbImage::from_fn(width, height, |x, y| {
                 Rgb([(x * 255 / width) as u8, (y * 255 / height) as u8, 90])
             });
-            let analysis = detector.analyze_portrait(&shaded.into()).unwrap();
-            assert!(!analysis.has_face, "{width} by {height}");
-            assert_eq!(Some(analysis.crop), portrait_crop(width, height, &[]));
+            let faces = detector.detect(&shaded.into()).unwrap();
+            assert!(!has_face(&faces), "{width} by {height}");
+            assert_eq!(
+                portrait_crop(width, height, &faces, Framing::Unknown),
+                portrait_crop(width, height, &[], Framing::Unknown)
+            );
         }
     }
 
@@ -331,16 +315,17 @@ mod tests {
             let [face] = faces.as_slice() else {
                 panic!("one face was drawn: {faces:?}")
             };
-            assert!(face.score >= FRAMING_THRESHOLD, "{face:?}");
+            assert!(face.score >= 0.8, "{face:?}");
             let middle_x = (face.x + face.width / 2.0) * 1500.0;
             let middle_y = (face.y + face.height / 2.0) * 900.0;
             assert!((middle_x - 1000.0).abs() < 25.0, "{middle_x}");
             assert!((middle_y - 400.0).abs() < 50.0, "{middle_y}");
 
-            let analysis = detector.analyze_portrait(&picture).unwrap();
-            assert!(analysis.has_face);
-            assert_eq!(Some(analysis.crop), portrait_crop(1500, 900, &faces));
-            assert!(analysis.crop.width < 900, "{:?}", analysis.crop);
+            assert!(has_face(&faces));
+            let crop = portrait_crop(1500, 900, &faces, Framing::Person).unwrap();
+            assert!(crop.width < 900, "{crop:?}");
+            let group = portrait_crop(1500, 900, &faces, Framing::Group).unwrap();
+            assert_eq!(group.width, 900);
         }
     }
 
@@ -348,10 +333,13 @@ mod tests {
     fn two_drawn_faces_give_the_centre_square() {
         let picture = drawn(1500, 900, &[(400.0, 450.0), (1100.0, 450.0)]);
         let detector = Detector::new().unwrap();
-        assert_eq!(detector.detect(&picture).unwrap().len(), 2);
-        let analysis = detector.analyze_portrait(&picture).unwrap();
-        assert!(analysis.has_face);
-        assert_eq!(Some(analysis.crop), portrait_crop(1500, 900, &[]));
+        let faces = detector.detect(&picture).unwrap();
+        assert_eq!(faces.len(), 2);
+        assert!(has_face(&faces));
+        assert_eq!(
+            portrait_crop(1500, 900, &faces, Framing::Unknown),
+            portrait_crop(1500, 900, &[], Framing::Unknown)
+        );
     }
 
     #[test]

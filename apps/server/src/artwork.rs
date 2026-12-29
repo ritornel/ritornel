@@ -83,6 +83,16 @@ impl ArtworkServices {
         &[]
     }
 
+    #[cfg(feature = "artist-pictures")]
+    pub(crate) fn can_refresh(&self, role: ArtworkRole, source: &str, kind: KeyKind) -> bool {
+        self.by_key(role, source).is_some()
+            && self
+                .policies
+                .of(role)
+                .rules()
+                .any(|rule| rule.source == source && rule.kind == kind)
+    }
+
     /// Those that may be asked, by the settings, but for who refused the listener's token.
     fn providers(&self, denied: &BTreeSet<&str>) -> Vec<ProviderFacts> {
         let roles = ArtworkRole::ALL.into_iter();
@@ -258,12 +268,6 @@ impl Wanted {
         }
     }
 
-    fn subject_kind(&self) -> SubjectKind {
-        self.links
-            .as_ref()
-            .map_or(SubjectKind::Unknown, |links| links.kind)
-    }
-
     fn of(&self) -> ArtworkOf {
         self.record.of.of
     }
@@ -292,14 +296,14 @@ impl Wanted {
         }
     }
 
-    /// Whether a portrait of them is one only if it has a face: MusicBrainz does not
-    /// say that they are a person or a group. What it said of somebody credited before it
-    /// was switched off does not count.
-    fn needs_face(&self, services: &ArtworkServices) -> bool {
-        let is_credited = self.of().role() == ArtworkRole::Person;
-        let kind = self.links.as_ref().map(|links| links.kind);
-        is_credited && services.links.is_none()
-            || !matches!(kind, Some(SubjectKind::Person | SubjectKind::Group))
+    /// For somebody credited, ignore stored links while their source is off.
+    fn kind(&self, services: &ArtworkServices) -> SubjectKind {
+        if self.of().role() == ArtworkRole::Person && services.links.is_none() {
+            return SubjectKind::Unknown;
+        }
+        self.links
+            .as_ref()
+            .map_or(SubjectKind::Unknown, |links| links.kind)
     }
 
     /// Whom to ask what an artist links to, and by what, if anybody can say it.
@@ -1248,7 +1252,7 @@ impl Asking<'_> {
                 let needs = other.into_iter().chain([need]);
                 let mut may_go_on = true;
                 match self
-                    .request(source.offers(&key.by, wanted.subject_kind(), self.priority))
+                    .request(source.offers(&key.by, wanted.kind(self.services), self.priority))
                     .await
                 {
                     Some(Ok(offers)) => {
@@ -1429,11 +1433,12 @@ impl Asking<'_> {
         &self,
         file: Result<Download, RejectionReason>,
         role: ArtworkRole,
+        kind: SubjectKind,
     ) -> Result<Result<crop::Cut, RejectionReason>, CoverError> {
         let cut = self.core.run_in_flight(move |core| match file {
             Err(reason) => Ok(Err(reason)),
             Ok(download) => match opened(download) {
-                Ok(bytes) => match core.artwork().cropper.cut(bytes, role)? {
+                Ok(bytes) => match core.artwork().cropper.cut(bytes, role, kind)? {
                     Some(cut) => Ok(Ok(cut)),
                     None => Ok(Err(RejectionReason::CropRejected)),
                 },
@@ -1473,10 +1478,10 @@ impl Asking<'_> {
             }
             Some(Ok(file)) => file,
         };
-        let stored = match self.cut(file, of.role()).await {
+        let stored = match self.cut(file, of.role(), wanted.kind(self.services)).await {
             Ok(cut) => {
                 let usable_cut = cut.and_then(|cut| {
-                    if cut.lacks_face && wanted.needs_face(self.services) {
+                    if cut.only_picked {
                         let reason = if wanted.primary_face_only {
                             RejectionReason::PrimaryNoFace
                         } else {
@@ -1548,7 +1553,19 @@ impl Asking<'_> {
             }
             Some(Ok(file)) => file,
         };
-        let stored = match self.cut(file, role).await {
+        let of = pick.of;
+        let kind = if role == ArtworkRole::Portrait {
+            let record = self
+                .library(move |_, _, library| library.artwork_record(of))
+                .await?;
+            record
+                .flatten()
+                .map(Wanted::new)
+                .map_or(SubjectKind::Unknown, |wanted| wanted.kind(self.services))
+        } else {
+            SubjectKind::Unknown
+        };
+        let stored = match self.cut(file, role, kind).await {
             Ok(Ok(cut)) => self.store_pick(pick, cut).await?,
             Ok(Err(reason)) => {
                 debug!(
@@ -1573,14 +1590,10 @@ impl Asking<'_> {
         pick: MissingPick,
         cut: crop::Cut,
     ) -> Result<Result<Option<Id>, CoverError>, Error> {
-        let services = self.services.clone();
         let store = self.library(move |core, server, library| {
-            let wanted = library.artwork_record(pick.of)?.map(Wanted::new);
-            let needs_face = wanted.is_some_and(|wanted| wanted.needs_face(&services));
-            let is_only_picked = cut.lacks_face && needs_face;
             let covers = core.covers();
             let picture = &cut.picture;
-            usable(covers.store_picked_picture(library, server, &pick, picture, is_only_picked))
+            usable(covers.store_picked_picture(library, server, &pick, picture, cut.only_picked))
         });
         Ok(store.await?.unwrap_or(Ok(None)))
     }

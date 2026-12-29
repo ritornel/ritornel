@@ -356,7 +356,7 @@ async fn commons_comes_first_and_theaudiodb_is_not_asked() {
     ] {
         let fakes = Fakes::start();
         fakes.knows(WREN, json!("Person"), Some("Q42"), Some(72));
-        let picture = square(300, GREEN);
+        let picture = face();
         match who {
             "wikimedia" => fakes.has_commons((300, 300), &picture),
             "discogs" => fakes.has_at_discogs(72, &[picture]),
@@ -428,7 +428,8 @@ async fn kind_of_subject_decides() {
     // What MusicBrainz says that they are, whether the picture has a face, and whether
     // it shows.
     for (kind, has_face, shows) in [
-        (json!("Person"), false, true),
+        (json!("Person"), false, false),
+        (json!("Person"), true, true),
         (json!("Group"), false, true),
         (json!(null), false, false),
         (json!(null), true, true),
@@ -572,8 +573,9 @@ async fn portrait_that_is_left_of_nobody_is_not_shown() {
 async fn crop_is_around_one_face_and_in_the_middle_of_several() {
     let band = drawn(1500, 900, &[(400.0, 450.0), (1100.0, 450.0)]);
     for (picture, is_middle) in [(face(), false), (band, true)] {
+        let kind = if is_middle { "Group" } else { "Person" };
         let fakes = Fakes::start();
-        fakes.knows(WREN, json!("Group"), Some("Q42"), None);
+        fakes.knows(WREN, json!(kind), Some("Q42"), None);
         fakes.has_commons((1500, 900), &picture);
         let mut rig = produced_by(fakes).await;
         rig.read_through(1).await;
