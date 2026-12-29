@@ -44,14 +44,14 @@ A person is known by a `Key`: their identifier, or the plain form of their own n
 
 ### Classes
 
-The studio classes are producer, writer, player, recording and mixing. Any other class is about one edition, such as its mastering or artwork, and so is a class that the merge does not know. For each class, `class_credits` works in this order:
+The studio classes are producer, writer, player, recording and mixing. Any other class is about one edition, such as its mastering or artwork, and so is a class that the merge does not know. Three of these, mastering, artwork and business (`PACKAGE`), are filled like a studio class when there are editions and none is compatible, as when every edition has a bonus track. For each class, `class_credits` works in this order:
 
 1. The compatible editions vote. Whoever at least half of those that fill the class credit is kept.
 2. A studio class that names nobody is filled by a vote of every edition, where at least two must agree. Writers from evidence of recordings go before that: when it names any, the class is not filled this way.
 3. Whoever the evidence of recordings credits in a studio class is added. For somebody who is there already, it adds tracks (see "Scope").
 4. A band may give way to the writers (see below).
 
-Classes outside the studio stop after the first step.
+Every other class stops after the first step. So where one edition is compatible, no other edition and no recording adds to the mastering, artwork or business, also when that edition names nobody for it. An album without any edition has nobody in these three either.
 
 An *act* is an artist that a release credits the album to by identifier. One with only a name may be somebody else, and takes no part in what follows. Editions often credit a song to the band, where evidence of its recording names the members who wrote it. A *band* is an act that is verified to be a group (`Credited::is_band`). It gives up the titles that those writers cover, unless the evidence of recordings credits it as a writer too, and is left out if it has no title left.
 
@@ -96,7 +96,7 @@ Each `Credited` lists every credit that was taken to be of that person (`SourceC
 | Performers | `player` | First |
 | Writing | `writer` | First |
 | Production and sound | `producer`, `recording`, `mixing`, `mastering` | First |
-| Assistants | those same classes, for somebody whose every role in the class has the mark "assistant" | Later |
+| Assistants | those same classes, for somebody whose every role in the class has the mark "assistant" or "second" | Later |
 | Artwork | `artwork` | Later |
 | Business | `business`, with executive producers | Later |
 
@@ -104,13 +104,14 @@ No other class is shown. That includes `other`, which is what a source has no cl
 
 **One entry for each person.** Somebody has one entry under a heading, whatever the number of classes. Whoever assisted on the recording and also mixed is under Assistants for the first and under Production and sound for the second. An assistant in a class that is not split, such as artwork, stays there. Two people of one name have an entry each, marked `same_name`. An entry also keeps the mark `placeholder`.
 
-**A band and its members.** A band has no entry under Performers when all that is known is that it performed, and others with a name, who are neither a band nor a company, are on at least half of its tracks. When its tracks are not known, that is half of the album. It stays when it has a role of its own there, or when the others are on less than half of its tracks, as a guest or another band's members may be.
+**A band and its members.** A band has no entry under Performers when all that is known is that it performed, and others with a name, who are neither a band nor a company, are on at least half of its tracks. Discogs's role "Band" says no more than that. When its tracks are not known, that is half of the album. It stays when it has a role of its own there, or when the others are on less than half of its tracks, as a guest or another band's members may be.
 
-**Roles.** An entry has each role once, by class in the order of the table, and in a class by most tracks, then as editions print them, then by alphabet. Roles on the same tracks stay together. A role goes before each one that more editions print after it than before it, and the role that goes before most others comes first. Three editions can disagree in a circle, where each role goes before one other, and then the alphabet decides. When nobody says what somebody did, the class gives a word, such as "Performer", and the role is marked `implied`.
+**Roles.** An entry has each role once, by class in the order of the table, and in a class by most tracks, then as editions print them, then by alphabet. Roles on the same tracks stay together. A role goes before each one that more editions print after it than before it, and the role that goes before most others comes first. Three editions can disagree in a circle, where each role goes before one other, and then the alphabet decides. When nobody says what somebody did, the class gives a word, such as "Performer", and the role is marked `implied`. Editions may agree that somebody assisted and each word it differently, so that no wording stands. The word is then "Assistant producer" or the like, under Assistants.
 
 - **Which roles count.** The editions that credited the person vote. A role stands when at least half of them give it. A specific role also qualifies when at least two editions name it and they make up at least half of the editions that name any specific role: many print no more than "Performer". The evidence of recordings adds the specific roles that it names in a studio class. In any other class it names one only when no specific role of the editions stands. Editions that say on which tracks a role is vote among themselves first, so those that cannot say never outvote them.
 - **Which marks count.** "Assistant", "additional" and the like are marks on a role. A role with other marks is another role: an assistant engineer who is also a second engineer has both. On each track, a set of marks stands when at least half of the editions with the role there give it. If none does, those that most give stand. To stand by its half, no mark at all takes more than that, as an edition that prints none says nothing against one that does. It can still be what most give: with two editions that print none, one "assistant" and one "second", the role is plain.
-- **How they are worded.** Each source keeps a file of its words, as `ROLE_WORDS` in its crate, and `Words` reads them. A file says what the source's own roles mean: that "Written-By" is a writer, that "Co-Producer" has a step of its own, or that an "Assistant Engineer" is an engineer with a mark. What it does not list is printed as the source has it, in sentence case where that is safe, and has no mark, whatever it reads like. A file is refused when it gives marks to a type, or when two of its roles are printed alike and have other marks, as they are listed or with one mark more. A label that is written like a role with several marks more is not found.
+- **How they are worded.** Each source keeps a file of its words, as `ROLE_WORDS` in its crate, and `Words` reads them. A file says what the source's own roles mean: that "Written-By" is a writer, that "Co-Producer" has a step of its own, or that an "Assistant Engineer" is an engineer with a mark. What it does not list is printed as the source has it, in sentence case where that is safe, and has no mark, whatever it reads like. A file is refused when it gives marks to a type, or when two of its roles are printed alike and have other marks, as they are listed or with one mark more. A label that is written like a role with several marks more is not found. A mark that is a word of the label is not said again: a "Studio assistant" has the mark "assistant".
+- **Words for one thing.** Spellings that always mean the same share a label in the source's file, as "Synth" and "Synthesizer" do, and "Remix" and "Remixed By". A word that only may mean the same gives way when the person has both (`LOOSE` in `page/roles.rs`): "Bass" to "Bass guitar", and "Voice" to "Vocals". The one that is kept has the tracks of both. Alone each stays as it is, since a "Bass" may be a double bass and a "Voice" a speaker.
 
 **Tracks.** An entry has the tracks that the merge has somebody on in the classes under the heading (see "Scope"), each once, and their number is N in "N of M tracks". The whole album is every track. None means that it is not known which, and never the whole album. An entry may have tracks that none of its roles has: somebody is credited there, and nobody says for what. An album without tracks has an empty page.
 
@@ -211,7 +212,7 @@ Whenever a match changes, it is looked at whether the album that is being asked 
 **What counts:**
 
 - **MusicBrainz's document,** as soon as it is there. It counts before the job has come to the album too, as when it was what the album was identified by, or with lookups off.
-- **Discogs's editions of the choice that is stored,** when it is usable: every document that it names is stored, can be read, and is not another album by what the release links to now, and each link that decided on it can be read. They count each once, by the ID that Discogs has it by now. Of a choice that is not usable nothing counts, as a part of it could turn a vote. Only the services that are asked about by this build count, whatever else is stored. A choice is stored once all of it is in, so the page is MusicBrainz's alone until then and its rows change once and not eight times. Such a page has the five studio classes and nobody else: mastering, artwork and business are about an edition, and only editions credit anybody in them (see "Classes").
+- **Discogs's editions of the choice that is stored,** when it is usable: every document that it names is stored, can be read, and is not another album by what the release links to now, and each link that decided on it can be read. They count each once, by the ID that Discogs has it by now. Of a choice that is not usable nothing counts, as a part of it could turn a vote. Only the services that are asked about by this build count, whatever else is stored. A choice is stored once all of it is in, so the page is MusicBrainz's alone until then and its rows change once and not eight times. Such a page has the five studio classes and nobody else: mastering, artwork and business are about an edition, and are not filled without one (see "Classes").
 - **What was stored before,** while a new version of a reader has it fetched again, and through any failure.
 
 **How far each service is** (`crates/ritornel-contract/src/album_credits.rs`, `CreditState`) is one function of what is stored, of what each service may be asked, and of what is left to ask it (`AlbumProgress` in `apps/server/src/crediting/progress.rs`). The first line that holds is the state:
@@ -271,6 +272,7 @@ The merge follows the rules in [`docs/HUB-SPEC.md`](https://github.com/ritornel/
 **Who is credited, and on what:**
 
 - **MusicBrainz's people are added** to every studio class, and not only to one that has nobody else.
+- **Mastering, artwork and business** are filled from editions that do not match, and from MusicBrainz, when no edition matches. The published rules leave them empty.
 - **The whole album counts** in the vote on tracks, and what both services say of a person is put together.
 - **A title that comes twice** is two tracks, and an edition that has it more or less often does not match. The published rules compare lists without repeats (5).
 - **A band** gives way to its writers and performers only when it is known to be a group.
@@ -284,6 +286,13 @@ The merge follows the rules in [`docs/HUB-SPEC.md`](https://github.com/ritornel/
   - A side also has the lines with a hyphen after its letter, such as `A-I`. Digits after the letter count in ASCII or raised form only.
   - A range with a hyphen, such as `A1-A4`, needs the position of a line at both ends. `A-B` is not read.
   - A range is not read when several lines have the position at one of its ends.
+
+**Classes of Discogs's roles (13.5):**
+
+- **"Band"** is a player, and has no class in the published rules.
+- **An "Other"** goes by its detail only where the whole of it is a role that is known (`phrase` in `PATTERNS`): business, photography or an assistant of the studio, as in `Other [Management]`. Any other note stays hidden, such as `Other [In The Band Photo]`. The published rules go by any detail that mentions an executive, a photo or publicity, and by no other.
+- **An assistant producer** or "Production Assistant" is in the class `producer`, and so under Assistants, and not in `business`.
+- **A "co-ordinator"** is a coordinator.
 
 **Roles on the page:**
 

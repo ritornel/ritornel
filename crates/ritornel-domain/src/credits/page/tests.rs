@@ -325,12 +325,42 @@ fn assistants_are_those_who_did_nothing_else_in_a_class() {
         ),
         (
             &[("recording", "Engineer [Second]")],
+            &[Heading::Assistants],
+        ),
+        (&[("recording", "Second Engineer")], &[Heading::Assistants]),
+        (
+            &[
+                ("recording", "Second Engineer"),
+                ("recording", "Recorded By"),
+            ],
             &[Heading::ProductionAndSound],
         ),
+        (
+            &[("recording", "Second Engineer"), ("mixing", "Mixed By")],
+            &[Heading::ProductionAndSound, Heading::Assistants],
+        ),
+        (
+            &[("producer", "Assistant Producer")],
+            &[Heading::Assistants],
+        ),
+        (
+            &[("producer", "Producer [Assistant]")],
+            &[Heading::Assistants],
+        ),
+        (
+            &[("producer", "Assistant Producer"), ("producer", "Producer")],
+            &[Heading::ProductionAndSound],
+        ),
+        (&[("recording", "Studio Assistant")], &[Heading::Assistants]),
+        (
+            &[("producer", "Production Assistant")],
+            &[Heading::Assistants],
+        ),
+        (&[("producer", "Asst. Producer")], &[Heading::Assistants]),
         // Only work on the sound has assistants of its own.
         (&[("artwork", "Design [Assistant]")], &[Heading::Artwork]),
         (
-            &[("business", "Producer [Assistant]")],
+            &[("business", "Management [Assistant]")],
             &[Heading::Business],
         ),
         // Nor does a word do what only a mark does.
@@ -436,7 +466,7 @@ fn role_has_its_own_tracks_and_basis() {
 #[test]
 fn production_goes_by_rank_then_tracks_then_name() {
     let page = page(&[
-        ("recording", "A#1", "Engineer [Second]", WHOLE),
+        ("recording", "A#1", "Engineer [Additional]", WHOLE),
         ("recording", "B#2", "Edited By", WHOLE),
         ("mastering", "C#3", "Mastered By", WHOLE),
         ("recording", "D#4", "Recorded By", WHOLE),
@@ -610,10 +640,38 @@ fn text_roles_are_worded_by_their_file() {
         ("recording", "Edited By", "Editor", Other),
         ("mixing", "Engineer", "Mixing engineer", Mixing),
         ("mixing", "Mixing", "Mixing", Mixing),
-        ("mixing", "Remix", "Remix", Other),
+        ("mixing", "Remix", "Remixer", Other),
+        ("mixing", "Remixed By", "Remixer", Other),
+        ("player", "Synth", "Synthesizer", Other),
+        ("player", "Bass", "Bass", Other),
+        ("player", "Voice", "Voice", Other),
+        ("player", "Band", "Performer", Other),
+        (
+            "producer",
+            "Production Assistant",
+            "Production assistant",
+            Helping,
+        ),
+        ("producer", "Asst. Producer", "Assistant producer", Helping),
+        // A mark that the role has in it is said once.
+        ("recording", "STUDIO ASSISTANT", "Studio assistant", Helping),
+        ("recording", "Studio Assistant", "Studio assistant", Helping),
+        (
+            "recording",
+            "Studio Assistant [Additional]",
+            "Additional studio assistant",
+            Helping,
+        ),
+        ("writer", "Additional Music By", "Additional music", Helping),
+        (
+            "producer",
+            "Assistant Producer",
+            "Assistant producer",
+            Helping,
+        ),
         ("mastering", "Mastered By", "Mastering engineer", Mastering),
         (
-            "business",
+            "producer",
             "Producer [Assistant]",
             "Assistant producer",
             Helping,
@@ -703,6 +761,19 @@ fn typed_roles_are_worded_by_their_file() {
         ("mixing", "mix-DJ", "DJ mixer", Other),
         ("mastering", "mastering", "Mastering", Mastering),
         ("pressing", "liner notes", "Liner notes", Other),
+        ("business", "artists and repertoire", "A&R", Other),
+        (
+            "business",
+            "instrument technician",
+            "Instrument technician",
+            Other,
+        ),
+        (
+            "artwork",
+            "design/illustration",
+            "Design and illustration",
+            Other,
+        ),
     ] {
         let expected = (expected.to_owned(), rank);
         assert_eq!(worded(TAPE, class, said), expected, "{class}: {said}");
@@ -757,6 +828,93 @@ fn roles_stand_by_half_of_the_editions() {
         let printed: Vec<&[Said]> = printed.iter().map(|of| of.as_slice()).collect();
         assert_eq!(roles(&printed, &[]), expected, "{printed:?}");
     }
+}
+
+/// Editions that agree on help and not on the word for it make nobody a producer.
+#[test]
+fn help_that_editions_word_differently_stays_help() {
+    let shown = |class, roles: [&str; 3]| {
+        let printed = roles.map(|of| [(class, "Ida#1", of, WHOLE)]);
+        let printed: Vec<&[Said]> = printed.iter().map(|of| of.as_slice()).collect();
+        let page = page_of(&editions(&printed), None);
+        let role = &only(&page).roles[0];
+        (names(&page)[0].0, role.text.clone(), role.implied)
+    };
+    let help = ["Assistant Producer", "Producer [Assistant]"];
+    let of = |word: &str| (Heading::Assistants, word.to_owned(), true);
+    let [one, two] = help;
+    assert_eq!(
+        shown("producer", [one, two, "Production Assistant"]),
+        of("Assistant producer")
+    );
+    assert_eq!(
+        shown(
+            "recording",
+            [
+                "Second Engineer",
+                "Engineer [Assistant]",
+                "Studio Assistant"
+            ]
+        ),
+        of("Assistant engineer")
+    );
+    // One that has them do more is enough, as before.
+    let more = (Heading::ProductionAndSound, "Producer".to_owned(), true);
+    assert_eq!(shown("producer", [one, two, "Produced By"]), more);
+    // An assistant in another class has no heading of their own.
+    let artwork = ["Design [Assistant]", "Layout [Assistant]", "Cover [Asst]"];
+    let expected = (Heading::Artwork, "Artwork".to_owned(), true);
+    assert_eq!(shown("artwork", artwork), expected);
+}
+
+#[test]
+fn loose_word_gives_way_to_the_exact_one() {
+    for (printed, recorded, expected) in [
+        (&["Bass", "Bass Guitar"][..], &[][..], &["Bass guitar"][..]),
+        (&["Voice", "Vocals"], &[], &["Vocals"]),
+        (&["Synth", "Synthesizer"], &[], &["Synthesizer"]),
+        // One in each source.
+        (&["Bass"], &["instrument [bass guitar]"], &["Bass guitar"]),
+        (&["Voice"], &["vocal"], &["Vocals"]),
+        (&["Synth"], &["instrument [synthesizer]"], &["Synthesizer"]),
+        // Alone it stays, and so do others that are not the same.
+        (&["Bass"], &[], &["Bass"]),
+        (&["Voice"], &[], &["Voice"]),
+        (&["Bass", "Double Bass"], &[], &["Bass", "Double bass"]),
+        (
+            &["Bass Guitar", "Double Bass"],
+            &[],
+            &["Bass guitar", "Double bass"],
+        ),
+        (
+            &["Lead Vocals", "Backing Vocals"],
+            &[],
+            &["Lead vocals", "Backing vocals"],
+        ),
+        (
+            &["Voice", "Backing Vocals"],
+            &[],
+            &["Voice", "Backing vocals"],
+        ),
+    ] {
+        assert_eq!(roles(&[&plays(printed)], &plays(recorded)), expected);
+    }
+    let remix = ["Remix", "Remixed By"].map(|of| ("mixing", "Ida#1", of, WHOLE));
+    assert_eq!(roles(&[&remix], &[]), ["Remixer"]);
+}
+
+#[test]
+fn exact_word_has_the_tracks_of_the_loose_one() {
+    let ida = |role, scope| ("player", "Ida#1", role, scope);
+    let page = page(&[
+        ida("Bass", on(&[0, 1])),
+        ida("Bass Guitar", on(&[3])),
+        ida("Lute", on(&[2])),
+    ]);
+    let found = only(&page).roles.iter();
+    let found: Vec<_> = found.map(|of| (&*of.text, of.tracks.clone())).collect();
+    let expected = [("Bass guitar", at(&[0, 1, 3])), ("Lute", at(&[2]))];
+    assert_eq!(found, expected);
 }
 
 #[test]
@@ -841,6 +999,7 @@ fn band_is_no_performer_beside_those_who_perform() {
     for (role, recorded) in [
         ("Performer", ida.clone()),
         ("Musician", ida.clone()),
+        ("Band", ida.clone()),
         ("Performer", ("player", "Ida#1", "performer", WHOLE)),
     ] {
         assert_eq!(performers(&[band(role)], &[recorded], true), ["Ida"]);
@@ -1222,7 +1381,7 @@ fn roles_do_not_take_each_others_marks() {
         engineer("Engineer [Assistant]"),
         engineer("Engineer [Second]"),
     ]);
-    assert_eq!(names(&page), [(Heading::ProductionAndSound, vec!["Lars"])]);
+    assert_eq!(names(&page), [(Heading::Assistants, vec!["Lars"])]);
     assert_eq!(
         texts(only(&page)),
         ["Assistant engineer", "Second engineer"]
