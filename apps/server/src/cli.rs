@@ -594,26 +594,6 @@ mod tests {
     }
 
     #[test]
-    fn old_cache_size_flag_is_refused() {
-        let (code, _, err) = program(&["serve", "--cache-size", "8 GiB"], &[]);
-        assert_eq!(code, EXIT_USAGE);
-        assert_eq!(
-            err,
-            "ritornel-server: unknown argument; try `ritornel-server --help`\n"
-        );
-    }
-
-    #[test]
-    fn old_transcode_cache_size_flag_is_refused() {
-        let (code, _, err) = program(&["serve", "--transcode-cache-size", "8 GiB"], &[]);
-        assert_eq!(code, EXIT_USAGE);
-        assert_eq!(
-            err,
-            "ritornel-server: unknown argument; try `ritornel-server --help`\n"
-        );
-    }
-
-    #[test]
     fn an_error_message_repeats_no_argument() {
         for line in [
             &["serve", "--tokne", "SENTINEL_ARGUMENT_0001"][..],

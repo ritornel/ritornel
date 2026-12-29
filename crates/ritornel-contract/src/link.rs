@@ -591,15 +591,8 @@ impl InviteLink {
         if routes.is_empty() {
             return None;
         }
-        // An invite from a hub before contract 15 names it by a bare UUID.
-        // It is still read, so that the hub can be asked and the satellite
-        // told which of the two to update.
-        let hub = hub
-            .parse::<ServerId>()
-            .or_else(|_| hub.parse::<Id>().map(ServerId::from))
-            .ok()?;
         Some(Self {
-            hub,
+            hub: hub.parse().ok()?,
             key: key?,
             routes,
             secret: hex::decode_array(secret)?,
@@ -724,21 +717,12 @@ mod tests {
     }
 
     #[test]
-    fn earlier_link_naming_hub_bare_reads() {
-        let typed = invite().to_string();
-        let bare = typed.replace(
-            "server_11111111111111111111111111111111",
-            "11111111-1111-1111-1111-111111111111",
-        );
-        assert_eq!(InviteLink::parse(&bare), Some(invite()));
-    }
-
-    #[test]
     fn anything_else_is_not_a_link() {
         let text = invite().to_string();
         for wrong in [
             String::new(),
             text.replace("ritornel://link/", "http://"),
+            text.replace("server_", ""),
             text.replace('#', "&"),
             text.replace("key=22", "key=zz"),
             text.replace("&route=192.168.1.20:4747&route=100.101.7.3:4747", ""),

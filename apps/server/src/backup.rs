@@ -38,9 +38,8 @@
 //! and with them where its backups go, and its databases, and with them the
 //! same server and library IDs: only the data directory's path tells the
 //! copy from what it copied. So a server whose data directory is not the
-//! one named writes no backup there. A place that older versions wrote to
-//! without the file belongs to the data directory of the earliest backup in
-//! it, and a place whose owner is in doubt is written to by no one.
+//! one named writes no backup there. A place whose owner is in doubt, as
+//! one with backups and no such file, is written to by no one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -382,11 +381,9 @@ fn to_place(
 /// that holds another's is refused, before anything is written in it.
 fn claim(place: &Path, ours: &Path) -> Result<bool, BackupError> {
     match owner(place)? {
-        Owner::Named(owner) | Owner::Inferred(owner) if !same_dir(&owner, ours) => {
-            return Err(foreign(place, owner, ours));
-        }
-        Owner::Named(_) => return Ok(false),
-        Owner::Inferred(_) | Owner::Unknown => {}
+        Some(owner) if !same_dir(&owner, ours) => return Err(foreign(place, owner, ours)),
+        Some(_) => return Ok(false),
+        None => {}
     }
     match name_owner(place, ours) {
         Ok(()) => Ok(true),
@@ -396,9 +393,9 @@ fn claim(place: &Path, ours: &Path) -> Result<bool, BackupError> {
             if source.kind() == std::io::ErrorKind::AlreadyExists =>
         {
             match owner(place)? {
-                Owner::Named(owner) if same_dir(&owner, ours) => Ok(false),
-                Owner::Named(owner) | Owner::Inferred(owner) => Err(foreign(place, owner, ours)),
-                Owner::Unknown => Err(unclear(place, format!("{OWNER_FILE} came and went"))),
+                Some(owner) if same_dir(&owner, ours) => Ok(false),
+                Some(owner) => Err(foreign(place, owner, ours)),
+                None => Err(unclear(place, format!("{OWNER_FILE} came and went"))),
             }
         }
         Err(error) => Err(error),
@@ -420,30 +417,44 @@ fn unclear(place: &Path, why: String) -> BackupError {
     }
 }
 
-/// Whose backups a place holds.
-#[derive(Debug)]
-enum Owner {
-    /// The data directory [`OWNER_FILE`] names.
-    Named(PathBuf),
-    /// With no [`OWNER_FILE`], as older versions left a place: the data
-    /// directory of the earliest backup in it.
-    Inferred(PathBuf),
-    /// No one's yet: no [`OWNER_FILE`] and no backup.
-    Unknown,
-}
-
-/// Whose backups `place` holds. Whatever leaves that in doubt is an error,
-/// never taken for a place that is no one's.
-fn owner(place: &Path) -> Result<Owner, BackupError> {
+/// The data directory whose backups `place` holds, which [`OWNER_FILE`]
+/// names: `None` for a place that is no one's yet, with no such file and no
+/// backup. Whatever leaves that in doubt is an error, never taken for a
+/// place that is no one's.
+fn owner(place: &Path) -> Result<Option<PathBuf>, BackupError> {
+    // Looked for before the file, which a first backup makes before its
+    // folder: a backup seen here with no file then is not one just taken.
+    let has_backup = has_backup(place);
     let file = place.join(OWNER_FILE);
     match std::fs::symlink_metadata(&file) {
-        Ok(found) if found.is_file() => return named(place, &file).map(Owner::Named),
+        Ok(found) if found.is_file() => return named(place, &file).map(Some),
         // A link, even one that leads nowhere, or a folder.
         Ok(_) => return Err(unclear(place, format!("{OWNER_FILE} is not a plain file"))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(unclear(place, format!("cannot read {OWNER_FILE}: {error}"))),
     }
-    inferred(place)
+    if has_backup.map_err(|error| unclear(place, format!("cannot list it: {error}")))? {
+        return Err(unclear(
+            place,
+            format!("it has backups and no {OWNER_FILE}"),
+        ));
+    }
+    Ok(None)
+}
+
+/// Whether anything but a plain file in `place` is named as a backup is,
+/// also a link that leads nowhere.
+fn has_backup(place: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(place)? {
+        let entry = entry?;
+        // Its name as it is, so one that is not UTF-8 is looked at too.
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b"ritornel-backup-") && !entry.file_type()?.is_file()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The data directory on the first line of [`OWNER_FILE`], as an editor
@@ -472,49 +483,6 @@ fn named(place: &Path, file: &Path) -> Result<PathBuf, BackupError> {
         ));
     }
     Ok(path)
-}
-
-/// The data directory of the earliest backup in `place`, by when each was
-/// taken, for a place older versions wrote to without [`OWNER_FILE`].
-fn inferred(place: &Path) -> Result<Owner, BackupError> {
-    let cannot_list = |error: std::io::Error| unclear(place, format!("cannot list it: {error}"));
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(place).map_err(cannot_list)? {
-        let path = entry.map_err(cannot_list)?.path();
-        // Its name as it is, so one that is not UTF-8 is looked at too.
-        let is_backup = path
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"ritornel-backup-"));
-        if !is_backup {
-            continue;
-        }
-        // What a link leads to, and one that leads nowhere is in doubt.
-        let is_dir = std::fs::metadata(&path)
-            .map(|found| found.is_dir())
-            .map_err(|error| unclear(place, format!("{}: {error}", plain_path(&path).display())))?;
-        if !is_dir {
-            continue;
-        }
-        let (at_ms, from, _) = taken_from(&path)
-            .map_err(|why| unclear(place, format!("{}: {why}", plain_path(&path).display())))?;
-        found.push((at_ms, path, from));
-    }
-    found.sort();
-    let Some((earliest, _, from)) = found.first() else {
-        return Ok(Owner::Unknown);
-    };
-    let from_one = found
-        .iter()
-        .take_while(|(at_ms, ..)| at_ms == earliest)
-        .all(|(.., other)| resolved(other) == resolved(from));
-    if !from_one {
-        return Err(unclear(
-            place,
-            "its earliest backups were taken at the same moment from different data directories"
-                .to_owned(),
-        ));
-    }
-    Ok(Owner::Inferred(from.clone()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -1343,10 +1311,9 @@ fn prune(
     // (allowing benign OS metadata files; re-hashing happens at restore).
     let (ours, excluded) = (resolved(data_dir), exclude.map(resolved));
     match owner(place)? {
-        Owner::Named(owner) if same_dir(&owner, &ours) => {}
-        Owner::Named(owner) => return Err(foreign(place, owner, &ours)),
-        Owner::Inferred(_) => return Err(unclear(place, format!("missing {OWNER_FILE}"))),
-        Owner::Unknown => return Ok(0),
+        Some(owner) if same_dir(&owner, &ours) => {}
+        Some(owner) => return Err(foreign(place, owner, &ours)),
+        None => return Ok(0),
     }
     let (mut saw_excluded, mut candidates) = (false, Vec::new());
     for entry in std::fs::read_dir(place).map_err(io("list", place))? {
@@ -2694,56 +2661,6 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_folder_older_versions_wrote_to_belongs_to_its_earliest_backup() {
-        let scratch = Scratch::new();
-        let original = data(&scratch);
-        let place = elsewhere(&scratch);
-        let other = Scratch::new();
-        let copy = data(&other);
-        // As older versions left it: no file naming its data directory, a
-        // backup of the original, and a later one a copy wrote there.
-        // The copy's sorts first by name, as an on-demand backup sorts
-        // before one taken before a migration in the same second, but it
-        // was taken later.
-        legacy(
-            &place,
-            "ritornel-backup-2025-01-01-000000",
-            json!({ "takenAtMs": 2_000, "from": copy.root() }),
-        );
-        legacy(
-            &place,
-            "ritornel-backup-2025-01-01-000000-before-migration",
-            json!({ "takenAtMs": 1_000, "from": original.root() }),
-        );
-        let refused = backup(&copy, &place, About::default()).unwrap_err();
-        assert!(matches!(refused, BackupError::Foreign { .. }), "{refused}");
-        assert!(!place.join(OWNER_FILE).exists());
-
-        let taken = backup(&original, &place, About::default()).unwrap();
-        assert!(taken.path.join("server.db").is_file());
-        // From then on the file names it.
-        let marker = std::fs::read_to_string(place.join(OWNER_FILE)).unwrap();
-        assert!(same_dir(
-            Path::new(marker.lines().next().unwrap()),
-            &resolved(original.root())
-        ));
-        assert!(matches!(
-            backup(&copy, &place, About::default()),
-            Err(BackupError::Foreign { .. })
-        ));
-    }
-
-    /// A backup as an older version left it, with only `manifest` in it.
-    fn legacy(place: &Path, name: &str, manifest: serde_json::Value) {
-        std::fs::create_dir(place.join(name)).unwrap();
-        std::fs::write(
-            place.join(name).join("backup.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-    }
-
-    #[test]
     fn two_data_directories_racing_for_an_empty_backup_folder_leave_it_one_owner() {
         for _ in 0..20 {
             let scratch = Scratch::new();
@@ -2786,7 +2703,7 @@ mod tests {
             assert_eq!(manifest_of(&backups[0])["from"], winner.to_str().unwrap());
             assert!(matches!(
                 owner(&place).unwrap(),
-                Owner::Named(owner) if same_dir(&owner, &resolved(winner))
+                Some(owner) if same_dir(&owner, &resolved(winner))
             ));
         }
     }
@@ -2809,83 +2726,32 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_folder_older_versions_wrote_to_is_written_to_by_none_while_its_owner_is_in_doubt() {
+    fn backups_with_no_file_naming_their_owner_are_written_past_by_none() {
         let scratch = Scratch::new();
-        let original = data(&scratch);
-        let other = Scratch::new();
-        let copy = data(&other);
-        let earliest = "ritornel-backup-2025-01-01-000000";
-        type Make<'a> = Box<dyn Fn(&Path) + 'a>;
-        let cases: Vec<(&str, Make<'_>)> = vec![
-            (
-                "cannot read backup.json",
-                Box::new(|place| std::fs::create_dir(place.join(earliest)).unwrap()),
-            ),
-            (
-                "is not JSON",
-                Box::new(|place| {
-                    std::fs::create_dir(place.join(earliest)).unwrap();
-                    std::fs::write(place.join(earliest).join("backup.json"), b"{ not").unwrap();
-                }),
-            ),
-            (
-                "does not say when",
-                Box::new(|place| legacy(place, earliest, json!({ "from": original.root() }))),
-            ),
-            (
-                "does not name the data directory",
-                Box::new(|place| {
-                    legacy(place, earliest, json!({ "takenAtMs": 1_000, "from": "" }));
-                }),
-            ),
-            (
-                "does not name the data directory",
-                Box::new(|place| {
-                    legacy(
-                        place,
-                        earliest,
-                        json!({ "takenAtMs": 1_000, "from": "relative/data" }),
-                    );
-                }),
-            ),
-            (
-                "same moment from different data directories",
-                Box::new(|place| {
-                    legacy(
-                        place,
-                        earliest,
-                        json!({ "takenAtMs": 1_000, "from": original.root() }),
-                    );
-                    legacy(
-                        place,
-                        "ritornel-backup-2025-01-01-000000-2",
-                        json!({ "takenAtMs": 1_000, "from": copy.root() }),
-                    );
-                }),
-            ),
-        ];
-        for (why, make) in cases {
-            let folder = Scratch::new();
-            let place = elsewhere(&folder);
-            // A backup of the original, after the one in doubt.
-            legacy(
-                &place,
-                "ritornel-backup-2025-06-01-000000",
-                json!({ "takenAtMs": 9_000, "from": original.root() }),
-            );
-            make(&place);
-            let before = std::fs::read_dir(&place).unwrap().count();
-            for dir in [&original, &copy] {
-                let refused = backup(dir, &place, About::default()).unwrap_err();
-                assert!(
-                    matches!(refused, BackupError::Unclear { .. }),
-                    "{why}: {refused}"
-                );
-                assert!(refused.to_string().contains(why), "{refused}");
-                assert!(refused.to_string().contains(OWNER_FILE), "{refused}");
-            }
-            assert_eq!(std::fs::read_dir(&place).unwrap().count(), before, "{why}");
-        }
+        let dir = data(&scratch);
+        let place = elsewhere(&scratch);
+        let about = About::default();
+        // A file of such a name is no backup.
+        let notes = place.join("ritornel-backup-notes.txt");
+        std::fs::write(&notes, b"keep").unwrap();
+        let taken = backup(&dir, &place, about).unwrap();
+        std::fs::remove_file(notes).unwrap();
+
+        // Not even by the data directory they were taken from.
+        std::fs::remove_file(place.join(OWNER_FILE)).unwrap();
+        let refused = backup(&dir, &place, about).unwrap_err();
+        assert!(matches!(refused, BackupError::Unclear { .. }), "{refused}");
+        assert!(
+            (refused.to_string()).contains("it has backups and no ritornel-data-dir.txt"),
+            "{refused}"
+        );
+        assert!(!place.join(OWNER_FILE).exists());
+        assert_eq!(finished(&place), std::slice::from_ref(&taken.path));
+
+        // Until the file is put back, as the refusal says to.
+        std::fs::write(place.join(OWNER_FILE), dir.root().to_str().unwrap()).unwrap();
+        backup(&dir, &place, about).unwrap();
+        assert_eq!(finished(&place).len(), 2);
     }
 
     #[test]
@@ -3060,16 +2926,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(finished(&place).len(), 4);
-
-        // A backup older versions wrote from the link is the folder's too.
-        let older = Scratch::new();
-        let place = elsewhere(&older);
-        legacy(
-            &place,
-            "ritornel-backup-2025-01-01-000000",
-            json!({ "takenAtMs": 1_000, "from": by_link }),
-        );
-        backup(&dir, &place, About::default()).unwrap();
     }
 
     #[test]
@@ -3493,31 +3349,20 @@ mod tests {
         );
         assert!(backdated.is_dir());
 
-        // Pruning an unowned folder (Unknown or Inferred without OWNER_FILE) is safe.
+        // Pruning a folder with no OWNER_FILE is safe.
         let unknown = scratch.path().join("unknown-place");
         std::fs::create_dir(&unknown).unwrap();
         let unrelated = unknown.join("notes.txt");
         std::fs::write(&unrelated, b"keep").unwrap();
         assert_eq!(prune(&unknown, dir.root(), about, 0, None).unwrap(), 0);
         assert!(unrelated.is_file());
-        let legacy = unknown.join("ritornel-backup-2025-01-01-000000");
-        std::fs::create_dir(&legacy).unwrap();
-        std::fs::write(
-            legacy.join("backup.json"),
-            serde_json::to_vec(&json!({
-                "format": "ritornel-backup",
-                "reason": "on_demand",
-                "takenAtMs": 1_000_i64,
-                "from": dir.root().to_string_lossy(),
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let unnamed = unknown.join("ritornel-backup-2025-01-01-000000");
+        std::fs::create_dir(&unnamed).unwrap();
         assert!(matches!(
             prune(&unknown, dir.root(), about, 0, None),
             Err(BackupError::Unclear { .. })
         ));
-        assert!(legacy.is_dir());
+        assert!(unnamed.is_dir());
     }
 
     #[test]
