@@ -2484,7 +2484,7 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
     let rev_before = rig.library.meta().unwrap().revision;
     let run_id = Id::from_bytes([0x41; 16]);
     let outcome = cancel_while_queued(&rig.library, &server, &apply_job, 12, || {
-        rig.library.history().apply_streams_guarded(
+        rig.library.history().apply_streams_with(
             WriteRequest {
                 method: crate::APPLY_METHOD,
                 command: None,
@@ -2493,7 +2493,7 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
             run_id,
             vec![stream(T0 - HOUR, 250_000, "Paper Kites")],
             "ritornelctl 0.1.0".to_owned(),
-            apply_cancel,
+            Some(apply_cancel),
         )
     });
     assert!(
@@ -2510,14 +2510,14 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
     let applied_run = Id::from_bytes([2; 16]);
     let (undo_job, undo_cancel) = claim("imports.undo", 21);
     let outcome = cancel_while_queued(&rig.library, &server, &undo_job, 22, || {
-        rig.library.history().undo_streams_guarded(
+        rig.library.history().undo_streams_with(
             WriteRequest {
                 method: crate::UNDO_METHOD,
                 command: None,
                 client: None,
             },
             applied_run,
-            undo_cancel,
+            Some(undo_cancel),
         )
     });
     assert!(
@@ -2546,14 +2546,14 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
         cursor: r#"{"readBefore":1}"#.to_owned(),
     };
     let outcome = cancel_while_queued(&rig.library, &server, &sync_job, 32, || {
-        rig.library.history().ingest_guarded(
+        rig.library.history().ingest_with(
             Observations::Imports {
                 account: rig.account,
                 batch: &batch,
                 full: false,
             },
             None,
-            sync_cancel,
+            Some(sync_cancel),
         )
     });
     assert!(
@@ -2720,8 +2720,9 @@ fn full_reads_refuse_until_plays_are_whole_as_exports_do() {
     let export = || rig.library.history().export_record(into.path(), T0);
     assert!(matches!(full_read(), Err(Error::HistoryRebuilding)));
     assert!(matches!(export(), Err(Error::HistoryRebuilding)));
-    // The server derives them again when it starts.
+    // The server derives them again when it starts, and not after each scan.
     assert!(rig.library.history().history_needs_rebuild().unwrap());
+    assert!(!rig.library.history().any_play_needs_rebuild().unwrap());
 
     rebuild_by(&rig, ritornel_domain::history::PlayRule::CURRENT).unwrap();
     assert!(!rig.library.history().history_needs_rebuild().unwrap());

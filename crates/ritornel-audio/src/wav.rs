@@ -64,10 +64,7 @@ fn find(source: &mut dyn MediaSource) -> Result<Option<MetadataRevision>, Error>
             }
         }
         // A chunk of an odd size is followed by a byte that its size leaves out.
-        let Some(next) = body.checked_add(size + size % 2) else {
-            break;
-        };
-        at = next;
+        at = body + size + size % 2;
     }
     Ok(None)
 }

@@ -39,7 +39,7 @@ pub(crate) fn ground((from, to): (gpui::Hsla, gpui::Hsla)) -> Fill {
 }
 
 /// How a piece is filled.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Fill {
     /// One colour, its alpha as given.
     Solid(Rgba),
@@ -64,41 +64,6 @@ pub(crate) enum Toward {
     Down,
     Up,
     Right,
-}
-
-impl PartialEq for Fill {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Solid(a), Self::Solid(b)) => a == b,
-            (
-                Self::Gradient {
-                    toward,
-                    from,
-                    to,
-                    start,
-                    end,
-                },
-                Self::Gradient {
-                    toward: toward_b,
-                    from: from_b,
-                    to: to_b,
-                    start: start_b,
-                    end: end_b,
-                },
-            ) => {
-                toward == toward_b
-                    && from == from_b
-                    && to == to_b
-                    && start == start_b
-                    && end == end_b
-            }
-            (Self::Picture(a), Self::Picture(b)) => a.id == b.id,
-            (Self::River(a, colors), Self::River(b, colors_b)) => {
-                Rc::ptr_eq(a, b) && colors == colors_b
-            }
-            _ => false,
-        }
-    }
 }
 
 /// One thing drawn behind the card: where it is drawn, what of it is seen,
@@ -480,20 +445,16 @@ fn lay(
         f32::from(rect.size.width).max(0.01),
         f32::from(rect.size.height).max(0.01),
     );
-    let small = match &piece.fill {
-        Fill::Picture(image) => {
-            let Some(small) = small(image) else { return };
-            Some(small)
-        }
-        _ => None,
-    };
     // A picture covers its box, its middle kept.
-    let fit = small.as_ref().map(|small| {
+    let picture = if let Fill::Picture(image) = &piece.fill {
+        let Some(small) = small(image) else { return };
         let (iw, ih) = small.full;
         let scale = (rw / iw).max(rh / ih);
         let (dw, dh) = (iw * scale, ih * scale);
-        (rx + (rw - dw) / 2., ry + (rh - dh) / 2., dw, dh)
-    });
+        Some((small, rx + (rw - dw) / 2., ry + (rh - dh) / 2., dw, dh))
+    } else {
+        None
+    };
     for row in r0..r1 {
         let (cy0, cy1) = (y0 + row as f32 * ch, y0 + (row + 1) as f32 * ch);
         let over_y = (cy1.min(bottom) - cy0.max(top)).max(0.) / ch;
@@ -528,12 +489,12 @@ fn lay(
                     let (a, b) = (premultiplied(*from), premultiplied(*to));
                     lerp(a, b, t)
                 }
-                Fill::Picture(_) => match (&small, fit) {
-                    (Some(small), Some((fx, fy, fw, fh))) => {
-                        small.sample((cx - fx) / fw, (cy - fy) / fh)
-                    }
-                    _ => continue,
-                },
+                Fill::Picture(_) => {
+                    let Some((small, fx, fy, fw, fh)) = &picture else {
+                        continue;
+                    };
+                    small.sample((cx - fx) / fw, (cy - fy) / fh)
+                }
                 Fill::River(poured, colors) => {
                     let mut seen = [0f32; 4];
                     let x = cx - rx;
@@ -543,11 +504,8 @@ fn lay(
                         };
                         let share =
                             ((cy1.min(ry + b) - cy0.max(ry + t)).max(0.) / ch).clamp(0., 1.);
-                        let c = premultiplied(*color);
-                        for i in 0..4 {
-                            if let (Some(s), Some(v)) = (seen.get_mut(i), c.get(i)) {
-                                *s += v * share;
-                            }
+                        for (s, v) in seen.iter_mut().zip(premultiplied(*color)) {
+                            *s += v * share;
                         }
                     }
                     seen
@@ -555,10 +513,9 @@ fn lay(
             };
             if let Some(cell) = field.get_mut(row * columns + column) {
                 let alpha = color[3] * covered;
-                *cell = std::array::from_fn(|i| {
-                    cell.get(i).copied().unwrap_or(0.) * (1. - alpha)
-                        + color.get(i).copied().unwrap_or(0.) * 255. * covered
-                });
+                for (under, over) in cell.iter_mut().zip(color) {
+                    *under = *under * (1. - alpha) + over * 255. * covered;
+                }
             }
         }
     }

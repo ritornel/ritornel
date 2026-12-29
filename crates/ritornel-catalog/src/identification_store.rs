@@ -1,6 +1,7 @@
 //! The decisions about which album each release is, in
 //! `release_identification`. They are no corrections of the library: nothing
-//! here changes a tag, the catalog or the ledger of a listener's answers. What
+//! here writes a tag, the catalog or the ledger of a listener's answers. The
+//! catalog joins artists and albums by them later (`reconciliation.rs`). What
 //! a listener decided is in `match_decisions.rs`, and stands above them. See
 //! "Stored decisions" in docs/internals/identification.md.
 
@@ -18,6 +19,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{SubjectRow, settle, settle_artists};
+use crate::credit_store::IS_ARTLESS;
 use crate::curation_store::release_row;
 use crate::identification::{Evidence, EvidenceHashes, Releases};
 use crate::library_store::Write;
@@ -87,7 +89,30 @@ pub struct StoredDecision {
     pub versions: Versions,
 }
 
+/// Why a match by a disc's ID is held whose release has other discs of audio.
+pub const PART_OF_SET: &str = "part_of_set";
+
 impl StoredDecision {
+    /// Whether it would be attached, but that its release has discs of audio, or that may
+    /// be, which the files are not. No other check held it then. A release that only looks
+    /// like more discs than the files are is suggested by the same word, and is no part.
+    pub fn is_held_as_part(&self) -> bool {
+        self.outcome == DecisionOutcome::Suggested
+            && self.step.as_deref() == Some("disc_id")
+            && self.reason.as_deref() == Some(PART_OF_SET)
+            && self.matched.as_ref().is_some_and(Candidate::missing_audio)
+    }
+
+    /// Whether it is suggested like that, by a hub that stored no reason yet.
+    pub fn lacks_reason_as_part(&self) -> bool {
+        let reason = Some(PART_OF_SET.to_owned());
+        let of = Self {
+            reason,
+            ..self.clone()
+        };
+        self.reason.is_none() && of.is_held_as_part()
+    }
+
     /// What it names: the match, or those of a tie.
     pub(crate) fn named(&self) -> impl Iterator<Item = Summary> {
         let matched = self.matched.iter().map(Candidate::summary);
@@ -146,9 +171,10 @@ pub struct Mark(EvidenceKey);
 pub struct Identifiable {
     /// How far it had come.
     pub mark: Mark,
-    /// What each release with files is identified by, the most played first,
-    /// and of those played alike the one added last. One that a listener chose
-    /// the album of is not among them, as nothing is to be found out about it.
+    /// What each release with files is identified by: those without a cover
+    /// first, then the most played, and of those played alike the one added
+    /// last. One that a listener chose the album of is not among them, as
+    /// nothing is to be found out about it.
     pub releases: Vec<(Id, Evidence)>,
     /// The decisions, by release. One may be about a release that has no files
     /// now, such as one on a drive that is not there. One that cannot be read
@@ -533,9 +559,11 @@ impl Catalog {
             let releases = Releases::read(connection)?;
             let ordered = rows(
                 connection,
-                "SELECT public_uuid FROM release r
-                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
-                 ORDER BY plays DESC, added_at_ms DESC, id DESC",
+                &format!(
+                    "SELECT public_uuid FROM release r
+                     WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+                     ORDER BY {IS_ARTLESS} DESC, plays DESC, added_at_ms DESC, id DESC"
+                ),
                 |row| Ok(Id::from_bytes(row.get("public_uuid")?)),
             )?;
             let decisions = decisions(connection)?;
@@ -570,15 +598,15 @@ impl Catalog {
     }
 
     /// Withdraws the decisions about the releases `withdrawn`, and makes the
-    /// matches of those `demoted` suggestions. The hash of zeros is of no
-    /// evidence, so such a release is looked up again also when its files or
-    /// the policy are changed back. Changes nothing, and says so with `false`,
-    /// when the library is no longer as it was at `at`. A cover that only such a match
-    /// found shows no longer.
+    /// matches of those `demoted` suggestions, each for its reason, if they are not
+    /// yet. The hash of zeros is of no evidence, so such a release is looked up again
+    /// also when its files or the policy are changed back. Changes nothing, and says so
+    /// with `false`, when the library is no longer as it was at `at`. A cover that only
+    /// such a match found shows no longer.
     pub fn settle_decisions(
         &self,
         at: Mark,
-        demoted: Vec<Id>,
+        demoted: BTreeMap<Id, Option<&'static str>>,
         withdrawn: Vec<Id>,
     ) -> Result<bool, Error> {
         let rules = self.artwork;
@@ -586,11 +614,11 @@ impl Catalog {
             let (connection, rev) = (write.connection(), write.rev());
             let mut demote = connection.prepare(
                 "UPDATE release_identification
-                 SET outcome = 'suggested', describing_hash = zeroblob(32), rev = ?2
+                 SET outcome = 'suggested', reason = ?3, describing_hash = zeroblob(32), rev = ?2
                  WHERE release_id = (SELECT id FROM entity WHERE public_uuid = ?1)",
             )?;
-            for release in &demoted {
-                demote.execute((release.as_bytes(), rev))?;
+            for (release, reason) in &demoted {
+                demote.execute((release.as_bytes(), rev, reason))?;
             }
             let mut withdraw = connection.prepare(
                 "DELETE FROM release_identification
@@ -599,7 +627,7 @@ impl Catalog {
             for release in &withdrawn {
                 withdraw.execute([release.as_bytes()])?;
             }
-            settle_artwork(write, demoted.iter().chain(&withdrawn), rules)
+            settle_artwork(write, demoted.keys().chain(&withdrawn), rules)
         })
     }
 

@@ -21,6 +21,8 @@ use rusqlite::{Connection, OptionalExtension};
 use super::plan::CommittedPatch;
 use super::{Text, Which, rows, watermarks};
 use crate::Error;
+use crate::artist_ids::ArtistReader;
+use crate::reconciliation::{self, CreditCache, EvidenceMark, evidence_mark};
 use crate::scan_store::VERSIONS_SETTING;
 use crate::walk::folder_of;
 
@@ -160,6 +162,9 @@ impl Shown {
 
 pub(super) type EntityMembers = HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>;
 
+/// Fails once what is under way is to end.
+pub(super) type Check<'a> = &'a dyn Fn() -> Result<(), Error>;
+
 /// Shared item + cover + facts loader for full hydration, incremental durable
 /// sync, and the files of one release.
 fn load_items(
@@ -167,6 +172,7 @@ fn load_items(
     which: Which<'_>,
     cached_facts: Option<&HashMap<i64, (i64, String)>>,
     pending_facts: &mut Vec<FactsUpsert>,
+    check: Check<'_>,
 ) -> Result<Vec<Item>, Error> {
     let (condition, param) = which.condition()?;
     // A corrected image can change the cover of another source. Reload all
@@ -245,8 +251,10 @@ fn load_items(
     }
     drop(cover_stmt);
 
+    // Facts whose ReplayGain is unread are extracted again, which reads it.
     let mut facts_stmt = connection.prepare_cached(
-        "SELECT extractor_version, claims_json FROM source_item_facts WHERE revision_id = ?1",
+        "SELECT iif(gain_read, extractor_version, 0), claims_json
+         FROM source_item_facts WHERE revision_id = ?1",
     )?;
     let mut payload_stmt = connection.prepare_cached(
         "SELECT CAST(zstd_decompress(payload_zstd) AS TEXT)
@@ -254,6 +262,7 @@ fn load_items(
     )?;
     let mut items = Vec::with_capacity(raw_items.len());
     for (id, source, path, rev_id, audio, lossless, retired, first_seen_ms) in raw_items {
+        check()?;
         let facts = match rev_id {
             Some(rev_id) => {
                 let cached = match cached_facts {
@@ -276,13 +285,12 @@ fn load_items(
                             Some((_, saved)) => serde_json::from_str(saved)?,
                             None => Vec::new(),
                         };
-                        (claims, None)
+                        (claims, GainTags::default())
                     } else {
-                        let (claims, gain) = extract_from_payload(&json)?;
-                        (claims, Some(gain))
+                        extract_from_payload(&json)?
                     };
                     let mut upsert = facts_upsert(rev_id, &claims)?;
-                    upsert.gain = gain;
+                    upsert.gain = Some(gain);
                     pending_facts.push(upsert);
                     Facts::from_claims(&claims)
                 }
@@ -326,7 +334,7 @@ struct LoadedSnapshot {
 
 /// Reads the library and derived catalog state in one read transaction.
 pub(crate) fn load_in(connection: &Connection) -> Result<(Library, Shown), Error> {
-    let loaded = load_snapshot(connection)?;
+    let loaded = load_snapshot(connection, &|| Ok(()))?;
     Ok((loaded.library, loaded.shown))
 }
 
@@ -337,7 +345,13 @@ pub(crate) fn load_files(connection: &Connection, files: &BTreeSet<i64>) -> Resu
         return Ok(Library::default());
     }
     let mut library = Library {
-        items: load_items(connection, Which::Only(files), None, &mut Vec::new())?,
+        items: load_items(
+            connection,
+            Which::Only(files),
+            None,
+            &mut Vec::new(),
+            &|| Ok(()),
+        )?,
         ..Library::default()
     };
     let decisions = load_raw_curation(connection)?;
@@ -346,14 +360,15 @@ pub(crate) fn load_files(connection: &Connection, files: &BTreeSet<i64>) -> Resu
     Ok(library)
 }
 
-fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
+fn load_snapshot(connection: &Connection, check: Check<'_>) -> Result<LoadedSnapshot, Error> {
     let mut library = Library::default();
     let mut shown = Shown::default();
     let mut pending_facts = Vec::new();
 
     let cached_facts: HashMap<i64, (i64, String)> = rows(
         connection,
-        "SELECT revision_id, extractor_version, claims_json FROM source_item_facts",
+        "SELECT revision_id, iif(gain_read, extractor_version, 0), claims_json
+         FROM source_item_facts",
         |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -364,6 +379,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     .into_iter()
     .collect();
 
+    check()?;
     shown.successors = rows(
         connection,
         "SELECT entity_id, successor_id FROM entity_successor",
@@ -408,6 +424,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         if let Some(app) = appearance {
             placement_apps.push((app, recording, release));
         }
+        check()?;
         if r.get::<_, String>(9)? != "file" {
             continue;
         }
@@ -440,6 +457,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         Which::Since(None),
         Some(&cached_facts),
         &mut pending_facts,
+        check,
     )?;
     for item in &mut library.items {
         item.current = current.get(&item.id).copied();
@@ -461,6 +479,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     )?
     .into_iter()
     .collect();
+    check()?;
     let mut projected_live = Vec::new();
     for (id, rec, rel, disp, live) in rows(
         connection,
@@ -694,6 +713,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
             entry.1.push(item);
         }
     }
+    check()?;
     let raw_curation = load_raw_curation(connection)?;
     crate::curation_store::apply_active_decision_rows(
         &mut library,
@@ -809,6 +829,9 @@ pub(crate) struct ResidentCatalog {
     item_pos: HashMap<SourceItemKey, usize>,
     pub(super) hydrated_rev: i64,
     pub(super) projected_catalog_rev: i64,
+    artists: ArtistReader,
+    credits: CreditCache,
+    evidence: EvidenceMark,
 }
 
 enum SyncDelta {
@@ -837,11 +860,44 @@ fn clear_answer_ledger(library: &mut Library, base_facts: &HashMap<SourceItemKey
         }
     }
     library.answer_joins.clear();
+    library.answered.clear();
+    library.disc_sets.clear();
     library.noes = Default::default();
+    library.artist_merges.clear();
+    library.recording_merges.clear();
+    library.release_merges.clear();
+    library.track_merges.clear();
+}
+
+/// Takes away the disc sets that have any of these files, with what they say of theirs,
+/// as an answer about the files does.
+pub(crate) fn without_sets_of(
+    library: &mut Library,
+    base_facts: &HashMap<SourceItemKey, Facts>,
+    answered: &HashSet<SourceItemKey>,
+) {
+    let mut gone = HashSet::new();
+    library.disc_sets.retain(|set| {
+        let files = || set.discs.iter().flat_map(|(_, files)| files);
+        let is_answered = files().any(|file| answered.contains(file));
+        if is_answered {
+            gone.extend(files().copied());
+        }
+        !is_answered
+    });
+    for item in &mut library.items {
+        if gone.contains(&item.id) {
+            if let Some(base) = base_facts.get(&item.id) {
+                item.facts = base.clone();
+            }
+            item.held.clear();
+        }
+    }
 }
 
 /// Resets answer-ledger curation (`confirm`, `decline`, `stop_asking`,
-/// `keep_apart`) on a `Library`, omitting decision IDs in `undone`.
+/// `keep_apart`, `entity_merge`) and the disc sets that go by it on a `Library`,
+/// omitting decision IDs in `undone`.
 pub(crate) fn reset_answers_for_undo(
     library: &mut Library,
     base_facts: &HashMap<SourceItemKey, Facts>,
@@ -854,7 +910,7 @@ pub(crate) fn reset_answers_for_undo(
         .filter(|(_, k, _)| {
             matches!(
                 k.as_str(),
-                "confirm" | "decline" | "stop_asking" | "keep_apart"
+                "confirm" | "decline" | "stop_asking" | "keep_apart" | "entity_merge" | "disc_set"
             )
         })
         .cloned()
@@ -863,8 +919,17 @@ pub(crate) fn reset_answers_for_undo(
 }
 
 impl ResidentCatalog {
-    pub(super) fn hydrate(store: &ritornel_store::LibraryStore) -> Result<Self, Error> {
-        let loaded = store.read_snapshot(load_snapshot)?;
+    pub(super) fn hydrate(
+        store: &ritornel_store::LibraryStore,
+        artists: ArtistReader,
+        check: Check<'_>,
+    ) -> Result<Self, Error> {
+        let mut credits = CreditCache::default();
+        let (loaded, evidence) = store.read_snapshot(|connection| {
+            let mut loaded = load_snapshot(connection, check)?;
+            reconciliation::load(connection, artists, &mut credits, &mut loaded.library)?;
+            Ok((loaded, evidence_mark(connection)?))
+        })?;
         let item_pos = loaded
             .library
             .items
@@ -883,7 +948,25 @@ impl ResidentCatalog {
             item_pos,
             hydrated_rev,
             projected_catalog_rev,
+            artists,
+            credits,
+            evidence,
         })
+    }
+
+    /// Reads again what the releases are matched to, where any of that changed. The
+    /// catalog's own revision says nothing of it.
+    fn sync_evidence(&mut self, store: &ritornel_store::LibraryStore) -> Result<(), Error> {
+        let mark = store.read(evidence_mark)?;
+        if mark == self.evidence {
+            return Ok(());
+        }
+        let (artists, credits, library) = (self.artists, &mut self.credits, &mut self.library);
+        self.evidence = store.read_snapshot(|connection| {
+            reconciliation::load(connection, artists, credits, library)?;
+            evidence_mark(connection)
+        })?;
+        Ok(())
     }
 
     /// Current canonical release row ID for a live item, directly from resident state.
@@ -909,10 +992,6 @@ impl ResidentCatalog {
         self.library.edits.clear();
         self.library.exclusions.clear();
         self.library.aliases.clear();
-        self.library.artist_merges.clear();
-        self.library.recording_merges.clear();
-        self.library.release_merges.clear();
-        self.library.track_merges.clear();
         for rel in self.library.releases.values_mut() {
             rel.chosen_group = None;
         }
@@ -930,25 +1009,31 @@ impl ResidentCatalog {
 
     /// Incrementally syncs committed durable writes since `self.hydrated_rev`.
     ///
-    /// Returns `(catalog_rev, projected_catalog_rev, rehydrated)`.
+    /// Returns `(catalog_rev, projected_catalog_rev, rehydrated)`. Where `check` fails,
+    /// this stays as it was, and the next sync reads it all again.
     pub(super) fn sync_durable(
         &mut self,
         store: &Arc<ritornel_store::LibraryStore>,
+        check: Check<'_>,
     ) -> Result<(i64, i64, bool), Error> {
-        let (since, expected_proj) = (self.hydrated_rev, self.projected_catalog_rev);
-        let expected_versions = self.shown.versions.clone();
-        let expected_meta_vers = (
-            self.shown.derived_schema_version,
-            self.shown.normalizer_version,
-        );
-        let store_for_snap = Arc::clone(store);
-        let synced = store.read_snapshot(move |conn| {
+        let synced = self.sync_library(store, check)?;
+        self.sync_evidence(store)?;
+        Ok(synced)
+    }
+
+    fn sync_library(
+        &mut self,
+        store: &Arc<ritornel_store::LibraryStore>,
+        check: Check<'_>,
+    ) -> Result<(i64, i64, bool), Error> {
+        let since = self.hydrated_rev;
+        let synced = store.read_snapshot(|conn| {
             // Pin the SQLite WAL snapshot FIRST, then read `write_revs_since`
             // (recorded before `transaction.commit()` with Release ordering),
             // so any commit visible in this snapshot is guaranteed to be
             // reflected in `check_*`.
             let wm = watermarks(conn)?;
-            if wm.projected_catalog_rev != expected_proj {
+            if wm.projected_catalog_rev != self.projected_catalog_rev {
                 return Ok(SyncDelta::Rehydrate);
             }
             if wm.rev == since {
@@ -957,8 +1042,7 @@ impl ResidentCatalog {
                     proj_rev: wm.projected_catalog_rev,
                 });
             }
-            let (check_external, check_items, check_curation) =
-                store_for_snap.write_revs_since(since);
+            let (check_external, check_items, check_curation) = store.write_revs_since(since);
             if check_external {
                 let stored_versions: Text = conn
                     .query_row(
@@ -967,7 +1051,7 @@ impl ResidentCatalog {
                         |r| r.get(0),
                     )
                     .optional()?;
-                if stored_versions != expected_versions {
+                if stored_versions != self.shown.versions {
                     return Ok(SyncDelta::Rehydrate);
                 }
                 let meta_vers: (i64, i64) = conn.query_row(
@@ -976,7 +1060,12 @@ impl ResidentCatalog {
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                if meta_vers != expected_meta_vers {
+                if meta_vers
+                    != (
+                        self.shown.derived_schema_version,
+                        self.shown.normalizer_version,
+                    )
+                {
                     return Ok(SyncDelta::Rehydrate);
                 }
                 let external_mutation: bool = conn.query_row(
@@ -1005,7 +1094,7 @@ impl ResidentCatalog {
             }
             let mut new_facts = Vec::new();
             let item_updates = if check_items {
-                load_items(conn, Which::Since(Some(since)), None, &mut new_facts)?
+                load_items(conn, Which::Since(Some(since)), None, &mut new_facts, check)?
             } else {
                 Vec::new()
             };
@@ -1033,7 +1122,7 @@ impl ResidentCatalog {
 
         match synced {
             SyncDelta::Rehydrate => {
-                *self = Self::hydrate(store)?;
+                *self = Self::hydrate(store, self.artists, check)?;
                 Ok((
                     self.shown.catalog_revision,
                     self.shown.projected_catalog_revision,

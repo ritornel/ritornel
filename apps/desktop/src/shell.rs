@@ -402,7 +402,7 @@ pub(crate) struct Shell {
     history: Entity<HistoryPage>,
     pub player: Entity<Player>,
     /// What the window says for a moment, over the player bar.
-    notices: Entity<Notices>,
+    pub(crate) notices: Entity<Notices>,
     pub(crate) artwork: Entity<crate::artwork::Artwork>,
     /// Where the music plays, and the bar's picker of places.
     places: Entity<crate::places::Places>,

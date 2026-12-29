@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use ritornel_contract::{
-    AlbumShape, Choice, CurationList, CurationSummary, Disc, DiscFile, DiscList, DiscsParams,
-    FileValue, LayoutMethod, PreviewShown, Proposal, ProposalCandidate, ProposalChange,
-    ProposalEvidence,
+    AlbumShape, ArtistShape, Choice, CurationList, CurationSummary, Disc, DiscFile, DiscList,
+    DiscsParams, FileValue, LayoutMethod, PreviewShown, Proposal, ProposalCandidate,
+    ProposalChange, ProposalEvidence,
 };
-use ritornel_domain::key::{SidecarRevisionKey, SourceItemKey};
+use ritornel_domain::key::{ArtistIdKey, SidecarRevisionKey, SourceItemKey};
 use ritornel_domain::layout::{self, AudioFile, Folder, Sidecar};
 use ritornel_domain::library::Library;
 use ritornel_domain::propose::{self, DiscLayout, FolderDiscs, ReplyRelease, propose};
@@ -19,9 +19,10 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use super::plan::year;
-use super::resident::{claims_for_revision, reset_answers_for_undo};
+use super::resident::{claims_for_revision, reset_answers_for_undo, without_sets_of};
 use super::worker::{ResolverHandle, SnapState};
 use super::{Which, rows, unsigned, watermarks};
+use crate::curation_store::UndoPreview;
 use crate::lookup_store::parse_disc_reply;
 use crate::walk::folder_of;
 use crate::{Catalog, Error, Id};
@@ -103,6 +104,30 @@ pub(crate) fn album_shape(shape: values::AlbumShape) -> AlbumShape {
         releases: shape.releases,
         discs: shape.discs,
         tracks: shape.tracks,
+    }
+}
+
+/// What a preview tells of albums, recordings and artists. The values and the answers
+/// that an undo takes back are not among it.
+pub(crate) fn preview_shown(library_revision: u64, of: values::Preview) -> PreviewShown {
+    let artists = |shapes: Vec<values::ArtistShape>| {
+        let shapes = shapes.into_iter().map(|shape| ArtistShape {
+            name: shape.name,
+            albums: shape.albums,
+            tracks: shape.tracks,
+        });
+        shapes.collect()
+    };
+    PreviewShown {
+        library_revision,
+        now: of.now.into_iter().map(album_shape).collect(),
+        after: of.after.into_iter().map(album_shape).collect(),
+        artists_now: artists(of.artists_now),
+        artists_after: artists(of.artists_after),
+        undoes_decision_ids: Vec::new(),
+        recordings_joined: of.recordings_joined,
+        recordings_parted: of.recordings_parted,
+        values: Vec::new(),
     }
 }
 
@@ -1160,13 +1185,16 @@ impl Catalog {
             |(library_revision, cache, chosen, joining), res| {
                 let touched_set: BTreeSet<SourceItemKey> = chosen.iter().map(|v| v.item).collect();
                 let mut after = res.library.clone();
+                let answered = touched_set.iter().copied().collect();
+                without_sets_of(&mut after, &res.base_facts, &answered);
                 values::apply(&mut after, &chosen);
                 let joins: Vec<_> = joining
                     .iter()
                     .map(|(items, onto, group)| values::join_of(&after, items, onto, group))
                     .collect();
                 after.answer_joins.extend(joins);
-                let shown = values::preview_between(&res.library, &after, &touched_set, &policy);
+                let about = (&touched_set, &BTreeSet::new());
+                let shown = values::preview_between(&res.library, &after, about, &policy);
                 let facts_of = |lib: &Library| -> HashMap<SourceItemKey, Facts> {
                     lib.items
                         .iter()
@@ -1195,13 +1223,8 @@ impl Catalog {
                     })
                     .collect();
                 Ok(PreviewShown {
-                    library_revision,
-                    now: shown.now.into_iter().map(album_shape).collect(),
-                    after: shown.after.into_iter().map(album_shape).collect(),
-                    recordings_joined: shown.recordings_joined,
-                    recordings_parted: shown.recordings_parted,
-                    undoes_decision_ids: Vec::new(),
                     values,
+                    ..preview_shown(library_revision, shown)
                 })
             },
         )
@@ -1212,24 +1235,29 @@ impl Catalog {
         self.resolver.with_consistent_resident(
             || {
                 let answers = answers.to_vec();
-                let (library_revision, wm, all, said, touched, undoes, paths) = self
-                    .read_snapshot(move |connection| {
+                let (library_revision, wm, all, undo, paths) =
+                    self.read_snapshot(move |connection| {
                         let wm = watermarks(connection)?;
                         let asked = crate::curation_store::asked_to_undo(connection, &answers)?;
                         let all = crate::curation_store::with_dependents(connection, &asked)?;
-                        let (said, touched, undoes) =
-                            crate::curation_store::undo_preview_items(connection, &all)?;
-                        let paths = paths_of(connection, said.iter().map(|(id, _, _)| *id))?;
-                        Ok((unsigned(wm.rev), wm, all, said, touched, undoes, paths))
+                        let undo = crate::curation_store::undo_preview_items(connection, &all)?;
+                        let paths = paths_of(connection, undo.said.iter().map(|(id, _, _)| *id))?;
+                        Ok((unsigned(wm.rev), wm, all, undo, paths))
                     })?;
                 Ok(SnapState::NeedResident {
                     rev: wm.rev,
                     cat_rev: wm.catalog_rev,
                     proj_rev: wm.projected_catalog_rev,
-                    snap: (library_revision, all, said, touched, undoes, paths),
+                    snap: (library_revision, all, undo, paths),
                 })
             },
-            |(library_revision, all, said, touched, undoes, paths), res| {
+            |(library_revision, all, undo, paths), res| {
+                let UndoPreview {
+                    said,
+                    touched,
+                    artists,
+                    undoes,
+                } = undo;
                 let undone: HashSet<i64> = all.into_iter().collect();
                 let touched_keys: BTreeSet<_> = touched
                     .iter()
@@ -1238,7 +1266,9 @@ impl Catalog {
                     .collect();
                 let mut after = res.library.clone();
                 reset_answers_for_undo(&mut after, &res.base_facts, &res.raw_curation, &undone)?;
-                let shown = values::preview_between(&res.library, &after, &touched_keys, &policy);
+                let artists = artists.into_iter().map(ArtistIdKey::from_raw).collect();
+                let about = (&touched_keys, &artists);
+                let shown = values::preview_between(&res.library, &after, about, &policy);
                 let facts_of = |lib: &Library| -> HashMap<i64, Facts> {
                     lib.items
                         .iter()
@@ -1277,13 +1307,9 @@ impl Catalog {
                     })
                     .collect();
                 Ok(PreviewShown {
-                    library_revision,
-                    now: shown.now.into_iter().map(album_shape).collect(),
-                    after: shown.after.into_iter().map(album_shape).collect(),
-                    recordings_joined: shown.recordings_joined,
-                    recordings_parted: shown.recordings_parted,
                     undoes_decision_ids: undoes.into_iter().map(Into::into).collect(),
                     values,
+                    ..preview_shown(library_revision, shown)
                 })
             },
         )
@@ -1291,14 +1317,14 @@ impl Catalog {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{load_evidence_snapshot, now_of, values_of};
     use crate::{ServerStore, WriteRequest};
 
-    fn test_store() -> (
+    pub(in super::super) fn test_store() -> (
         tempfile::TempDir,
         std::path::PathBuf,
         Arc<ritornel_store::LibraryStore>,
@@ -1329,7 +1355,7 @@ mod tests {
         (dir, db, Arc::new(store))
     }
 
-    fn seed_folder_with_audio(
+    pub(in super::super) fn seed_folder_with_audio(
         conn: &rusqlite::Connection,
         source_id: i64,
         folder: &str,

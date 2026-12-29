@@ -840,7 +840,7 @@ impl Candidate {
 
     /// The release with the tracks of these of its media alone, each still in
     /// its place among them.
-    fn part(&self, media: &[usize]) -> Self {
+    pub fn part(&self, media: &[usize]) -> Self {
         let tracks = media.iter().flat_map(|medium| self.places(*medium));
         let tracks = tracks.filter_map(|track| self.tracks.get(track));
         let kept = self.media.iter().enumerate();
@@ -852,6 +852,41 @@ impl Candidate {
             ..self.clone()
         }
     }
+}
+
+/// The media of a release that several sets of files are, one for each. Each set
+/// has to fit one medium and no other, and no two the same. The names of any of
+/// them count for all, as a bonus disc may have a title of its own.
+pub fn joint_media(parts: &[Album], release: &Candidate, limits: Limits<'_>) -> Option<Vec<usize>> {
+    let is_known = release.media.iter().sum::<usize>() == release.tracks.len();
+    if parts.len() < 2 || release.media.len() < 2 || !is_known {
+        return None;
+    }
+    let mut all = Album::default();
+    for part in parts {
+        for (names, of) in [
+            (&mut all.names, &part.names),
+            (&mut all.artists, &part.artists),
+        ] {
+            let new: Vec<_> = of.iter().filter(|name| !names.contains(name)).collect();
+            names.extend(new.into_iter().cloned());
+        }
+    }
+    let mut media = Vec::new();
+    for part in parts {
+        let alone = Album {
+            files: part.files.clone(),
+            ..all.clone()
+        };
+        let filled = (0..release.media.len()).filter(|of| !release.places(*of).is_empty());
+        let mut on = filled.filter(|of| fit(&alone, &release.part(&[*of]), limits).is_ok());
+        let medium = on.next().filter(|_| on.next().is_none())?;
+        if media.contains(&medium) {
+            return None;
+        }
+        media.push(medium);
+    }
+    Some(media)
 }
 
 /// Whether the files alone say enough for a step that needs `min_files` of them

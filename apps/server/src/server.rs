@@ -260,13 +260,15 @@ impl Server {
             // server does not start on either unfinished: what it would
             // serve is derived under another build's rules, while what it
             // derived from then on would be under this one's.
-            catalog_catch_up(library, &steps).inspect_err(|failed| {
-                error!(
-                    error = %failed,
-                    "the derived catalog projections could not catch up at startup: \
-                     the server does not start on it"
-                );
-            })?;
+            if !library.catalog_is_current().map_err(Error::Library)? {
+                catalog_catch_up(library, &steps).inspect_err(|failed| {
+                    error!(
+                        error = %failed,
+                        "the derived catalog projections could not catch up at startup: \
+                         the server does not start on it"
+                    );
+                })?;
+            }
             // A rebuild commits in batches and stays marked until its last
             // one, so one cut off is begun again at the next start.
             history_rule(library, &steps).inspect_err(|failed| {
@@ -277,21 +279,6 @@ impl Server {
                      start on it"
                 );
             })?;
-            // Nothing served today stands on it, and what is not read yet
-            // is said, so the server starts without it.
-            let gain = library.read_replay_gain_with_progress(
-                || steps.begin(PreparingPhase::Gain),
-                |done, total| steps.set_progress(done, total),
-            );
-            steps.end_phase();
-            match gain {
-                Ok(0) => {}
-                Ok(files) => info!(files, "read the ReplayGain of files scanned before"),
-                Err(failed) => warn!(
-                    error = %failed,
-                    "the ReplayGain of files scanned before could not be read"
-                ),
-            }
             // A scrobble a dead run was sending may have arrived: only an
             // import can say.
             let abandoned = library.history().abandon_sending()?;
@@ -813,6 +800,14 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))
 }
 
+/// The write request of a rebuild of the history that the server runs on its
+/// own: at a start, or after a scan.
+const HISTORY_REBUILD: ritornel_engine::WriteRequest = ritornel_engine::WriteRequest {
+    method: "history.rebuild",
+    command: None,
+    client: None,
+};
+
 /// Derives history again if any play was judged by a rule other than the
 /// one this program has: the rule changes by rebuilding ("Incremental
 /// updates and rebuilds" in docs/internals/history.md).
@@ -825,15 +820,10 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
         return Ok(());
     }
     let _phase = steps.enter(PreparingPhase::History);
-    let request = ritornel_engine::WriteRequest {
-        method: "history.rebuild",
-        command: None,
-        client: None,
-    };
     library
         .history()
         .rebuild_history_with_progress(
-            request,
+            HISTORY_REBUILD,
             false,
             |done, total| steps.set_progress(done, total),
             |rebuilt| format!("{} plays, {} changed", rebuilt.after, rebuilt.changed),
@@ -842,10 +832,41 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
         .map(|done| info!(%done, "history is derived again under the play rule in force"))
 }
 
+/// Looks at every play, as a start does not, and derives them again if any
+/// was judged by another rule. The worker calls it after each scan. Nothing
+/// is begun once the server `is_stopping`, as a stop would wait for it, and
+/// for a rebuild that may be minutes.
+pub(crate) fn recheck_plays(
+    library: &ritornel_engine::LibraryStore,
+    is_stopping: impl Fn() -> bool,
+) -> Result<(), ritornel_engine::Error> {
+    let history = library.history();
+    if is_stopping() || !history.any_play_needs_rebuild()? || is_stopping() {
+        return Ok(());
+    }
+    warn!("plays that a start would have missed are derived again");
+    history.rebuild_history(HISTORY_REBUILD, false, |_| String::new())?;
+    Ok(())
+}
+
 /// Catches up any unprojected catalog writes (`projected_catalog_revision <
 /// catalog_revision`) before the server starts serving reads, without the
 /// interactive 30-second RPC deadline.
+///
+/// A projection derives the plays of what it moves under this build's rule.
+/// Where the others are under another's, the rebuild that [`history_rule`]
+/// runs next is marked first, so that a start cut off between the two leaves
+/// no plays mixed unmarked.
 fn catalog_catch_up(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Result<(), Error> {
+    if library
+        .history()
+        .history_needs_rebuild()
+        .map_err(Error::Library)?
+    {
+        library
+            .start_history_rebuild(HISTORY_REBUILD, None)
+            .map_err(Error::Library)?;
+    }
     let _phase = steps.end_on_drop();
     let wait = library
         .catch_up_catalog_unbounded_with(
@@ -929,14 +950,7 @@ mod tests {
     async fn startup_projects_catalog_before_rebuilding_history() {
         let scratch = Scratch::new();
         let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
-        let args = ["invent", "--data-dir", data.to_str().unwrap()]
-            .into_iter()
-            .chain(["--root", root.to_str().unwrap(), "--albums", "3"])
-            .chain(["--cover-min", "100", "--cover-max", "140"])
-            .chain(["--plays", "60", "--years", "1", "--zone", "UTC"]);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = crate::run(args.map(Into::into), &|_| None, &mut out, &mut err);
-        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        invented(&data, &root);
         let path = data.join("library.db");
         let state = || -> (String, String, String, bool) {
             rusqlite::Connection::open(&path)
@@ -972,32 +986,109 @@ mod tests {
                  UPDATE library_meta SET projected_catalog_revision = 0;",
             )
             .unwrap();
+        let library = opened(&data);
+        library
+            .start_history_rebuild(HISTORY_REBUILD, None)
+            .unwrap();
+        library.close().unwrap();
+        start_and_stop(&data).await;
+        assert_eq!(state(), normal);
+    }
+
+    /// Fills `data` with an invented library of 3 albums and 60 plays.
+    fn invented(data: &std::path::Path, root: &std::path::Path) {
+        let args = ["invent", "--data-dir", data.to_str().unwrap()]
+            .into_iter()
+            .chain(["--root", root.to_str().unwrap(), "--albums", "3"])
+            .chain(["--cover-min", "100", "--cover-max", "140"])
+            .chain(["--plays", "60", "--years", "1", "--zone", "UTC"]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = crate::run(args.map(Into::into), &|_| None, &mut out, &mut err);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    }
+
+    /// As [`invented`], with its catalog and plays as another build's: what a
+    /// start finds after an upgrade.
+    fn left_by_another_build(
+        data: &std::path::Path,
+        root: &std::path::Path,
+    ) -> rusqlite::Connection {
+        invented(data, root);
+        let connection = rusqlite::Connection::open(data.join("library.db")).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO library_setting (key, value_json, rev)
+                   VALUES ('identity.versions', '{\"extractor\":1}', 1);
+                 UPDATE play_event SET grouper_version = 1;
+                 UPDATE source_item_facts SET extractor_version = 1;",
+            )
+            .unwrap();
+        connection
+    }
+
+    /// The library in `data`, opened as its server does.
+    fn opened(data: &std::path::Path) -> ritornel_engine::LibraryStore {
         let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
         let servers = ServerStore::open(&data.join("server.db"), clock.clone(), entropy.clone());
         let servers = servers.unwrap();
         let hub = servers.ensure_identity("desk").unwrap().0.server_id;
         servers.close().unwrap();
-        let library = ritornel_engine::LibraryStore::open(&path, hub, clock, entropy).unwrap();
-        let request = ritornel_engine::WriteRequest {
-            method: "history.rebuild",
-            command: None,
-            client: None,
-        };
-        library.start_history_rebuild(request, None).unwrap();
-        library.close().unwrap();
-        let held = HeldDir::take(data.clone()).unwrap();
-        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
-        let listen = Listen::on_port(0);
+        ritornel_engine::LibraryStore::open(&data.join("library.db"), hub, clock, entropy).unwrap()
+    }
+
+    async fn start_and_stop(data: &std::path::Path) {
         let server = Server::start_run(
-            held,
-            listen,
-            clock,
-            entropy,
+            HeldDir::take(data.to_owned()).unwrap(),
+            Listen::on_port(0),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
             Bounds::default(),
             Run::default(),
         );
         server.await.unwrap().stop().await.unwrap();
-        assert_eq!(state(), normal);
+    }
+
+    /// Opening a library, which migrates it, and backing it up leave the
+    /// marks as another build made them, whatever the clock says.
+    #[test]
+    fn opened_and_restored_libraries_keep_marks_of_another_build() {
+        let scratch = Scratch::new();
+        let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
+        drop(left_by_another_build(&data, &root));
+        opened(&data).close().unwrap();
+        let path = data.join("library.db");
+        let copy = scratch.path().join("copy.db");
+        let copied = ritornel_engine::backup::copy_online_library(&path, &copy, 0).unwrap();
+        assert_ne!(
+            copied,
+            ritornel_engine::backup::OnlineLibraryBackup::Settling
+        );
+        std::fs::rename(&copy, &path).unwrap();
+        let library = opened(&data);
+        assert!(!library.catalog_is_current().unwrap());
+        assert!(library.history().history_needs_rebuild().unwrap());
+        library.close().unwrap();
+    }
+
+    /// A start cut off once the catalog has caught up, which derives plays
+    /// of its own among another build's, has marked the rebuild it owes.
+    #[test]
+    fn catalog_catch_up_marks_plays_of_another_rule() {
+        let scratch = Scratch::new();
+        let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
+        let left = left_by_another_build(&data, &root);
+        let library = opened(&data);
+        let steps = Steps::with_delay(&data.join("preparing.json"), Duration::from_secs(60));
+        catalog_catch_up(&library, &steps).unwrap();
+        library.close().unwrap();
+        let marked: bool = left
+            .query_row(
+                "SELECT history_rebuild_pending FROM library_meta",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(marked);
     }
 
     #[test]
@@ -2341,6 +2432,19 @@ mod tests {
         .unwrap()
     }
 
+    /// How often the colour fill has written to the library. Others write to that of a
+    /// running server too, so its revision does not tell.
+    fn color_commits(db_path: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(db_path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM library_revision WHERE method = 'image.color'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     async fn wait_for_fill_condition(
         passes: &mut tokio::sync::watch::Receiver<u64>,
         mut ready: impl FnMut() -> bool,
@@ -2474,19 +2578,12 @@ mod tests {
             markers.sort();
             assert_eq!(markers, ["failed\n", "none\n"]);
 
-            // A second pass sees the cached markers and commits no new revisions.
-            let rev_before: i64 = rusqlite::Connection::open(&lib_db)
-                .unwrap()
-                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
-                .unwrap();
+            // A second pass sees the cached markers and commits nothing.
+            let commits = color_commits(&lib_db);
             let before = *passes.borrow_and_update();
             server.core().wake_color_fill();
             passes.wait_for(|&n| n > before).await.unwrap();
-            let rev_after: i64 = rusqlite::Connection::open(&lib_db)
-                .unwrap()
-                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(rev_after, rev_before);
+            assert_eq!(color_commits(&lib_db), commits);
 
             // Replace Album A's cover with a larger blue PNG so walk sees the
             // size change immediately, and rescan: new image row gets blue.
@@ -3225,17 +3322,20 @@ mod tests {
                 .unwrap()
                 .execute_batch("UPDATE image SET dominant_color = NULL;")
                 .unwrap();
-            let color_commits = || -> i64 {
-                rusqlite::Connection::open(&lib_db)
-                    .unwrap()
-                    .query_row(
-                        "SELECT count(*) FROM library_revision WHERE method = 'image.color'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap()
+            // The note of a look for joins takes a revision, too, which would have the wall
+            // start over. No colour has it look again.
+            let policy = ritornel_engine::identification::Policy::shipped().unwrap();
+            let looks = || {
+                let note = |_: &_, library: &ritornel_engine::LibraryStore| {
+                    library.unreconciled(&policy).unwrap()
+                };
+                hub.core().with_library(note).unwrap().is_some()
             };
-            let commits_before = color_commits();
+            while looks() {
+                // sleep: no event tells of the note. `watched` ends the wait.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let commits_before = color_commits(&lib_db);
             let rev_before: i64 = rusqlite::Connection::open(&lib_db)
                 .unwrap()
                 .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
@@ -3312,7 +3412,7 @@ mod tests {
 
             let filled = image_colors_in(&lib_db);
             assert_eq!(filled.len(), total_images);
-            let added_commits = color_commits() - commits_before;
+            let added_commits = color_commits(&lib_db) - commits_before;
             let max_expected_commits = 1 + i64::try_from(elapsed.as_secs() / 10).unwrap_or(0) + 1;
             assert!(
                 added_commits >= 1 && added_commits <= max_expected_commits,
@@ -3670,19 +3770,12 @@ mod tests {
             assert!(after[1..].iter().all(|(_, c)| c.is_some()));
 
             // Second pass sees the `failed` marker and skips without panicking
-            // or advancing `library_meta.rev`.
-            let rev_before: i64 = rusqlite::Connection::open(&lib_db)
-                .unwrap()
-                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
-                .unwrap();
+            // or committing anything.
+            let commits = color_commits(&lib_db);
             let before = *passes.borrow_and_update();
             server.core().wake_color_fill();
             passes.wait_for(|&n| n > before).await.unwrap();
-            let rev_after: i64 = rusqlite::Connection::open(&lib_db)
-                .unwrap()
-                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(rev_after, rev_before);
+            assert_eq!(color_commits(&lib_db), commits);
 
             server.stop().await.unwrap();
         });

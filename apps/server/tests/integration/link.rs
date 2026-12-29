@@ -3367,14 +3367,14 @@ async fn a_streaming_download_survives_prune_and_releases_its_pin_at_shutdown() 
         let cache =
             TranscodeCache::open(&store, &root.join("cache"), TranscodeCache::DEFAULT_BUDGET)
                 .unwrap();
-        let pin = Pin { id: key(), owner: PinOwner::SyncBatch };
+        let pin = key();
         let entry = cache.derivative(&store, Derivative {
             asset:AudioAsset { scheme:1, hash:[81;32].into() },
             encoder: &FakeEncoder.probe().unwrap().unwrap(),
             profile:Profile { target:Target::Mp3 {mode:Mp3::V2}, dsp:Default::default() },
             gain_tags: Default::default()
         }, pin, |path,_| std::fs::File::create(path)?.set_len(64 << 20)).unwrap();
-        cache.release(&store, pin.id).unwrap();
+        cache.release(&store, pin).unwrap();
         store.close().unwrap();
 
         let hub = start(&scratch,"hub").await;

@@ -1495,7 +1495,7 @@ fn opened(file: Option<Download>) -> Option<Vec<u8>> {
     let file = file?.decode();
     let file =
         file.inspect_err(|error| tracing::debug!(%error, "what was offered as a picture is none"));
-    Some(file.ok()?.bytes)
+    file.ok()
 }
 
 /// Without a service there is none to download from.

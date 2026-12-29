@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ritornel_contract::{
-    EntityProvenance, Id, InspectedAudioAsset, InspectedDelivery, InspectedIdentifierClaim,
-    InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
-    InspectedObservation, InspectedPlayAdjustment, InspectedSourceItem, InspectedSourceRevision,
-    LibraryRevisionEntry, LibraryRevisionsPage, OpsEntityKind, OpsEntityParams, PlayProvenance,
-    hex,
+    EntityProvenance, Id, InspectedAudioAsset, InspectedDelivery, InspectedEntity,
+    InspectedIdentifierClaim, InspectedIdentityExclusion, InspectedIngestConflict,
+    InspectedMetadataClaim, InspectedObservation, InspectedPlayAdjustment, InspectedSourceItem,
+    InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage, OpsEntityKind,
+    PlayProvenance, hex,
 };
 use ritornel_store::ops::{
     clamp_limit, format_key, id_from_blob, truncate_text, unsigned, unsigned_u32,
@@ -47,7 +47,7 @@ pub struct LibraryQueueDepths {
 }
 
 /// Paged conflicts and stuck deliveries from `library.db`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LibraryConflicts {
     /// Total rows in `history_ingest_conflict`.
     pub ingest_conflicts_total: u64,
@@ -57,17 +57,6 @@ pub struct LibraryConflicts {
     pub stuck_deliveries_total: u64,
     /// Paged stuck/refused/unknown rows in `history_delivery`.
     pub stuck_deliveries: Vec<InspectedDelivery>,
-}
-
-fn id_from_column(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Id> {
-    let bytes: Vec<u8> = row.get(idx)?;
-    id_from_blob(&bytes).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            idx,
-            rusqlite::types::Type::Blob,
-            format!("expected 16-byte UUID blob, got {} bytes", bytes.len()).into(),
-        )
-    })
 }
 
 fn opt_id<T: From<Id>>(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<T>> {
@@ -282,109 +271,85 @@ impl LibraryStore {
     ) -> Result<Option<EntityProvenance>, Error> {
         self.read_snapshot(move |connection| {
             let id_slice = id.as_bytes().as_slice();
-            let (canonical_id, title, artist, source_item_ids) = match kind {
-                OpsEntityKind::Recording | OpsEntityKind::Track | OpsEntityKind::Release => {
-                    let (lookup_sql, items_sql) = match kind {
-                        OpsEntityKind::Recording => (
-                            "SELECT r.id, c.id, c.public_uuid, c.display_title, ac.display_text
-                             FROM recording r
-                             LEFT JOIN entity_successor s ON s.entity_id = r.id
-                             JOIN recording c ON c.id = coalesce(s.successor_id, r.id)
-                             LEFT JOIN artist_credit ac ON ac.id = c.display_artist_credit_id
-                             WHERE r.public_uuid = ?1",
-                            "SELECT a.source_item_id FROM placement a
-                             LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
-                             WHERE coalesce(s.successor_id, a.recording_id) = ?1
-                             ORDER BY a.source_item_id ASC LIMIT ?2",
-                        ),
-                        OpsEntityKind::Track => (
-                            "SELECT ta.id, c.id, c.public_uuid,
-                                    COALESCE(c.display_title, rec.display_title), ac.display_text
-                             FROM track ta
-                             LEFT JOIN entity_successor s ON s.entity_id = ta.id
-                             JOIN track c ON c.id = coalesce(s.successor_id, ta.id)
-                             LEFT JOIN entity_successor sr ON sr.entity_id = c.recording_id
-                             JOIN recording rec
-                               ON rec.id = coalesce(sr.successor_id, c.recording_id)
-                             LEFT JOIN artist_credit ac
-                               ON ac.id = COALESCE(
-                                   c.display_artist_credit_id, rec.display_artist_credit_id)
-                             WHERE ta.public_uuid = ?1",
-                            "SELECT a.source_item_id FROM placement a
-                             LEFT JOIN entity_successor s ON s.entity_id = a.track_id
-                             WHERE a.track_id IS NOT NULL
-                               AND coalesce(s.successor_id, a.track_id) = ?1
-                             ORDER BY a.source_item_id ASC LIMIT ?2",
-                        ),
-                        OpsEntityKind::Release => (
-                            "SELECT rel.id, c.id, c.public_uuid, c.display_title, ac.display_text
-                             FROM release rel
-                             LEFT JOIN entity_successor s ON s.entity_id = rel.id
-                             JOIN release c ON c.id = coalesce(s.successor_id, rel.id)
-                             LEFT JOIN artist_credit ac ON ac.id = c.display_artist_credit_id
-                             WHERE rel.public_uuid = ?1",
-                            "SELECT a.source_item_id FROM placement a
-                             JOIN track ta ON ta.id = a.track_id
-                             LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
-                             WHERE ta.release_id IS NOT NULL
-                               AND coalesce(s.successor_id, ta.release_id) = ?1
-                             ORDER BY a.source_item_id ASC LIMIT ?2",
-                        ),
-                        _ => unreachable!(),
-                    };
-                    let Some((row_id, canon_id, canon_pid, title, artist)) = connection
-                        .query_row(lookup_sql, [id_slice], |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1)?,
-                                id_from_column(row, 2)?,
-                                row.get::<_, Option<String>>(3)?,
-                                row.get::<_, Option<String>>(4)?,
-                            ))
-                        })
-                        .optional()?
-                    else {
-                        return Ok(None);
-                    };
-                    let ids = query_vec(
-                        connection,
-                        items_sql,
-                        [canon_id, MAX_ENTITY_SOURCE_ITEMS],
-                        |r| r.get::<_, i64>(0),
-                    )?;
-                    (
-                        (row_id != canon_id).then_some(canon_pid),
-                        title,
-                        artist,
-                        ids,
-                    )
-                }
-                OpsEntityKind::SourceItem | OpsEntityKind::AudioAsset => {
-                    let id_sql = if matches!(kind, OpsEntityKind::SourceItem) {
-                        "SELECT id FROM source_item WHERE public_uuid = ?1"
-                    } else {
-                        "SELECT id FROM audio_asset WHERE public_uuid = ?1"
-                    };
-                    let Some(row_id) = connection
-                        .query_row(id_sql, [id_slice], |r| r.get::<_, i64>(0))
-                        .optional()?
-                    else {
-                        return Ok(None);
-                    };
-                    let ids = if matches!(kind, OpsEntityKind::SourceItem) {
-                        vec![row_id]
-                    } else {
-                        query_vec(
-                            connection,
-                            "SELECT DISTINCT source_item_id FROM source_item_revision
-                             WHERE audio_asset_id = ?1 ORDER BY source_item_id ASC LIMIT ?2",
-                            [row_id, MAX_ENTITY_SOURCE_ITEMS],
-                            |r| r.get::<_, i64>(0),
-                        )?
-                    };
-                    (None, None, None, ids)
-                }
+            let (lookup_sql, items_sql) = match kind {
+                OpsEntityKind::Recording => (
+                    "SELECT r.id, c.id, c.public_uuid, c.display_title, ac.display_text
+                     FROM recording r
+                     LEFT JOIN entity_successor s ON s.entity_id = r.id
+                     JOIN recording c ON c.id = coalesce(s.successor_id, r.id)
+                     LEFT JOIN artist_credit ac ON ac.id = c.display_artist_credit_id
+                     WHERE r.public_uuid = ?1",
+                    "SELECT a.source_item_id FROM placement a
+                     LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
+                     WHERE coalesce(s.successor_id, a.recording_id) = ?1
+                     ORDER BY a.source_item_id ASC LIMIT ?2",
+                ),
+                OpsEntityKind::Track => (
+                    "SELECT ta.id, c.id, c.public_uuid,
+                            COALESCE(c.display_title, rec.display_title), ac.display_text
+                     FROM track ta
+                     LEFT JOIN entity_successor s ON s.entity_id = ta.id
+                     JOIN track c ON c.id = coalesce(s.successor_id, ta.id)
+                     LEFT JOIN entity_successor sr ON sr.entity_id = c.recording_id
+                     JOIN recording rec
+                       ON rec.id = coalesce(sr.successor_id, c.recording_id)
+                     LEFT JOIN artist_credit ac
+                       ON ac.id = COALESCE(
+                           c.display_artist_credit_id, rec.display_artist_credit_id)
+                     WHERE ta.public_uuid = ?1",
+                    "SELECT a.source_item_id FROM placement a
+                     LEFT JOIN entity_successor s ON s.entity_id = a.track_id
+                     WHERE a.track_id IS NOT NULL
+                       AND coalesce(s.successor_id, a.track_id) = ?1
+                     ORDER BY a.source_item_id ASC LIMIT ?2",
+                ),
+                OpsEntityKind::Release => (
+                    "SELECT rel.id, c.id, c.public_uuid, c.display_title, ac.display_text
+                     FROM release rel
+                     LEFT JOIN entity_successor s ON s.entity_id = rel.id
+                     JOIN release c ON c.id = coalesce(s.successor_id, rel.id)
+                     LEFT JOIN artist_credit ac ON ac.id = c.display_artist_credit_id
+                     WHERE rel.public_uuid = ?1",
+                    "SELECT a.source_item_id FROM placement a
+                     JOIN track ta ON ta.id = a.track_id
+                     LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
+                     WHERE ta.release_id IS NOT NULL
+                       AND coalesce(s.successor_id, ta.release_id) = ?1
+                     ORDER BY a.source_item_id ASC LIMIT ?2",
+                ),
+                OpsEntityKind::SourceItem => (
+                    "SELECT id, id, public_uuid, NULL, NULL FROM source_item
+                     WHERE public_uuid = ?1",
+                    "SELECT id FROM source_item WHERE id = ?1 LIMIT ?2",
+                ),
+                OpsEntityKind::AudioAsset => (
+                    "SELECT id, id, public_uuid, NULL, NULL FROM audio_asset
+                     WHERE public_uuid = ?1",
+                    "SELECT DISTINCT source_item_id FROM source_item_revision
+                     WHERE audio_asset_id = ?1 ORDER BY source_item_id ASC LIMIT ?2",
+                ),
             };
+            let Some((row_id, canon_id, canon_pid, title, artist)) = connection
+                .query_row(lookup_sql, [id_slice], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        Id::from_bytes(row.get(2)?),
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let canonical_id = (row_id != canon_id).then_some(canon_pid);
+            let source_item_ids = query_vec(
+                connection,
+                items_sql,
+                [canon_id, MAX_ENTITY_SOURCE_ITEMS],
+                |r| r.get::<_, i64>(0),
+            )?;
 
             let source_items = source_item_ids
                 .into_iter()
@@ -399,8 +364,8 @@ impl LibraryStore {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Some(EntityProvenance {
-                entity: OpsEntityParams::of(kind, id).into(),
-                canonical: canonical_id.map(|cid| OpsEntityParams::of(kind, cid).into()),
+                entity: InspectedEntity::of(kind, id),
+                canonical: canonical_id.map(|cid| InspectedEntity::of(kind, cid)),
                 title,
                 artist,
                 source_items,
@@ -434,7 +399,7 @@ impl LibraryStore {
                             row.get::<_, i64>(0)?,
                             PlayProvenance {
                                 play_id: play_id.into(),
-                                listener_id: id_from_column(row, 1)?.into(),
+                                listener_id: Id::from_bytes(row.get(1)?).into(),
                                 listener_name: row.get(2)?,
                                 recording_id: opt_id(row, 3)?,
                                 track_id: opt_id(row, 4)?,
@@ -618,8 +583,7 @@ fn load_inspected_source_item(
              WHERE si.id = ?1",
             [si_id],
             |row| {
-                let srv_pid: Option<Vec<u8>> = row.get(4)?;
-                let server_id = srv_pid.as_deref().and_then(id_from_blob);
+                let server_id: Option<Id> = opt_id(row, 4)?;
                 let root_name: Option<String> = row.get(6)?;
                 let rel_path: String = row.get(7)?;
                 let abs_path = local_roots
@@ -635,7 +599,7 @@ fn load_inspected_source_item(
                 Ok((
                     row.get::<_, Option<i64>>(8)?,
                     InspectedSourceItem {
-                        source_item_id: id_from_column(row, 0)?.into(),
+                        source_item_id: Id::from_bytes(row.get(0)?).into(),
                         source_name: row.get(1)?,
                         source_kind: row.get(2)?,
                         item_kind: row.get(3)?,
@@ -694,7 +658,7 @@ fn load_inspected_source_item(
                 [rev_id],
                 |row| {
                     Ok(InspectedAudioAsset {
-                        audio_asset_id: id_from_column(row, 0)?.into(),
+                        audio_asset_id: Id::from_bytes(row.get(0)?).into(),
                         hash_scheme: unsigned_u32(row.get(1)?),
                         audio_hash: hex::encode(&row.get::<_, Vec<u8>>(2)?),
                         flac_md5: row
@@ -931,6 +895,53 @@ mod tests {
                 Err(InspectTableError::Forbidden(_))
             ));
             assert!(page(true, Some(column)).is_ok(), "{column}");
+        }
+    }
+
+    #[test]
+    fn every_kind_leads_to_its_source_items() {
+        let at = crate::invent::testing::library(1);
+        let library = &at.store;
+        let (server, _) = at.servers.ensure_identity("desk").unwrap();
+        let ids: [[u8; 16]; 5] = library
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT si.public_uuid, aa.public_uuid, ta.public_uuid, r.public_uuid,
+                            rel.public_uuid
+                     FROM placement p
+                     JOIN source_item si ON si.id = p.source_item_id
+                     JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                     JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+                     JOIN track ta ON ta.id = p.track_id
+                     JOIN recording r ON r.id = p.recording_id
+                     JOIN release rel ON rel.id = ta.release_id
+                     ORDER BY si.id LIMIT 1",
+                    [],
+                    |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+                )?)
+            })
+            .unwrap();
+        let item = Id::from_bytes(ids[0]);
+        let kinds = [
+            (OpsEntityKind::SourceItem, false),
+            (OpsEntityKind::AudioAsset, false),
+            (OpsEntityKind::Track, true),
+            (OpsEntityKind::Recording, true),
+            (OpsEntityKind::Release, true),
+        ];
+        for ((kind, titled), id) in kinds.into_iter().zip(ids) {
+            let inspect = |id| library.inspect_entity(kind, id, server.server_id, None);
+            let found = inspect(Id::from_bytes(id)).unwrap().unwrap();
+            assert_eq!(found.canonical, None, "{kind:?}");
+            assert_eq!(found.title.is_some(), titled, "{kind:?}");
+            let items: Vec<Id> = found
+                .source_items
+                .iter()
+                .map(|one| one.source_item_id.into())
+                .collect();
+            assert!(items.contains(&item), "{kind:?}");
+            assert_eq!(items.len() > 1, kind == OpsEntityKind::Release, "{kind:?}");
+            assert!(inspect(Id::from_bytes([0xee; 16])).unwrap().is_none());
         }
     }
 

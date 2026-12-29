@@ -14,31 +14,6 @@ use crate::{MusicBrainz, is_not_found};
 /// links does.
 const MAX_ARTIST_BYTES: usize = 1024 * 1024;
 
-impl MusicBrainz {
-    /// Asks what the artist with this MusicBrainz ID is, and for their IDs at
-    /// other services. `None` if there is no such artist. It keeps to the limits
-    /// that every other lookup does.
-    pub async fn subject_links(
-        &self,
-        artist: &ExternalId,
-        priority: Priority,
-    ) -> Result<Option<SubjectLinks>, Error> {
-        let id = artist.mbid_of(ARTIST).ok_or_else(|| {
-            Error::source("MusicBrainz is asked for links only by an artist's ID")
-        })?;
-        let path = format!("artist/{id}?inc=url-rels&fmt=json");
-        let reply = self
-            .client
-            .join(priority)
-            .get(&path, MAX_ARTIST_BYTES)
-            .await?;
-        if is_not_found(&reply)? {
-            return Ok(None);
-        }
-        read_links(&reply.body).map(Some)
-    }
-}
-
 impl SubjectSource for MusicBrainz {
     fn description(&self) -> &Description {
         CreditSource::description(self)
@@ -49,7 +24,21 @@ impl SubjectSource for MusicBrainz {
         artist: &'a ExternalId,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<SubjectLinks>, Error>> {
-        self.client.operation(self.subject_links(artist, priority))
+        self.client.operation(async move {
+            let id = artist.mbid_of(ARTIST).ok_or_else(|| {
+                Error::source("MusicBrainz is asked for links only by an artist's ID")
+            })?;
+            let path = format!("artist/{id}?inc=url-rels&fmt=json");
+            let reply = self
+                .client
+                .join(priority)
+                .get(&path, MAX_ARTIST_BYTES)
+                .await?;
+            if is_not_found(&reply)? {
+                return Ok(None);
+            }
+            read_links(&reply.body).map(Some)
+        })
     }
 }
 
@@ -157,7 +146,7 @@ mod tests {
     async fn asked(fake: &FakeMusicBrainz, id: &str) -> Result<Option<SubjectLinks>, Error> {
         let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let id = ExternalId::new(ARTIST, id);
-        musicbrainz.subject_links(&id, Interactive).await
+        musicbrainz.links(&id, Interactive).await
     }
 
     #[tokio::test]
@@ -276,7 +265,7 @@ mod tests {
             ("musicbrainz:release", ID),
         ] {
             let id = ExternalId::new(scheme, id);
-            assert!(musicbrainz.subject_links(&id, Interactive).await.is_err());
+            assert!(musicbrainz.links(&id, Interactive).await.is_err());
         }
         assert_eq!(fake.seen(), []);
     }

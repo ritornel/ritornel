@@ -55,17 +55,14 @@ pub(crate) enum FetchFailure {
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct PersistedCache {
-    #[serde(default)]
     copies: HashMap<Id, Vec<HubCopy>>,
-    #[serde(default)]
     tracks: HashMap<Id, TrackSummary>,
     /// What each kept master's bytes hash to, by the name of its file.
-    #[serde(default)]
     digests: HashMap<String, String>,
     /// The current entry's track, whose summary is kept whether or not its
     /// master is.
-    #[serde(default)]
     shown: Option<Id>,
 }
 

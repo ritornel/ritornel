@@ -167,7 +167,7 @@ pub(super) fn artists(
             let track_count = tiles.map_or(0, |tiles| {
                 tiles
                     .iter()
-                    .map(|tile| tracks.get(&tile.release).map_or(0, |(count, _)| *count))
+                    .map(|tile| tracks.get(&tile.release).copied().unwrap_or(0))
                     .sum()
             });
             // Their portrait, else their earliest record that has a cover:
@@ -204,24 +204,20 @@ pub(super) fn artists(
         .collect())
 }
 
-/// How many tracks each of these releases has, and how long they are.
+/// How many tracks each of these releases has.
 pub(super) fn track_counts(
     connection: &Connection,
     releases: &[i64],
-) -> Result<HashMap<i64, (u64, u64)>, Error> {
+) -> Result<HashMap<i64, u64>, Error> {
     let mut counts = HashMap::new();
     for_each_in(
         connection,
-        "SELECT release_id, count(*), total(display_duration_ms) FROM track
+        "SELECT release_id, count(*) FROM track
          WHERE release_id IN ({}) AND filed_title IS NOT NULL
          GROUP BY release_id",
         releases,
         |row| {
-            let duration: f64 = row.get(2)?;
-            counts.insert(
-                row.get::<_, i64>(0)?,
-                (count(row.get(1)?), duration.max(0.0) as u64),
-            );
+            counts.insert(row.get(0)?, count(row.get(1)?));
             Ok(())
         },
     )?;

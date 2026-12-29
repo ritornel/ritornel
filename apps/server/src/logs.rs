@@ -361,9 +361,6 @@ const MAX_TAIL_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 /// responses well below `MAX_MESSAGE_BYTES`.
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
-/// Chunk size used when reading log files backwards from the end.
-const TAIL_CHUNK_BYTES: usize = 64 * 1024;
-
 /// Maximum byte length for any individual string field in a returned log entry
 /// (for example a captured panic backtrace).
 const MAX_FIELD_BYTES: usize = 32 * 1024;
@@ -438,26 +435,6 @@ fn tail_with_caps(
     max_scan_bytes: u64,
     max_response_bytes: usize,
 ) -> (Vec<LogEntry>, bool) {
-    tail_with_caps_and_chunk(
-        dir,
-        limit,
-        min_level,
-        since_ms,
-        max_scan_bytes,
-        max_response_bytes,
-        TAIL_CHUNK_BYTES,
-    )
-}
-
-fn tail_with_caps_and_chunk(
-    dir: &Path,
-    limit: usize,
-    min_level: Option<LogLevel>,
-    since_ms: Option<i64>,
-    max_scan_bytes: u64,
-    max_response_bytes: usize,
-    chunk_bytes: usize,
-) -> (Vec<LogEntry>, bool) {
     if limit == 0 {
         return (Vec::new(), false);
     }
@@ -489,8 +466,6 @@ fn tail_with_caps_and_chunk(
     // Newest day first.
     files.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
 
-    let chunk_size = chunk_bytes.max(1);
-    let chunk_size_u64 = u64::try_from(chunk_size).unwrap_or(u64::MAX);
     let mut scan_remaining = max_scan_bytes;
     let mut response_bytes = 0usize;
     let mut collected = Vec::new();
@@ -513,75 +488,30 @@ fn tail_with_caps_and_chunk(
             truncated = true;
             continue;
         };
-        if file_len == 0 {
+        let size = file_len.min(scan_remaining);
+        let cut = file_len - size;
+        let mut bytes = vec![0; usize::try_from(size).unwrap_or(0)];
+        if file.seek(SeekFrom::Start(cut)).is_err() {
+            truncated = true;
+            continue;
+        }
+        let mut file = file.take(size);
+        let read = file.read_exact(&mut bytes);
+        // What could not be read takes nothing from the files before it.
+        scan_remaining -= size - file.limit();
+        if read.is_err() {
+            truncated = true;
             continue;
         }
 
-        let mut offset = file_len;
-        let mut trailing: Vec<u8> = Vec::new();
-        let mut hit_scan_cap = false;
-
-        while offset > 0 {
-            if scan_remaining == 0 {
-                hit_scan_cap = true;
-                break;
-            }
-            let to_read_u64 = offset.min(chunk_size_u64).min(scan_remaining);
-            let to_read = usize::try_from(to_read_u64).unwrap_or(chunk_size);
-            offset -= to_read_u64;
-            scan_remaining -= to_read_u64;
-
-            if file.seek(SeekFrom::Start(offset)).is_err() {
-                truncated = true;
-                break;
-            }
-            let mut chunk = vec![0u8; to_read];
-            if file.read_exact(&mut chunk).is_err() {
-                truncated = true;
-                break;
-            }
-            if !trailing.is_empty() {
-                chunk.extend_from_slice(&trailing);
-                trailing.clear();
-            }
-
-            let mut end = chunk.len();
-            while let Some(pos) = chunk
-                .get(..end)
-                .and_then(|slice| slice.iter().rposition(|&b| b == b'\n'))
-            {
-                let line = chunk.get(pos + 1..end).unwrap_or_default();
-                end = pos;
-                match consider_line(
-                    line,
-                    limit,
-                    min_level,
-                    since_ms,
-                    max_response_bytes,
-                    &mut response_bytes,
-                    &mut collected,
-                    &mut truncated,
-                ) {
-                    LineAction::Continue => {}
-                    LineAction::ReachedSince => break 'files,
-                    LineAction::Truncated => {
-                        truncated = true;
-                        break 'files;
-                    }
-                }
-            }
-            if let Some(head) = chunk.get(..end) {
-                trailing.extend_from_slice(head);
-            }
+        let mut lines = bytes.split(|&b| b == b'\n');
+        if cut > 0 {
+            // The first may have lost its beginning.
+            lines.next();
         }
-
-        if hit_scan_cap {
-            truncated = true;
-            break 'files;
-        }
-        if !trailing.is_empty() {
+        for line in lines.rev() {
             match consider_line(
-                &trailing,
+                line,
                 limit,
                 min_level,
                 since_ms,
@@ -597,6 +527,10 @@ fn tail_with_caps_and_chunk(
                     break 'files;
                 }
             }
+        }
+        if cut > 0 {
+            truncated = true;
+            break;
         }
     }
 
@@ -1205,35 +1139,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tail_handles_chunk_boundaries_splitting_multibyte_utf8() {
+    fn tail_of_one_long_file_is_whole_lines_and_truncated() {
         let scratch = Scratch::new();
-        let dir = scratch.path();
-        logging(dir, Level::INFO, |clock| {
-            info!("café ♫ première");
-            clock.0.store(T0 + 1_000, Ordering::SeqCst);
-            info!("日本語テスト — résumé");
-            clock.0.store(T0 + 2_000, Ordering::SeqCst);
-            info!("über ♪ finale");
-        });
-        // Tiny chunk sizes force reads to cut across multi-byte UTF-8 sequences
-        // and JSON lines repeatedly.
-        for chunk in [7usize, 13, 29, 37] {
-            let (entries, truncated) = tail_with_caps_and_chunk(
-                dir,
-                10,
+        let messages: Vec<String> = (0..9).map(|i| format!("café ♫ première {i}")).collect();
+        let mut content = String::new();
+        for (i, message) in (0_i64..).zip(&messages) {
+            let ts = utc(T0 + i * 1_000);
+            content.push_str(&format!(
+                "{{\"ts\":\"{ts}\",\"level\":\"info\",\"message\":\"{message}\"}}\n"
+            ));
+        }
+        fs::write(scratch.path().join("server.2026-11-15.jsonl"), &content).unwrap();
+        let line = content.len() / messages.len();
+        // The cap falls on every byte of a line, the middle of a character included.
+        for cap in 2 * line..3 * line {
+            let (entries, truncated) = tail_with_caps(
+                scratch.path(),
+                100,
                 None,
                 None,
-                MAX_TAIL_SCAN_BYTES,
+                cap as u64,
                 MAX_RESPONSE_BYTES,
-                chunk,
             );
-            assert!(!truncated, "chunk={chunk}");
-            let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
-            assert_eq!(
-                msgs,
-                ["café ♫ première", "日本語テスト — résumé", "über ♪ finale"],
-                "chunk={chunk}"
-            );
+            assert!(truncated, "{cap}");
+            let found: Vec<&str> = entries.iter().map(|entry| entry.message.as_str()).collect();
+            // With the cap at a line's start, that line cannot be told from a cut one.
+            let whole = if cap == 2 * line { 1 } else { 2 };
+            assert_eq!(found, messages[messages.len() - whole..], "{cap}");
         }
     }
 
@@ -1323,7 +1255,7 @@ pub(crate) mod tests {
         // Scan cap is much smaller than the file (400 bytes vs ~2.5 KiB), but
         // large enough to cover the recent entries plus the first older line.
         let (entries, truncated) =
-            tail_with_caps_and_chunk(dir, 100, None, Some(cutoff), 400, MAX_RESPONSE_BYTES, 128);
+            tail_with_caps(dir, 100, None, Some(cutoff), 400, MAX_RESPONSE_BYTES);
         assert!(
             !truncated,
             "stopping at since_ms must not falsely report truncation"
