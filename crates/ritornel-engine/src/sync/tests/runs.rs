@@ -1836,6 +1836,7 @@ fn record_sync_unmanaged_rejects_forgotten_target() {
 mod sync_preview {
     use super::*;
     use ritornel_store::{InvalidationSet, WriteScope};
+    use std::collections::HashMap;
 
     fn seed_live_object(at: &Rig) -> i64 {
         at.frozen(1, 1, true);
@@ -2324,7 +2325,10 @@ mod sync_preview {
     fn duplicate_conflict_choices_converge_across_library_and_ram() {
         let at = rig();
         let live_object = seed_live_object(&at);
-        let (preview, conflict) = conflict_preview(1, live_object, "1:ab");
+        let (mut preview, conflict) = conflict_preview(1, live_object, "1:ab");
+        let (_, mut other) = conflict_preview(1, live_object, "2:cd");
+        other.id = Id::from_bytes([0xb9; 16]);
+        preview.rows.push(other.clone());
         let rev = at.servers.save_sync_plan(at.target, preview).unwrap();
 
         let resolutions = [
@@ -2332,6 +2336,11 @@ mod sync_preview {
                 sync_action_id: conflict.id.into(),
                 signature: "1:ab".to_owned(),
                 choice: DeviceChoice::Skip,
+            },
+            DeviceResolution {
+                sync_action_id: other.id.into(),
+                signature: "2:cd".to_owned(),
+                choice: DeviceChoice::KeepDevice,
             },
             DeviceResolution {
                 sync_action_id: conflict.id.into(),
@@ -2372,8 +2381,15 @@ mod sync_preview {
             .servers
             .sync_choices(&at.library, at.target, &[recorded])
             .unwrap();
-        assert_eq!(choices.len(), 1);
-        assert_eq!(choices[0].choice, DeviceChoice::KeepLibrary);
+        let chosen: HashMap<Id, DeviceChoice> =
+            choices.iter().map(|one| (one.action, one.choice)).collect();
+        assert_eq!(
+            chosen,
+            HashMap::from([
+                (conflict.id, DeviceChoice::KeepLibrary),
+                (other.id, DeviceChoice::KeepDevice),
+            ])
+        );
     }
 
     #[test]

@@ -22,13 +22,9 @@ impl Signal {
         self.1.notify_all();
     }
 
-    fn wait(&self, timeout: Option<Duration>, mut pred: impl FnMut() -> bool) {
+    fn wait(&self, timeout: Duration, mut pred: impl FnMut() -> bool) {
         if let Ok(g) = self.0.lock() {
-            if let Some(d) = timeout {
-                let _ = self.1.wait_timeout_while(g, d, |_| pred());
-            } else {
-                drop(self.1.wait_while(g, |_| pred()));
-            }
+            let _ = self.1.wait_timeout_while(g, timeout, |_| pred());
         }
     }
 }
@@ -138,7 +134,7 @@ pub(super) fn start(
                     {
                         hold.waiting.store(callback.waiting(), Ordering::SeqCst);
                         let held = || hold.holds(handed) && !stop.load(Ordering::SeqCst);
-                        hold.wake.wait(Some(Duration::from_millis(2)), held);
+                        hold.wake.wait(Duration::from_millis(2), held);
                         // Paced afresh once let go.
                         (started, rendered) = (Instant::now(), 0);
                         continue;
@@ -159,7 +155,7 @@ pub(super) fn start(
                     // however long each pass takes.
                     let due = Duration::from_secs_f64(rendered as f64 / per_second);
                     if let Some(wait) = due.checked_sub(started.elapsed()) {
-                        stop_wake.wait(Some(wait), || !stop.load(Ordering::SeqCst));
+                        stop_wake.wait(wait, || !stop.load(Ordering::SeqCst));
                     }
                 }
             })
