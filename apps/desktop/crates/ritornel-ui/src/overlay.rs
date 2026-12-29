@@ -501,15 +501,27 @@ mod tests {
         // Mutual exclusion: opening a second transient overlay closes the first,
         // and dismiss closes the second.
         let second = Rc::new(Cell::new(false));
+        cx.update(|w, cx| w.focus(&opener, cx));
         view.update_in(cx, |v, w, cx| v.open_first(w, cx));
         assert!(view.read_with(cx, |v, _| v.open));
         cx.update(|w, cx| {
             let flag = Rc::clone(&second);
             second.set(true);
-            OverlayHost::open("second", None, move |_| flag.set(false), w, cx);
+            let scope = Some(cx.focus_handle());
+            OverlayHost::open("second", scope, move |_| flag.set(false), w, cx);
         });
         assert!(view.read_with(cx, |v, _| !v.open) && second.get());
-        assert!(cx.update(|w, cx| OverlayHost::dismiss(w, cx)));
+        // Closing the first, which is gone, leaves the second alone, and
+        // closing the second goes back to where the first was opened from.
+        cx.update(|w, cx| {
+            OverlayHost::close("first", true, w, cx);
+            assert!(OverlayHost::is_active("second", w, cx));
+            OverlayHost::close("second", true, w, cx);
+            assert!(opener.is_focused(w));
+            let flag = Rc::clone(&second);
+            OverlayHost::open("second", None, move |_| flag.set(false), w, cx);
+            assert!(OverlayHost::dismiss(w, cx));
+        });
         assert!(!second.get());
     }
 

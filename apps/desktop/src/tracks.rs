@@ -288,7 +288,7 @@ impl Tracks {
                 .flex()
                 .items_center()
                 .justify_end()
-                .child(self.player.read(cx).equalizer(cx).draw(theme::acc()))
+                .child(player.equalizer(cx).draw(theme::acc()))
         } else {
             div()
                 .relative()
@@ -554,7 +554,7 @@ impl Render for Tracks {
             .w(px(self.width))
             .flex()
             .flex_col();
-        let songs = self.songs.clone();
+        let songs = &self.songs;
         if self.columns > 1 {
             // In several columns, running down each in turn.
             let rows = songs.len().div_ceil(self.columns);
@@ -572,7 +572,7 @@ impl Render for Tracks {
             list = list.child(columns);
         } else {
             let mut discs: Vec<i64> = Vec::new();
-            for song in &songs {
+            for song in songs {
                 let disc = disc(song);
                 if !discs.contains(&disc) {
                     discs.push(disc);
