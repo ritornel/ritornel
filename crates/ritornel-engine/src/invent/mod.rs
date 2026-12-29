@@ -1793,6 +1793,17 @@ mod tests {
         assert!((3_000..5_500).contains(&tracks), "{tracks}");
     }
 
+    /// Or a server would write the whole catalog anew soon after it starts, while a test
+    /// reads it.
+    #[test]
+    fn showcase_is_grouped_as_the_resolver_has_it() {
+        let lib = testing::library(0);
+        let root = lib.scratch.path().join("root");
+        seed_showcase(&lib.store, &lib.servers, &root, testing::NOW).unwrap();
+        let policy = crate::identification::Policy::shipped().unwrap();
+        assert!(!crate::reconciliation::reconcile(&lib.store, &policy).unwrap());
+    }
+
     #[test]
     fn churn_tells_catalog_changes_alone() {
         use ritornel_contract::LibraryChange::{Membership, Metadata};
