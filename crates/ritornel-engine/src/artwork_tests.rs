@@ -1396,6 +1396,7 @@ fn person_portraits_reuse_folder_portrait_and_respect_override_and_may_have() {
             kind: SubjectKind::Person,
             wikidata: None,
             discogs: Some("88".to_owned()),
+            members: Vec::new(),
         }),
     )
     .unwrap();
@@ -1512,6 +1513,7 @@ fn person_portraits_reuse_folder_portrait_and_respect_override_and_may_have() {
             kind: SubjectKind::Other,
             wikidata: None,
             discogs: Some("88".to_owned()),
+            members: Vec::new(),
         }),
     )
     .unwrap();

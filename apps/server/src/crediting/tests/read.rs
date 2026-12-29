@@ -895,6 +895,8 @@ async fn classes_about_an_edition_are_the_editions_alone() {
                 "production_and_sound",
                 &["Rosa Finch: Producer", "Tom Reed: Mixing engineer"]
             ),
+            // But for work on the very pressing that the album is matched to.
+            under("pressing", &["Hal Crane: Liner notes"]),
         ]
     );
     rig.restart(With::Token).await;
@@ -914,6 +916,10 @@ async fn classes_about_an_edition_are_the_editions_alone() {
             ),
             under("artwork", &["Pia Wren: Artwork"]),
             under("business", &["Sol Baker: Executive producer"]),
+            under(
+                "pressing",
+                &["Hal Crane: Liner notes", "Uma Frey: Liner notes"]
+            ),
         ]
     );
     rig.stop().await;

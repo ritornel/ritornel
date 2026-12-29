@@ -10,7 +10,9 @@ mod titles;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use self::page::{Entry, EntryRole, Heading, Page, Section, Words, arrange};
+pub use self::page::{
+    BandLineup, BandMember, Entry, EntryRole, Heading, Page, PersonSignals, Section, Words, arrange,
+};
 use self::people::{Identities, Mentions};
 use self::rule::{Album, Decided, Edition, On, PACKAGE, STUDIO, Sheet, add, class_credits};
 use self::titles::{distinct, match_titles, name_form, normalise};
@@ -271,6 +273,12 @@ pub fn merge(
         (class, people.collect())
     });
     classes.collect()
+}
+
+/// Whether a release has the tracks of an album with these titles, and no others.
+pub fn is_compatible(titles: &[&str], release: &Release) -> bool {
+    let titles: Vec<String> = titles.iter().map(|title| normalise(title)).collect();
+    Lines::new(release, &titles).all
 }
 
 /// What sources say about an album, on its own tracks.

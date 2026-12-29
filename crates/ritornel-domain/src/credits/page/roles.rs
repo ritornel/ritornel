@@ -77,10 +77,43 @@ impl Behind<'_> {
 pub(super) struct Label {
     pub(super) role: EntryRole,
     pub(super) rank: Rank,
+    pub(super) tier: Tier,
     /// Whether it is an assistant's work, as a second engineer's is.
     pub(super) assists: bool,
     /// Whether only a company has this role.
     pub(super) is_company: bool,
+}
+
+/// The order of roles among performers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Tier {
+    /// An instrument, a voice or another part in the performance.
+    Part,
+    /// What was done for it: arranging, conducting or programming.
+    Arranging,
+    /// No more than that they performed.
+    Unnamed,
+}
+
+impl Tier {
+    /// Of a role by the name that its source has for it.
+    fn of(role: &str, marks: &Marks) -> Self {
+        const ARRANGING: [&str; 5] = [
+            "arrang",
+            "chorus master",
+            "conduct",
+            "orchestrat",
+            "program",
+        ];
+        let role = role.to_ascii_lowercase();
+        if ARRANGING.iter().any(|part| role.contains(part)) {
+            Self::Arranging
+        } else if role == "performer" && marks.is_empty() {
+            Self::Unnamed
+        } else {
+            Self::Part
+        }
+    }
 }
 
 /// A role as one source has it. Roles of two sources are two roles, also when
@@ -148,13 +181,15 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
         let (task, marks) = variant;
         let worded = word(task);
         if worded.kind != Kind::Presence || !marks.is_empty() {
+            let name = task.1.first().map_or("", String::as_str);
             let of = Printed {
                 variants: BTreeSet::from([variant]),
                 tracks: tracks.clone(),
                 basis: BTreeSet::from([basis]),
                 rank: worded.rank(marks),
+                tier: Tier::of(name, marks),
                 assists: marks.iter().any(|mark| mark.assists()),
-                is_company: task.1.first().is_some_and(|role| is_company_role(role)),
+                is_company: is_company_role(name),
             };
             match printed.entry(worded.label(marks)) {
                 Entry::Vacant(entry) => _ = entry.insert(of),
@@ -210,6 +245,7 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
                 implied: false,
             },
             rank: of.rank,
+            tier: of.tier,
             assists: of.assists,
             is_company: of.is_company,
         })
@@ -333,6 +369,7 @@ struct Printed<'s, 'a> {
     tracks: Tracks,
     basis: BTreeSet<Basis>,
     rank: Rank,
+    tier: Tier,
     assists: bool,
     is_company: bool,
 }
@@ -345,6 +382,7 @@ impl Printed<'_, '_> {
         self.tracks.extend(other.tracks);
         self.basis.extend(other.basis);
         self.rank = self.rank.min(other.rank);
+        self.tier = self.tier.min(other.tier);
         self.assists &= other.assists;
         self.is_company &= other.is_company;
     }

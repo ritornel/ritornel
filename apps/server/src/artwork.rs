@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ritornel_contract::{AlbumRef, CoverageState, LibrarySubject};
-use ritornel_engine::artist_links::{links_in as artist_links_in, store_links};
+use ritornel_engine::artist_links::{
+    links_in as artist_links_in, needs_lineup_refresh, store_links,
+};
 use ritornel_engine::artwork::{
     AlbumCoverInput, Answer, ArtistInput, ArtworkAnswer, ArtworkKey, ArtworkOf, ArtworkOffer,
     ArtworkPolicy, ArtworkRecord, ArtworkRole, Asked, AskedBy, At, KeyKind, KnownBy, LinkedRelease,
@@ -324,6 +326,7 @@ impl Wanted {
             // As a studio is that a credit names. It may be corrected.
             is_nobody: is_person
                 && known.is_some_and(|(links, _)| links.kind == SubjectKind::Other),
+            lacks_members: known.is_some_and(|(_, stored)| needs_lineup_refresh(stored)),
         }
     }
 
@@ -641,6 +644,14 @@ impl Wanted {
             let asks_again = policy.asks_again_at(&asked).into_iter().chain(learns_at);
             return Next::Nothing(asks_again.min());
         };
+        // What is here shows before a group is asked about once more for its members.
+        if learns
+            && !is_unknown
+            && !is_nobody
+            && let Some(next) = show(here())
+        {
+            return next;
+        }
         if let Some(unfit) = unfit.filter(|_| learns && !is_unknown) {
             return hide(unfit);
         }

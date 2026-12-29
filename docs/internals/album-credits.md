@@ -87,9 +87,9 @@ Each `Credited` lists every credit that was taken to be of that person (`SourceC
 
 ### On the page
 
-`arrange` takes the merged credits, the titles, editions and recordings that they were merged from, and the words of the sources. It gives a `Page`: headings with their entries, in order and in words. How many entries fit, what is folded and how a count is drawn are up to the client.
+`arrange` takes the merged credits, the titles, editions and recordings that they were merged from, and the words of the sources. It also takes who the album is by (`BandLineup`) and how the library knows each person (`PersonSignals`). It gives a `Page`: whoever leads, and headings with their entries, in order and in words. How many entries fit, what is folded and how a count is drawn are up to the client.
 
-**Headings.** A class goes under one of six, and empty ones are left out:
+**Headings.** A class goes under one of seven, and empty ones are left out:
 
 | Heading | Classes | |
 |---|---|---|
@@ -99,8 +99,18 @@ Each `Credited` lists every credit that was taken to be of that person (`SourceC
 | Assistants | those same classes, for somebody whose every role in the class has the mark "assistant" or "second" | Later |
 | Artwork | `artwork` | Later |
 | Business | `business`, with executive producers | Later |
+| Pressing | `pressing`, the work on one edition, such as its lacquer or its liner notes. Clients call it "This pressing" | Later |
 
-No other class is shown. That includes `other`, which is what a source has no class for, such as thanks, and for now `pressing`, the work on one edition with its liner notes: nothing says yet that it is the edition that the listener has.
+No other class is shown. That includes `other`, which is what a source has no class for, such as thanks.
+
+**Work on a pressing** is that of the album's own edition (`Counted::printed` in `credit_page.rs`): the release at MusicBrainz that it is matched to, and the edition at Discogs that this links to. Where either names anybody for it, what the other editions say of theirs does not count. Where neither does, the compatible editions vote as on any other class.
+
+**Lead.** Whoever the album is by goes before the headings, with one entry for all that they did under the first three. `lineup_of` in `artist_links.rs` makes the `BandLineup` from what MusicBrainz said of the album's artists, and another source of memberships can fill it in as well. Somebody leads when any of the first three headings has them and either holds:
+
+- They are an artist of the album, and known to be one person.
+- They are a member of a group that is one, and their dates have them in it in the year that the album came out: they joined by then, if it is known when, and had not left, if it is known when. One of the two has to be known. Somebody who left at a time that nobody gives is not taken to have been there. Whoever was in it several times needs one of those to fit.
+
+Guests, substitutes and those who were with a band on tour are no members here. A band itself never leads, nor does somebody who stands for nobody in particular. An entry of a member is marked `band_member` wherever it is, and so is that of one without any dates, who stays under the headings. The year is the first that the library's files, MusicBrainz's release or any of the editions gives (`Counted::first_year`), as the copy itself is often a later edition. A role that somebody has under two headings is there once, on the tracks of both.
 
 **One entry for each person.** Somebody has one entry under a heading, whatever the number of classes. Whoever assisted on the recording and also mixed is under Assistants for the first and under Production and sound for the second. An assistant in a class that is not split, such as artwork, stays there. Two people of one name have an entry each, marked `same_name`. An entry also keeps the mark `placeholder`.
 
@@ -129,7 +139,23 @@ A role from an edition that is only on other tracks than those is left out. One 
 
 **What says so.** A role's `basis` is what it rests on, as for a person. It may be another than theirs: an edition credits somebody, and only the recordings say what they played.
 
-**Order.** Under Production and sound, the highest role comes first: producer; co-producer and additional producer; mixing; engineer; mastering; other technical work; and additional, second or assistant work. Everywhere, the most tracks come next, then the plain form of the name, and then the person's keys.
+**Order.** Each of these decides where the ones before leave two people equal:
+
+- **What they did,** under two headings. Under Production and sound the highest role counts: producer; co-producer and additional producer; mixing; engineer; mastering; other technical work; and additional, second or assistant work. Under Performers it is whoever played, sang or had another part; then whoever only arranged, conducted, orchestrated or programmed; and then those of whom it is only known that they performed.
+- **The most tracks.**
+- **How well the library knows them.** The most albums by them or by a band of theirs come first. Among those without any, it is the most other albums that credit them. See "How the library knows somebody".
+- **A portrait** before none.
+- **The plain form of the name,** and then the person's keys.
+
+Those who lead go by the most tracks and then by name.
+
+### How the library knows somebody
+
+`Connections` in `crates/ritornel-catalog/src/connections.rs` counts, for everybody on a page, the albums on the wall that are by them or by a band that they belong to, and the albums whose stored documents credit them. An album is by somebody when the tags of its artist have their MusicBrainz ID, or when the release that it is matched to says so. Memberships are those that MusicBrainz told of. Thanks and other credits without a class count for nothing.
+
+Neither the album itself counts, nor any other by one of its artists. Otherwise the regular producer of a band would seem better known for each further album of that band.
+
+No column has whom a document credits, so that is kept in memory, by the revisions of the documents of each album. Reading a page after the library has changed looks at those revisions and opens only the documents that are new. The first page after a start opens those of all matched albums. The albums of an artist are found by index. With 1,000 albums of nine documents each, that takes about 0.3 seconds once, and then 5 ms, or 14 ms after the library has changed (`library_signals_cost` in `crates/ritornel-engine`, in a release build on an Apple silicon Mac).
 
 ## How credits are fetched
 
@@ -198,7 +224,7 @@ Whenever a match changes, it is looked at whether the album that is being asked 
 - **By the source, and the services' IDs.** Two sources may each say something about one release, and each has its own choice for an album. Neither table names a release of the library. A rebuild of the catalog leaves both as they are, and copies of an album share them.
 - **A release that the service has joined to another is stored under both IDs,** the one that was asked about and the one in the reply. So neither is asked about again. `arrange` wants each edition once, by the ID in the reply.
 - **The stored format is its own** (`crates/ritornel-engine/src/credit_format.rs`). It is no type that a source is read into, so those may change. A document says its `format` and its `kind`, which is `release`, beside its `body`. What nothing reads is left out: the recording of a track, how a credit spells a qualifier, and any identifier of somebody after the first. The details below are the exception. A test has the bytes of one, and whoever changes them raises `FORMAT`.
-- **Some details are kept ahead of their use, and the server reads none of them yet:** `barcode`; `media`, the format of each medium in order, `null` for one whose format the service does not state; `pictures`, each with its `address` at the service, `width`, `height` and whether it is the `primary` one; `labels`, each with its `name` and `catalogue_number`; `genres` and `styles`. MusicBrainz's reader fills in the first two, and Discogs's reader all but the barcode, with one of `media` for each line of its formats. The words are the service's. No picture is fetched. `cover_keys` in the engine looks for a cover by `barcode`, `media` and `pictures`, but the server does not call it yet (["Which cover comes first" in `docs/internals/plugins.md`](plugins.md#which-cover-comes-first)). They are stored now because each release would have to be asked for again to add them later. A document without them reads as one that has none. A release that is too large to be stored with them is stored without any of them.
+- **Some details are kept beside the credits:** `barcode`; `media`, the format of each medium in order, `null` for one whose format the service does not state; `pictures`, each with its `address` at the service, `width`, `height` and whether it is the `primary` one; `labels`, each with its `name` and `catalogue_number`; `genres` and `styles`. MusicBrainz's reader fills in the first two, and Discogs's reader all but the barcode, with one of `media` for each line of its formats. The words are the service's. Labels, genres and styles are shown (see "Reading them"). No picture is fetched. `cover_keys` in the engine looks for a cover by `barcode`, `media` and `pictures`, but the server does not call it yet (["Which cover comes first" in `docs/internals/plugins.md`](plugins.md#which-cover-comes-first)). The rest was stored ahead of its use, because each release would have to be asked for again to add it later. A document without them reads as one that has none. A release that is too large to be stored with them is stored without any of them.
 - **A choice says which of its documents is the linked release,** the one that MusicBrainz links to and that is the same album, by `"linked": true` beside its ID in `documents_json`. When none has it, no link led to the album, and all of them come from the list of a master. Only the linked one's pictures may be the album's cover.
 - **Another version of a reader or of the format has the documents fetched again.** The version in both tables is both in one number (`version_of`). The old documents stay until then, and count while they can be read. Nothing is fetched again for its age.
 - **A document that cannot be read any more is as if it had never been asked for.** It is no word that there is nothing. It is found when it is needed and asked for again, and whatever comes takes its place.
@@ -212,7 +238,7 @@ Whenever a match changes, it is looked at whether the album that is being asked 
 **What counts:**
 
 - **MusicBrainz's document,** as soon as it is there. It counts before the job has come to the album too, as when it was what the album was identified by, or with lookups off.
-- **Discogs's editions of the choice that is stored,** when it is usable: every document that it names is stored, can be read, and is not another album by what the release links to now, and each link that decided on it can be read. They count each once, by the ID that Discogs has it by now. Of a choice that is not usable nothing counts, as a part of it could turn a vote. Only the services that are asked about by this build count, whatever else is stored. A choice is stored once all of it is in, so the page is MusicBrainz's alone until then and its rows change once and not eight times. Such a page has the five studio classes and nobody else: mastering, artwork and business are about an edition, and are not filled without one (see "Classes").
+- **Discogs's editions of the choice that is stored,** when it is usable: every document that it names is stored, can be read, and is not another album by what the release links to now, and each link that decided on it can be read. They count each once, by the ID that Discogs has it by now. Of a choice that is not usable nothing counts, as a part of it could turn a vote. Only the services that are asked about by this build count, whatever else is stored. A choice is stored once all of it is in, so the page is MusicBrainz's alone until then and its rows change once and not eight times. Such a page has the five studio classes, and the work on the matched pressing. Mastering, artwork and business are about an edition, and are not filled without one (see "Classes").
 - **What was stored before,** while a new version of a reader has it fetched again, and through any failure.
 
 **How far each service is** (`crates/ritornel-contract/src/album_credits.rs`, `CreditState`) is one function of what is stored, of what each service may be asked, and of what is left to ask it (`AlbumProgress` in `apps/server/src/crediting/progress.rs`). The first line that holds is the state:
@@ -231,7 +257,9 @@ Whenever a match changes, it is looked at whether the album that is being asked 
 
 What an older reader could not find or read is so no last word while the service can be asked again. A choice that is not usable is no word at all: it is waited for, and reading the page has it made again, with what is damaged asked for. What is asked, the state and the page go by one function whether it is (`Stored::usable`). An album that is matched to one of which no release is known is `absent` at each service that is asked, as nothing leads to it there. An album without a match has no services.
 
-**The pages of a service** are those of the releases behind an entry that is shown: the editions whose vote put somebody there, and MusicBrainz's release where its credits did, or where it named a role or has them on more tracks. A service that was read and has no part in the page has none.
+**Labels, genres and styles** (`Counted::details`) are each taken from the first release that has any: MusicBrainz's, then the edition that it links to, then the others with the tracks of the album in the order that they were chosen. They are not put together, as another pressing may be on another label.
+
+**The pages of a service** are those of the releases behind an entry that is shown, or behind the labels, genres and styles: the editions whose vote put somebody there, and MusicBrainz's release where its credits did, or where it named a role or has them on more tracks. A service that was read and has no part in the page has none.
 
 **An album in view goes first.** What is left to ask about it, of each service, goes before the rest of another album's editions, once the request under way is done (["Focus" in `docs/internals/plugins.md`](plugins.md#focus)). The other album goes on afterwards. What decides is what is left to ask, and not the state: an album with a page that a new reader has yet to read again goes first too, and one that waits for its hour does not. Reading `albums.credits` puts nothing first.
 
@@ -304,8 +332,7 @@ The merge follows the rules in [`docs/HUB-SPEC.md`](https://github.com/ritornel/
 
 **What is not shown:**
 
-- **Work on one pressing,** liner notes included, is under no heading for now (9).
-- **The edition that a listener owns** has no say of its own over mastering, artwork and business (15.6). The editions vote on those as on the rest.
+- **The edition that a listener owns** has a say of its own over the work on its pressing alone, and none over mastering, artwork and business (15.6). The editions vote on those as on the rest.
 - **An entry has 50 roles** at most, and a page has a limit in size. What is left out is counted.
 
 Two identifiers that were joined by name are not given to clients as a pair.
@@ -349,9 +376,11 @@ Two identifiers that were joined by name are not given to clients as a pair.
 - An edition that credits somebody on tracks the provider could not make out has no say in which tracks they are on.
 - A band whose members nobody names has no entry under Performers once guests are on half of its tracks.
 - An act that is not known to be a group stays among the writers beside its members, until MusicBrainz was asked what it is.
-- What MusicBrainz says of an artist may come after a client has read the page. The entries change the next time that the credits are read, and no `credits` event tells of it.
+- What MusicBrainz says of an artist, their members included, may come after a client has read the page. The entries change the next time that the credits are read, and no `credits` event tells of it.
 - The two services may word one role differently, as "Writer" and "Composer". Somebody whom both credit has both.
-- The page does not single out the line-up, as nothing says who was a member when. Nor does it order people by how much of the library they are on.
+- Whoever is in a band at MusicBrainz without any dates does not lead, and is only marked as a member. Neither does anybody before MusicBrainz was asked about the album's artist.
+- A band whose first year is known only by a later edition has its members of that year lead.
+- Two people who are as well placed can change places when a portrait of one lands, or when an album comes into the library.
 - Marks are read in English only, with a few abbreviations. In another language the plain role is printed.
 - How a credit spells an instrument there, such as "second violin" for a violin, is not used.
 - A class that a source has wrong is wrong on the page too. A role that no pattern of its reader knows counts as a player's.

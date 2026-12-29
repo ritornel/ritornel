@@ -2616,7 +2616,8 @@ impl Core {
             }
             MethodId::AlbumsCredits => {
                 self.run_stored::<methods::AlbumsCredits>(external, params, |stores, params| {
-                    self.album_credits(stores, &params)
+                    let knows_lead = session.knows(album_credits::LEAD_SINCE);
+                    self.album_credits(stores, &params, knows_lead)
                 })
             }
             MethodId::ArtistsGet => {
@@ -3207,6 +3208,7 @@ impl Core {
         if let Some(presence) = &hello.presence {
             self.player_connected(stores, session, hello, presence)?;
         }
+        session.speaks(hello.contract_version);
         session.greet();
         if hello.presence.is_none()
             && let Some(peer) = session.peer()

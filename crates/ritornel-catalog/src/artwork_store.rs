@@ -35,7 +35,7 @@ pub const ARTIST: &str = "musicbrainz:artist";
 pub const DISCOGS_ARTIST: &str = "discogs:artist";
 
 /// The source that says what an artist is and links to.
-const LINKS_FROM: &str = "musicbrainz";
+pub(crate) const LINKS_FROM: &str = "musicbrainz";
 
 /// Somebody that an album credits, by one ID at a service. They are no part of the
 /// library, whether it has an artist of that ID or not.

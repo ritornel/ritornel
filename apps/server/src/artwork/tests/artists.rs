@@ -961,6 +961,37 @@ mod asking {
         rig.stop().await;
     }
 
+    /// What a version before stored of a group has no members. It stands until MusicBrainz
+    /// has said more, and nobody else is asked about again.
+    #[tokio::test]
+    async fn only_groups_are_asked_for_their_members() {
+        for (kind, asked) in [("Group", 2), ("Person", 1)] {
+            let fakes = Fakes::start();
+            fakes.is_a(json!(kind), None, None);
+            fakes.has_fanart(&[face()], &[square(900, RED)]);
+            let mut rig = started(fakes).await;
+            let before = rig.portrait(64).await;
+            assert!(before.is_some(), "{kind}");
+            rig.stop().await;
+            let db = rig.scratch.path().join("data/library.db");
+            let db = rusqlite::Connection::open(db).unwrap();
+            let older = format!(r#"{{"format":1,"kind":"{}"}}"#, kind.to_lowercase());
+            ritornel_store::cold::register(&db).unwrap();
+            let sql = "UPDATE credit_document SET document_zstd = zstd_compress(?1),
+                         reader_version = 1, asked_version = 1
+                       WHERE scheme = 'musicbrainz:artist'";
+            assert_eq!(db.execute(sql, [older]).unwrap(), 1);
+            drop(db);
+            rig.reopen(ON, "").await;
+            assert_eq!(rig.portrait(64).await, before, "{kind}");
+            rig.start();
+            rig.settled().await;
+            assert_eq!(rig.fakes.asked_about_artists()[0], asked, "{kind}");
+            assert_eq!(rig.portrait(64).await, before, "{kind}");
+            rig.stop().await;
+        }
+    }
+
     /// What the others have is known, and may be another once it is.
     #[tokio::test]
     async fn look_goes_on_while_outdated_links_are_asked_for() {

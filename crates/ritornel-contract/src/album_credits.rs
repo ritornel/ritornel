@@ -58,6 +58,9 @@ open_enum! {
         Artwork = "artwork",
         /// Whoever did the business around it.
         Business = "business",
+        /// Whoever worked on this pressing alone, such as its liner notes. Since
+        /// contract 28.
+        Pressing = "pressing",
     }
 }
 
@@ -134,6 +137,21 @@ pub struct CreditEntry {
     /// Since contract 23.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<ImageId>,
+    /// The credit that this portrait requires. Omitted without one, and where its source
+    /// asks for none. Since contract 28.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_source: Option<ArtworkSource>,
+    /// Whether somebody else whom the album credits has the same name. Left out when
+    /// nobody does. Since contract 28.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+    pub same_name: bool,
+    /// Whether they were in a band that the album is by when it came out, or may have
+    /// been, as nobody says when they were in it. Left out for anybody else. Since
+    /// contract 28.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+    pub band_member: bool,
 }
 
 /// A heading with whoever is under it.
@@ -151,10 +169,38 @@ pub struct CreditSection {
     pub entries: Vec<CreditEntry>,
 }
 
+/// A label that an album came out on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct AlbumLabel {
+    /// Its name.
+    pub name: String,
+    /// The number that it gave the album. Omitted where none is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogue_number: Option<String>,
+}
+
+/// What a service says of an album besides who made it, in its own words. Each list has
+/// each thing once, and fifty at most.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDetails {
+    /// The labels that it came out on.
+    pub labels: Vec<AlbumLabel>,
+    /// Its genres.
+    pub genres: Vec<String>,
+    /// Its styles, which say more than a genre.
+    pub styles: Vec<String>,
+}
+
 /// The result of `albums.credits`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AlbumCredits {
     /// The release that this is of: for a group, the one it is set to show.
     pub release_id: ReleaseId,
@@ -164,15 +210,26 @@ pub struct AlbumCredits {
     pub identification: Identification,
     /// The services, in the order they are asked. None without a match.
     pub providers: Vec<CreditProvider>,
-    /// The album's tracks, in the order of `albums.get`. None without sections.
+    /// The album's tracks, in the order of `albums.get`. None without entries.
     pub track_ids: Vec<TrackId>,
+    /// Whoever the album is by: its solo artist, and those who were in its band when it
+    /// came out. Each has one entry, with all that they did as performers, writers and in
+    /// production and sound, and none under those headings. Omitted when nobody is known to
+    /// be one, and for a client of an earlier contract, which has them under the headings.
+    /// Since contract 28.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<CreditEntry>>"))]
+    pub lead: Vec<CreditEntry>,
     /// The headings, in order and without empty ones.
     pub sections: Vec<CreditSection>,
-    /// How many more entries there are under these headings and the ones after
-    /// them, where the answer would have become too large.
+    /// How many more entries there are, in `lead`, under these headings and under the ones
+    /// after them, where the answer would have become too large.
     pub more_entries: u32,
-    /// The credits that the portraits in the sections require, each once, in the order
-    /// that the sections have them. A client prints them in one line. Omitted when none
+    /// What else is known of the album. Omitted when nothing is. Since contract 28.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<AlbumDetails>,
+    /// The credits that the portraits of this answer require, each once, in the order that
+    /// its entries have them. Since contract 28 each entry has its own as well. Omitted when none
     /// of their sources asks for one. Since contract 23.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtworkSource>>"))]

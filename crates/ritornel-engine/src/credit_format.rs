@@ -174,6 +174,29 @@ pub(crate) fn read_artists(body: &str) -> Option<impl Iterator<Item = source::Co
         .then(|| release.body.artists.into_iter().map(Into::into))
 }
 
+/// Read just whom a release credits with a part in it, in one pass. Thanks and the like,
+/// which a source has no class for, are none.
+pub(crate) fn read_people(body: &str) -> impl Iterator<Item = source::ExternalId> {
+    #[derive(Deserialize)]
+    struct ReleaseCredits {
+        credits: Vec<Part>,
+    }
+    #[derive(Deserialize)]
+    struct Part {
+        person: Known,
+        class: String,
+    }
+    #[derive(Deserialize)]
+    struct Known {
+        id: Option<Id>,
+    }
+    let release = serde_json::from_str::<Envelope<ReleaseCredits>>(body).ok();
+    let release = release.filter(|of| of.format == FORMAT && of.kind == RELEASE);
+    let credits = release.into_iter().flat_map(|of| of.body.credits);
+    let credits = credits.filter(|of| of.class != source::class::OTHER);
+    credits.filter_map(|of| of.person.id).map(Into::into)
+}
+
 /// Whether [`read`] takes it.
 pub(crate) fn is_readable(body: &str) -> bool {
     read(body).is_some()

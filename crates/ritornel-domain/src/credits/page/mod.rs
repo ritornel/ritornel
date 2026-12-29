@@ -2,13 +2,15 @@
 //! headings, one entry for each person, with what they did in words.
 
 mod company;
+mod lineup;
 mod roles;
 mod words;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use self::roles::{Behind, Said, Tracks, labels};
+pub use self::lineup::{BandLineup, BandMember, PersonSignals};
+use self::roles::{Behind, Said, Tier, Tracks, labels};
 use self::words::Rank;
 pub use self::words::Words;
 use super::titles::name_form;
@@ -23,6 +25,9 @@ use super::{
 pub struct Page {
     /// How many tracks the album has: M in "N of M tracks".
     pub tracks: usize,
+    /// Whoever the album is by: its solo artist, and the members of its band at the time.
+    /// Each has one entry in place of those under the first headings.
+    pub lead: Vec<Entry>,
     /// The headings that come first, without empty ones.
     pub first: Vec<Section>,
     /// The headings of less interest after them, without empty ones.
@@ -53,6 +58,8 @@ pub enum Heading {
     Artwork,
     /// Whoever did the business around it.
     Business,
+    /// Whoever worked on one pressing alone, such as its liner notes.
+    Pressing,
 }
 
 /// Somebody under a heading.
@@ -75,6 +82,9 @@ pub struct Entry {
     /// Whether all that they did is what a company does, as the studio does that an
     /// album was recorded at.
     pub is_company: bool,
+    /// Whether they were in the band whose album it is, or may have been as nobody says
+    /// when they were.
+    pub band_member: bool,
     /// The releases whose credits put them here, and told what they did.
     pub releases: BTreeSet<Identifier>,
 }
@@ -102,6 +112,26 @@ impl Entry {
     pub fn may_have_portrait(&self) -> bool {
         !self.placeholder && !self.is_company
     }
+
+    /// Adds a role, or its tracks to the role with the same words.
+    fn add(&mut self, role: EntryRole) {
+        match self.roles.iter_mut().find(|of| of.text == role.text) {
+            Some(known) => {
+                known.tracks.extend(role.tracks);
+                known.basis.extend(role.basis);
+                known.implied &= role.implied;
+            }
+            None => self.roles.push(role),
+        }
+    }
+
+    /// Takes in what they did under another heading.
+    fn join(&mut self, other: Self) {
+        other.roles.into_iter().for_each(|role| self.add(role));
+        self.tracks.extend(other.tracks);
+        self.releases.extend(other.releases);
+        self.is_company &= other.is_company;
+    }
 }
 
 impl Heading {
@@ -116,7 +146,7 @@ const SOUND: Heading = Heading::ProductionAndSound;
 /// The classes that a page shows, in the order that somebody's roles are
 /// given: the heading of each, what to call somebody of whom nobody says what
 /// they did, and where that goes in production and sound.
-const CLASSES: [(&str, Heading, &str, Rank); 8] = [
+const CLASSES: [(&str, Heading, &str, Rank); 9] = [
     ("player", Heading::Performers, "Performer", Rank::Other),
     ("writer", Heading::Writing, "Writer", Rank::Other),
     ("producer", SOUND, "Producer", Rank::Producer),
@@ -125,7 +155,18 @@ const CLASSES: [(&str, Heading, &str, Rank); 8] = [
     ("mastering", SOUND, "Mastering engineer", Rank::Mastering),
     ("artwork", Heading::Artwork, "Artwork", Rank::Other),
     ("business", Heading::Business, "Business", Rank::Other),
+    ("pressing", Heading::Pressing, "Pressing", Rank::Other),
 ];
+
+/// The people under each heading, by their keys.
+type Headings<'a> = BTreeMap<Heading, BTreeMap<&'a [Key], Placed>>;
+
+/// Somebody under a heading, with the best of what decides their place there.
+struct Placed {
+    rank: Rank,
+    tier: Tier,
+    entry: Entry,
+}
 
 /// Whether a class goes under a heading.
 pub(super) fn is_shown(class: &str) -> bool {
@@ -133,8 +174,9 @@ pub(super) fn is_shown(class: &str) -> bool {
 }
 
 /// Arranges `credits`, which [`merge`](super::merge) made from the titles and
-/// releases given here, for a page. `words` are those of the sources. An album
-/// without tracks has an empty page.
+/// releases given here, for a page. `words` are those of the sources. `lineup` says who
+/// leads the page, and `signals` how the library knows each person, by
+/// [`Credited::keys`]. An album without tracks has an empty page.
 ///
 /// Each edition is to be given once, by its identifier. The order of editions
 /// then changes nothing, nor does that of the people that one credits. The
@@ -148,17 +190,20 @@ pub fn arrange(
     editions: &[Release],
     recordings: Option<&Release>,
     words: &Words,
+    lineup: &BandLineup,
+    signals: &BTreeMap<Vec<Key>, PersonSignals>,
 ) -> Page {
     if titles.is_empty() {
         return Page {
             tracks: 0,
+            lead: Vec::new(),
             first: Vec::new(),
             later: Vec::new(),
         };
     }
     let sources = Sources::new(titles, editions, recordings);
     let mut bands: BTreeSet<&[Key]> = BTreeSet::new();
-    let mut headings: BTreeMap<Heading, BTreeMap<&[Key], (Rank, Entry)>> = BTreeMap::new();
+    let mut headings = Headings::new();
     for (class, heading, word, rank) in CLASSES {
         for of in credits.get(class).into_iter().flatten() {
             let [tracks, printed] = [&of.scope, &of.printed].map(|scope| sources.on(scope));
@@ -180,8 +225,8 @@ pub fn arrange(
             } else {
                 (heading, word.to_owned())
             };
-            let labels = labels.into_iter().map(|of| (of.role, of.rank));
-            let mut roles: Vec<(EntryRole, Rank)> = labels.collect();
+            let labels = labels.into_iter().map(|of| (of.role, of.rank, of.tier));
+            let mut roles: Vec<(EntryRole, Rank, Tier)> = labels.collect();
             if roles.is_empty() {
                 let role = EntryRole {
                     text: word,
@@ -189,23 +234,20 @@ pub fn arrange(
                     basis: BTreeSet::from([of.basis]),
                     implied: true,
                 };
-                roles.push((role, rank));
+                roles.push((role, rank, Tier::Unnamed));
             }
             let people = headings.entry(heading).or_default();
-            let (highest, entry) = people
-                .entry(&of.keys)
-                .or_insert_with(|| (Rank::Helping, entry_of(of)));
-            for (role, rank) in roles {
-                *highest = rank.min(*highest);
-                match entry.roles.iter_mut().find(|of| of.text == role.text) {
-                    Some(known) => {
-                        known.tracks.extend(role.tracks);
-                        known.basis.extend(role.basis);
-                        known.implied &= role.implied;
-                    }
-                    None => entry.roles.push(role),
-                }
+            let placed = people.entry(&of.keys).or_insert_with(|| Placed {
+                rank: Rank::Helping,
+                tier: Tier::Unnamed,
+                entry: entry_of(of, lineup),
+            });
+            for (role, rank, tier) in roles {
+                placed.rank = rank.min(placed.rank);
+                placed.tier = tier.min(placed.tier);
+                placed.entry.add(role);
             }
+            let entry = &mut placed.entry;
             entry.is_company &= is_company;
             entry.releases.extend(releases);
             entry.tracks.extend(tracks);
@@ -217,10 +259,11 @@ pub fn arrange(
     if let Some(people) = headings.get_mut(&Heading::Performers) {
         let named = people
             .iter()
-            .filter(|(keys, (_, of))| !bands.contains(*keys) && !of.placeholder && !of.is_company);
-        let named: Tracks = named.flat_map(|(_, (_, of))| of.tracks.clone()).collect();
+            .map(|(keys, of)| (keys, &of.entry))
+            .filter(|(keys, of)| !bands.contains(*keys) && !of.placeholder && !of.is_company);
+        let named: Tracks = named.flat_map(|(_, of)| of.tracks.clone()).collect();
         let all = sources.on(&Scope::Album);
-        people.retain(|keys, (_, of)| {
+        people.retain(|keys, Placed { entry: of, .. }| {
             let on = if of.tracks.is_empty() {
                 &all
             } else {
@@ -232,40 +275,74 @@ pub fn arrange(
         });
     }
 
+    let lead = take_lead(&mut headings, lineup, &bands);
+    headings.retain(|_, people| !people.is_empty());
     let sections = headings.into_iter().map(|(heading, people)| {
-        let mut people: Vec<(Rank, Entry)> = people.into_values().collect();
-        people.sort_by_cached_key(|(rank, of)| {
+        let mut people: Vec<Placed> = people.into_values().collect();
+        for Placed { entry, .. } in &mut people {
+            entry.is_company |= company::is_company_name(&entry.name, heading, has_mbid(entry));
+        }
+        people.sort_by_cached_key(|Placed { rank, tier, entry }| {
             let rank = (heading == SOUND).then_some(*rank);
-            let name = (name_form(&of.name), of.keys.clone());
-            (rank, Reverse(of.tracks.len()), name)
+            let tier = (heading == Heading::Performers).then_some(*tier);
+            let known = signals.get(&entry.keys).copied().unwrap_or_default();
+            let known = (
+                Reverse(known.artist_albums),
+                Reverse(known.credited_albums),
+                Reverse(known.has_portrait && entry.may_have_portrait()),
+            );
+            let (tracks, name) = by_tracks(entry);
+            (rank, tier, tracks, known, name)
         });
         Section {
             heading,
-            entries: people
-                .into_iter()
-                .map(|(_, mut entry)| {
-                    let has_mbid = entry
-                        .keys
-                        .iter()
-                        .any(|key| matches!(key, Key::Id(id) if id.scheme == "musicbrainz:artist"));
-                    if company::is_company_name(&entry.name, heading, has_mbid) {
-                        entry.is_company = true;
-                    }
-                    entry
-                })
-                .collect(),
+            entries: people.into_iter().map(|of| of.entry).collect(),
         }
     });
     let (first, later) = sections.partition(|of| of.heading.is_first());
     Page {
         tracks: titles.len(),
+        lead,
         first,
         later,
     }
 }
 
+/// Takes whoever leads the page from under the first headings, with all that they did
+/// there. A band never leads its own album: its members do.
+fn take_lead(headings: &mut Headings, lineup: &BandLineup, bands: &BTreeSet<&[Key]>) -> Vec<Entry> {
+    let mut lead: BTreeMap<&[Key], Entry> = BTreeMap::new();
+    for (_, people) in headings.iter_mut().filter(|(of, _)| of.is_first()) {
+        people.retain(|keys, of| {
+            let stays = bands.contains(keys) || of.entry.placeholder || !lineup.leads(keys);
+            if !stays {
+                let entry = of.entry.clone();
+                match lead.get_mut(keys) {
+                    Some(known) => known.join(entry),
+                    None => drop(lead.insert(keys, entry)),
+                }
+            }
+            stays
+        });
+    }
+    let mut lead: Vec<Entry> = lead.into_values().collect();
+    lead.sort_by_cached_key(by_tracks);
+    lead
+}
+
+/// What puts an entry before another: the most tracks, and then its name.
+fn by_tracks(of: &Entry) -> (Reverse<usize>, (Option<String>, Vec<Key>)) {
+    let name = (name_form(&of.name), of.keys.clone());
+    (Reverse(of.tracks.len()), name)
+}
+
+fn has_mbid(of: &Entry) -> bool {
+    let mut keys = of.keys.iter();
+    keys.any(|key| matches!(key, Key::Id(id) if id.scheme == "musicbrainz:artist"))
+}
+
 /// Somebody, before anything that they did.
-fn entry_of(of: &Credited) -> Entry {
+fn entry_of(of: &Credited, lineup: &BandLineup) -> Entry {
     Entry {
         keys: of.keys.clone(),
         name: of.name.clone(),
@@ -274,6 +351,7 @@ fn entry_of(of: &Credited) -> Entry {
         same_name: of.same_name,
         placeholder: of.placeholder,
         is_company: true,
+        band_member: !of.is_band && lineup.has_member(&of.keys),
         releases: BTreeSet::new(),
     }
 }

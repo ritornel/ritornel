@@ -61,7 +61,9 @@ pub use pictures::{
     Download, EmptyOffers, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureOffers,
     PictureSource,
 };
-pub use subjects::{SubjectKind, SubjectLinks, SubjectSource, is_placeholder, is_wikidata_id};
+pub use subjects::{
+    MemberLink, SubjectKind, SubjectLinks, SubjectSource, is_placeholder, is_wikidata_id,
+};
 
 /// A boxed `Send` future returned by async plugin trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

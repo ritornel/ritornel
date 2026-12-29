@@ -15,7 +15,8 @@ use ritornel_domain::identify::{Album, File, Identifier, Misfit, Policy, fit};
 use ritornel_source::{CreditDescription, Details, Edition, ExternalId, Pressing, ReleaseCredits};
 
 use crate::album_credits::identifier;
-use crate::credit_format::{FORMAT, is_readable, read, read_artists, write};
+use crate::credit_format::{FORMAT, is_readable, read, read_artists, read_people, write};
+use crate::credit_page::person_by;
 use crate::identification::candidate;
 use crate::{Error, LibraryStore};
 
@@ -110,6 +111,8 @@ pub(crate) const ARTISTS: ArtistReader = ArtistReader {
             .collect()
     },
     read_discogs: crate::artist_links::discogs_id_in,
+    people: |body| read_people(body).filter_map(|id| person_by(&id)).collect(),
+    members: crate::artist_links::members_in,
 };
 
 /// What is known of what is stored, for as many albums as are looked at.

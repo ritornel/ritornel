@@ -790,6 +790,8 @@ mod tests {
             is_placeholder: |_| false,
             read: |_| Vec::new(),
             read_discogs: |_| None,
+            people: |_| Vec::new(),
+            members: |_| Vec::new(),
         };
         ResolverHandle::start(Arc::new(store), artists)
     }
@@ -846,6 +848,8 @@ mod tests {
             is_placeholder: |_| false,
             read: |_| Vec::new(),
             read_discogs: |_| None,
+            people: |_| Vec::new(),
+            members: |_| Vec::new(),
         };
         seed(WriteScope::Arbitrary, 0);
         let resolver = ResolverHandle::start(Arc::clone(&store), artists);

@@ -22,10 +22,23 @@ impl Fakes {
     /// Has MusicBrainz credit these for the first song of the album number `n`, and
     /// Discogs those on its edition.
     fn credits(&self, n: u32, recorded: &[Said<'_>], printed: &[Said<'_>]) {
+        // Keep background album-artist requests out of the counts for people.
+        let nobody = "125ec42a-7229-4250-afc5-e057484327fe";
+        self.credits_by((nobody, "Fern Depot"), n, recorded, printed);
+    }
+
+    /// The same of an album by the artist with this ID and name.
+    fn credits_by(
+        &self,
+        (id, name): (&str, &str),
+        n: u32,
+        recorded: &[Said<'_>],
+        printed: &[Said<'_>],
+    ) {
         let first = edition(n.into(), 1);
         let mut release = described(n, &[format!("release/{first}")]);
-        // Keep background album-artist requests out of the counts for people.
-        release["artist-credit"][0]["artist"]["id"] = json!("125ec42a-7229-4250-afc5-e057484327fe");
+        release["artist-credit"] = json!([{"name": name, "artist": {"id": id, "name": name}}]);
+        release["release-group"]["artist-credit"] = release["artist-credit"].clone();
         let by = |(kind, id, name): &Said<'_>| {
             json!({"type": kind, "target-type": "artist", "direction": "backward",
                 "attributes": [], "attribute-credits": {}, "attribute-values": {},
@@ -42,6 +55,19 @@ impl Fakes {
         };
         release["extraartists"] = printed.iter().map(by).collect();
         self.discogs.release(first, &release.to_string());
+    }
+
+    /// Has MusicBrainz say that this is a group with these members, each since a year where
+    /// it knows one.
+    fn has_members(&self, band: &str, members: &[(&str, Option<&str>)]) {
+        let member = |(id, begin): &(&str, Option<&str>)| {
+            json!({"type": "member of band", "target-type": "artist", "direction": "backward",
+                "begin": begin, "end": null, "ended": false, "attributes": [],
+                "artist": {"id": id, "name": "A Member"}})
+        };
+        let relations: Vec<_> = members.iter().map(member).collect();
+        let band_said = json!({"id": band, "type": "Group", "relations": relations});
+        self.musicbrainz.reply(band, 200, &band_said.to_string());
     }
 
     /// Has Wikimedia Commons answer `P31` (instance of) for `entity` with this class Q-ID.
@@ -1302,5 +1328,124 @@ async fn rejected_candidates_drop_with_distinct_outcomes() {
     // Re-reading does not retry the 404 artist or any dropped offer.
     rig.read_through(1).await;
     assert_eq!(rig.fakes.asked_about_people().0, asked);
+    rig.stop().await;
+}
+
+/// Whoever leads, with whether they are a member of the band.
+fn lead(credits: &Value) -> Vec<(&str, bool)> {
+    let lead = credits["lead"].as_array().into_iter().flatten();
+    lead.map(|of| (of["name"].as_str().unwrap(), of["bandMember"] == true))
+        .collect()
+}
+
+/// A song that Wren wrote and plays on and Bram plays on, by a band that MusicBrainz has
+/// told of. Only Wren is known to have been in it by then.
+async fn by_a_band() -> Rig {
+    let fakes = Fakes::start();
+    let recorded = [
+        ("performer", WREN, "Wren Calloway"),
+        ("writer", WREN, "Wren Calloway"),
+        ("performer", BRAM, "Bram Ostler"),
+    ];
+    fakes.credits_by((ARTIST, "Fern Depot"), 1, &recorded, &[]);
+    fakes.has_members(ARTIST, &[(WREN, Some("1980")), (BRAM, None)]);
+    let rig = Rig::started(1, fakes);
+    rig.settled().await;
+    rig
+}
+
+#[tokio::test]
+async fn members_at_the_time_lead_the_page() {
+    let mut rig = by_a_band().await;
+    let credits = rig.credits(1);
+    assert_eq!(lead(&credits), [("Wren Calloway", true)]);
+    let roles = credits["lead"][0]["roles"].as_array().unwrap().iter();
+    let roles: Vec<_> = roles.map(|of| of["text"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["Performer", "Writer"]);
+    // Nobody says when he was in it, so he is marked and stays where he was.
+    assert_eq!(credited(&credits), [("Bram Ostler", false)]);
+    assert_eq!(credits["sections"][0]["entries"][0]["bandMember"], true);
+    rig.stop().await;
+}
+
+/// It would show an album without its band, as it does not know of `lead`.
+#[tokio::test]
+async fn client_of_an_earlier_contract_has_the_lead_under_the_headings() {
+    let mut rig = by_a_band().await;
+    for (version, leads) in [(27, false), (28, true)] {
+        let hello = json!({"name": "a client", "version": "1", "kind": "desktop",
+            "contractVersion": version, "minContractVersion": 25});
+        rig.call("server.hello", hello);
+        let credits = rig.credits(1);
+        assert_eq!(credits.get("lead").is_some(), leads, "{version}");
+        let sections = credits["sections"].as_array().unwrap().iter();
+        let headings: Vec<_> = sections.map(|of| of["heading"].as_str().unwrap()).collect();
+        let expected = match leads {
+            true => vec!["performers"],
+            false => vec!["performers", "writing"],
+        };
+        assert_eq!(headings, expected, "{version}");
+        assert_eq!(
+            credited(&credits).len(),
+            if leads { 1 } else { 3 },
+            "{version}"
+        );
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn solo_artist_leads_their_album() {
+    let fakes = Fakes::start();
+    let recorded = [
+        ("writer", ARTIST, "Wren Calloway"),
+        ("performer", BRAM, "Bram Ostler"),
+    ];
+    fakes.credits_by((ARTIST, "Fern Depot"), 1, &recorded, &[]);
+    fakes.is_a(json!("Person"), None, None);
+    let mut rig = Rig::started(1, fakes);
+    rig.settled().await;
+    let credits = rig.credits(1);
+    assert_eq!(lead(&credits), [("Wren Calloway", false)]);
+    assert_eq!(credited(&credits), [("Bram Ostler", false)]);
+    rig.stop().await;
+}
+
+/// People on as many tracks go by how much else of the library they are on.
+#[tokio::test]
+async fn library_decides_between_equals() {
+    const COLE: &str = "0000000d-0000-4000-8000-000000000000";
+    const DORA: &str = "0000000e-0000-4000-8000-000000000000";
+    const EDDA: &str = "0000000f-0000-4000-8000-000000000000";
+    let fakes = Fakes::start();
+    let everybody = [
+        ("performer", BRAM, "Ada"),
+        ("performer", COLE, "Bo"),
+        ("performer", DORA, "Cy"),
+        ("performer", EDDA, "Di"),
+    ];
+    // Each is by somebody else, or none of them would count.
+    let acts = [1, 2, 3].map(|n| (release_id(800 + n), format!("Act {n}")));
+    let by = |n: usize| (&*acts[n - 1].0, &*acts[n - 1].1);
+    fakes.credits_by(by(1), 1, &everybody, &[]);
+    // Cy is credited on another album, and Di is in the band of one.
+    fakes.credits_by(by(2), 2, &[("performer", DORA, "Cy")], &[]);
+    // Bo is only mentioned on a third, which is no part in it.
+    fakes.credits_by(by(3), 3, &[("mystery", COLE, "Bo")], &[]);
+    fakes.has_members(ARTIST, &[(EDDA, None)]);
+    let mut rig = Rig::over(fakes, ON, "", |music| {
+        write_by(music, "Low Tide", "Moss Arcade", Some(ARTIST));
+        for n in 1..=3 {
+            let (album, (_, act)) = (format!("Album {n}"), &acts[n as usize - 1]);
+            crate::identifying::tests::write_tagged_by(music, &album, &release_id(n), act);
+        }
+    });
+    rig.start();
+    rig.settled().await;
+    let names = |credits: &Value| -> Vec<String> {
+        let credited = credited(credits).into_iter();
+        credited.map(|(name, _)| name.to_owned()).collect()
+    };
+    assert_eq!(names(&rig.credits(1)), ["Di", "Cy", "Ada", "Bo"]);
     rig.stop().await;
 }

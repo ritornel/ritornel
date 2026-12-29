@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 27;
+export const CONTRACT_VERSION = 28;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 25;
@@ -565,21 +565,33 @@ export type AlbumCredits = {
    */
   providers: Array<CreditProvider>,
   /**
-   * The album's tracks, in the order of `albums.get`. None without sections.
+   * The album's tracks, in the order of `albums.get`. None without entries.
    */
   trackIds: Array<`track_${string}`>,
+  /**
+   * Whoever the album is by: its solo artist, and those who were in its band when it
+   * came out. Each has one entry, with all that they did as performers, writers and in
+   * production and sound, and none under those headings. Omitted when nobody is known to
+   * be one, and for a client of an earlier contract, which has them under the headings.
+   * Since contract 28.
+   */
+  lead?: Array<CreditEntry>,
   /**
    * The headings, in order and without empty ones.
    */
   sections: Array<CreditSection>,
   /**
-   * How many more entries there are under these headings and the ones after
-   * them, where the answer would have become too large.
+   * How many more entries there are, in `lead`, under these headings and under the ones
+   * after them, where the answer would have become too large.
    */
   moreEntries: number,
   /**
-   * The credits that the portraits in the sections require, each once, in the order
-   * that the sections have them. A client prints them in one line. Omitted when none
+   * What else is known of the album. Omitted when nothing is. Since contract 28.
+   */
+  details?: AlbumDetails,
+  /**
+   * The credits that the portraits of this answer require, each once, in the order that
+   * its entries have them. Since contract 28 each entry has its own as well. Omitted when none
    * of their sources asks for one. Since contract 23.
    */
   portraitSources?: Array<ArtworkSource>,
@@ -587,6 +599,25 @@ export type AlbumCredits = {
    * The library revision this was read at.
    */
   libraryRevision: number,
+};
+
+/**
+ * What a service says of an album besides who made it, in its own words. Each list has
+ * each thing once, and fifty at most.
+ */
+export type AlbumDetails = {
+  /**
+   * The labels that it came out on.
+   */
+  labels: Array<AlbumLabel>,
+  /**
+   * Its genres.
+   */
+  genres: Array<string>,
+  /**
+   * Its styles, which say more than a genre.
+   */
+  styles: Array<string>,
 };
 
 /**
@@ -612,6 +643,20 @@ export type AlbumGetParams = {
    * set to show, or one release.
    */
   ref: AlbumRef,
+};
+
+/**
+ * A label that an album came out on.
+ */
+export type AlbumLabel = {
+  /**
+   * Its name.
+   */
+  name: string,
+  /**
+   * The number that it gave the album. Omitted where none is known.
+   */
+  catalogueNumber?: string,
 };
 
 /**
@@ -2519,13 +2564,29 @@ export type CreditEntry = {
    * Since contract 23.
    */
   imageId?: `image_${string}`,
+  /**
+   * The credit that this portrait requires. Omitted without one, and where its source
+   * asks for none. Since contract 28.
+   */
+  portraitSource?: ArtworkSource,
+  /**
+   * Whether somebody else whom the album credits has the same name. Left out when
+   * nobody does. Since contract 28.
+   */
+  sameName?: boolean,
+  /**
+   * Whether they were in a band that the album is by when it came out, or may have
+   * been, as nobody says when they were in it. Left out for anybody else. Since
+   * contract 28.
+   */
+  bandMember?: boolean,
 };
 
 /**
  * What the people of a [`CreditSection`] are under, in the order that a
  * page has them.
  */
-export type CreditHeading = "performers" | "writing" | "production_and_sound" | "assistants" | "artwork" | "business" | (string & {});
+export type CreditHeading = "performers" | "writing" | "production_and_sound" | "assistants" | "artwork" | "business" | "pressing" | (string & {});
 
 /**
  * A page at a service that credits are from.
@@ -15477,7 +15538,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listsByVersion: Record<number, ListSupport[]> = {"25":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"26":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"27":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
+const listsByVersion: Record<number, ListSupport[]> = {"25":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"26":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"27":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"28":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 

@@ -265,13 +265,16 @@ pub struct LinkFacts {
     pub is_whole: bool,
     /// Whether they are neither a person nor a group, and so have no portrait.
     pub is_nobody: bool,
+    /// Whether they are a group of which it was stored before its members were kept.
+    pub lacks_members: bool,
 }
 
 impl LinkFacts {
     /// Whether that is to be asked, for the first time or once more.
     pub fn is_due(&self, policy: &ArtworkPolicy, now_ms: i64) -> bool {
         let is_outdated = |at| !self.is_whole && policy.is_outdated(at, now_ms);
-        self.provider.is_some() && self.asked_at_ms.is_none_or(is_outdated)
+        let is_due = self.lacks_members || self.asked_at_ms.is_none_or(is_outdated);
+        self.provider.is_some() && is_due
     }
 }
 
@@ -371,6 +374,8 @@ impl PictureFacts {
             }
             // They may be linked by now to who has a picture of them.
             NextStep::Done(None) => learn(),
+            // Their members are asked for once nothing else is wanted of them.
+            NextStep::Done(Some(_)) if self.links.lacks_members => learn(),
             NextStep::Done(Some(_)) | NextStep::Wait => None,
         }
     }

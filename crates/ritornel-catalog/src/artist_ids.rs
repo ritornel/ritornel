@@ -8,7 +8,7 @@ pub use ritornel_domain::library::CreditedArtist;
 use ritornel_domain::normalize::normalize;
 use rusqlite::Connection;
 
-use crate::artwork_store::ARTIST;
+use crate::artwork_store::{ARTIST, PersonId};
 use crate::credit_store::{matches, unpacked};
 use crate::match_row::cover_match;
 use crate::{Error, Id, SuggestedCovers};
@@ -27,6 +27,11 @@ pub struct ArtistReader {
     pub read: fn(&str) -> Vec<CreditedArtist>,
     /// The verified Discogs artist number stored inside an artist-links document.
     pub read_discogs: fn(&str) -> Option<u64>,
+    /// Whoever a document about a release credits with a part in it.
+    pub people: fn(&str) -> Vec<PersonId>,
+    /// The MusicBrainz IDs of those who belong or belonged to a group, from its
+    /// artist-links document. Guests are not among them.
+    pub members: fn(&str) -> Vec<String>,
 }
 
 fn identifier(value: String) -> Identifier {

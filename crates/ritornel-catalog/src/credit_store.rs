@@ -7,6 +7,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ritornel_contract::{AlbumRef, Identification, IdentificationOutcome};
+use ritornel_domain::credits::PersonSignals;
 use ritornel_domain::identify::{Identifier, Summary};
 use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions, small_own_cover};
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -17,6 +18,7 @@ use crate::artwork_store::{
     ARTIST, CoverMatch, PersonId, PersonPortraits, StoredLinks, artist_links, hide_person,
     person_portraits,
 };
+use crate::connections::Connections;
 use crate::identification::{Releases, public_id};
 use crate::identification_store::{StoredDecision, decision_about};
 use crate::library_store::Write;
@@ -191,6 +193,8 @@ pub struct CreditEvidence {
     pub tracks: Vec<(Id, Option<String>)>,
     /// Which album it is, as a page of `identification.list` has it.
     pub identification: Identification,
+    /// The year that the album first came out, by its files.
+    pub first_year: Option<i32>,
     /// What there is by its match, if one is in force.
     pub matched: Option<MatchEvidence>,
     /// The library revision that this was read at.
@@ -323,7 +327,7 @@ pub(crate) fn cover_matches(
 
 /// The choices for one match, by source, each with the library revision that it
 /// was stored at.
-type Choices = BTreeMap<String, (Choice, i64)>;
+pub(crate) type Choices = BTreeMap<String, (Choice, i64)>;
 
 /// The columns that `choice` reads.
 const CHOICE: &str = "source, documents_json, basis, rev";
@@ -336,6 +340,25 @@ fn choice(row: &Row<'_>) -> rusqlite::Result<Option<(String, (Choice, i64))>> {
         return Ok(None);
     };
     Ok(Some((row.get("source")?, (choice, row.get("rev")?))))
+}
+
+/// The choices that are stored, by match.
+pub(crate) fn stored_choices(
+    connection: &Connection,
+) -> Result<BTreeMap<Identifier, Choices>, Error> {
+    let stored = rows(
+        connection,
+        &format!("SELECT match_scheme, match_value, {CHOICE} FROM credit_album"),
+        |row| {
+            let (scheme, value) = (row.get("match_scheme")?, row.get("match_value")?);
+            Ok((Identifier { scheme, value }, choice(row)?))
+        },
+    )?;
+    let mut choices: BTreeMap<_, Choices> = BTreeMap::new();
+    for (to, choice) in stored {
+        choices.entry(to).or_default().extend(choice);
+    }
+    Ok(choices)
 }
 
 /// The columns that `asked` reads.
@@ -367,6 +390,7 @@ fn asked(row: &Row<'_>) -> rusqlite::Result<Asked> {
 pub struct CreditsSnapshot<'a> {
     connection: &'a Connection,
     artists: ArtistReader,
+    connections: &'a Connections,
 }
 
 impl CreditsSnapshot<'_> {
@@ -408,7 +432,14 @@ impl CreditsSnapshot<'_> {
             }
         };
         let (library_revision, _) = list_catalog_revisions(connection)?;
+        let first_year = connection
+            .prepare_cached(
+                "SELECT g.display_first_year FROM release r
+                 JOIN release_group g ON g.id = r.release_group_id WHERE r.id = ?1",
+            )?
+            .query_row([release], |row| row.get("display_first_year"))?;
         Ok(Some(CreditEvidence {
+            first_year,
             release: row.release_id.into(),
             tracks: tracks_of(connection, release)?
                 .into_iter()
@@ -435,6 +466,18 @@ impl CreditsSnapshot<'_> {
     ) -> Result<PersonPortraits, Error> {
         person_portraits(self.connection, self.artists, people, may_have)
     }
+
+    /// How well the rest of the library knows each of these people, who may go by several
+    /// IDs, in the same order. Neither the album of `release` counts, nor any other by one
+    /// of its artists.
+    pub fn signals(
+        &self,
+        release: Id,
+        people: &[BTreeSet<PersonId>],
+    ) -> Result<Vec<PersonSignals>, Error> {
+        let known = self.connections;
+        known.of(self.connection, self.artists, release, people)
+    }
 }
 
 impl Catalog {
@@ -444,18 +487,7 @@ impl Catalog {
         self.read_snapshot(|connection| {
             let mut matches = matches(connection)?;
             let mut held = held_parts(connection, stands, |_| true)?;
-            let stored = rows(
-                connection,
-                &format!("SELECT match_scheme, match_value, {CHOICE} FROM credit_album"),
-                |row| {
-                    let (scheme, value) = (row.get(0)?, row.get(1)?);
-                    Ok((Identifier { scheme, value }, choice(row)?))
-                },
-            )?;
-            let mut choices: BTreeMap<_, Choices> = BTreeMap::new();
-            for (to, choice) in stored {
-                choices.entry(to).or_default().extend(choice);
-            }
+            let mut choices = stored_choices(connection)?;
             let documents = rows(
                 connection,
                 &format!("SELECT source, scheme, value, {ASKED} FROM credit_document"),
@@ -525,6 +557,7 @@ impl Catalog {
             work(&CreditsSnapshot {
                 connection,
                 artists,
+                connections: &self.connections,
             })
         })
     }
@@ -745,6 +778,19 @@ pub(crate) fn unpacked(packed: Vec<u8>) -> String {
     let text = cold::decode(&packed).ok();
     let text = text.and_then(|text| String::from_utf8(text).ok());
     text.unwrap_or_default()
+}
+
+/// The text of a document that was found, or none.
+pub(crate) fn document_text(connection: &Connection, of: &Subject) -> Result<String, Error> {
+    let packed = connection
+        .prepare_cached(
+            "SELECT document_zstd FROM credit_document
+             WHERE source = ?1 AND scheme = ?2 AND value = ?3 AND outcome = 'found'",
+        )?
+        .query_row((&of.source, &of.id.scheme, &of.id.value), |row| {
+            row.get("document_zstd")
+        });
+    Ok(packed.optional()?.map(unpacked).unwrap_or_default())
 }
 
 /// An album with the choices that were made for it, by the documents that there

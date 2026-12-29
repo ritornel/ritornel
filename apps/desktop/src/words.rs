@@ -327,6 +327,7 @@ pub(crate) mod credits {
             CreditHeading::Assistants => "Assistants",
             CreditHeading::Artwork => "Artwork",
             CreditHeading::Business => "Business",
+            CreditHeading::Pressing => "This pressing",
             CreditHeading::Unrecognized(_) => return None,
         })
     }
@@ -964,6 +965,9 @@ mod credit_tests {
             roles: roles.iter().map(role).collect(),
             more_roles: more,
             image_id: None,
+            portrait_source: None,
+            same_name: false,
+            band_member: false,
         }
     }
 
