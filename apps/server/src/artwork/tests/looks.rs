@@ -1,5 +1,7 @@
 //! A listener has every service asked about the covers of one album.
 
+use ritornel_contract::{ArtworkKeyState, ArtworkSubject};
+
 use super::*;
 
 fn states(offers: &Value) -> Vec<String> {
@@ -7,6 +9,46 @@ fn states(offers: &Value) -> Vec<String> {
     let text = |of: &Value| of.as_str().unwrap().to_owned();
     keys.map(|key| format!("{} {}", text(&key["askedBy"]), text(&key["state"])))
         .collect()
+}
+
+/// The last download finishes after the chooser reads the pending offer but before
+/// it reports how far the service is.
+#[tokio::test]
+async fn pending_picture_still_shows_as_asking() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    fakes.has_fronts(&format!("release/{}", release_id(1)), &[("1", RED)]);
+    fakes.has_fronts(&format!("release-group/{}", group_id(1)), &[]);
+    let held = fakes.archive.hold("1-1200.jpg");
+    let mut rig = matched(1, fakes).await;
+    assert!(rig.look(1));
+    rig.start();
+    until("pending offer", || rig.chooser(1)["tiles"][0].is_object()).await;
+
+    let album = rig.page(1).tile.album;
+    let subject = ArtworkSubject::AlbumCover { album };
+    let read = rig.core.run_in_flight(move |core| {
+        core.with_library(|server, library| {
+            let choices = || {
+                let choices = library.artwork_choices(subject);
+                drop(held);
+                let count = core.artwork().looks();
+                let over = until("look finished", || *count.borrow() == 0);
+                tokio::runtime::Handle::current().block_on(over);
+                choices
+            };
+            chooser::read(core, server, library, choices)
+                .unwrap()
+                .unwrap()
+        })
+    });
+    let earlier = read.await.unwrap().unwrap();
+    let later = rig.chooser(1);
+    rig.stop().await;
+    assert!(earlier.tiles.tiles[0].picture.is_none());
+    assert_eq!(earlier.keys[0].2, ArtworkKeyState::Asking);
+    assert!(later["tiles"][0]["imageId"].is_string());
+    assert_eq!(states(&later)[0], "release there");
 }
 
 /// The background task never asks about it, and nothing but the chooser hears of it.
