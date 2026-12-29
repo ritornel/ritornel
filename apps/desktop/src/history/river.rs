@@ -18,8 +18,8 @@ use gpui::{
 
 use super::HistoryWhen;
 use super::flow::{
-    CalendarStream, Month, Poured, RiverPalette, SHORT_MONTHS, Seam, Shape, Spread, lerp, mix_rgba,
-    ramp, short_count,
+    CalendarStream, Month, Poured, RiverPalette, SHORT_MONTHS, Shape, Spread, lerp, mix_rgba, ramp,
+    short_count,
 };
 use crate::library_header::DISPLAY_FONT;
 use crate::theme;
@@ -32,6 +32,8 @@ pub(crate) const RIVER_HEIGHT: f32 = 132.;
 pub(crate) const AXIS_HEIGHT: f32 = 42.;
 /// Gap between bands so neighbouring layers separate cleanly.
 const GAP: f32 = 0.65;
+/// How visible the other years stay while one is open.
+const DIM: f32 = 0.44;
 
 const LABEL_SIZE: f32 = 12.5;
 const LABEL_LINE: f32 = 16.;
@@ -51,10 +53,6 @@ type OnHover = Rc<dyn Fn(&Option<RiverHover>, &mut Window, &mut App)>;
 
 /// Per-page cache of poured geometry and paths; a move rebuilds only the paths.
 pub(crate) type RiverCache = Rc<RefCell<Option<CachedRiver>>>;
-
-pub(crate) fn river_cache() -> RiverCache {
-    Rc::new(RefCell::new(None))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GeometryKey {
@@ -126,7 +124,7 @@ pub(crate) fn river(
         on_pick: None,
         on_hover: None,
         bounds_out: None,
-        cache: None,
+        cache: RiverCache::default(),
     }
 }
 
@@ -141,17 +139,7 @@ pub(crate) struct River {
     on_pick: Option<OnPick>,
     on_hover: Option<OnHover>,
     bounds_out: Option<Rc<Cell<Bounds<Pixels>>>>,
-    cache: Option<RiverCache>,
-}
-
-impl std::fmt::Debug for River {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("River")
-            .field("column", &self.column)
-            .field("open", &self.open)
-            .field("selected_year", &self.selected_year)
-            .finish_non_exhaustive()
-    }
+    cache: RiverCache,
 }
 
 impl River {
@@ -190,7 +178,7 @@ impl River {
     }
 
     pub(crate) fn cache(mut self, cache: RiverCache) -> Self {
-        self.cache = Some(cache);
+        self.cache = cache;
         self
     }
 
@@ -241,15 +229,14 @@ impl River {
             .get(band)
             .copied()
             .unwrap_or(self.palette.ground);
-        let visibility = lerp(1., self.palette.dim, dim_amount);
+        let visibility = lerp(1., DIM, dim_amount);
         mix_rgba(self.palette.ground, base, visibility)
     }
 
     fn paths(&self, poured: &Poured) -> (Painted, Vec<Rgba>) {
-        let seam = Seam { gap: GAP };
         let count = self.calendar.flow.bands();
         let steps = poured.xs.len();
-        let bed_alpha = lerp(1., self.palette.dim, self.open);
+        let bed_alpha = lerp(1., DIM, self.open);
         let bed = poured.whole(0.6).map(|path| {
             let c = Rgba {
                 a: self.palette.seam_bed.a * bed_alpha,
@@ -263,7 +250,7 @@ impl River {
                 let band_idx = count.saturating_sub(1 + at);
                 let color = self.band_color(band_idx, self.open);
                 frost_colors.push(color);
-                Some((poured.outline(at, 0..steps, seam)?, color))
+                Some((poured.outline(at, 0..steps, GAP)?, color))
             })
             .collect();
         let column = if self.open > 0.01 {
@@ -273,7 +260,7 @@ impl River {
             let open_bands = (0..count).filter_map(|at| {
                 let band_idx = count.saturating_sub(1 + at);
                 let color = self.band_color(band_idx, 0.);
-                Some((poured.outline(at, near.clone(), seam)?, color))
+                Some((poured.outline(at, near.clone(), GAP)?, color))
             });
             open_bed.into_iter().chain(open_bands).collect()
         } else {
@@ -597,12 +584,6 @@ pub(crate) struct Laid {
     hitbox: Hitbox,
 }
 
-impl std::fmt::Debug for Laid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Laid").finish_non_exhaustive()
-    }
-}
-
 impl Element for River {
     type RequestLayoutState = ();
     type PrepaintState = Laid;
@@ -648,67 +629,38 @@ impl Element for River {
             f32::from(bounds.origin.y).to_bits(),
         );
         let key = self.geometry_key(width);
-        let (painted, spread, poured_at, frost_colors, mut words) = if let Some(cache) = &self.cache
-        {
-            let mut slot = cache.borrow_mut();
-            let same_geom = slot
-                .as_ref()
-                .is_some_and(|c| c.matches(&self.calendar, &self.palette, key));
-            if !same_geom {
-                let shape = self.shape(width);
-                let poured_local = self.calendar.flow.pour(&shape);
-                let spread = self.calendar.flow.spread(&shape);
-                let axis = self.measure_axis(&spread, window);
-                let poured_at = Rc::new(poured_local.clone().at(bounds.origin));
-                let (painted, frost_colors) = self.paths(&poured_at);
-                let entry = slot.insert(CachedRiver {
-                    key,
-                    stream: Arc::clone(&self.calendar),
-                    palette: self.palette.clone(),
-                    poured_local,
-                    spread,
-                    frost_colors: Rc::new(frost_colors),
-                    axis,
-                    painted_origin: origin_bits,
-                    painted,
-                    poured_at,
-                });
-                let words = self.place_axis(&entry.axis);
-                (
-                    entry.painted.clone(),
-                    entry.spread,
-                    Rc::clone(&entry.poured_at),
-                    Rc::clone(&entry.frost_colors),
-                    words,
-                )
-            } else if let Some(cached) = slot.as_mut() {
-                if cached.painted_origin != origin_bits {
-                    let poured_at = Rc::new(cached.poured_local.clone().at(bounds.origin));
-                    let (painted, _) = self.paths(&poured_at);
-                    cached.painted_origin = origin_bits;
-                    cached.painted = painted;
-                    cached.poured_at = poured_at;
-                }
-                let words = self.place_axis(&cached.axis);
-                (
-                    cached.painted.clone(),
-                    cached.spread,
-                    Rc::clone(&cached.poured_at),
-                    Rc::clone(&cached.frost_colors),
-                    words,
-                )
-            } else {
-                unreachable!("same_geom is only true when slot is Some")
-            }
-        } else {
+        let mut slot = self.cache.borrow_mut();
+        slot.take_if(|cached| !cached.matches(&self.calendar, &self.palette, key));
+        let cached = slot.get_or_insert_with(|| {
             let shape = self.shape(width);
-            let poured = Rc::new(self.calendar.flow.pour(&shape).at(bounds.origin));
+            let poured_local = self.calendar.flow.pour(&shape);
             let spread = self.calendar.flow.spread(&shape);
-            let (painted, frost_colors) = self.paths(&poured);
             let axis = self.measure_axis(&spread, window);
-            let words = self.place_axis(&axis);
-            (painted, spread, poured, Rc::new(frost_colors), words)
-        };
+            let poured_at = Rc::new(poured_local.clone().at(bounds.origin));
+            let (painted, frost_colors) = self.paths(&poured_at);
+            CachedRiver {
+                key,
+                stream: Arc::clone(&self.calendar),
+                palette: self.palette.clone(),
+                poured_local,
+                spread,
+                frost_colors: Rc::new(frost_colors),
+                axis,
+                painted_origin: origin_bits,
+                painted,
+                poured_at,
+            }
+        });
+        if cached.painted_origin != origin_bits {
+            cached.poured_at = Rc::new(cached.poured_local.clone().at(bounds.origin));
+            cached.painted = self.paths(&cached.poured_at).0;
+            cached.painted_origin = origin_bits;
+        }
+        let mut words = self.place_axis(&cached.axis);
+        let (painted, spread) = (cached.painted.clone(), cached.spread);
+        let poured_at = Rc::clone(&cached.poured_at);
+        let frost_colors = Rc::clone(&cached.frost_colors);
+        drop(slot);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         if crate::frost::wanted() {
             let stream_bounds =
@@ -1015,7 +967,7 @@ mod tests {
             }
         }
 
-        let cache = river_cache();
+        let cache = RiverCache::default();
         let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
         let (view, cx) = cx.add_window_view(|_, _| Host {
             cal: gap_calendar(),
@@ -1079,7 +1031,7 @@ mod tests {
         assert!(poured_again());
 
         view.update(cx, |host, cx| {
-            host.palette.dim = 0.5;
+            host.palette.chart.a = 0.5;
             cx.notify();
         });
         assert!(cx.refresh().is_ok());

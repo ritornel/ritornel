@@ -4123,9 +4123,8 @@ fn finder_maps_canonical_ids_and_widens_empty_year_to_all_time(cx: &mut gpui::Te
 
     events.lock().unwrap().clear();
     let chosen_artist_sub = chosen_artist.subject.clone();
-    page.update(cx, |p, cx| {
-        p.choose_what(HistoryWhat::Subject(Arc::new(chosen_artist)), true, cx);
-    });
+    // Enter picks the first of the two.
+    page.update_in(cx, |p, window, cx| p.finder_enter(window, cx));
     wait_for(cx, "lifetime span stored before empty year settles", |cx| {
         page.read_with(cx, |p, _| p.find_subject_span(&chosen_artist_sub).is_some())
     });

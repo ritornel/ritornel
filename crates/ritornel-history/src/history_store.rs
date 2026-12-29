@@ -1340,7 +1340,7 @@ pub(crate) fn rederive_new(
     let around = around(write.connection(), observations)?;
     // A play that moves to another recording can take its love with it.
     let (touched, search_changed) =
-        rederive_around(write.connection(), write.rev(), &around, rule)?;
+        rederive_around(write.connection(), write.rev(), &around, rule, true)?;
     write.touch(touched);
     if search_changed {
         write.invalidate_search();
@@ -1388,15 +1388,6 @@ pub(crate) fn around(
 /// derives theirs again by `rule`. It returns what the totals changed of what
 /// recordings show: their plays, and a love or rating a play moved.
 pub(crate) fn rederive_around(
-    connection: &Connection,
-    rev: i64,
-    around: &BTreeSet<i64>,
-    rule: PlayRule,
-) -> Result<(InvalidationSet, bool), Error> {
-    rederive_around_sync(connection, rev, around, rule, true)
-}
-
-pub(crate) fn rederive_around_sync(
     connection: &Connection,
     rev: i64,
     around: &BTreeSet<i64>,
@@ -1580,12 +1571,7 @@ pub(crate) fn derived_where(
 /// Builds a SQL `WHERE` predicate and parameter list for a window target.
 /// Filters observations of an endpoint, optional source item, and half-open
 /// time bounds. Empty clauses are omitted so SQLite uses endpoint/time indexes.
-fn window_where(
-    window: Window,
-    from_col: &str,
-    to_col: &str,
-) -> (String, Vec<rusqlite::types::Value>) {
-    use rusqlite::types::Value;
+fn window_where(window: Window, from_col: &str, to_col: &str) -> (String, Vec<Value>) {
     let mut clauses = vec!["o.endpoint_id = ?".to_owned()];
     let mut params = vec![Value::Integer(window.endpoint.raw())];
     if let Some(item) = window.source_item {
@@ -1810,9 +1796,7 @@ fn revoke_by(
         &[correction],
     )?;
     let affected = correction_affected_observations(connection, correction)?;
-    if !affected.is_empty() {
-        rederive(write, &affected, rule)?;
-    }
+    rederive(write, &affected, rule)?;
     Ok(key)
 }
 
@@ -2299,7 +2283,7 @@ fn ingest(
     )?;
     let observation = connection.last_insert_rowid();
     rederive_new(write, &BTreeSet::from([observation]), rule)?;
-    crate::delivery_store::reconcile_late_listen(write, observation, rule)?;
+    crate::delivery_store::reconcile_late_listens(write, &[observation], rule)?;
     Ok(Ingested::Stored(write.rev()))
 }
 
@@ -2698,16 +2682,7 @@ impl crate::History<'_> {
 
     /// As [`ingest`](Self::ingest), for `client`, checking `cancel` inside
     /// `BEGIN IMMEDIATE` before any mutation.
-    pub fn ingest_guarded(
-        &self,
-        observations: Observations<'_>,
-        client: Option<Client>,
-        cancel: crate::JobCancel,
-    ) -> Result<IngestOutcome, Error> {
-        self.ingest_with(observations, client, Some(cancel))
-    }
-
-    fn ingest_with(
+    pub fn ingest_with(
         &self,
         observations: Observations<'_>,
         client: Option<Client>,
@@ -3389,9 +3364,7 @@ impl crate::History<'_> {
             if let Some(window) = window_row {
                 affected.extend(window_observations(connection, window)?);
             }
-            if !affected.is_empty() {
-                rederive(write, &affected, PlayRule::CURRENT)?;
-            }
+            rederive(write, &affected, PlayRule::CURRENT)?;
             Ok(serde_json::to_string(&correction_key.to_string())?)
         })?;
         let key: String = serde_json::from_str(&written.result_json)?;

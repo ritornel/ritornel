@@ -153,13 +153,6 @@ impl Gate {
         active
     }
 
-    /// For a test: whether nothing is under way or waits for its turn.
-    #[cfg(any(test, feature = "fake"))]
-    pub fn is_idle(&self) -> bool {
-        let schedule = self.schedule.borrow();
-        schedule.running.is_empty() && schedule.waiting.is_empty()
-    }
-
     /// Until when no search is sent, though anything else may be.
     pub fn search_rests_until(&self) -> Option<Instant> {
         let until = self.schedule.borrow().search.until;

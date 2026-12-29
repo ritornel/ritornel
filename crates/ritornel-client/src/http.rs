@@ -97,8 +97,9 @@ impl Connection {
         self.sender.is_closed()
     }
 
-    /// Sends `GET <path>` as [`get_media`] does, and reads an answer of up to
-    /// `max_bytes`.
+    /// Sends `GET <path>` as [`get`] does, and reads an answer of up to
+    /// `max_bytes`: for media, such as a cover, which may be larger than what
+    /// the other routes answer.
     pub async fn get_media(
         &mut self,
         path: &str,
@@ -389,55 +390,7 @@ pub async fn get_over(
     path: &str,
     credential: Option<&Credential>,
 ) -> Result<Answer, Error> {
-    send(
-        stream,
-        endpoint,
-        Method::GET,
-        path,
-        credential,
-        None,
-        MAX_BODY_BYTES,
-    )
-    .await
-}
-
-/// Sends `GET <path>` to `endpoint` as [`get`] does, and reads an answer of
-/// up to `max_bytes`: for media, such as a cover, which may be larger than
-/// what the other routes answer.
-pub async fn get_media(
-    endpoint: SocketAddr,
-    path: &str,
-    credential: Option<&Credential>,
-    max_bytes: usize,
-) -> Result<Answer, Error> {
-    get_media_over(
-        connect(endpoint).await?,
-        endpoint,
-        path,
-        credential,
-        max_bytes,
-    )
-    .await
-}
-
-/// As [`get_media`], over a connection that is already made to `endpoint`.
-pub async fn get_media_over(
-    stream: impl Stream,
-    endpoint: SocketAddr,
-    path: &str,
-    credential: Option<&Credential>,
-    max_bytes: usize,
-) -> Result<Answer, Error> {
-    send(
-        stream,
-        endpoint,
-        Method::GET,
-        path,
-        credential,
-        None,
-        max_bytes,
-    )
-    .await
+    send(stream, endpoint, Method::GET, path, credential, None).await
 }
 
 /// Sends `POST <path>` to `endpoint` with `body` as JSON, with the
@@ -448,9 +401,7 @@ pub async fn post(
     credential: Option<&Credential>,
     body: &impl serde::Serialize,
 ) -> Result<Answer, Error> {
-    let body = serde_json::to_vec(body)
-        .map_err(|error| Error::Protocol(format!("a body for POST {path}: {error}")))?;
-    post_bytes_over(connect(endpoint).await?, endpoint, path, credential, body).await
+    post_over(connect(endpoint).await?, endpoint, path, credential, body).await
 }
 
 /// As [`post`], over a connection that is already made to `endpoint`.
@@ -463,26 +414,7 @@ pub async fn post_over(
 ) -> Result<Answer, Error> {
     let body = serde_json::to_vec(body)
         .map_err(|error| Error::Protocol(format!("a body for POST {path}: {error}")))?;
-    post_bytes_over(stream, endpoint, path, credential, body).await
-}
-
-async fn post_bytes_over(
-    stream: impl Stream,
-    endpoint: SocketAddr,
-    path: &str,
-    credential: Option<&Credential>,
-    body: Vec<u8>,
-) -> Result<Answer, Error> {
-    send(
-        stream,
-        endpoint,
-        Method::POST,
-        path,
-        credential,
-        Some(body),
-        MAX_BODY_BYTES,
-    )
-    .await
+    send(stream, endpoint, Method::POST, path, credential, Some(body)).await
 }
 
 /// How long a download may go without a byte before it is given up.
@@ -498,12 +430,11 @@ async fn send(
     path: &str,
     credential: Option<&Credential>,
     json: Option<Vec<u8>>,
-    max_bytes: usize,
 ) -> Result<Answer, Error> {
     within_deadline(async {
         Connection::handshake(stream, endpoint)
             .await?
-            .exchange(method, path, credential, json, max_bytes)
+            .exchange(method, path, credential, json, MAX_BODY_BYTES)
             .await
     })
     .await
@@ -556,24 +487,12 @@ pub async fn health(endpoint: SocketAddr, credential: &Credential) -> Result<Hea
 
 /// Trades the credential for a ticket that opens one socket of the server
 /// at `endpoint`: `POST /v1/ticket`. A program asks for one on behalf of
-/// something that cannot send the credential itself, as the desktop's
-/// shell does for its page.
+/// something that cannot send the credential itself.
 ///
-/// The credential is sent to whatever listens at `endpoint`.
-/// [`LocalServer::ticket`](crate::local::LocalServer::ticket) makes sure
-/// that is the server, and this does not.
+/// The credential is sent to whatever listens at `endpoint`: the caller
+/// must know that it is the server.
 pub async fn ticket(endpoint: SocketAddr, credential: &Credential) -> Result<SocketTicket, Error> {
     let stream = connect(endpoint).await?;
-    ticket_over(stream, endpoint, credential).await
-}
-
-/// As [`ticket`], over a connection that is already made. Nothing has been
-/// sent on it yet, and the credential is the first thing that is.
-pub(crate) async fn ticket_over(
-    stream: impl Stream,
-    endpoint: SocketAddr,
-    credential: &Credential,
-) -> Result<SocketTicket, Error> {
     let answer = send(
         stream,
         endpoint,
@@ -581,7 +500,6 @@ pub(crate) async fn ticket_over(
         route::TICKET,
         Some(credential),
         None,
-        MAX_BODY_BYTES,
     )
     .await?;
     let path = route::TICKET;

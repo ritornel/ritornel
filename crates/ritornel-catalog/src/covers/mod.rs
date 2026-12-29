@@ -34,6 +34,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use ritornel_audio::cover::decode;
 use ritornel_contract::{DominantColor, IMAGE_SIZES, Id};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
@@ -279,13 +280,18 @@ impl Covers {
             Some(CachedColor::Failed) => return Ok(ColorOutcome::Failed),
             None => {}
         }
-        match self.color_in(art, || self.original(library, servers, art, &mut 0)) {
-            Ok(Some(color)) => Ok(ColorOutcome::Measured(color)),
-            Ok(None) => Ok(ColorOutcome::None),
-            Err(CoverError::NotFound) => Ok(ColorOutcome::NotFound),
-            Err(CoverError::Failed(_)) => Ok(ColorOutcome::Failed),
-            Err(error) => Err(error),
-        }
+        let bytes = match self.original(library, servers, art, &mut 0) {
+            Ok(bytes) => bytes,
+            Err(CoverError::NotFound) => return Ok(ColorOutcome::NotFound),
+            Err(CoverError::Failed(_)) => return Ok(ColorOutcome::Failed),
+            Err(error) => return Err(error),
+        };
+        let Ok(color) = color_of_bytes(&bytes) else {
+            self.mark_color_failed(art);
+            return Ok(ColorOutcome::Failed);
+        };
+        self.store_color(art, color);
+        Ok(color.map_or(ColorOutcome::None, ColorOutcome::Measured))
     }
 
     /// The colour of `art`: from `library.db`, the `.color` cache, or its
@@ -300,7 +306,7 @@ impl Covers {
         match self.measure_color(library, servers, art)? {
             ColorOutcome::AlreadyStored(color) => Ok(Some(color)),
             ColorOutcome::Measured(color) => {
-                library.remember_image_color(art, color)?;
+                library.remember_image_colors(vec![(art, color)])?;
                 Ok(Some(color))
             }
             ColorOutcome::None => Ok(None),
@@ -308,51 +314,6 @@ impl Covers {
             ColorOutcome::Failed => Err(CoverError::Failed(
                 "the picture could not be decoded".to_owned(),
             )),
-        }
-    }
-
-    /// The colour of `art`, worked out from the first of `sources` that
-    /// still has the picture, read from the roots this server has a path
-    /// for, `roots`, and kept. It reads a file and decodes it whole, so it
-    /// is for a thread that may wait: the server runs it on a cover thread.
-    pub fn color_from(
-        &self,
-        art: Id,
-        roots: &[(String, String)],
-        sources: &[Source],
-    ) -> Result<Option<DominantColor>, CoverError> {
-        self.color_in(art, || {
-            let read = sources.iter().find_map(|source| read_source(roots, source));
-            read.ok_or(CoverError::NotFound)
-        })
-    }
-
-    /// The colour of `art`, as [`color_from`](Self::color_from) has it, from the
-    /// bytes that `read` gives.
-    fn color_in(
-        &self,
-        art: Id,
-        read: impl FnOnce() -> Result<Vec<u8>, CoverError>,
-    ) -> Result<Option<DominantColor>, CoverError> {
-        match self.cached_color_state(art) {
-            Some(CachedColor::Color(color)) => return Ok(Some(color)),
-            Some(CachedColor::None) => return Ok(None),
-            Some(CachedColor::Failed) => {
-                return Err(CoverError::Failed(
-                    "the picture could not be decoded".to_owned(),
-                ));
-            }
-            None => {}
-        }
-        match color_of_bytes(&read()?) {
-            Ok(color) => {
-                self.store_color(art, color);
-                Ok(color)
-            }
-            Err(error) => {
-                self.mark_color_failed(art);
-                Err(error)
-            }
         }
     }
 
@@ -428,14 +389,9 @@ impl Covers {
             self.store_color(art, color_of(&decoded));
         }
         let started = std::time::Instant::now();
-        self.store(art, size, &bytes)?;
+        self.store_file(&self.path(art, size), &bytes)?;
         timings.store_us = micros(started);
         Ok(Rendered { bytes, timings })
-    }
-
-    /// Writes a cover in `tmp/` and renames it into place.
-    fn store(&self, art: Id, size: u32, bytes: &[u8]) -> Result<(), CoverError> {
-        self.store_file(&self.path(art, size), bytes)
     }
 
     /// Writes a rebuildable cache file in `tmp/` and renames it to `path`.
@@ -563,13 +519,6 @@ pub fn color_of_bytes(bytes: &[u8]) -> Result<Option<DominantColor>, CoverError>
         CoverError::Failed(format!("the picture could not be decoded: {error}"))
     })?;
     Ok(color_of(&decoded))
-}
-
-/// The picture `bytes` hold, in whichever format they are. One whose header
-/// says it is larger than a cover is, is refused before it is decoded: a few
-/// bytes can claim any size.
-pub fn decode(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
-    ritornel_audio::cover::decode(bytes)
 }
 
 /// The image scaled to fit `size` on its longer side, never up, as a JPEG.
@@ -721,12 +670,6 @@ impl Catalog {
             }
             Ok(pending)
         })
-    }
-
-    /// Stores a measured color once, stamping the image with its library revision.
-    fn remember_image_color(&self, art: Id, color: DominantColor) -> Result<(), Error> {
-        let _ = self.remember_image_colors(vec![(art, color)])?;
-        Ok(())
     }
 
     /// Stores a batch of measured colours in one library transaction, skipping

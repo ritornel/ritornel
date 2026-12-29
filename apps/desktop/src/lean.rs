@@ -320,22 +320,15 @@ pub(crate) fn balanced(
 
 /// The words of `text`, as byte ranges: what lies between its spaces.
 fn words(text: &str) -> Vec<Range<usize>> {
-    let mut found = Vec::new();
-    let mut start = None;
-    for (at, character) in text.char_indices() {
-        match (character == ' ', start) {
-            (true, Some(from)) => {
-                found.push(from..at);
-                start = None;
-            }
-            (false, None) => start = Some(at),
-            _ => {}
-        }
-    }
-    if let Some(from) = start {
-        found.push(from..text.len());
-    }
-    found
+    let mut from = 0;
+    text.split(' ')
+        .map(|word| {
+            let range = from..from + word.len();
+            from = range.end + 1;
+            range
+        })
+        .filter(|range| !range.is_empty())
+        .collect()
 }
 
 /// The bytes of `text` that words `range` of `words` take, spaces between included.
@@ -998,12 +991,7 @@ impl LeanBack {
                     .map(|(image, _, _)| image)
             }))
         });
-        async move {
-            match read {
-                Some(read) => read.await.ok().flatten(),
-                None => None,
-            }
-        }
+        async move { read?.await.ok()? }
     }
 
     /// The cover blurred, or for a record with none its soft colour blurred
@@ -1043,12 +1031,7 @@ impl LeanBack {
             }),
             _ => None,
         };
-        async move {
-            match read {
-                Some(read) => read.await.ok().flatten(),
-                None => None,
-            }
-        }
+        async move { read?.await.ok()? }
     }
 
     /// How `fact` is set at `width`, kept.
@@ -1687,41 +1670,29 @@ impl Render for LeanBack {
                 .flex()
                 .flex_col();
             let kick = kicker(track);
-            let kick_width = tracked(
+            let kick_line = line(KICK * 1.4);
+            let tracked_kick = tracked(
                 kick.clone(),
-                14.,
-                line(KICK * 1.4),
+                KICK,
+                kick_line,
                 FontWeight(600.),
                 with(ink, 0.7),
                 0.01,
-            )
-            .width(window);
-            let kick_line = line(KICK * 1.4);
-            words = words.child(
-                div()
-                    .mb(px(18.))
-                    .h(px(kick_line))
-                    .child(if kick_width <= text {
-                        tracked(
-                            kick,
-                            KICK,
-                            kick_line,
-                            FontWeight(600.),
-                            with(ink, 0.7),
-                            0.01,
-                        )
-                        .into_any_element()
-                    } else {
-                        div()
-                            .truncate()
-                            .text_size(px(KICK))
-                            .line_height(px(kick_line))
-                            .font_weight(FontWeight(600.))
-                            .text_color(with(ink, 0.7))
-                            .child(kick)
-                            .into_any_element()
-                    }),
             );
+            words = words.child(div().mb(px(18.)).h(px(kick_line)).child(
+                if tracked_kick.width(window) <= text {
+                    tracked_kick.into_any_element()
+                } else {
+                    div()
+                        .truncate()
+                        .text_size(px(KICK))
+                        .line_height(px(kick_line))
+                        .font_weight(FontWeight(600.))
+                        .text_color(with(ink, 0.7))
+                        .child(kick)
+                        .into_any_element()
+                },
+            ));
             if let Some(fact) = &fact {
                 let set = self.set(fact, &sizes, text, window);
                 let rise = if still {
