@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use self::page::{Entry, EntryRole, Heading, Page, Section, Words, arrange};
 use self::people::{Identities, Mentions};
 use self::rule::{Album, Decided, Edition, On, STUDIO, Sheet, add, class_credits};
-use self::titles::{Title, match_titles, name_form, normalise};
+use self::titles::{distinct, match_titles, name_form, normalise};
 use crate::identify::Identifier;
 
 /// What a source says about one release.
@@ -283,7 +283,7 @@ struct Sources<'a> {
 
 impl<'a> Sources<'a> {
     fn new(titles: &[&str], editions: &'a [Release], recordings: Option<&'a Release>) -> Self {
-        let ours: Vec<Title> = titles.iter().map(|title| Title::new(title)).collect();
+        let ours: Vec<String> = titles.iter().map(|title| normalise(title)).collect();
         let on_ours = |release: &'a Release| (release, Lines::new(release, &ours));
         let editions = each_once(editions).into_iter().map(on_ours).collect();
         // One with none of the titles is of other recordings, and says nothing.
@@ -341,32 +341,59 @@ fn each_once(editions: &[Release]) -> Vec<&Release> {
 /// The lines of a release's track list, as the listener's tracks.
 struct Lines {
     /// The tracks that each line is, by place: one, or none, or several where it
-    /// cannot be told which. A heading is the track of its name, if there is one.
+    /// cannot be told which. A heading is every track of its name, if there is one.
     on: Vec<BTreeSet<usize>>,
     /// Whether the two lists are the same, apart from headings.
     all: bool,
 }
 
+/// Where each title of a list is.
+fn places<'a>(
+    titles: impl Iterator<Item = (usize, &'a String)>,
+) -> BTreeMap<&'a String, Vec<usize>> {
+    let mut places: BTreeMap<&String, Vec<usize>> = BTreeMap::new();
+    for (place, title) in titles {
+        places.entry(title).or_default().push(place);
+    }
+    places
+}
+
 impl Lines {
-    fn new(release: &Release, ours: &[Title]) -> Self {
-        let tracks = release.tracks.iter().filter(|of| !of.heading);
-        let list: Vec<Title> = tracks.map(|of| Title::new(&of.title)).collect();
-        let (matches, all) = match_titles(ours, &list);
-        let mut lines = matches.iter();
-        let on = release.tracks.iter().map(|track| {
-            if !track.heading {
-                return lines.next().cloned().unwrap_or_default();
+    /// Titles are matched first, and then their copies: the second line of a title
+    /// is the second track of the one that it is. Where one list has more of them
+    /// than the other, each line is every such track.
+    fn new(release: &Release, listed: &[String]) -> Self {
+        let tracks = release.tracks.iter();
+        let titles: Vec<String> = tracks.map(|of| normalise(&of.title)).collect();
+        let lines = release.tracks.iter().zip(&titles).enumerate();
+        let ordinary = lines.clone().filter(|(_, (of, _))| !of.heading);
+        let ordinary = ordinary.map(|(line, (_, title))| (line, title));
+        let lines_of = places(ordinary.clone());
+        let tracks_of = places(listed.iter().enumerate());
+
+        let ours = distinct(listed);
+        let stored = distinct(ordinary.map(|(_, title)| title));
+        let matches = match_titles(&ours, &stored);
+        let tracks = |title: &String| -> &[usize] {
+            let title = matches.get(title).and_then(|at| ours.get(*at));
+            title
+                .and_then(|title| tracks_of.get(title))
+                .map_or(&[], Vec::as_slice)
+        };
+        let on = lines.map(|(line, (track, title))| {
+            let tracks = tracks(title).iter().copied();
+            match lines_of.get(title) {
+                Some(copies) if !track.heading && copies.len() == tracks.len() => {
+                    let same = copies.iter().zip(tracks).filter(|(of, _)| **of == line);
+                    same.map(|(_, track)| track).collect()
+                }
+                _ => tracks.collect(),
             }
-            let title = normalise(&track.title);
-            let named = list
-                .iter()
-                .zip(&matches)
-                .filter(|(of, _)| of.plain == title);
-            named.flat_map(|(_, on)| on).copied().collect()
         });
+        let is_even = |(title, lines): (&&String, &Vec<usize>)| tracks(title).len() == lines.len();
         Self {
             on: on.collect(),
-            all,
+            all: matches.len() == ours.len() && lines_of.iter().all(is_even),
         }
     }
 

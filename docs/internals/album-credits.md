@@ -16,11 +16,11 @@ The merge turns what online sources say about an album's releases into one list 
 
 Editions spell titles differently, so titles are compared in a plain form (`normalise`): letters, digits and `_`, without case, accents, a leading "the", a featured artist, or notes in brackets. A note that names a version is kept apart, so `Relay (Live)` is `relay|live` and never the same as `Relay`. A remix keeps its whole note, because an album may have several.
 
-`match_titles` pairs the listener's tracks with the lines of a list: first the same titles, then spellings at least 0.8 alike, and then, in lists of one length, titles in the same place, when neither is matched to another title elsewhere. The likeness is Ratcliff and Obershelp's, by shared blocks of characters. It is not the likeness that identification uses, which has lengths to go by as well.
+`match_titles` pairs the listener's titles with those of a list, each title once: first the same titles, then spellings at least 0.8 alike, and then, in lists of one length, titles in the same place. The likeness is Ratcliff and Obershelp's, by shared blocks of characters. It is not the likeness that identification uses, which has lengths to go by as well.
 
-**A title that comes twice is two tracks.** Each track is paired with one line. Of several with one plain form, whole titles that both lists have as often, notes included, are paired first, and the rest go in order: the second `Relay` here is the second there, also when the first has a note in one of the lists. So a credit on one is not shown on the other. Only when the lists have a title in different numbers can it be unclear which line a track is. Then a whole title that both have as often still says which is which. Any other track is every line with its whole title, or, when there is none, every line that shares its plain form.
+**A title that comes twice is two tracks.** Once titles are paired, `Lines::new` pairs their copies. Where both lists have as many of a title, they go in order: the second `Relay` there is the second here, and a credit on one is not shown on the other. Where one list has more of them, it cannot be told which is which, so a line is every track of its title.
 
-An edition is *compatible* when every track of the listener's is one line of it and every line is one track. An edition that has a title more or less often is not.
+An edition is *compatible* when every title of both lists is paired, and each comes as often in one as in the other.
 
 These are the rules that [ritornel/atlas](https://github.com/ritornel/atlas) publishes for its credits, and a test runs that repository's cases of them (`fixtures/credits/`).
 
@@ -272,7 +272,7 @@ The merge follows the rules in [`docs/HUB-SPEC.md`](https://github.com/ritornel/
 
 - **MusicBrainz's people are added** to every studio class, and not only to one that has nobody else.
 - **The whole album counts** in the vote on tracks, and what both services say of a person is put together.
-- **A title that comes twice** is two tracks, where the published rules compare lists without repeats (5).
+- **A title that comes twice** is two tracks, and an edition that has it more or less often does not match. The published rules compare lists without repeats (5).
 - **A band** gives way to its writers and performers only when it is known to be a group.
 
 **Tracks of a Discogs edition:**
@@ -330,7 +330,7 @@ Two identifiers that were joined by name are not given to clients as a pair.
 - An edition that the service refuses each time with another status than 404, 401 or 403 keeps the choice that it is in from being stored. The album has the editions of the choice before, or none when there was none. It is asked for each hour.
 - Something that is sent in the place of a reply for a while, as JSON and with status 200, marks up to five releases as unreadable each hour, until the reader is another version. None that was read before is lost by it.
 
-- Titles that differ only in a note without a version share a plain form, as `Interlude (Part 1)` and `Interlude (Part 2)` do. Where an edition has only one of them, a credit on it is shown on both.
+- Titles that differ only in a note without a version share a plain form, as `Interlude (Part 1)` and `Interlude (Part 2)` do. Where both lists have as many of them, they are paired in order, whatever their notes say. Where an edition has only one of two, a credit on it is shown on both.
 - A version after a dash, as in `Relay - Live`, is part of the title and not a version.
 - Two people with one name are taken for one when each of two sources names only one of them.
 - An edition's credit with several roles counts once for each role when the most printed name is chosen.

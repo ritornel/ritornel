@@ -168,14 +168,10 @@ fn block_likeness_is_by_shared_blocks() {
 #[test]
 fn titles_match_by_spelling_and_then_by_place() {
     let matched = |ours: &[&str], stored: &[&str]| -> Vec<(String, usize)> {
-        let list = |titles: &[&str]| titles.iter().map(|of| Title::new(of)).collect::<Vec<_>>();
-        let stored = list(stored);
-        let lines = stored.iter().zip(match_titles(&list(ours), &stored).0);
-        let mut found: Vec<_> = lines
-            .flat_map(|(title, on)| on.into_iter().map(|at| (title.plain.clone(), at)))
-            .collect();
-        found.sort();
-        found
+        let list = |titles: &[&str]| titles.iter().map(|of| normalise(of)).collect::<Vec<_>>();
+        match_titles(&list(ours), &list(stored))
+            .into_iter()
+            .collect()
     };
     let pairs = |pairs: &[(&str, usize)]| -> Vec<(String, usize)> {
         let pairs = pairs
@@ -194,11 +190,6 @@ fn titles_match_by_spelling_and_then_by_place() {
     // Exactly 0.8 alike is near enough, and a little less is not.
     assert_eq!(matched(&["Vanes", "x"], &["Vanet"]), pairs(&[("vanet", 0)]));
     assert_eq!(matched(&["Vane", "x"], &["Vano"]), pairs(&[]));
-    // Also each of a title that is another there throughout.
-    assert_eq!(
-        matched(&["Relay", "Vane", "Vane"], &["Relay", "Copper", "Copper"]),
-        pairs(&[("copper", 1), ("copper", 2), ("relay", 0)])
-    );
     // No place where the lists differ in length.
     assert_eq!(
         matched(&["Relay", "Vane"], &["Relay", "Copper", "Static"]),
@@ -248,17 +239,11 @@ fn titles_are_compared_by_the_published_rules() {
         assert!((likeness - expected).abs() < 1e-12, "{ours} {stored}");
     }
     for (ours, stored, expected, compatible) in matched {
-        let list = |titles: &[String]| -> Vec<Title> {
-            let title = |of: &String| Title {
-                plain: of.clone(),
-                full: of.clone(),
-            };
-            titles.iter().map(title).collect()
-        };
-        let (matches, all) = match_titles(&list(&ours), &list(&stored));
-        let lines = stored.iter().zip(matches);
-        let named: BTreeMap<String, String> = lines
-            .flat_map(|(title, on)| on.into_iter().map(|at| (title.clone(), ours[at].clone())))
+        let matches = match_titles(&ours, &stored);
+        let all = matches.len() == ours.len() && matches.len() == stored.len();
+        let named: BTreeMap<String, String> = matches
+            .into_iter()
+            .map(|(title, place)| (title, ours[place].clone()))
             .collect();
         assert_eq!((named, all), (expected, compatible), "{ours:?} {stored:?}");
     }
@@ -376,6 +361,9 @@ fn edition_with_a_title_more_or_less_often_does_not_match() {
             &["Relay", "Low Sun", "Copper"],
             &["Relais", "Low Sun", "Relais"],
         ),
+        // In another spelling.
+        (&["Vanes"], &["Vanet", "Vanet"]),
+        (&["Vanet", "Vanet"], &["Vanes"]),
     ] {
         let credits = [("artwork", "Lena#4", WHOLE), ("producer", "Ivo#2", WHOLE)];
         let print = release("print", stored, &credits);
@@ -412,32 +400,49 @@ fn credit_on_a_title_that_comes_twice_is_on_its_own_track() {
     };
     let each = [Some(on(&[0])), Some(on(&[2]))];
     assert_eq!(players(&titles, &titles), each);
-    // The second is spelled otherwise there, or has a note.
-    assert_eq!(players(&titles, &["Relay", "Low Sun", "Relays"]), each);
+    // Whatever notes they have, in either list, and by another title throughout.
+    for noted in [
+        ["Relay", "Low Sun", "Relay (Slowly)"],
+        ["Relay (Part 1)", "Low Sun", "Relay"],
+        ["Relay (Part 1)", "Low Sun", "Relay (Part 2)"],
+        ["Vane", "Low Sun", "Vane"],
+    ] {
+        assert_eq!(players(&titles, &noted), each);
+        assert_eq!(players(&noted, &titles), each);
+    }
+}
+
+/// Which of them a line is cannot be told, so it is every one.
+#[test]
+fn credit_on_a_title_that_one_list_has_more_often_is_on_each() {
+    let scopes = |titles: &[&str], stored: &[&str]| -> Vec<Vec<usize>> {
+        let lines = Lines::new(
+            &release("print", stored, &[]),
+            &titles
+                .iter()
+                .map(|title| normalise(title))
+                .collect::<Vec<_>>(),
+        );
+        assert!(!lines.all, "{titles:?} {stored:?}");
+        let on = lines.on.into_iter();
+        on.map(|on| on.into_iter().collect()).collect()
+    };
+    let one = |title| [title];
+    let two = |title| [title, title];
+    // Also in another spelling.
+    for (ours, stored) in [("Relay", "Relay"), ("Vanes", "Vanet"), ("Vanet", "Vanes")] {
+        assert_eq!(scopes(&one(ours), &two(stored)), [[0], [0]]);
+        assert_eq!(scopes(&two(ours), &one(stored)), [[0, 1]]);
+    }
+    let three = ["Relay (Intro)", "Relay", "Relay"];
+    assert_eq!(scopes(&two("Relay"), &three), [[0, 1]; 3]);
+    // The titles beside it are on their own tracks, and one that is not matched on none.
+    let titles = ["Relay", "Low Sun", "Relay"];
+    let stored = ["Low Sun", "Relay", "Copper", "Quarry Road"];
     assert_eq!(
-        players(&titles, &["Relay", "Low Sun", "Relay (Slowly)"]),
-        each
+        scopes(&titles, &stored),
+        [vec![1], vec![0, 2], vec![], vec![]]
     );
-    // Nor does a note on the first turn them round, in either list.
-    let noted = ["Relay (Part 1)", "Low Sun", "Relay"];
-    assert_eq!(players(&titles, &noted), each);
-    assert_eq!(players(&noted, &titles), each);
-    // A whole title that each list has once goes before the order.
-    let notes = ["Relay (Part 1)", "Low Sun", "Relay (Part 2)"];
-    let turned = ["Relay (Part 2)", "Low Sun", "Relay (Part 1)"];
-    assert_eq!(players(&notes, &notes), each);
-    assert_eq!(players(&notes, &turned), [Some(on(&[2])), Some(on(&[0]))]);
-    // One more there, which only its note tells from the two of the listener.
-    let more = ["Relay (Intro)", "Relay", "Relay"];
-    assert_eq!(players(&["Relay", "Relay"], &more), [None, Some(on(&[1]))]);
-    // Either of the two is the plain one here, and so none with a note.
-    let noted = ["Relay (Part 1)", "Relay", "Relay (Part 3)"];
-    assert_eq!(players(&["Relay", "Relay"], &noted), [None, None]);
-    // The listener has only one of them, which its note tells.
-    assert_eq!(players(&notes[1..], &notes), [None, Some(on(&[1]))]);
-    // And without a note it may be either.
-    let either = [Some(on(&[1])), Some(on(&[1]))];
-    assert_eq!(players(&titles[1..], &titles), either);
 }
 
 #[test]
@@ -457,6 +462,15 @@ fn headings_are_not_in_the_track_list() {
     // A heading that names a track is on it.
     headed.tracks[0].title = "Relay".to_owned();
     check(&[headed], "player", &[("Bram", on(&[1]))]);
+    // Nor does one that is named like a track change which one that is.
+    let mut headed = release(
+        "print",
+        &["Vane", "Copper", "Vane"],
+        &[("player", "Bram#1", on(&[1]))],
+    );
+    headed.tracks[0].heading = true;
+    let merged = merged_for(&["Low Sun", "Relay"], &[headed]);
+    assert_eq!(merged["player"][0].scope, on(&[0]));
 }
 
 #[test]

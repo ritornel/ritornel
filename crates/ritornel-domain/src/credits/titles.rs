@@ -212,116 +212,56 @@ fn version(title: &str) -> &str {
     title.split_once('|').map_or("", |(_, version)| version)
 }
 
-/// A title as lists compare it.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Title {
-    /// By [`normalise`].
-    pub(super) plain: String,
-    /// All of it in plain letters, with its notes.
-    pub(super) full: String,
-}
+/// The titles of one list, each with the place of the listener's title that
+/// it is.
+pub(super) type Matches = BTreeMap<String, usize>;
 
-impl Title {
-    pub(super) fn new(title: &str) -> Self {
-        Self {
-            plain: normalise(title),
-            full: letters(title),
+/// Which of the listener's titles each title of a stored list is: the same,
+/// or else the nearest spelling, or else, in lists of one length, the one in
+/// its place. Neither list repeats a title, and each of the listener's is
+/// used once. Two versions of a song are never the same.
+pub(super) fn match_titles(ours: &[String], stored: &[String]) -> Matches {
+    // The listener's titles that are not matched yet, each with its place.
+    let ours_at = ours.iter().enumerate();
+    let mut free: BTreeMap<&str, usize> = ours_at
+        .map(|(place, title)| (title.as_str(), place))
+        .collect();
+    let mut matches = Matches::new();
+    for title in stored {
+        if let Some(place) = free.remove(title.as_str()) {
+            matches.insert(title.clone(), place);
         }
-    }
-}
-
-/// The listener's tracks that are not matched yet, by place.
-type Free<'a> = BTreeMap<usize, &'a Title>;
-
-/// Which of the listener's tracks each line of a stored list is, by place: the
-/// one with the same title, or else the nearest spelling, or else, in lists of
-/// one length, the one in its place, where neither title is another one elsewhere.
-/// Two versions of a song are never the same.
-///
-/// Each track is one line, so the second of a title is the second there, unless a
-/// whole title that both lists have as often tells them apart. Only where the
-/// lists have a title in different numbers may a line be several tracks, or a
-/// track several lines: those of the same whole title, or else all that share
-/// the plain one.
-///
-/// It also says whether the lists are the same: every track is one line, and
-/// every line one track.
-pub(super) fn match_titles(ours: &[Title], stored: &[Title]) -> (Vec<BTreeSet<usize>>, bool) {
-    // How often each whole title is in either list.
-    let mut times: BTreeMap<&Title, (usize, usize)> = BTreeMap::new();
-    for title in ours {
-        times.entry(title).or_default().0 += 1;
     }
     for title in stored {
-        times.entry(title).or_default().1 += 1;
-    }
-    times.retain(|_, (ours, stored)| ours == stored);
-    let is_even = |title: &Title| times.contains_key(title);
-    let mut free: Free = ours.iter().enumerate().collect();
-    let mut found: Vec<Option<usize>> = vec![None; stored.len()];
-    let mut take = |pick: &dyn Fn(&Free, usize, &Title) -> Option<usize>| {
-        for (line, (title, found)) in stored.iter().zip(&mut found).enumerate() {
-            if found.is_none() {
-                *found = pick(&free, line, title);
-                found.and_then(|place| free.remove(&place));
-            }
+        if matches.contains_key(title) {
+            continue;
         }
-    };
-    let first = |free: &Free, is: &dyn Fn(&Title) -> bool| {
-        free.iter().find(|(_, of)| is(of)).map(|(place, _)| *place)
-    };
-    take(&|free, _, title| is_even(title).then(|| first(free, &|of| of == title))?);
-    take(&|free, _, title| first(free, &|of| of.plain == title.plain));
-    take(&|free, _, title| {
         let near = free
-            .iter()
-            .filter(|(_, of)| version(&of.plain) == version(&title.plain))
-            .map(|(place, of)| (block_likeness(&of.plain, &title.plain), &of.plain, *place))
-            .filter(|(likeness, ..)| *likeness >= NEAR)
-            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)).then(b.2.cmp(&a.2)));
-        near.map(|(.., place)| place)
-    });
+            .keys()
+            .filter(|free| version(free) == version(title))
+            .map(|free| (block_likeness(free, title), *free))
+            .filter(|(likeness, _)| *likeness >= NEAR)
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+        if let Some(place) = near.and_then(|(_, near)| free.remove(near)) {
+            matches.insert(title.clone(), place);
+        }
+    }
     if ours.len() == stored.len() {
-        // A title is one other title at most: what is left of one that is matched
-        // is only there more often.
-        let pairs = stored.iter().zip(&found);
-        let pairs = pairs.filter_map(|(of, at)| Some((&of.plain, &ours.get((*at)?)?.plain)));
-        let mut pairs: BTreeSet<(&String, &String)> = pairs.collect();
-        for (line, (title, found)) in stored.iter().zip(&mut found).enumerate() {
-            let Some(of) = free.get(&line).filter(|_| found.is_none()) else {
-                continue;
-            };
-            let pair = (&title.plain, &of.plain);
-            let mut others = pairs.iter();
-            if version(pair.0) == version(pair.1)
-                && others.all(|other| (other.0 == pair.0) == (other.1 == pair.1))
+        for (place, (title, ours)) in stored.iter().zip(ours).enumerate() {
+            if !matches.contains_key(title)
+                && version(ours) == version(title)
+                && free.remove(ours.as_str()).is_some()
             {
-                pairs.insert(pair);
-                free.remove(&line);
-                *found = Some(line);
+                matches.insert(title.clone(), place);
             }
         }
     }
+    matches
+}
 
-    let all = free.is_empty() && found.iter().all(Option::is_some);
-    let lines = stored.iter().zip(&found);
-    let left = lines.filter(|(_, found)| found.is_none());
-    let left = left.map(|(title, _)| title).chain(free.into_values());
-    let uneven: BTreeSet<&str> = left.map(|of| of.plain.as_str()).collect();
-    let lines = stored.iter().zip(&found).map(|(title, found)| {
-        let mut places: BTreeSet<usize> = found.iter().copied().collect();
-        if uneven.contains(title.plain.as_str()) {
-            // Only its whole title can say which track a line is here.
-            let is_even = is_even(title);
-            if !is_even {
-                places.clear();
-            }
-            let alike = ours.iter().enumerate().filter(|(_, of)| {
-                !is_even && *of == title || of.plain == title.plain && !stored.contains(of)
-            });
-            places.extend(alike.map(|(place, _)| place));
-        }
-        places
-    });
-    (lines.collect(), all)
+/// These titles in order, each once.
+pub(super) fn distinct<'a>(titles: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let titles = titles.into_iter().filter(|title| seen.insert(*title));
+    titles.cloned().collect()
 }
