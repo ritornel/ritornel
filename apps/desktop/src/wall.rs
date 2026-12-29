@@ -6152,7 +6152,9 @@ mod tests {
             let top = w.top;
             w.reach(w.viewport).unwrap_or_else(|| unreachable!());
             assert_eq!(w.top, top);
-            w.replace(PAGE_RETRIES, cx);
+            // As a change heard does: `replace` alone leaves nothing to wait for.
+            w.schedule_replace(cx);
+            assert!(w.replacing.is_some());
         });
         until(&wall, &fake, cx, |w| w.replacing.is_none());
         let calls = fake
