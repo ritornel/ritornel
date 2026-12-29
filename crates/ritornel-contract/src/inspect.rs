@@ -332,27 +332,6 @@ pub enum OpsEntityParams {
 }
 
 impl OpsEntityParams {
-    /// The entity of this kind with this ID.
-    pub fn of(kind: OpsEntityKind, id: Id) -> Self {
-        match kind {
-            OpsEntityKind::Recording => Self::Recording {
-                recording_id: id.into(),
-            },
-            OpsEntityKind::Track => Self::Track {
-                track_id: id.into(),
-            },
-            OpsEntityKind::Release => Self::Release {
-                release_id: id.into(),
-            },
-            OpsEntityKind::SourceItem => Self::SourceItem {
-                source_item_id: id.into(),
-            },
-            OpsEntityKind::AudioAsset => Self::AudioAsset {
-                audio_asset_id: id.into(),
-            },
-        }
-    }
-
     /// Its kind.
     pub const fn kind(self) -> OpsEntityKind {
         match self {
@@ -413,14 +392,25 @@ pub enum InspectedEntity {
     },
 }
 
-impl From<OpsEntityParams> for InspectedEntity {
-    fn from(entity: OpsEntityParams) -> Self {
-        match entity {
-            OpsEntityParams::Recording { recording_id } => Self::Recording { recording_id },
-            OpsEntityParams::Track { track_id } => Self::Track { track_id },
-            OpsEntityParams::Release { release_id } => Self::Release { release_id },
-            OpsEntityParams::SourceItem { source_item_id } => Self::SourceItem { source_item_id },
-            OpsEntityParams::AudioAsset { audio_asset_id } => Self::AudioAsset { audio_asset_id },
+impl InspectedEntity {
+    /// The entity of this kind with this ID.
+    pub fn of(kind: OpsEntityKind, id: Id) -> Self {
+        match kind {
+            OpsEntityKind::Recording => Self::Recording {
+                recording_id: id.into(),
+            },
+            OpsEntityKind::Track => Self::Track {
+                track_id: id.into(),
+            },
+            OpsEntityKind::Release => Self::Release {
+                release_id: id.into(),
+            },
+            OpsEntityKind::SourceItem => Self::SourceItem {
+                source_item_id: id.into(),
+            },
+            OpsEntityKind::AudioAsset => Self::AudioAsset {
+                audio_asset_id: id.into(),
+            },
         }
     }
 }
