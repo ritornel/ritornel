@@ -202,7 +202,7 @@ fn set_zone(library: &LibraryStore, listener: Id, zone: &str) {
         .unwrap();
 }
 
-pub(super) fn listen_record(
+pub(crate) fn listen_record(
     library: &LibraryStore,
     obs_id: u8,
     listener: Id,

@@ -492,8 +492,9 @@ impl Catalog {
     }
 
     /// The files with audio that have a recording, and those that wait for one:
-    /// what a first scan shows albums by. `None` once the library holds a play, or anything
-    /// that a person chose.
+    /// what a first scan shows albums by. `None` once the library holds a track that
+    /// another service named, which the end of a scan matches, or anything that a
+    /// person chose. A play heard here or on a player names its file, and is neither.
     pub(crate) fn first_files(&self) -> Result<Option<(usize, usize)>, Error> {
         let count = |files: i64| usize::try_from(files).unwrap_or(usize::MAX);
         self.read(|connection| {
@@ -501,7 +502,7 @@ impl Catalog {
                 "SELECT count(si.current_recording_id) AS shown,
                         count(*) - count(si.current_recording_id) AS waiting,
                         EXISTS (SELECT 1 FROM curation_decision WHERE decision_origin = 'actor')
-                        OR EXISTS (SELECT 1 FROM history_observation)
+                        OR EXISTS (SELECT 1 FROM source_item WHERE item_kind <> 'file')
                         OR EXISTS (SELECT 1 FROM listener_rating)
                         OR EXISTS (SELECT 1 FROM sync_rule) AS is_used
                  FROM source_item si

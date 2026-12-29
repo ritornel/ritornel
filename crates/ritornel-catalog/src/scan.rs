@@ -293,8 +293,8 @@ impl Linked {
 
 /// How much a library's first scan shows on the way. An early resolve sees part
 /// of what is added, and can give one album the ID of another. So nothing is
-/// shown early once the library is used: when it holds a play or anything that a
-/// person chose. The end of the scan then resolves it all, and matches the plays.
+/// shown early once a person has chosen anything, as they do by an ID, or once
+/// plays were imported, which only the end of a scan matches.
 #[derive(Debug, Default)]
 struct FirstScan {
     /// The files that the catalog showed when it was last looked at.

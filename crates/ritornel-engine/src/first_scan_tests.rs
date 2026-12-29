@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ritornel_domain::library::Kind;
 
+use crate::history_tests::search_invalidation_tests::listen_record;
 use crate::proposal_tests::id3;
 use crate::scan_tests::{Rig, scrobble};
 use crate::{
@@ -385,6 +386,77 @@ fn choice_ends_showing_early() {
     assert_eq!(albums(&rig).len(), 5);
 }
 
+/// The album that a file is on, and that of the one play there is.
+fn album_and_played(rig: &Rig, file: &str) -> (String, String) {
+    let on = format!(
+        "SELECT hex(e.public_uuid) FROM placement p JOIN entity e ON e.id = p.release_group_id
+         JOIN source_item si ON si.id = p.source_item_id WHERE si.provider_key = '{file}'"
+    );
+    let played = "SELECT hex(e.public_uuid) FROM play_event p
+                  JOIN heard_album h ON h.id = p.heard_album_id
+                  JOIN entity e ON e.id = h.release_group_id";
+    (rig.one(&on), rig.one(played))
+}
+
+/// Half of an album shares songs with the first one, by its name and artist, and
+/// is shown as one with it. The rest parts them, and the first gets another ID.
+#[test]
+fn play_heard_meanwhile_ends_nothing_and_stays_on_its_album() {
+    let id = |n: u16| format!("{n}f1c2d4e-5a6b-4c7d-8e9f-000000000001");
+    let (mut tree, hits) = (Tree::new(), "Greatest Hits");
+    album(
+        &mut tree,
+        "A",
+        hits,
+        &id(9),
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    );
+    album(&mut tree, "B", "Filler", &id(2), &[21, 22, 23, 24, 25]);
+    album(&mut tree, "C", hits, &id(1), &[1, 2, 3, 31, 32]);
+    album(&mut tree, "D", hits, &id(1), &[33, 34, 35, 36, 37]);
+    for n in 0..12 {
+        let songs: Vec<u16> = (0..5).map(|song| 41 + 5 * n + song).collect();
+        let folder = format!("E{n:02}");
+        album(&mut tree, &folder, &folder, &id(3), &songs);
+    }
+    let mut rig = rig_of(&tree);
+    let (run, row) = rig.start(settings(5));
+    let mut on = Vec::new();
+    carry_on(&mut rig, run, row, |rig| {
+        if on.is_empty() && shown_early(rig) == 1 {
+            let track = "SELECT e.public_uuid FROM placement p JOIN entity e ON e.id = p.track_id
+                         JOIN source_item si ON si.id = p.source_item_id
+                         WHERE si.provider_key = 'A/5.wav'";
+            let track = rig.library.read(|connection| {
+                Ok(connection.query_row(track, [], |row| row.get::<_, [u8; 16]>(0))?)
+            });
+            let (history, now) = (rig.library.history(), rig.clock.now_ms());
+            let listener = history.default_listener().unwrap().unwrap();
+            let track = Id::from_bytes(track.unwrap());
+            let started = now - 200_000;
+            let (listen, stamps) =
+                listen_record(&rig.library, 1, listener, track, started, 150_000, None);
+            history.ingest_listen(&listen, stamps, None).unwrap();
+        }
+        if shown_early(rig) > 0 {
+            let (album, played) = album_and_played(rig, "A/5.wav");
+            assert_eq!(played, album, "after {} early", shown_early(rig));
+            on.push((shown_early(rig), album));
+        }
+    });
+    on.dedup();
+    let last_early = shown_early(&rig);
+    assert!(last_early > 2, "listening did not end it");
+    let moved = on
+        .windows(2)
+        .any(|two| two[0].1 != two[1].1 && two[1].0 <= last_early);
+    assert!(moved, "the album's ID moved on the way: {on:?}");
+    let plays = "SELECT si.provider_key, t.plays FROM placement p
+                 JOIN track t ON t.id = p.track_id
+                 JOIN source_item si ON si.id = p.source_item_id WHERE t.plays > 0";
+    assert_eq!(rig.rows(plays), ["A/5.wav|1"]);
+}
+
 #[test]
 fn stop_after_a_batch_shows_nothing() {
     let mut rig = rig_of(&five_albums());
@@ -430,7 +502,7 @@ fn files_without_audio_show_nothing_again() {
 /// A small folder and a large one are added after plays were imported. The scan
 /// of the large one is cancelled, and what it had not read goes.
 #[test]
-fn library_with_plays_shows_nothing_early_and_matches_them() {
+fn library_with_imported_plays_shows_nothing_early_and_matches_them() {
     let mut small = Tree::new();
     let id = "9f1c2d4e-5a6b-4c7d-8e9f-000000000001";
     album(&mut small, "A", "Single", id, &[71]);
