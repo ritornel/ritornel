@@ -355,21 +355,25 @@ pub(crate) fn reopened(
 }
 
 /// Waits until nothing is asked for a stage, nor about to be.
-pub(crate) async fn idle(core: &Arc<Core>) {
-    let is_quiet = || {
-        let looked = *core.in_flight_rx().borrow();
-        let is_stored = core.identifying().stores_at(true).is_none()
-            || lock(&core.identifying().decided).retry_at.is_some()
-            || core.is_scanning();
-        looked == 0 && is_stored && core.providers().gates().values().all(|gate| gate.is_idle())
-    };
-    let mut looks = 0;
-    // The first look has it take up what it was woken for.
-    while looks < 2 {
-        until("idle", is_quiet).await;
-        pass_time(core, Duration::ZERO).await;
-        looks = if is_quiet() { looks + 1 } else { 0 };
-    }
+pub(crate) async fn idle(core: &Core) {
+    wait_for_plan(core, true).await;
+}
+
+/// A held request can span a clock jump, but must finish before the rig settles.
+async fn wait_for_plan(core: &Core, require_idle: bool) {
+    let mut waiting = core.reconciler().waiting.subscribe();
+    let ready = waiting.wait_for(|plan| {
+        plan.as_ref().is_some_and(|plan| {
+            (!require_idle || plan.idle)
+                && !plan.wakes.has_changed().unwrap()
+                && !plan.looks.has_changed().unwrap()
+                && plan.again.is_none_or(|at| at > Instant::now())
+        })
+    });
+    tokio::time::timeout(WAIT, ready)
+        .await
+        .expect("reconciler never finished planning")
+        .unwrap();
 }
 
 /// When it is this time by the clock of the machine, by that of the timers.
@@ -378,18 +382,14 @@ fn at_ms(at_ms: i64) -> Instant {
     Instant::now() + Duration::from_millis(ahead.max(0).unsigned_abs())
 }
 
-/// Lets `time` pass while the reconciler waits and nothing is under way.
+/// Advance only after the reconciler has armed its timer. Resume before waiting
+/// for the next plan so Tokio cannot skip ahead to a second deadline.
 pub(crate) async fn pass_time(core: &Core, time: Duration) {
-    let looked = core.in_flight_rx();
-    until("rested", || *looked.borrow() == 0).await;
+    wait_for_plan(core, false).await;
     tokio::time::pause();
-    // sleep: on the paused clock, which passes only once the reconciler waits for its next
-    // turn, so that it has looked at all it was woken for.
-    tokio::time::sleep(Duration::from_millis(1)).await;
     tokio::time::advance(time).await;
-    // sleep: the same, so that what the time has woken has begun.
-    tokio::time::sleep(Duration::from_millis(1)).await;
     tokio::time::resume();
+    wait_for_plan(core, false).await;
 }
 
 /// Looks until `done`, and says what never happened.
@@ -588,8 +588,7 @@ async fn failure_holds_back_no_other_files() {
     rig.stop().await;
 }
 
-/// On a paused clock, which moves once every task waits, so that the hour is
-/// over at once. No request is under way then: the first has failed.
+/// Only the timer wakes the reconciler once the first request has failed.
 #[tokio::test]
 async fn timer_tries_again_what_failed_after_an_hour() {
     let mut rig = Rig::new("");
@@ -631,19 +630,8 @@ async fn service_that_is_down_is_left_alone() {
 }
 
 impl Rig {
-    /// Lets `time` pass while the task waits and nothing is under way.
     async fn pass_time(&self, time: Duration) {
-        let looked = self.core.in_flight_rx();
-        until("rested", || *looked.borrow() == 0).await;
-        tokio::time::pause();
-        // sleep: on the paused clock, which passes only once the task waits
-        // for its next turn, so that it has looked at all it was woken for.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        tokio::time::advance(time).await;
-        // sleep: the same, so that what the time has woken has started its
-        // job, or has none to start.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        tokio::time::resume();
+        pass_time(&self.core, time).await;
     }
 }
 
@@ -657,7 +645,6 @@ async fn releases_left_by_a_refusing_service_are_tried_each_hour() {
     }
     rig.start();
     let hour = Duration::from_secs(3_601);
-    rig.settled().await;
     rig.settled().await;
     let mut asked = rig.asked().len();
     for _ in 1..=3 {
@@ -1678,7 +1665,7 @@ impl Rig {
         for _ in 0..3 {
             for stage in stages {
                 self.core.reconciler().wake(*stage);
-                self.pass_time(Duration::ZERO).await;
+                wait_for_plan(&self.core, false).await;
             }
         }
     }

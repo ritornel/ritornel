@@ -363,6 +363,7 @@ async fn rest_is_told_as_it_starts_and_ends() {
     told(&rig);
     assert!(resting(&rig).is_some());
     rig.pass_time(HOUR).await;
+    until("told the rest ended", || rig.session.unsent() > 0).await;
     assert_eq!(told(&rig), ["providers"]);
     assert_eq!(resting(&rig), None);
     rig.stop().await;
