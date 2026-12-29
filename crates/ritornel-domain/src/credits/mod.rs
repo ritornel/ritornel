@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub use self::page::{Entry, EntryRole, Heading, Page, Section, Words, arrange};
 use self::people::{Identities, Mentions};
-use self::rule::{Album, Decided, Edition, On, STUDIO, Sheet, add, class_credits};
+use self::rule::{Album, Decided, Edition, On, PACKAGE, STUDIO, Sheet, add, class_credits};
 use self::titles::{distinct, match_titles, name_form, normalise};
 use crate::identify::Identifier;
 
@@ -227,6 +227,7 @@ pub fn merge(
         .flat_map(|edition| edition.sheet.keys())
         .map(String::as_str)
         .chain(STUDIO)
+        .chain(PACKAGE)
         .collect();
     let acts = identities.acts(&editions, recordings);
     let groups = identities.groups(verified);

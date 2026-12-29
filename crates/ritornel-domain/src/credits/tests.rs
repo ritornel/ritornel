@@ -369,9 +369,9 @@ fn edition_with_a_title_more_or_less_often_does_not_match() {
         let print = release("print", stored, &credits);
         let merged = merged_for(titles, std::slice::from_ref(&print));
         assert_eq!(merged, Credits::new(), "{titles:?} {stored:?}");
-        // Two of them have a say in the studio alone, as others that do not match.
+        // Two of them have a say, as others that do not match.
         let merged = merged_for(titles, &[print.clone(), print]);
-        assert_eq!(merged.keys().collect::<Vec<_>>(), ["producer"]);
+        assert_eq!(merged.keys().collect::<Vec<_>>(), ["artwork", "producer"]);
         assert_eq!(merged["producer"][0].basis, Basis::Editions);
     }
 }
@@ -489,6 +489,36 @@ fn only_matching_editions_vote_first() {
     // One that lacks a track does not match either.
     let shorter = release("print", &TITLES[..3], &[("artwork", "Pim#3", WHOLE)]);
     check(&[quiet, shorter], "artwork", &[("Lena", WHOLE)]);
+}
+
+/// A bonus track on every edition does not hide who mastered the album.
+#[test]
+fn editions_of_another_length_stand_in_where_none_matches() {
+    for class in ["mastering", "artwork", "business"] {
+        let pim = longer(&[(class, "Pim#3", WHOLE)]);
+        let lena = longer(&[(class, "Lena#4", WHOLE)]);
+        let tape = recorded(&[(class, "Odile#7", WHOLE)]);
+        let (from_pim, from_tape) = (("Pim", WHOLE), ("Odile", WHOLE));
+        // Two must agree, as in the studio.
+        let two = [pim.clone(), pim.clone()];
+        check(&two, class, std::slice::from_ref(&from_pim));
+        assert_eq!(merge_all(&two)[class][0].basis, Basis::Editions);
+        check(std::slice::from_ref(&pim), class, &[]);
+        check(&[pim.clone(), lena], class, &[]);
+        // The recordings add to them, also where the editions say nothing of it.
+        let all = [pim.clone(), pim.clone(), tape.clone()];
+        check(&all, class, &[from_tape.clone(), from_pim]);
+        let one = [pim.clone(), tape.clone()];
+        check(&one, class, std::slice::from_ref(&from_tape));
+        let quiet = longer(&[("player", "Bram#1", WHOLE)]);
+        check(&[quiet, tape.clone()], class, &[from_tape]);
+        // One that matches is alone to say it, or that nobody is named.
+        let ours = edition(&[(class, "Wren#1", WHOLE)]);
+        let releases = [ours, pim.clone(), pim.clone(), tape.clone()];
+        check(&releases, class, &[("Wren", WHOLE)]);
+        let silent = edition(&[("player", "Bram#1", WHOLE)]);
+        check(&[silent, pim.clone(), pim, tape], class, &[]);
+    }
 }
 
 #[test]
