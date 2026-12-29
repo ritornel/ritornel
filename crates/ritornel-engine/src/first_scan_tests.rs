@@ -544,7 +544,7 @@ fn later_scan_shows_nothing_early() {
     scan(&mut rig, AT_ONCE);
     let more = five_albums().into_iter();
     let more = more
-        .flat_map(|(path, bytes)| (0..3).map(move |n| (format!("More {n}/{path}"), bytes.clone())));
+        .flat_map(|(path, bytes)| (0..8).map(move |n| (format!("More {n}/{path}"), bytes.clone())));
     write(&mut rig, &more.collect());
     scan(&mut rig, settings(4));
     assert_eq!(shown_early(&rig), 0);
