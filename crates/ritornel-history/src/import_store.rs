@@ -416,10 +416,8 @@ fn changes(connection: &Connection, scope: Scope) -> Result<Vec<Change>, Error> 
     } else {
         unnamed_tracks(connection)?
     };
-    for (instance, item, now) in unnamed {
-        if now.is_some() {
-            found.push((instance, item, None));
-        }
+    for (instance, item) in unnamed {
+        found.push((instance, item, None));
     }
     if judged.is_empty() {
         return Ok(found);
@@ -1295,17 +1293,7 @@ impl crate::History<'_> {
     /// As [`replace_loves`](Self::replace_loves), for `client`, checking
     /// `cancel` inside `BEGIN IMMEDIATE` before any mutation. A love is the
     /// account's whoever asked for it to be read.
-    pub fn replace_loves_guarded(
-        &self,
-        account: Id,
-        loves: &[Love],
-        client: Option<Client>,
-        cancel: crate::JobCancel,
-    ) -> Result<LovesStored, Error> {
-        self.replace_loves_with(account, loves, client, Some(cancel))
-    }
-
-    fn replace_loves_with(
+    pub fn replace_loves_with(
         &self,
         account: Id,
         loves: &[Love],
@@ -1326,18 +1314,14 @@ impl crate::History<'_> {
         // loved as it begins, so that a concurrent replacement is not undone.
         let loved = self.read(move |connection| loved_now(connection, account))?;
         let (new, cleared) = love_changes(&loved, &wanted);
-        if new.is_empty() && cleared.is_empty() {
-            return Ok(LovesStored {
-                loved: wanted.len() as u64,
-                new: 0,
-                cleared: 0,
-            });
-        }
         let unchanged = LovesStored {
             loved: wanted.len() as u64,
             new: 0,
             cleared: 0,
         };
+        if new.is_empty() && cleared.is_empty() {
+            return Ok(unchanged);
+        }
         let written = self.write_guarded(
             WriteRequest {
                 method: LOVES_METHOD,
@@ -1441,15 +1425,7 @@ impl crate::History<'_> {
 
     /// As [`match_library_for`](Self::match_library_for), checking `cancel`
     /// inside `BEGIN IMMEDIATE` before any mutation.
-    pub fn match_library_for_guarded(
-        &self,
-        account: Id,
-        cancel: crate::JobCancel,
-    ) -> Result<usize, Error> {
-        self.match_library_for_with(account, Some(cancel))
-    }
-
-    fn match_library_for_with(
+    pub fn match_library_for_with(
         &self,
         account: Id,
         cancel: Option<crate::JobCancel>,
@@ -1669,29 +1645,18 @@ fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bo
     Ok(found)
 }
 
-/// Each of Spotify's tracks that no stream in force names, with its source
-/// instance and the binding the matcher gave it, if any.
-fn unnamed_tracks(connection: &Connection) -> Result<Vec<(i64, i64, Option<Bound>)>, Error> {
+/// Each of Spotify's tracks that the matcher bound and no stream in force
+/// names, after its source instance.
+fn unnamed_tracks(connection: &Connection) -> Result<Vec<(i64, i64)>, Error> {
     let mut statement = connection.prepare(&format!(
-        "SELECT si.source_id, si.id,
-                coalesce(sr.successor_id, a.recording_id),
-                coalesce(sta.successor_id, a.track_id)
+        "SELECT si.source_id, si.id
            FROM source_item si
            JOIN placement a ON a.source_item_id = si.id AND a.by_user = 0
-           LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
-           LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
           WHERE si.item_kind = 'spotify_track' AND si.retired_at_ms IS NULL
             AND si.id NOT IN (SELECT o.source_item_id FROM ({IN_FORCE}) f
                               JOIN history_observation o ON o.id = f.observation_id)"
     ))?;
-    let rows = statement.query_map([], |row| {
-        let appearance: Option<i64> = row.get(3)?;
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            Some((row.get::<_, i64>(2)?, appearance)),
-        ))
-    })?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 

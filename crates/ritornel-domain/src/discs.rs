@@ -127,21 +127,14 @@ fn trailing_disc(album: &str) -> Option<(String, i64)> {
         (album.get(..at)?, marker(inner)?)
     } else {
         // The marker is the last word, or the last two: "CD2", "Disc 2".
-        let mut starts: Vec<usize> = Vec::new();
-        let mut in_word = false;
-        for (at, c) in album.char_indices() {
-            if c.is_whitespace() {
-                in_word = false;
-            } else if !in_word {
-                starts.push(at);
-                in_word = true;
-            }
+        fn before_last_word(text: &str) -> &str {
+            let text = text.trim_end();
+            text.trim_end_matches(|c: char| !c.is_whitespace())
         }
-        let (start, disc) = [1, 2].into_iter().find_map(|count| {
-            let start = *starts.get(starts.len().checked_sub(count)?)?;
-            Some((start, marker(album.get(start..)?)?))
-        })?;
-        (album.get(..start)?, disc)
+        let one = before_last_word(album);
+        [one, before_last_word(one)]
+            .into_iter()
+            .find_map(|before| Some((before, marker(album.get(before.len()..)?)?)))?
     };
     let title = before.trim_end_matches([' ', '-', ',', ':', '–', '—', '/']);
     if !title.chars().any(char::is_alphanumeric) {

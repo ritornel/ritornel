@@ -176,14 +176,11 @@ pub fn dismiss_record(store: &ServerStore, dismissal: Dismissal) -> Result<Dismi
         }
         // A command not seen before is kept even when it moves nothing,
         // so that it moves nothing when it is sent again later either.
-        let kept_revision = held.as_ref().map_or(i64::MIN, |held| held.through_revision);
-        let (through_revision, command) = if kept_revision >= dismissal.through_revision {
-            held.as_ref()
-                .map_or((dismissal.through_revision, dismissal.command), |held| {
-                    (held.through_revision, held.command)
-                })
-        } else {
-            (dismissal.through_revision, dismissal.command)
+        let (through_revision, command) = match &held {
+            Some(held) if held.through_revision >= dismissal.through_revision => {
+                (held.through_revision, held.command)
+            }
+            _ => (dismissal.through_revision, dismissal.command),
         };
         let mut commands = held.map(|held| held.commands).unwrap_or_default();
         commands.push(dismissal.command);

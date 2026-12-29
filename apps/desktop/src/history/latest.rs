@@ -133,20 +133,20 @@ pub(super) fn render_latest_plays(
     None
 }
 
-enum LatestRow {
+enum LatestRow<'a> {
     Midnight(CalendarDate),
     Play {
-        play_idx: usize,
+        play: &'a HistorySessionPlay,
         date: Option<CalendarDate>,
     },
     Gap {
         omitted: Option<u64>,
-        anchor_play_id: PlayId,
+        anchor: &'a HistorySessionPlay,
         anchor_date: Option<CalendarDate>,
     },
 }
 
-impl LatestRow {
+impl LatestRow<'_> {
     fn height(&self) -> f32 {
         match self {
             Self::Midnight(_) => 24.,
@@ -159,7 +159,7 @@ impl LatestRow {
 fn build_latest_session_rows(
     session: &HistorySession,
     header_date: Option<CalendarDate>,
-) -> Vec<LatestRow> {
+) -> Vec<LatestRow<'_>> {
     let mut rows = Vec::new();
     let plays = &session.plays;
     let (Some(first_play), Some(last_play)) = (plays.first(), plays.last()) else {
@@ -173,7 +173,7 @@ fn build_latest_session_rows(
             .unwrap_or(last_play);
         rows.push(LatestRow::Gap {
             omitted: session.omitted_after,
-            anchor_play_id: anchor.play.play.play_id,
+            anchor,
             anchor_date: play_calendar_date(anchor).or(header_date),
         });
     }
@@ -189,7 +189,7 @@ fn build_latest_session_rows(
             cur_date = d;
         }
         rows.push(LatestRow::Play {
-            play_idx: i,
+            play,
             date: d.or(header_date),
         });
         if i > 0
@@ -205,7 +205,7 @@ fn build_latest_session_rows(
             };
             rows.push(LatestRow::Gap {
                 omitted: Some(gap),
-                anchor_play_id: anchor.play.play.play_id,
+                anchor,
                 anchor_date: play_calendar_date(anchor).or(header_date),
             });
         }
@@ -217,7 +217,7 @@ fn build_latest_session_rows(
             .unwrap_or(first_play);
         rows.push(LatestRow::Gap {
             omitted: session.omitted_before,
-            anchor_play_id: anchor.play.play.play_id,
+            anchor,
             anchor_date: play_calendar_date(anchor).or(header_date),
         });
     }
@@ -342,7 +342,7 @@ fn render_latest_sessions(
                 }
                 LatestRow::Gap {
                     omitted,
-                    anchor_play_id,
+                    anchor,
                     anchor_date,
                 } => {
                     used_h += row_h;
@@ -364,15 +364,11 @@ fn render_latest_sessions(
                         .text_color(theme::faint())
                         .child(label.clone());
                     if let Some(date) = *anchor_date {
-                        let play_id = *anchor_play_id;
+                        let play_id = anchor.play.play.play_id;
                         let session_key = session
                             .session_start_play_id
                             .or_else(|| session.plays.first().map(|p| p.play.play.play_id));
-                        let play_ms = session
-                            .plays
-                            .iter()
-                            .find(|p| p.play.play.play_id == play_id)
-                            .and_then(|p| p.play.play.played_at_ms);
+                        let play_ms = anchor.play.play.played_at_ms;
                         gap_row = gap_row
                             .keyboard_button(label, theme::focus_ring())
                             .cursor_pointer()
@@ -385,10 +381,7 @@ fn render_latest_sessions(
                     sec = sec.child(gap_row);
                     emitted += 1;
                 }
-                LatestRow::Play { play_idx, date } => {
-                    let Some(entry) = session.plays.get(*play_idx) else {
-                        continue;
-                    };
+                LatestRow::Play { play, date } => {
                     let session_key = session
                         .session_start_play_id
                         .or_else(|| session.plays.first().map(|p| p.play.play.play_id));
@@ -396,7 +389,7 @@ fn render_latest_sessions(
                     let uid = row_uid;
                     row_uid += 1;
                     sec = sec.child(render_latest_play_row(
-                        entry,
+                        play,
                         (session_key, *date),
                         scoped,
                         hour12,
@@ -580,7 +573,7 @@ mod tests {
 
     fn mk_play(id: u8, date: &str, h: u32, m: u32, matched: Option<bool>) -> HistorySessionPlay {
         let d = CalendarDate::parse_ymd(date).unwrap();
-        let base = d.noon_utc_ms().unwrap() - 12 * 3_600_000;
+        let base = d.noon_utc_ms() - 12 * 3_600_000;
         let ms = base + i64::from(h) * 3_600_000 + i64::from(m) * 60_000;
         let play_id: PlayId = Id::from_bytes([id; 16]).into();
         HistorySessionPlay {
@@ -705,10 +698,8 @@ mod tests {
             .into_iter()
             .filter_map(|r| match r {
                 LatestRow::Gap {
-                    omitted,
-                    anchor_play_id,
-                    ..
-                } => Some((omitted, anchor_play_id)),
+                    omitted, anchor, ..
+                } => Some((omitted, anchor.play.play.play_id)),
                 _ => None,
             })
             .collect();

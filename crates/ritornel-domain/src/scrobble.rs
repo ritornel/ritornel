@@ -15,7 +15,7 @@
 //!   over.
 //! - Then the same, with artist and title compared loosely: spacing,
 //!   punctuation, a leading "The", accents and a featured artist passed
-//!   over ([`Rule::Loose`]).
+//!   over.
 //! - **Doubtful** when they name one recording whose appearances the album
 //!   fits none of, which may be another version of the song; when they name
 //!   several the album cannot tell apart; or when nothing matches but
@@ -99,16 +99,6 @@ impl Doubt {
     }
 }
 
-/// How the artist and title of a binding matched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rule {
-    /// By their normalised keys.
-    Exact,
-    /// With spacing, punctuation, a leading "The", accents and a featured
-    /// artist passed over.
-    Loose,
-}
-
 /// What the matcher makes of a scrobble.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -120,10 +110,6 @@ pub enum Verdict {
         /// The appearance, when the album or the recording having only one
         /// says which.
         appearance: Option<TrackKey>,
-        /// How many recordings the artist and title named.
-        candidates: usize,
-        /// How the artist and title matched.
-        rule: Rule,
     },
     /// It is not bound, and these canonical recordings were near.
     Doubtful {
@@ -312,20 +298,10 @@ fn album_numbers(album: &str) -> Vec<u32> {
     let album = disc_in_title(album).map_or_else(|| album.to_owned(), |(title, _)| title);
     // Each bracketed note is read on its own, so that a year in one does
     // not hide the number beside it: "Low Tide (2) (2011 Remaster)".
-    let mut segments: Vec<String> = vec![String::new()];
-    for c in album.chars() {
-        match c {
-            '(' | '[' | ')' | ']' => segments.push(String::new()),
-            c => segments
-                .last_mut()
-                .into_iter()
-                .for_each(|segment| segment.push(c)),
-        }
-    }
-    let mut found: Vec<u32> = Vec::new();
-    for segment in &segments {
-        found.extend(segment_numbers(&normalize(segment)));
-    }
+    let mut found: Vec<u32> = album
+        .split(['(', '[', ')', ']'])
+        .flat_map(|segment| segment_numbers(&normalize(segment)))
+        .collect();
     found.sort_unstable();
     found
 }
@@ -577,16 +553,6 @@ impl Catalog {
         catalog
     }
 
-    /// How many recordings it holds.
-    pub fn len(&self) -> usize {
-        self.recordings.len()
-    }
-
-    /// Whether it holds none.
-    pub fn is_empty(&self) -> bool {
-        self.recordings.is_empty()
-    }
-
     fn rows(&self, found: &BTreeSet<usize>) -> Vec<RecordingKey> {
         found
             .iter()
@@ -623,9 +589,9 @@ impl Catalog {
         // The exact keys first, then the loose ones; the first binding
         // wins, and otherwise the first doubt is the verdict.
         let mut doubt = None;
-        for (index, key, rule) in [
-            (&self.exact, exact_key(artist, title), Rule::Exact),
-            (&self.loose, loose_key(artist, title), Rule::Loose),
+        for (index, key) in [
+            (&self.exact, exact_key(artist, title)),
+            (&self.loose, loose_key(artist, title)),
         ] {
             let Some(found) = index
                 .get(&key)
@@ -635,7 +601,7 @@ impl Catalog {
                 continue;
             };
             for album in &albums {
-                let verdict = self.choose(&found, album.as_ref(), rule);
+                let verdict = self.choose(&found, album.as_ref());
                 if matches!(verdict, Verdict::Bind { .. }) {
                     return verdict;
                 }
@@ -656,7 +622,7 @@ impl Catalog {
 
     /// Which of the recordings the artist and title found the album says
     /// the play was of.
-    fn choose(&self, found: &BTreeSet<usize>, album: Option<&Album>, rule: Rule) -> Verdict {
+    fn choose(&self, found: &BTreeSet<usize>, album: Option<&Album>) -> Verdict {
         let candidates: Vec<&Recording> = found
             .iter()
             .filter_map(|at| self.recordings.get(*at))
@@ -709,8 +675,6 @@ impl Catalog {
         Verdict::Bind {
             recording: appearance.map_or(recording.recording, |a| a.recording),
             appearance: appearance.map(|a| a.appearance),
-            candidates: candidates.len(),
-            rule,
         }
     }
 }
@@ -776,8 +740,6 @@ mod tests {
             Verdict::Bind {
                 recording: rk(1),
                 appearance: Some(tk(11)),
-                candidates: 1,
-                rule: Rule::Exact,
             }
         );
         // On two records, the album picks the appearance, and with none
@@ -787,8 +749,6 @@ mod tests {
             Verdict::Bind {
                 recording: rk(2),
                 appearance: Some(tk(22)),
-                candidates: 1,
-                rule: Rule::Exact,
             }
         );
         assert_eq!(
@@ -796,8 +756,6 @@ mod tests {
             Verdict::Bind {
                 recording: rk(2),
                 appearance: None,
-                candidates: 1,
-                rule: Rule::Exact,
             }
         );
     }
@@ -809,8 +767,6 @@ mod tests {
             Verdict::Bind {
                 recording: rk(3),
                 appearance: Some(tk(31)),
-                candidates: 2,
-                rule: Rule::Exact,
             }
         );
         assert_eq!(
@@ -845,8 +801,6 @@ mod tests {
                 Verdict::Bind {
                     recording: rk(1),
                     appearance: Some(tk(11)),
-                    candidates: 1,
-                    rule: Rule::Exact,
                 },
                 "{album}"
             );
@@ -968,8 +922,6 @@ mod tests {
                 Verdict::Bind {
                     recording: rk(7),
                     appearance: Some(tk(72)),
-                    candidates: 1,
-                    rule: Rule::Exact,
                 },
                 "{album}"
             );
@@ -979,6 +931,27 @@ mod tests {
             judge("The Quiet Harbour", None, "Lanterns"),
             Verdict::Bind { recording, .. } if recording == rk(1)
         ));
+    }
+
+    #[test]
+    fn exact_match_goes_before_a_loose_one() {
+        // Spelt as scrobbled on an edition of the album, and with a featured
+        // artist on the album itself: compared loosely first, the second wins.
+        let catalog = Catalog::new(vec![
+            recording(1, "Mira Vale", "Echo", &[(11, "Glass (Deluxe)")]),
+            recording(2, "Mira Vale", "Echo feat. Ninefold", &[(21, "Glass")]),
+        ]);
+        assert_eq!(
+            catalog.judge(Scrobbled {
+                artist: "Mira Vale",
+                album: Some("Glass"),
+                title: "Echo",
+            }),
+            Verdict::Bind {
+                recording: rk(1),
+                appearance: Some(tk(11)),
+            }
+        );
     }
 
     #[test]
@@ -1089,15 +1062,13 @@ mod tests {
             album: Some("Glass"),
             title,
         }) {
-            Verdict::Bind {
-                recording, rule, ..
-            } => Some((recording.raw(), rule)),
+            Verdict::Bind { recording, .. } => Some(recording.raw()),
             _ => None,
         };
-        assert_eq!(bound("\u{21c4} (Lock and Key)"), Some((8, Rule::Exact)));
+        assert_eq!(bound("\u{21c4} (Lock and Key)"), Some(8));
         // The symbol written another way, or left out, is passed over.
-        assert_eq!(bound("<===> (Lock and Key)"), Some((8, Rule::Loose)));
-        assert_eq!(bound("(Lock and Key)"), Some((8, Rule::Loose)));
+        assert_eq!(bound("<===> (Lock and Key)"), Some(8));
+        assert_eq!(bound("(Lock and Key)"), Some(8));
         // A leading "The" behind a symbol is passed over too, and a title
         // of words never becomes one of symbols alone.
         let the = Catalog::new(vec![
@@ -1129,7 +1100,7 @@ mod tests {
             "Lock"
         ));
         // A title of symbols alone is still its symbols.
-        assert_eq!(bound("--->"), Some((9, Rule::Exact)));
+        assert_eq!(bound("--->"), Some(9));
         assert_eq!(bound("<---"), None);
     }
 
@@ -1163,47 +1134,30 @@ mod tests {
     #[test]
     fn spacing_a_leading_the_feat_and_accents_are_passed_over() {
         let bound = |artist, album, title| match judge(artist, album, title) {
-            Verdict::Bind {
-                recording, rule, ..
-            } => Some((recording.raw(), rule)),
+            Verdict::Bind { recording, .. } => Some(recording.raw()),
             _ => None,
         };
         assert_eq!(
             bound("Quiet Harbour", Some("Low Tide"), "Lanterns"),
-            Some((1, Rule::Loose))
+            Some(1)
         );
-        assert_eq!(
-            bound("The QuietHarbour", None, "Paper Boats"),
-            Some((2, Rule::Loose))
-        );
+        assert_eq!(bound("The QuietHarbour", None, "Paper Boats"), Some(2));
         assert_eq!(
             bound(
                 "Mira Vale feat. Ninefold",
                 Some("Glass"),
                 "Echo (feat. Ninefold)"
             ),
-            Some((3, Rule::Loose))
+            Some(3)
         );
         assert_eq!(
             bound("Mira Vale", Some("Glass"), "Echo feat. Ninefold"),
-            Some((3, Rule::Loose))
+            Some(3)
         );
-        assert_eq!(
-            bound("Eleonore", Some("Saisons"), "Ete"),
-            Some((5, Rule::Loose))
-        );
-        assert_eq!(
-            bound("The Quiet Harbour", None, "Paper Boats"),
-            Some((2, Rule::Exact))
-        );
-        assert_eq!(
-            bound("Quiet Harbour", None, "Paper + Boats"),
-            Some((2, Rule::Loose))
-        );
-        assert_eq!(
-            bound("Quiet Harbour", None, "Paper & Boats"),
-            Some((2, Rule::Loose))
-        );
+        assert_eq!(bound("Eleonore", Some("Saisons"), "Ete"), Some(5));
+        assert_eq!(bound("The Quiet Harbour", None, "Paper Boats"), Some(2));
+        assert_eq!(bound("Quiet Harbour", None, "Paper + Boats"), Some(2));
+        assert_eq!(bound("Quiet Harbour", None, "Paper & Boats"), Some(2));
         // A version marker after the featured artist still tells them apart,
         // and the album still holds a loose match back.
         assert_eq!(
@@ -1218,7 +1172,7 @@ mod tests {
         // its brackets.
         assert_eq!(
             bound("Mira Vale", None, "Mira Vale feat. Ninefold"),
-            Some((6, Rule::Loose))
+            Some(6)
         );
         assert_eq!(
             bound("Mira Vale", None, "Mira Vale feat. Ninefold - Live"),
