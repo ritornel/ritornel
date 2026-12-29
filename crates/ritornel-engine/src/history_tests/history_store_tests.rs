@@ -3371,6 +3371,26 @@ fn a_recording_correction_by_date_range_or_to_unbound_survives_rebuild() {
             None,
         )
         .unwrap();
+    let out = crate::testing::Scratch::new();
+    at.library.history().export_record(out.path(), T0).unwrap();
+    let jsonl = std::fs::read_to_string(out.path().join("observations.jsonl")).unwrap();
+    let correction = jsonl
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["kind"] == "adjustment")
+        .unwrap();
+    assert_eq!(
+        correction["adjustment"]["setRecording"]["sourceItemId"],
+        ritornel_contract::SourceItemId::from(subject_a).to_string()
+    );
+    assert_eq!(
+        correction["adjustment"]["window"],
+        serde_json::json!({
+            "endpointId": ritornel_contract::EndpointId::from(endpoint).to_string(),
+            "fromAtMs": 1_500_001_500_000_i64,
+            "toAtMs": 1_500_002_800_000_i64,
+        })
+    );
 
     // Unbind the newest play (at t=3000s) explicitly.
     let keys = import_keys_oldest_first(&at, endpoint);

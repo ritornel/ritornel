@@ -1240,14 +1240,14 @@ mod enabled {
             let (account, full, cancel) = (self.account, self.full, self.cancel.clone());
             let client = self.client;
             let outcome = self.library(|library| {
-                library.history().ingest_guarded(
+                library.history().ingest_with(
                     Observations::Imports {
                         account,
                         batch: &batch,
                         full,
                     },
                     client,
-                    cancel,
+                    Some(cancel),
                 )
             })?;
             let ritornel_engine::IngestOutcome::Imports(stored) = outcome else {
@@ -1281,7 +1281,7 @@ mod enabled {
             let stored = self.library(|library| {
                 library
                     .history()
-                    .replace_loves_guarded(account, &loves, client, cancel)
+                    .replace_loves_with(account, &loves, client, Some(cancel))
             })?;
             self.summary.loved = Some(stored.loved);
             Ok(stored)
@@ -1429,7 +1429,7 @@ mod enabled {
                     let after = core.with_library(|_, library| {
                         let matched = library
                             .history()
-                            .match_library_for_guarded(account, cancel.clone())?;
+                            .match_library_for_with(account, Some(cancel.clone()))?;
                         Ok::<_, ritornel_engine::Error>((
                             matched,
                             library.history().imported_count(account)?,
@@ -1448,10 +1448,10 @@ mod enabled {
                             let mut wake = false;
                             let released = if let Some(read) = read.filter(|_| synced.as_counted) {
                                 core.with_library(|_, library| {
-                                    library.history().release_hold_guarded(
+                                    library.history().release_hold_with(
                                         account,
                                         read,
-                                        cancel.clone(),
+                                        Some(cancel.clone()),
                                     )
                                 })
                             } else {
