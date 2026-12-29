@@ -108,12 +108,6 @@ impl ArtworkServices {
         self.sources.iter().for_each(|source| source.stop());
     }
 
-    /// Whether anybody may be asked for covers.
-    pub(crate) fn finds_covers(&self) -> bool {
-        let mut rules = self.policies.of(ArtworkRole::Cover).rules();
-        rules.any(|rule| self.by_key(ArtworkRole::Cover, rule.source).is_some())
-    }
-
     /// The source with this key, if it is [asked for that role](Self::sources_for).
     fn by_key(&self, role: ArtworkRole, key: &str) -> Option<&Arc<dyn PictureSource>> {
         let mut sources = self.sources_for(role).iter();
