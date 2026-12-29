@@ -67,6 +67,23 @@ pub(crate) fn release_type(kind: RecordType) -> &'static str {
     }
 }
 
+/// What a release says that was put together of this many discs.
+pub(crate) fn joined_from(discs: usize) -> String {
+    format!("Joined from {}", plural(discs as u64, "disc"))
+}
+
+/// The heading of a disc, with the title it has of its own. One that only says which disc
+/// it is adds nothing.
+pub(crate) fn disc_heading(disc: i64, title: Option<&str>) -> String {
+    let number = format!("Disc {disc}");
+    match title {
+        Some(title) if !title.trim().eq_ignore_ascii_case(&number) => {
+            format!("{number} · {title}")
+        }
+        _ => number,
+    }
+}
+
 /// The facts under an album's name, after its type link: its
 /// tracks and its length.
 pub(crate) fn album_facts(page: &AlbumPage) -> String {
@@ -438,38 +455,13 @@ pub(crate) mod credits {
         }
     }
 
-    pub(crate) fn reason(code: &str) -> Option<&'static str> {
-        Some(match code {
-            "incomplete_answer" => "MusicBrainz results may be incomplete",
-            "no_evidence" => "Not enough information in the files",
-            "no_candidate" => "Album not found",
-            "too_few_files" => "Too few files to identify the album",
-            "unknown_length" => "Track lengths unknown",
-            "track_count" => "Different number of tracks",
-            "lengths" => "Track lengths differ",
-            "titles" => "Track titles differ",
-            "artist" => "Different artist",
-            "album" => "Different album title",
-            "version" => "Different version",
-            "discs" => "Different disc layout",
-            "refused" => "Previous match removed",
-            _ => return None,
-        })
-    }
+    pub(crate) use ritornel_contract::identification_reason as reason;
 
     pub(crate) fn lookup(result: &MatchComparisons) -> Option<String> {
-        let how = match result.step.as_deref() {
-            Some("file_identifier") => Some("Checked the file tags"),
-            Some("disc_id") => Some("Looked up the CD"),
-            Some("toc") => Some("Compared CD track lengths"),
-            Some("search") => Some("Searched by artist and album"),
-            _ => None,
-        };
-        let why = result.reason.as_deref().and_then(reason);
-        match (how, why) {
-            (Some(how), Some(why)) => Some(format!("{how} · {why}")),
-            _ => how.or(why).map(str::to_owned),
+        if let Some(delta) = &result.near_delta {
+            return Some(format!("Closest release · {delta}"));
         }
+        result.explanation().map(str::to_owned)
     }
 
     fn cd(format: &str) -> bool {
@@ -559,16 +551,24 @@ pub(crate) mod credits {
                         line.push_str(" · ");
                         line.push_str(&facts);
                     }
+                    if let Some(why) = row.reason.as_deref().and_then(reason) {
+                        line.push_str(" · ");
+                        line.push_str(why);
+                    }
                     line
                 } else {
                     plural(row.tied.len() as u64, "possible album")
                 }
             }
-            Some(MatchState::Unmatched) => row
-                .reason
-                .as_deref()
-                .and_then(reason)
-                .map_or_else(|| "No match".into(), |why| format!("No match · {why}")),
+            Some(MatchState::Unmatched) => {
+                if let Some(near) = &row.near {
+                    return format!("No match · {} · {}", near.candidate.title, near.delta);
+                }
+                row.reason
+                    .as_deref()
+                    .and_then(reason)
+                    .map_or_else(|| "No match".into(), |why| format!("No match · {why}"))
+            }
             _ => "Match unavailable".into(),
         }
     }
@@ -682,6 +682,15 @@ pub(crate) mod credits {
 mod tests {
     use super::artist::*;
     use super::*;
+
+    #[test]
+    fn disc_is_headed_by_its_number_and_a_title_of_its_own() {
+        assert_eq!(disc_heading(2, None), "Disc 2");
+        assert_eq!(disc_heading(2, Some("Night Side")), "Disc 2 · Night Side");
+        assert_eq!(disc_heading(1, Some("disc 1")), "Disc 1");
+        assert_eq!(disc_heading(1, Some("Disc 2")), "Disc 1 · Disc 2");
+        assert_eq!(joined_from(2), "Joined from 2 discs");
+    }
 
     #[test]
     fn counts_and_times_read_as_a_person_says_them() {

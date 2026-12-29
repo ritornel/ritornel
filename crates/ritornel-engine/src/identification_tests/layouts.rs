@@ -51,7 +51,7 @@ async fn disc_without_its_gaps_is_only_suggested() {
         let asked = decided_by(&policy, &gapless, &fake).await;
         assert_eq!(asked.outcome, DecisionOutcome::Suggested, "{step}");
         assert_eq!(asked.step.as_deref(), Some(step));
-        assert_eq!(asked.reason.as_deref(), Some("incomplete_answer"));
+        assert_eq!(asked.reason.as_deref(), Some("missing_gaps"));
         let attached = decided_by(&policy, &exact, &fake).await;
         assert_eq!(attached.outcome, DecisionOutcome::Attached, "{step}");
     }
@@ -227,8 +227,7 @@ async fn disc_without_its_gaps_tells_no_hidden_track() {
         assert_eq!(evidence.discs.len(), usize::from(!text.is_empty()));
         assert!(!any_hidden(&evidence));
         let found = found_by(by_id, &evidence, &fake).await.unwrap();
-        let misfit = nothing(Some("file_identifier"), Misfit::TrackCount);
-        assert_eq!(found, misfit, "{text}");
+        rejected(found, "file_identifier", Misfit::TrackCount);
     }
     // It does where the files have their gaps.
     let exact = beside_a_first(&LOGGED, "rip.log", &logged);

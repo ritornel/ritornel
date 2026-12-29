@@ -480,6 +480,11 @@ fn shell(cx: &App) -> Option<gpui::Entity<crate::shell::Shell>> {
     cx.try_global::<Here>()?.0.upgrade()
 }
 
+/// Where the window says something for a moment.
+pub(crate) fn notices(cx: &App) -> Option<gpui::Entity<crate::notices::Notices>> {
+    shell(cx).map(|shell| shell.read(cx).notices.clone())
+}
+
 pub(crate) fn player(cx: &App) -> Option<gpui::Entity<crate::player::Player>> {
     shell(cx)
         .map(|shell| shell.read(cx).player.clone())

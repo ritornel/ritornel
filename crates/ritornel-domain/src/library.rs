@@ -10,8 +10,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use serde::Serialize;
-
 use crate::extract::Facts;
 use crate::key::{
     ArtistIdKey, AudioAssetKey, CreditKey, DecisionKey, EntityKey, ImageKey, RecordingKey,
@@ -19,13 +17,13 @@ use crate::key::{
 };
 
 /// Follows a standing owner merge map to its acyclic terminal key.
-pub fn follow_merge<K: Copy + Eq + Hash>(merges: &HashMap<K, K>, mut key: K) -> K {
+pub fn follow_merge<K: Clone + Eq + Hash>(merges: &HashMap<K, K>, mut key: K) -> K {
     let mut seen = HashSet::new();
-    while let Some(&next) = merges.get(&key) {
-        if next == key || !seen.insert(key) {
+    while let Some(next) = merges.get(&key) {
+        if *next == key || !seen.insert(key.clone()) {
             break;
         }
-        key = next;
+        key = next.clone();
     }
     key
 }
@@ -88,6 +86,17 @@ impl<T: Copy> Ref<T> {
         match self {
             Self::Row(key) => Some(key),
             Self::New(_) => None,
+        }
+    }
+}
+
+impl<T> Ref<T> {
+    /// The same reference with another key for a stored row.
+    #[must_use]
+    pub fn map<U>(self, key: impl FnOnce(T) -> U) -> Ref<U> {
+        match self {
+            Self::Row(row) => Ref::Row(key(row)),
+            Self::New(at) => Ref::New(at),
         }
     }
 }
@@ -161,6 +170,38 @@ pub struct Join {
     pub groups: Vec<ReleaseGroupKey>,
 }
 
+/// What a release of the library is matched to at MusicBrainz, by its IDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Matched {
+    /// The release.
+    pub release: Option<String>,
+    /// Its release group.
+    pub album: Option<String>,
+}
+
+/// An artist of a release as MusicBrainz credits them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreditedArtist {
+    /// The credited name.
+    pub name: String,
+    /// The artist's own name, where different.
+    pub own_name: Option<String>,
+    /// Whether the source or the ID marks this as a placeholder.
+    pub placeholder: bool,
+    /// Their MusicBrainz ID, if usable.
+    pub mbid: Option<String>,
+}
+
+/// Folders put together as the discs of one release: see "Disc sets" in
+/// docs/internals/identity.md.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscSet {
+    /// The MusicBrainz release that has them all.
+    pub release: String,
+    /// The files of each disc, by its number.
+    pub discs: Vec<(i64, Vec<SourceItemKey>)>,
+}
+
 /// What standing answers said no to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Noes {
@@ -172,6 +213,8 @@ pub struct Noes {
     pub stop_asking: Vec<(Option<String>, Vec<SourceItemKey>)>,
     /// Two sets of files never on one release or in one release group.
     pub apart: Vec<(Vec<SourceItemKey>, Vec<SourceItemKey>)>,
+    /// Two artists that are never one.
+    pub artists_apart: Vec<(ArtistIdKey, ArtistIdKey)>,
 }
 
 /// A release that exists.
@@ -249,8 +292,7 @@ pub struct ExistingCredit {
 }
 
 /// What an entity, alias, successor, or edit is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     /// A recording, and for an alias a title.
     Recording,
@@ -312,8 +354,9 @@ pub struct MetadataEdit {
 pub struct Successor {
     /// Entity kind shared by `entity` and `successor`.
     pub kind: Kind,
-    /// Existing entity that is superseded or currently empty.
-    pub entity: EntityKey,
+    /// The entity that is superseded or currently empty. A new one is an artist
+    /// whose name leads to another from the start.
+    pub entity: Ref<EntityKey>,
     /// Live target entity: an existing row, or a new row at this index of
     /// the resolution's list for `kind`.
     pub successor: Ref<EntityKey>,
@@ -365,10 +408,19 @@ pub struct Library {
     pub noes: Noes,
     /// Active owner metadata edits, ordered chronologically by `decision_id`.
     pub edits: Vec<MetadataEdit>,
+    /// What each release is matched to. It is by the release's own row, and
+    /// never by one that a merge gave it.
+    pub matched: HashMap<ReleaseKey, Matched>,
+    /// The artists of the MusicBrainz releases in `matched` and `disc_sets`.
+    pub credited: HashMap<String, Vec<CreditedArtist>>,
+    /// The files that a standing yes put values on, which no disc set has then.
+    pub answered: HashSet<SourceItemKey>,
+    /// The disc sets in force. Their files hold the release and the disc.
+    pub disc_sets: Vec<DiscSet>,
 }
 
 /// The penalties behind a tags-and-duration distance, each from 0 to 1.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Penalties {
     /// The titles differ in a bracketed note.
     pub title: f64,
@@ -383,22 +435,19 @@ pub struct Penalties {
 }
 
 /// One candidate the resolver weighed, by the item whose evidence it is.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     /// The source item whose claims were compared.
     pub item: SourceItemKey,
     /// The distance.
     pub distance: f64,
     /// What made the distance up, for the review listing.
-    #[serde(skip)]
     pub penalties: Option<Penalties>,
 }
 
 /// What a resolver decision rested on.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Evidence {
-    /// The claims used, by field or namespace and value.
-    pub claims: Vec<(String, String)>,
     /// The candidates, nearest first.
     pub candidates: Vec<Candidate>,
     /// What stopped an identifier from binding.
@@ -406,24 +455,14 @@ pub struct Evidence {
     /// Set on a binding by tags to a recording on another album, which
     /// only the exception for an all but equal length allows: so that every
     /// such binding can be found again if the exception proves wrong.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub across_albums: Option<AcrossAlbums>,
+    pub across_albums: bool,
     /// A match the policy held back from binding. Its recording may refer to an entity
     /// created in this resolution.
-    #[serde(skip)]
     pub withheld: Option<Withheld>,
 }
 
-/// A binding by tags across two albums, made because the lengths agree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct AcrossAlbums {
-    /// How far apart the two lengths were, in milliseconds.
-    pub length_difference_ms: i64,
-}
-
 /// Why a match that was near enough to bind was held back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WithheldCause {
     /// It was a match on tags and duration alone, to a recording on another
     /// album, and the policy binds by tags only within one album.
@@ -447,23 +486,6 @@ pub struct Withheld {
     pub recording: Option<Ref<RecordingKey>>,
 }
 
-/// A pair of differing names a binding showed to be the same thing, carrying
-/// both the normalised keys (`name_a < name_b`) and the raw spellings they
-/// came from so a future normaliser version can recompute the keys.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LearnedAlias {
-    /// Whether the pair is of titles ([`Kind::Recording`]) or artists ([`Kind::Artist`]).
-    pub kind: Kind,
-    /// Normalised key (lesser of the pair).
-    pub name_a: String,
-    /// Normalised key (greater of the pair).
-    pub name_b: String,
-    /// Raw spelling that produced `name_a`.
-    pub spelling_a: String,
-    /// Raw spelling that produced `name_b`.
-    pub spelling_b: String,
-}
-
 /// One decision, with the full score shape. See "Recording resolution" in
 /// docs/internals/identity.md.
 #[derive(Debug, Clone, PartialEq)]
@@ -480,9 +502,6 @@ pub struct Decision {
     pub evidence: Evidence,
     /// Whether the owner should look at it.
     pub needs_review: bool,
-    /// Pairs of differing normalised names this binding showed to be the
-    /// same thing, with the raw spellings they came from.
-    pub aliases: Vec<LearnedAlias>,
 }
 
 /// What the resolver decided for one item.

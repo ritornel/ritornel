@@ -49,7 +49,7 @@ const MAX_HITS: usize = 8;
 pub(super) struct FinderRow {
     pub title: String,
     pub detail: String,
-    pub plays: Option<u64>,
+    pub plays: u64,
     pub image_id: Option<Id>,
     pub art_seed: String,
     pub round: bool,
@@ -226,8 +226,8 @@ impl MusicFinder {
         let asked = self.query.start(text.clone());
         self.asking = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
-            let _ = this.update_in(cx, |page, window, cx| {
-                page.finder_ask(text, asked, window, cx);
+            let _ = this.update_in(cx, |page, _, cx| {
+                page.finder_ask(text, asked, cx);
             });
         }));
     }
@@ -277,10 +277,10 @@ impl MusicFinder {
                 match answer {
                     Ok(results) => {
                         let totals = results.totals.clone();
-                        let (rows, selected) = rows_from_history_search(&results);
+                        let rows = rows_from_history_search(&results);
                         page.finder.totals = Some(totals);
-                        let waiting = page.finder.query.accept(rows, selected, true);
-                        if waiting && let Some(chosen) = page.finder.chosen_at(selected) {
+                        let waiting = page.finder.query.accept(rows, 0, true);
+                        if waiting && let Some(chosen) = page.finder.chosen_at(0) {
                             page.finder.close_quiet(cx);
                             page.choose_what(HistoryWhat::Subject(Arc::new(chosen)), true, cx);
                         }
@@ -620,17 +620,15 @@ fn render_row(
                         .child(row.detail.clone()),
                 ),
         )
-        .when_some(row.plays, |el, count| {
-            el.child(
-                div()
-                    .flex_none()
-                    .text_size(px(12.5))
-                    .text_color(theme::faint())
-                    .font_features(crate::bar::tabular())
-                    .whitespace_nowrap()
-                    .child(plural(count, "play")),
-            )
-        })
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.5))
+                .text_color(theme::faint())
+                .font_features(crate::bar::tabular())
+                .whitespace_nowrap()
+                .child(plural(row.plays, "play")),
+        )
         .into_any_element()
 }
 
@@ -668,7 +666,7 @@ pub(super) fn finder_totals_note(totals: &HistorySearchTotals, shown: usize) -> 
 /// themselves by all-time plays descending), then fills remaining slots up to
 /// [`MAX_HITS`] by merging the remaining tails by plays descending while
 /// preserving each kind's server order.
-fn rows_from_history_search(results: &HistorySearchResults) -> (Vec<FinderRow>, usize) {
+fn rows_from_history_search(results: &HistorySearchResults) -> Vec<FinderRow> {
     let mut queues: [VecDeque<FinderRow>; 3] = [
         results
             .artists
@@ -678,7 +676,7 @@ fn rows_from_history_search(results: &HistorySearchResults) -> (Vec<FinderRow>, 
                 Some(FinderRow {
                     art_seed: artist.name.clone(),
                     detail: "Artist".to_owned(),
-                    plays: Some(artist.heard.plays),
+                    plays: artist.heard.plays,
                     image_id: artist.image_id.map(Id::from),
                     round: true,
                     title: artist.name.clone(),
@@ -699,7 +697,7 @@ fn rows_from_history_search(results: &HistorySearchResults) -> (Vec<FinderRow>, 
                 Some(FinderRow {
                     art_seed: album.name.clone(),
                     detail,
-                    plays: Some(album.heard.plays),
+                    plays: album.heard.plays,
                     image_id: album.image_id.map(Id::from),
                     round: false,
                     title: album.name.clone(),
@@ -726,7 +724,7 @@ fn rows_from_history_search(results: &HistorySearchResults) -> (Vec<FinderRow>, 
                 FinderRow {
                     title: song.title.clone(),
                     detail,
-                    plays: Some(song.heard.plays),
+                    plays: song.heard.plays,
                     image_id: song.image_id.map(Id::from),
                     art_seed,
                     round: false,
@@ -736,22 +734,10 @@ fn rows_from_history_search(results: &HistorySearchResults) -> (Vec<FinderRow>, 
             .collect(),
     ];
 
-    let rank = |row: &FinderRow, kind_idx: usize| (Reverse(row.plays.unwrap_or(0)), kind_idx);
-    let mut leaders: Vec<(usize, FinderRow)> = Vec::with_capacity(queues.len());
-    for (kind_idx, queue) in queues.iter_mut().enumerate() {
-        if let Some(first) = queue.pop_front() {
-            leaders.push((kind_idx, first));
-        }
-    }
-    leaders.sort_by_key(|(kind_idx, row)| rank(row, *kind_idx));
-
-    let mut rows = Vec::with_capacity(MAX_HITS);
-    for (_, row) in leaders {
-        if rows.len() >= MAX_HITS {
-            break;
-        }
-        rows.push(row);
-    }
+    let rank = |row: &FinderRow, kind_idx: usize| (Reverse(row.plays), kind_idx);
+    let mut rows: Vec<FinderRow> = queues.iter_mut().filter_map(VecDeque::pop_front).collect();
+    // The sort keeps the order of the kinds where the plays are the same.
+    rows.sort_by_key(|row| Reverse(row.plays));
 
     while rows.len() < MAX_HITS {
         let next_kind = queues
@@ -769,7 +755,7 @@ fn rows_from_history_search(results: &HistorySearchResults) -> (Vec<FinderRow>, 
             rows.push(row);
         }
     }
-    (rows, 0)
+    rows
 }
 
 #[cfg(test)]
@@ -855,11 +841,10 @@ mod tests {
             library_revision: 1,
         };
 
-        let (rows, selected) = rows_from_history_search(&results);
-        assert_eq!(selected, 0);
+        let rows = rows_from_history_search(&results);
         let summary: Vec<(&str, &str, u64)> = rows
             .iter()
-            .map(|r| (r.title.as_str(), r.detail.as_str(), r.plays.unwrap_or(0)))
+            .map(|r| (r.title.as_str(), r.detail.as_str(), r.plays))
             .collect();
         assert_eq!(
             summary,
@@ -905,7 +890,7 @@ mod tests {
             library_revision: 1,
         };
 
-        let (rows, _) = rows_from_history_search(&results);
+        let rows = rows_from_history_search(&results);
         assert_eq!(rows.len(), MAX_HITS);
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(

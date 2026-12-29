@@ -373,12 +373,8 @@ impl SpanAcc {
             }
             PlayDisposition::Dated { at_ms, local_date } => {
                 self.plays += 1;
-                if self.first.is_none() || self.first.is_some_and(|f| local_date < f) {
-                    self.first = Some(local_date);
-                }
-                if self.last.is_none() || self.last.is_some_and(|l| local_date > l) {
-                    self.last = Some(local_date);
-                }
+                self.first = Some(self.first.map_or(local_date, |f| f.min(local_date)));
+                self.last = Some(self.last.map_or(local_date, |l| l.max(local_date)));
                 if span_needs_hour(by) {
                     self.hour_days
                         .insert(i32::try_from(local_date).unwrap_or(0));
@@ -484,9 +480,6 @@ fn resolve_top_artists(
         let mut named: Vec<Winner> = Vec::new();
         if let Some(raw) = counts.get(&period_key) {
             for (&hid, &plays) in raw {
-                if plays == 0 {
-                    continue;
-                }
                 let Some(info) = heard.get(&hid) else {
                     continue;
                 };
@@ -578,9 +571,6 @@ fn resolve_top_albums(
         let mut items: Vec<Candidate<'_>> = Vec::new();
         if let Some(raw) = counts.get(&period_key) {
             for (&hid, &plays) in raw {
-                if plays == 0 {
-                    continue;
-                }
                 let Some(info) = album_index.get(&hid) else {
                     continue;
                 };
@@ -822,11 +812,7 @@ fn resolve_top_songs(
 
     let song_album_meta = resolve_heard_albums_meta(connection, &win_album_ids)?;
     let mut fallback_rids: BTreeSet<i64> = BTreeSet::new();
-    struct PartialTopSong {
-        bound_rid: Option<i64>,
-        item: SpanTopItem,
-    }
-    let mut partial: Vec<(i64, Vec<PartialTopSong>)> = Vec::with_capacity(ranked_per_bucket.len());
+    let mut partial = Vec::with_capacity(ranked_per_bucket.len());
     for (period_key, rows) in ranked_per_bucket {
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
@@ -838,9 +824,9 @@ fn resolve_top_songs(
             {
                 fallback_rids.insert(rid);
             }
-            items.push(PartialTopSong {
-                bound_rid: row.bound_rid,
-                item: SpanTopItem {
+            items.push((
+                row.bound_rid,
+                SpanTopItem {
                     subject: row.subject,
                     name: row.name,
                     artist_name: (!row.artist_name.is_empty()).then_some(row.artist_name),
@@ -850,7 +836,7 @@ fn resolve_top_songs(
                     dominant_color: art.and_then(|(_, c)| c),
                     plays: row.plays,
                 },
-            });
+            ));
         }
         partial.push((period_key, items));
     }
@@ -861,21 +847,15 @@ fn resolve_top_songs(
     for (period_key, items) in partial {
         let resolved = items
             .into_iter()
-            .map(
-                |PartialTopSong {
-                     bound_rid,
-                     mut item,
-                 }| {
-                    if item.image_id.is_none()
-                        && let Some((img, color)) =
-                            bound_rid.and_then(|id| fallback_covers.get(&id))
-                    {
-                        item.image_id = Some(*img);
-                        item.dominant_color = *color;
-                    }
-                    item
-                },
-            )
+            .map(|(bound_rid, mut item)| {
+                if item.image_id.is_none()
+                    && let Some((img, color)) = bound_rid.and_then(|id| fallback_covers.get(&id))
+                {
+                    item.image_id = Some(*img);
+                    item.dominant_color = *color;
+                }
+                item
+            })
             .collect();
         out.insert(period_key, resolved);
     }
@@ -1140,18 +1120,14 @@ fn finalize_span(
         }
         let bucket_days = bucket.days.count();
         total_bucket_days += bucket_days;
-        let first_at_ms = (bucket.first_at_ms != i64::MAX).then_some(bucket.first_at_ms);
-        let first_utc_offset = first_at_ms.and(bucket.first_utc_offset);
-        let last_at_ms = (bucket.last_at_ms != i64::MIN).then_some(bucket.last_at_ms);
-        let last_utc_offset = last_at_ms.and(bucket.last_utc_offset);
         buckets.push(SpanBucket {
             period: format_span_period(*period_key, by),
             plays: bucket.plays,
             days: bucket_days,
-            first_played_at_ms: first_at_ms,
-            first_utc_offset_minutes: first_utc_offset,
-            last_played_at_ms: last_at_ms,
-            last_utc_offset_minutes: last_utc_offset,
+            first_played_at_ms: Some(bucket.first_at_ms),
+            first_utc_offset_minutes: bucket.first_utc_offset,
+            last_played_at_ms: Some(bucket.last_at_ms),
+            last_utc_offset_minutes: bucket.last_utc_offset,
             layers: Vec::new(),
             top: top_by_bucket
                 .as_mut()
@@ -1406,14 +1382,7 @@ fn resolve_all_time_cohorts(
     }
     let mut unlinked_artist = FastHashMap::default();
     if !unlinked.is_empty() {
-        let extra = fallback_unlinked_plays(
-            connection,
-            &unlinked,
-            heard_artists,
-            &mut reg.index_by_key,
-            &mut reg.entries,
-            &mut reg.first_month,
-        )?;
+        let extra = fallback_unlinked_plays(connection, &unlinked, heard_artists, reg)?;
         for (&(pe_id, _), &(_, artist_idx)) in unlinked.iter().zip(extra.iter()) {
             unlinked_artist.insert(pe_id, artist_idx);
         }
@@ -1512,7 +1481,7 @@ fn populate_all_music_cohorts(
     if filter.from.is_some() || filter.to.is_some() {
         let (lo, hi) = (filter.from.unwrap_or(0), filter.to.unwrap_or(99_999_999));
         let mut dated_plays: Vec<(i64, u32, i64)> = Vec::new();
-        let mut used_artists = vec![false; reg.entries.len()];
+        let mut used_artists = vec![false; reg.names.len()];
         let mut has_unlinked = false;
         let mut cur_ha_ids: Vec<i64> = Vec::new();
 
@@ -1786,14 +1755,7 @@ fn populate_all_music_cohorts(
 
     let mut unlinked_map = FastHashMap::default();
     if !all_unlinked.is_empty() {
-        let extra = fallback_unlinked_plays(
-            connection,
-            &all_unlinked,
-            &heard_artists,
-            &mut reg.index_by_key,
-            &mut reg.entries,
-            &mut reg.first_month,
-        )?;
+        let extra = fallback_unlinked_plays(connection, &all_unlinked, &heard_artists, &mut reg)?;
         for (&(pe_id, _), &(_, artist_idx)) in all_unlinked.iter().zip(extra.iter()) {
             unlinked_map.insert(pe_id, artist_idx);
         }
@@ -2066,9 +2028,7 @@ fn read_span(
                 heard_album_id: Option<i64>,
                 cid: i64,
             ) {
-                let layer = if !matches!(disposition, PlayDisposition::Dated { .. }) {
-                    None
-                } else if self.is_artist_subject {
+                let layer = if self.is_artist_subject {
                     heard_album_id.map(LayerKey::HeardAlbum)
                 } else if self.is_album_subject {
                     Some(LayerKey::Recording(cid))
@@ -2103,9 +2063,7 @@ fn read_span(
                 heard_album_id: Option<i64>,
                 song: UnboundSongPlay,
             ) {
-                let layer = if matches!(disposition, PlayDisposition::Dated { .. })
-                    && self.is_artist_subject
-                {
+                let layer = if self.is_artist_subject {
                     heard_album_id.map(LayerKey::HeardAlbum)
                 } else {
                     None
@@ -2151,9 +2109,7 @@ fn read_span(
                 utc_offset_minutes: Option<i32>,
                 heard_album_id: Option<i64>,
             ) {
-                let layer = if matches!(disposition, PlayDisposition::Dated { .. })
-                    && self.is_artist_subject
-                {
+                let layer = if self.is_artist_subject {
                     heard_album_id.map(LayerKey::HeardAlbum)
                 } else {
                     None

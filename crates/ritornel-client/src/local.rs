@@ -30,7 +30,7 @@ use std::time::Duration;
 /// How a program reads an environment variable.
 pub use ritornel_contract::local::Env;
 use ritornel_contract::local::{self, PreparingJson, PreparingStatus, ServerJson};
-use ritornel_contract::{ContractRange, Id, PublicDescriptor, SocketTicket};
+use ritornel_contract::{ContractRange, Id, PublicDescriptor};
 use tokio::net::TcpStream;
 
 use crate::{Client, Credential, Error, NotRunning, http};
@@ -201,16 +201,6 @@ impl LocalServer {
         Client::connect_over(stream, self.endpoint, &self.credential).await
     }
 
-    /// Trades the local credential for a ticket that opens one socket,
-    /// for a client that cannot send the credential on its upgrade.
-    ///
-    /// The credential is sent only once the connection is known to be to
-    /// the server, exactly as in [`connect`](Self::connect).
-    pub async fn ticket(&self) -> Result<SocketTicket, Error> {
-        let stream = self.reach().await?;
-        http::ticket_over(stream, self.endpoint, &self.credential).await
-    }
-
     /// A connection that is known to be to the server, with nothing sent
     /// on it yet.
     async fn reach(&self) -> Result<TcpStream, Error> {
@@ -223,13 +213,6 @@ impl LocalServer {
             });
         }
         Ok(stream)
-    }
-
-    /// The local owner's credential, for the routes that are not the
-    /// socket. Whoever sends it somewhere must know what is there:
-    /// [`connect`](Self::connect) makes sure, and this does not.
-    pub fn credential(&self) -> &Credential {
-        &self.credential
     }
 }
 

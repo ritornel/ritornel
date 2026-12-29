@@ -11,11 +11,11 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ritornel_engine::identification::Policy;
-use ritornel_engine::{Error, LibraryStore};
+use ritornel_engine::{Error, LibraryStore, reconciliation};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -57,6 +57,8 @@ impl Stage {
 pub(crate) struct Reconciler {
     /// How often each stage was woken.
     wakes: watch::Sender<BTreeMap<Stage, u64>>,
+    #[cfg(all(test, feature = "musicbrainz"))]
+    pub(crate) waiting: watch::Sender<Option<Waiting>>,
     /// The last catalog that a commit showed.
     catalog: AtomicI64,
     /// Who may be asked now.
@@ -68,6 +70,16 @@ pub(crate) struct Reconciler {
     pub(crate) identifying: Identifying,
     pub(crate) crediting: Crediting,
     pub(crate) artwork: Artwork,
+}
+
+/// What the loop is waiting for. The receivers retain the versions it planned against.
+#[cfg(all(test, feature = "musicbrainz"))]
+#[derive(Debug)]
+pub(crate) struct Waiting {
+    pub(crate) wakes: watch::Receiver<BTreeMap<Stage, u64>>,
+    pub(crate) looks: watch::Receiver<usize>,
+    pub(crate) again: Option<Instant>,
+    pub(crate) idle: bool,
 }
 
 impl Reconciler {
@@ -199,6 +211,28 @@ async fn carry(core: Arc<Core>, task: Task) -> Result<bool, Error> {
     }
 }
 
+/// How often artists and albums are joined by their matches while more of those are on
+/// their way.
+const JOIN_EVERY: Duration = Duration::from_secs(30);
+
+/// Has the catalog show what the matches say of artists and albums. A scan ends with
+/// other files, so nothing is joined while one runs.
+async fn join(core: &Arc<Core>, policy: &Arc<Policy>) {
+    let policy = Arc::clone(policy);
+    let done = core.run_in_flight(move |core| {
+        core.with_library(|server, library| -> Result<bool, Error> {
+            // No scan is claimed until this is written, as for an answer.
+            let answering = core.answering.lock();
+            let _answering = answering.unwrap_or_else(PoisonError::into_inner);
+            Ok(!server.running("scan")? && reconciliation::reconcile(library, &policy)?)
+        })
+    });
+    let joined = async { done.await.flatten().transpose() };
+    if let Err(error) = joined.await {
+        warn!(%error, "artists and albums could not be joined by their matches");
+    }
+}
+
 /// One service, asked for one stage.
 type Lane = (Stage, String);
 
@@ -213,7 +247,10 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     let mut plans: BTreeMap<Stage, Plan> = BTreeMap::new();
     let mut running = JoinSet::new();
     let mut lanes: HashMap<tokio::task::Id, Lane> = HashMap::new();
+    let mut joins_at = Instant::now();
     while !*stop.borrow() {
+        #[cfg(all(test, feature = "musicbrainz"))]
+        reconciler.waiting.send_replace(None);
         // A listener who looks at pictures goes first.
         let is_looking = *looks.borrow_and_update() > 0;
         let woken = wakes.borrow_and_update().clone();
@@ -258,8 +295,26 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
                 }
             }
         }
+        let is_matching = [Stage::Identification, Stage::Credits].iter().any(|stage| {
+            let has_more = plans.get(stage).is_some_and(|plan| !plan.is_empty());
+            has_more || lanes.values().any(|(of, _)| of == stage)
+        });
+        if !is_matching || joins_at <= Instant::now() {
+            join(&core, &policy).await;
+            joins_at = Instant::now() + JOIN_EVERY;
+        }
         let again = plans.values().filter_map(Plan::again);
-        let again = again.chain(core.identifying().stores_at(false)).min();
+        let again = again.chain(core.identifying().stores_at(false));
+        let again = again.chain(is_matching.then_some(joins_at)).min();
+        // Tests can advance time once the deadline is fixed. Even if select! yields
+        // before polling the timer, sleep_until still uses that absolute deadline.
+        #[cfg(all(test, feature = "musicbrainz"))]
+        reconciler.waiting.send_replace(Some(Waiting {
+            wakes: wakes.clone(),
+            looks: looks.clone(),
+            again,
+            idle: running.is_empty(),
+        }));
         tokio::select! {
             biased;
             () = stopped(&mut stop) => break,

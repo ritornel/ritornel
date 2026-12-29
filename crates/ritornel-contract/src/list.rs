@@ -386,13 +386,7 @@ pub(crate) fn strict_opt_with<'de, T: serde::de::DeserializeOwned, D: serde::Des
     d: D,
     check: impl FnOnce(&serde_json::Value) -> Result<(), D::Error>,
 ) -> Result<Option<T>, D::Error> {
-    let Some(val) = Option::<serde_json::Value>::deserialize(d)? else {
-        return Ok(None);
-    };
-    check(&val)?;
-    serde_json::from_value(val)
-        .map(Some)
-        .map_err(serde::de::Error::custom)
+    strict_with(d, |val| if val.is_null() { Ok(()) } else { check(val) })
 }
 
 pub(crate) fn strict_filter_opt<'de, D: serde::Deserializer<'de>>(

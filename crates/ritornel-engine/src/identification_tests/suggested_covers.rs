@@ -71,7 +71,7 @@ async fn suggestion_counts_only_where_the_settings_say_so() {
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted[0].of, state);
         // Credits are not fetched by it.
-        assert_eq!(rig.library.credited().unwrap().albums, []);
+        assert_eq!(rig.library.credited(|_| true).unwrap().albums, []);
         let answer = ArtworkAnswer {
             of: state,
             by: by(KeyKind::Release),
@@ -202,7 +202,7 @@ async fn demoted_match_keeps_what_the_archive_has() {
             let read = rig.library.identifiable().unwrap().unwrap();
             let settled = rig
                 .library
-                .settle_decisions(read.mark, vec![release], vec![]);
+                .settle_decisions(read.mark, [(release, None)].into(), vec![]);
             assert!(settled.unwrap());
             let expected = if stays && is_on { "1" } else { "" };
             assert_eq!(shown(&rig), expected, "{kind:?} {is_on}");
@@ -216,7 +216,7 @@ async fn withdrawn_suggestion_takes_its_cover_with_it() {
     let read = rig.library.identifiable().unwrap().unwrap();
     let settled = rig
         .library
-        .settle_decisions(read.mark, vec![], vec![release]);
+        .settle_decisions(read.mark, BTreeMap::new(), vec![release]);
     assert!(settled.unwrap());
     assert_eq!(on_the_wall(&rig), None);
 }
@@ -249,7 +249,7 @@ async fn offer_of_a_former_match_is_unsure_in_a_run_with_suggestions() {
     let read = rig.library.identifiable().unwrap().unwrap();
     let demoted = rig
         .library
-        .settle_decisions(read.mark, vec![release], vec![]);
+        .settle_decisions(read.mark, [(release, None)].into(), vec![]);
     assert!(demoted.unwrap());
     assert_eq!(unsure(&rig), "0 ");
     let rig = in_run(rig, true);

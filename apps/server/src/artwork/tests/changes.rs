@@ -313,6 +313,11 @@ async fn archive_wait_leaves_itunes_free_before_and_after_restart() {
     })
     .await;
     assert_eq!(rig.source(2), None);
+    // The cover may come before the archive's answer does.
+    until("archive wait", || {
+        rig.provider("coverartarchive")["waits"][0].is_object()
+    })
+    .await;
     rig.reopen(ON, "").await;
     let wait = rig.provider("coverartarchive")["waits"][0].clone();
     assert_eq!(wait["cause"], "global");

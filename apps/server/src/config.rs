@@ -1719,12 +1719,12 @@ mod tests {
         let policy = resolved.unwrap().identification.policy().unwrap();
         let names: Vec<_> = policy.steps().map(|step| step.name()).collect();
         assert_eq!(names, ["toc", "disc_id", "file_identifier", "search"]);
-        // No setting has what is found by name attached.
-        let file = "[identification.policy]\nsearch.outcome = \"attach\"";
+        let file = "[identification.policy]\nsearch.outcome = \"ask\"";
         let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
-        let refused = resolved.and_then(|of| of.identification.policy().map(drop));
-        let refused = refused.unwrap_err().to_string();
-        assert!(refused.contains("unknown field `outcome`"), "{refused}");
+        let policy = resolved.unwrap().identification.policy().unwrap();
+        let expected = "search.outcome = \"ask\"".parse().unwrap();
+        assert_eq!(policy, Policy::effective(&expected).unwrap());
+        assert_ne!(policy, Policy::shipped().unwrap());
     }
 
     #[test]

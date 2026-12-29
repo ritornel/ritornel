@@ -6,8 +6,8 @@ mod workers;
 
 use super::cache::Object;
 use super::{
-    Artwork, AudioAsset, CacheEntry, Codec, Derivative, Encoder, EncoderId, GainTags, Package,
-    PackageSource, Pcm, Pin, PinOwner, Profile, ReplayGain, Tags, TranscodeCache,
+    AudioAsset, CacheEntry, Codec, Derivative, Encoder, EncoderId, GainTags, PackageSource,
+    Packaging, Pcm, Profile, ReplayGain, TranscodeCache,
 };
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use futures_util::{StreamExt, stream};
@@ -86,41 +86,6 @@ impl Encoding {
     }
 }
 
-/// An immutable source picture and the longest side it is embedded at.
-#[derive(Clone, Debug)]
-pub struct Cover {
-    bytes: Arc<[u8]>,
-    max_side: u32,
-}
-
-impl Cover {
-    pub fn new(bytes: Arc<[u8]>, max_side: u32) -> Self {
-        Self { bytes, max_side }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Packaging {
-    pub tags: Tags,
-    pub cover: Option<Cover>,
-    pub id3v1: bool,
-    pub minimal_id3: bool,
-}
-
-impl Packaging {
-    fn package(&self) -> Package<'_> {
-        Package {
-            tags: &self.tags,
-            artwork: self.cover.as_ref().map(|c| Artwork {
-                bytes: &c.bytes,
-                max_side: c.max_side,
-            }),
-            id3v1: self.id3v1,
-            minimal_id3: self.minimal_id3,
-        }
-    }
-}
-
 /// One encode to have in the cache.
 #[derive(Clone, Debug)]
 pub struct EncodeItem {
@@ -147,7 +112,7 @@ pub struct TransferItem {
 
 struct Lease {
     entry: CacheEntry,
-    pin: Pin,
+    pin: Id,
     context: Arc<Context>,
 }
 
@@ -160,7 +125,7 @@ impl Drop for Lease {
         );
         let error = self.context.release_error.clone();
         self.context.index.release(move || {
-            if let Err(failed) = cache.release(&store, pin.id)
+            if let Err(failed) = cache.release(&store, pin)
                 && let Ok(mut guard) = error.lock()
             {
                 guard.get_or_insert(failed);
@@ -293,14 +258,7 @@ impl Context {
         permit.map_err(|_| Error::Io(io::Error::other("transcode pool is closed")))
     }
 
-    fn pin(&self) -> Result<Pin, Error> {
-        Ok(Pin {
-            id: self.store.new_id()?,
-            owner: PinOwner::SyncBatch,
-        })
-    }
-
-    fn lease(self: &Arc<Self>, pin: Pin, entry: CacheEntry) -> Arc<Lease> {
+    fn lease(self: &Arc<Self>, pin: Id, entry: CacheEntry) -> Arc<Lease> {
         Arc::new(Lease {
             context: self.clone(),
             pin,
@@ -318,7 +276,7 @@ impl Context {
         Ok(self
             .workers
             .run(Some(slot), move |cancel| {
-                let pin = ctx.pin()?;
+                let pin = ctx.store.new_id()?;
                 let entry = ctx
                     .cache
                     .ensure(&ctx.store, object, pin, cancel, |out| produce(out, cancel))?;
@@ -335,7 +293,7 @@ impl Context {
         let ctx = self.clone();
         self.index
             .run(Some(slot), move |_| {
-                let pin = ctx.pin()?;
+                let pin = ctx.store.new_id()?;
                 let hit = ctx.cache.lookup(&ctx.store, object, pin)?;
                 Ok(hit.map(|entry| ctx.lease(pin, entry)))
             })
@@ -421,7 +379,6 @@ impl Recipe {
         match &self.audio {
             RecipeAudio::Encode(lease) => PackageSource::Derivative(&lease.entry),
             RecipeAudio::PassThrough(codec) => PackageSource::Master {
-                asset: self.master.asset,
                 path: &self.master.path,
                 facts: self.master.facts,
                 codec: *codec,
@@ -436,7 +393,6 @@ impl Recipe {
         };
         let path = scratch.file();
         self.packaging
-            .package()
             .write(self.source(), &path, cancel)
             .map_err(Error::Io)?;
         let mut file = File::open(&path).map_err(Error::Io)?;
@@ -497,8 +453,6 @@ impl std::error::Error for TransferError {
 /// the few that stand at once, go when the transfer and the last of its
 /// readers have, and the hold on its encode with the transfer.
 pub struct PreparedTransfer {
-    id: Id,
-    codec: Codec,
     bytes: u64,
     digest: blake3::Hash,
     sampled: blake3::Hash,
@@ -514,12 +468,6 @@ pub struct PreparedTransfer {
 }
 
 impl PreparedTransfer {
-    pub fn id(&self) -> Id {
-        self.id
-    }
-    pub fn codec(&self) -> Codec {
-        self.codec
-    }
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -604,8 +552,6 @@ impl PreparedTransfer {
 impl fmt::Debug for PreparedTransfer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreparedTransfer")
-            .field("id", &self.id)
-            .field("codec", &self.codec)
             .field("bytes", &self.bytes)
             .field("digest", &self.digest)
             .field("sampled", &self.sampled)
@@ -691,10 +637,7 @@ impl TranscodePool {
             .context
             .index
             .run(None, move |_| {
-                let pin = Pin {
-                    id: ctx.store.new_id()?,
-                    owner: PinOwner::HttpTransfer,
-                };
+                let pin = ctx.store.new_id()?;
                 Ok(ctx
                     .cache
                     .transfer(&ctx.store, key, pin)?
@@ -787,8 +730,6 @@ impl TranscodePool {
         });
         let made = self.make(recipe.clone(), slot).await?;
         Ok(PreparedTransfer {
-            id: self.context.store.new_id()?,
-            codec: recipe.source().codec(),
             bytes: made.bytes,
             digest: made.digest,
             sampled: made.sampled,

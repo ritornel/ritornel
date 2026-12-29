@@ -92,7 +92,7 @@ struct Release {
 
 /// Text, or nothing where there is anything else. It is for what the credits do
 /// not need, so that a reply is not refused for it.
-fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+pub(crate) fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
     let said = Value::deserialize(from)?;
     Ok(said.as_str().map(str::to_owned))
 }
@@ -110,6 +110,7 @@ struct ReleaseGroup {
 
 #[derive(Deserialize)]
 pub(crate) struct ArtistCredit {
+    pub(crate) joinphrase: Option<String>,
     name: String,
     artist: Artist,
 }
@@ -128,6 +129,8 @@ pub(crate) struct Artist {
 pub(crate) struct Medium {
     #[serde(default, deserialize_with = "text")]
     pub(crate) format: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    title: Option<String>,
     /// How many `tracks` there are, without the hidden and data ones.
     track_count: usize,
     pregap: Option<ReleaseTrack>,
@@ -139,6 +142,8 @@ pub(crate) struct Medium {
 
 #[derive(Deserialize)]
 struct ReleaseTrack {
+    #[serde(default, rename = "artist-credit")]
+    artist_credit: Vec<ArtistCredit>,
     title: String,
     /// In milliseconds.
     length: Option<u64>,
@@ -147,6 +152,8 @@ struct ReleaseTrack {
 
 #[derive(Deserialize)]
 struct Recording {
+    #[serde(default, rename = "artist-credit")]
+    artist_credit: Vec<ArtistCredit>,
     id: String,
     /// Left out of a release of more than [`MOST_RECORDINGS`].
     relations: Option<Vec<Relation>>,
@@ -289,10 +296,23 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         details: Details {
             barcode: release.barcode.filter(|barcode| !barcode.is_empty()),
             media: release.media.iter().map(|of| of.format.clone()).collect(),
+            media_titles: titles_of(&release.media),
             // The reply has no pictures, and labels and genres are not asked for.
             ..Details::default()
         },
     })
+}
+
+/// The titles of the media, where any has one.
+fn titles_of(media: &[Medium]) -> Vec<Option<String>> {
+    let titles = media.iter();
+    let titles = titles.map(|of| of.title.clone().filter(|title| !title.is_empty()));
+    let titles: Vec<_> = titles.collect();
+    if titles.iter().any(Option::is_some) {
+        titles
+    } else {
+        Vec::new()
+    }
 }
 
 /// A failure to read the reply. `what` says where, and never holds anything
@@ -407,6 +427,19 @@ impl Medium {
     pub(crate) fn read(&self) -> Vec<Track> {
         self.tracks()
             .map(|(kind, track)| track.read(kind))
+            .collect()
+    }
+
+    pub(crate) fn track_artists(&self) -> Vec<Vec<Contributor>> {
+        self.tracks()
+            .map(|(_, track)| {
+                let credit = if track.artist_credit.is_empty() {
+                    &track.recording.artist_credit
+                } else {
+                    &track.artist_credit
+                };
+                contributors(credit)
+            })
             .collect()
     }
 

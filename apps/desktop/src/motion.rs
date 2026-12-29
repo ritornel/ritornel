@@ -18,7 +18,6 @@ const DEFAULT_TAU: f32 = 0.45;
 #[derive(Debug)]
 pub(crate) struct Motion {
     velocity: f32,
-    last: Option<Instant>,
     /// Whether the fingers have lifted, so what comes now is momentum.
     pub momentum: bool,
     pub tau: f32,
@@ -30,7 +29,6 @@ impl Default for Motion {
     fn default() -> Self {
         Self {
             velocity: 0.,
-            last: None,
             momentum: false,
             tau: DEFAULT_TAU,
             sample: None,
@@ -54,11 +52,10 @@ impl Motion {
         if dy == 0. {
             return;
         }
-        self.moved_at = Some(now);
         let dt = self
-            .last
+            .moved_at
             .map_or(f32::INFINITY, |last| now.duration_since(last).as_secs_f32());
-        self.last = Some(now);
+        self.moved_at = Some(now);
         if dt > 0.1 {
             // A new movement: what it says is all there is to go on.
             self.velocity = dy / (1. / 120.);
@@ -89,7 +86,7 @@ impl Motion {
 
     /// Points a second, down the wall; nothing once events have stopped.
     pub(crate) fn velocity(&self, now: Instant) -> f32 {
-        match self.last {
+        match self.moved_at {
             Some(last) if now.duration_since(last) < Duration::from_millis(80) => self.velocity,
             _ => 0.,
         }

@@ -8,6 +8,7 @@
 --   0002_delivery_pairing  b79ff8eb7e618160a5ff23c91977596d7c87279d0439dec4a3b93966a67e040d
 --   0003_release_identification  fbbde915301f461d7676f0ca7e772b3df47c2c6de20ed44dffd054e59dbca811
 --   0004_artwork  fe37d8a03bcd2232e7070e610e94d7b521ccf41073f1b4990e3a44a65839a46a
+--   0005_nearest_release  25848a8b6398f65df12c469f4ca0f890aa26730ab29d81f2b230da48e72d486f
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1730,7 +1731,9 @@ CREATE TABLE release_identification (
   policy_version   TEXT NOT NULL CHECK (length(policy_version) > 0),
   reader_version   TEXT NOT NULL CHECK (length(reader_version) > 0),
   decided_at_ms    INTEGER NOT NULL,
-  rev              INTEGER NOT NULL,
+  rev              INTEGER NOT NULL, near_json TEXT
+  CHECK (near_json IS NULL OR
+         (outcome = 'nothing' AND json_valid(near_json) AND json_type(near_json) = 'object')),
   CHECK ((edition_scheme IS NOT NULL OR album_scheme IS NOT NULL) = (outcome IN ('attached', 'suggested'))),   -- a match is an album, a release of it, or both
   CHECK ((edition_value IS NULL) = (edition_scheme IS NULL)),
   CHECK ((basis_json IS NOT NULL) = (outcome IN ('attached', 'suggested'))),

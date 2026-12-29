@@ -32,18 +32,28 @@ pub(crate) struct StoredMatch {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     artists: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    composers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tracks: Vec<StoredTrack>,
     /// Empty also in the rows from before it was kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     media: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edition_track_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    non_audio: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pressing_barcode: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    relaxed: bool,
 }
 
 /// A [`CandidateTrack`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredTrack {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    artists: Vec<String>,
     title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     length_ms: Option<u64>,
@@ -70,14 +80,20 @@ impl From<&Candidate> for StoredMatch {
             tracks,
             media,
             edition_track_count,
+            non_audio,
+            composers,
+            barcode,
+            relaxed,
         } = of.clone();
         let tracks = tracks.into_iter().map(|track| {
             let CandidateTrack {
+                artists,
                 hidden,
                 title,
                 length_ms,
             } = track;
             StoredTrack {
+                artists,
                 title,
                 length_ms,
                 hidden,
@@ -97,6 +113,10 @@ impl From<&Candidate> for StoredMatch {
             tracks: tracks.collect(),
             media,
             edition_track_count,
+            non_audio,
+            composers,
+            pressing_barcode: barcode,
+            relaxed,
         }
     }
 }
@@ -109,6 +129,7 @@ impl StoredMatch {
         album: Option<Identifier>,
     ) -> Candidate {
         let tracks = self.tracks.into_iter().map(|track| CandidateTrack {
+            artists: track.artists,
             hidden: track.hidden,
             title: track.title,
             length_ms: track.length_ms,
@@ -129,6 +150,10 @@ impl StoredMatch {
             tracks: tracks.collect(),
             media: self.media,
             edition_track_count: self.edition_track_count,
+            composers: self.composers,
+            non_audio: self.non_audio,
+            barcode: self.pressing_barcode,
+            relaxed: self.relaxed,
         }
     }
 }
@@ -148,6 +173,7 @@ mod tests {
     fn release() -> Candidate {
         let texts = |all: &[&str]| all.iter().map(|text| (*text).to_owned()).collect();
         let track = |title: &str, length_ms, hidden| CandidateTrack {
+            artists: Vec::new(),
             hidden,
             title: title.to_owned(),
             length_ms,
@@ -172,6 +198,10 @@ mod tests {
             ],
             media: Vec::new(),
             edition_track_count: None,
+            composers: Vec::new(),
+            non_audio: Vec::new(),
+            barcode: None,
+            relaxed: false,
         }
     }
 
