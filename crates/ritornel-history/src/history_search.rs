@@ -141,37 +141,27 @@ struct KeyPostings {
     postings: Vec<u32>,
 }
 
-struct KeyPostingsBuilder {
-    key_ids: FastHashMap<String, u32>,
-    keys: Vec<String>,
-    pairs: Vec<(u32, u32)>,
-}
+/// The entities under each key. They are added in ascending order, so an
+/// entity already under a key is the last there.
+#[derive(Default)]
+struct KeyPostingsBuilder(FastHashMap<String, Vec<u32>>);
 
 impl KeyPostingsBuilder {
-    fn new() -> Self {
-        Self {
-            key_ids: FastHashMap::default(),
-            keys: Vec::new(),
-            pairs: Vec::new(),
-        }
-    }
-
     fn add_key(&mut self, entity: u32, key: &str) {
         if key.is_empty() {
             return;
         }
-        let kid = match self.key_ids.get(key) {
-            Some(&id) => id,
-            None => {
-                let Ok(id) = u32::try_from(self.keys.len()) else {
-                    return;
-                };
-                self.keys.push(key.to_owned());
-                self.key_ids.insert(key.to_owned(), id);
-                id
+        match self.0.get_mut(key) {
+            Some(entities) => {
+                debug_assert!(entities.last() <= Some(&entity), "added out of order");
+                if entities.last() != Some(&entity) {
+                    entities.push(entity);
+                }
             }
-        };
-        self.pairs.push((kid, entity));
+            None => {
+                self.0.insert(key.to_owned(), vec![entity]);
+            }
+        }
     }
 
     fn add_words(&mut self, entity: u32, normalised: &str) {
@@ -180,55 +170,22 @@ impl KeyPostingsBuilder {
         }
     }
 
-    fn finish(mut self) -> KeyPostings {
-        let len = self.keys.len();
-        let mut order: Vec<u32> = (0..len as u32).collect();
-        order.sort_unstable_by(|&a, &b| self.keys.get(a as usize).cmp(&self.keys.get(b as usize)));
-        let mut remap = vec![0u32; len];
-        let mut total_bytes = 0usize;
-        for (new_id, &old_id) in order.iter().enumerate() {
-            if let Some(slot) = remap.get_mut(old_id as usize) {
-                *slot = new_id as u32;
-            }
-            if let Some(key) = self.keys.get(old_id as usize) {
-                total_bytes += key.len();
-            }
-        }
-        let mut key_bytes = String::with_capacity(total_bytes);
-        let mut key_offsets = Vec::with_capacity(len + 1);
+    fn finish(self) -> KeyPostings {
+        let mut keys: Vec<(String, Vec<u32>)> = self.0.into_iter().collect();
+        keys.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let mut key_bytes = String::with_capacity(keys.iter().map(|(key, _)| key.len()).sum());
+        let mut key_offsets = Vec::with_capacity(keys.len() + 1);
+        let mut posting_offsets = Vec::with_capacity(keys.len() + 1);
+        let mut postings =
+            Vec::with_capacity(keys.iter().map(|(_, entities)| entities.len()).sum());
         key_offsets.push(0);
-        for &old_id in &order {
-            if let Some(key) = self.keys.get(old_id as usize) {
-                key_bytes.push_str(key);
-            }
-            key_offsets.push(key_bytes.len() as u32);
-        }
-        for (kid, _) in &mut self.pairs {
-            if let Some(&mapped) = remap.get(*kid as usize) {
-                *kid = mapped;
-            }
-        }
-        self.pairs.sort_unstable();
-        self.pairs.dedup();
-
-        let mut posting_offsets = Vec::with_capacity(len + 1);
-        let mut postings = Vec::with_capacity(self.pairs.len());
-        let mut cursor = 0usize;
         posting_offsets.push(0);
-        for kid in 0..len as u32 {
-            while let Some(&(pair_kid, entity)) = self.pairs.get(cursor) {
-                if pair_kid != kid {
-                    break;
-                }
-                postings.push(entity);
-                cursor += 1;
-            }
+        for (key, entities) in keys {
+            key_bytes.push_str(&key);
+            key_offsets.push(key_bytes.len() as u32);
+            postings.extend(entities);
             posting_offsets.push(postings.len() as u32);
         }
-        key_bytes.shrink_to_fit();
-        key_offsets.shrink_to_fit();
-        posting_offsets.shrink_to_fit();
-        postings.shrink_to_fit();
         KeyPostings {
             key_bytes,
             key_offsets,
@@ -442,7 +399,7 @@ struct SongEntry {
 
 struct UnboundCount {
     plays: u64,
-    artist_row: Option<(bool, i64)>,
+    artist_row: (bool, i64),
 }
 
 /// Lazily built, per-listener in-memory search index for `history.search`.
@@ -542,8 +499,8 @@ fn check_warm_cancelled(cancel: Option<&AtomicBool>) -> Result<(), Error> {
     Ok(())
 }
 
-fn map_interrupted(err: Error, cancel: Option<&AtomicBool>) -> Error {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+fn map_interrupted(err: Error, cancelled: &AtomicBool) -> Error {
+    if cancelled.load(Ordering::Acquire)
         && matches!(
             &err,
             Error::Sqlite(rusqlite::Error::SqliteFailure(code, _))
@@ -600,19 +557,15 @@ impl HistorySearchIndex {
     ) -> Result<Self, Error> {
         check_warm_cancelled(cancel)?;
 
-        let heard_artists =
-            load_heard_artists(connection).map_err(|e| map_interrupted(e, cancel))?;
+        let heard_artists = load_heard_artists(connection)?;
         check_warm_cancelled(cancel)?;
-        let successors =
-            load_entity_successors(connection).map_err(|e| map_interrupted(e, cancel))?;
-        let merged_credits = load_merged_credit_artists(connection, &successors)
-            .map_err(|e| map_interrupted(e, cancel))?;
+        let successors = load_entity_successors(connection)?;
+        let merged_credits = load_merged_credit_artists(connection, &successors)?;
         let mut ordered_hids: Vec<i64> = heard_artists.keys().copied().collect();
         ordered_hids.sort_unstable();
 
         check_warm_cancelled(cancel)?;
-        let artist_plays = count_keyed_plays(connection, ARTIST_TALLIES_ALL, listener)
-            .map_err(|e| map_interrupted(e, cancel))?;
+        let artist_plays = count_keyed_plays(connection, ARTIST_TALLIES_ALL, listener)?;
         let mut canon_artists: FastHashMap<i64, (Vec<i64>, u64)> = FastHashMap::default();
         let mut raw_artists: Vec<(Vec<i64>, String, String, i64, u64)> = Vec::new();
         for &hid in &ordered_hids {
@@ -655,7 +608,8 @@ impl HistorySearchIndex {
                 _ => std::cmp::Ordering::Equal,
             }
         });
-        let (mut artist_wb, mut artist_eb) = (KeyPostingsBuilder::new(), KeyPostingsBuilder::new());
+        let (mut artist_wb, mut artist_eb) =
+            (KeyPostingsBuilder::default(), KeyPostingsBuilder::default());
         let mut artist_hid_pairs: Vec<(i64, u32)> = Vec::new();
         let mut artist_hid_vecs = Vec::with_capacity(raw_artists.len());
         for (idx, (hids, name, key, _, _)) in raw_artists.into_iter().enumerate() {
@@ -672,10 +626,8 @@ impl HistorySearchIndex {
         let artist_by_ha_id = IdMap::from_pairs(artist_hid_pairs, NO_IDX);
 
         check_warm_cancelled(cancel)?;
-        let album_targets =
-            load_heard_album_targets(connection).map_err(|e| map_interrupted(e, cancel))?;
-        let album_plays = count_keyed_plays(connection, ALBUM_TALLIES_ALL, listener)
-            .map_err(|e| map_interrupted(e, cancel))?;
+        let album_targets = load_heard_album_targets(connection)?;
+        let album_plays = count_keyed_plays(connection, ALBUM_TALLIES_ALL, listener)?;
         let mut group_albums: FastHashMap<i64, (Vec<i64>, u64)> = FastHashMap::default();
         let mut unbound_albums: Vec<(i64, u64)> = Vec::new();
         let mut target_hids: Vec<i64> = album_targets.keys().copied().collect();
@@ -776,7 +728,8 @@ impl HistorySearchIndex {
                 _ => std::cmp::Ordering::Equal,
             }
         });
-        let (mut album_wb, mut album_eb) = (KeyPostingsBuilder::new(), KeyPostingsBuilder::new());
+        let (mut album_wb, mut album_eb) =
+            (KeyPostingsBuilder::default(), KeyPostingsBuilder::default());
         let mut album_hid_pairs: Vec<(i64, u32)> = Vec::new();
         let mut albums = Vec::with_capacity(raw_albums.len());
         let mut album_hid_vecs = Vec::with_capacity(raw_albums.len());
@@ -806,17 +759,10 @@ impl HistorySearchIndex {
 
         let mut bound_plays: FastHashMap<i64, u64> = FastHashMap::default();
         {
-            let mut stmt = connection
-                .prepare_cached(SONGS_BOUND_ALL)
-                .map_err(|e| map_interrupted(Error::from(e), cancel))?;
+            let mut stmt = connection.prepare_cached(SONGS_BOUND_ALL)?;
             let c_rec = stmt.column_index("recording_id")?;
-            let mut rows = stmt
-                .query([listener])
-                .map_err(|e| map_interrupted(Error::from(e), cancel))?;
-            while let Some(row) = rows
-                .next()
-                .map_err(|e| map_interrupted(Error::from(e), cancel))?
-            {
+            let mut rows = stmt.query([listener])?;
+            while let Some(row) = rows.next()? {
                 let cid = follow_successor(&successors, row.get(c_rec)?);
                 *bound_plays.entry(cid).or_default() += 1;
             }
@@ -852,16 +798,12 @@ impl HistorySearchIndex {
         let mut fallback_plays: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
         check_warm_cancelled(cancel)?;
         {
-            let mut stmt = connection
-                .prepare_cached(SONGS_UNBOUND_ALL)
-                .map_err(|e| map_interrupted(Error::from(e), cancel))?;
+            let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ALL)?;
             let c_pe = stmt.column_index("pe_id")?;
             let c_item = stmt.column_index("source_item_id")?;
             let c_pa_id = stmt.column_index("pa_id")?;
             let c_ha_id = stmt.column_index("heard_artist_id")?;
-            let rows = stmt
-                .query([listener])
-                .map_err(|e| map_interrupted(Error::from(e), cancel))?;
+            let rows = stmt.query([listener])?;
             for_each_grouped_play(
                 rows,
                 c_pe,
@@ -882,7 +824,7 @@ impl HistorySearchIndex {
                             tkey,
                         ) {
                             let packed = pack_song_key(artist_slot, title_key_id);
-                            record_unbound_hit(&mut unbound_counts, packed, Some(artist_row));
+                            record_unbound_hit(&mut unbound_counts, packed, artist_row);
                             record_item_song(&mut item_song, sid, packed);
                         } else {
                             item_song.insert(sid, AMBIGUOUS_PACKED);
@@ -892,8 +834,7 @@ impl HistorySearchIndex {
                     }
                     Ok(())
                 },
-            )
-            .map_err(|e| map_interrupted(e, cancel))?;
+            )?;
         }
         check_warm_cancelled(cancel)?;
 
@@ -926,7 +867,6 @@ impl HistorySearchIndex {
         for rid in played_rids {
             if let Some(meta) = bound_meta.get(&rid)
                 && let Some(&plays) = bound_plays.get(&rid)
-                && plays > 0
             {
                 raw_songs.push(RawSong {
                     kind: SongRef::Bound(rid),
@@ -942,20 +882,15 @@ impl HistorySearchIndex {
         }
         let mut unbound_keys: Vec<u64> = unbound_counts.keys().copied().collect();
         unbound_keys.sort_unstable();
-        let empty_artist = ResolvedHeardArtist::default();
         for packed in unbound_keys {
             let Some(acc) = unbound_counts.get(&packed) else {
                 continue;
             };
-            if acc.plays == 0 {
-                continue;
-            }
             let artist_slot = (packed >> 32) as u32;
             let title_key_id = (packed & 0xffff_ffff) as u32;
-            let artist = acc
-                .artist_row
-                .and_then(|(_, hid)| heard_artists.get(&hid))
-                .unwrap_or(&empty_artist);
+            let Some(artist) = heard_artists.get(&acc.artist_row.1) else {
+                continue;
+            };
             let tkey = title_keys_vec
                 .get(title_key_id as usize)
                 .cloned()
@@ -1003,7 +938,8 @@ impl HistorySearchIndex {
             }
         });
 
-        let (mut song_wb, mut song_eb) = (KeyPostingsBuilder::new(), KeyPostingsBuilder::new());
+        let (mut song_wb, mut song_eb) =
+            (KeyPostingsBuilder::default(), KeyPostingsBuilder::default());
         let mut rec_id_pairs: Vec<(i64, u32)> = Vec::new();
         let mut packed_to_song_idx: FastHashMap<u64, u32> =
             FastHashMap::with_capacity_and_hasher(unbound_counts.len(), Default::default());
@@ -1241,7 +1177,7 @@ fn resolve_fallback_unbound_plays(
                 continue;
             }
             let packed = pack_song_key(artist_slot, title_key_id);
-            record_unbound_hit(state.unbound_counts, packed, Some(artist_row));
+            record_unbound_hit(state.unbound_counts, packed, artist_row);
             if let Some(sid) = item_id {
                 record_item_song(state.item_song, sid, packed);
             }
@@ -1326,18 +1262,14 @@ fn compute_tie_ranks(len: usize, cmp: impl Fn(usize, usize) -> std::cmp::Orderin
 fn record_unbound_hit(
     counts: &mut FastHashMap<u64, UnboundCount>,
     packed: u64,
-    artist_row: Option<(bool, i64)>,
+    artist_row: (bool, i64),
 ) {
     let entry = counts.entry(packed).or_insert(UnboundCount {
         plays: 0,
-        artist_row: None,
+        artist_row,
     });
     entry.plays += 1;
-    if let Some(ar) = artist_row
-        && entry.artist_row.is_none_or(|cur| ar < cur)
-    {
-        entry.artist_row = Some(ar);
-    }
+    entry.artist_row = entry.artist_row.min(artist_row);
 }
 
 fn record_item_song(item_song: &mut FastHashMap<i64, u64>, sid: i64, packed: u64) {
@@ -1459,9 +1391,6 @@ fn pick_scoped_winners(
     tie_rank_of: impl Fn(u32) -> u32,
     limit: usize,
 ) -> (Vec<u32>, u64) {
-    if active.is_empty() {
-        return (Vec::new(), 0);
-    }
     let total = active.len() as u64;
     let mut scored: Vec<(bool, Reverse<u32>, u32, u32)> = active
         .iter()
@@ -2457,17 +2386,9 @@ fn count_scoped_albums_and_songs(
     filter: CountedFilter,
     limit: usize,
 ) -> Result<(Vec<u32>, u64, Vec<u32>, u64), Error> {
-    let mut album_counts = if q.album_bits.is_some() {
-        vec![0u32; index.albums.len()]
-    } else {
-        Vec::new()
-    };
+    let mut album_counts = vec![0u32; q.album_bits.map_or(0, |_| index.albums.len())];
     let mut album_active: Vec<u32> = Vec::new();
-    let mut song_counts = if q.song_bits.is_some() {
-        vec![0u32; index.songs.len()]
-    } else {
-        Vec::new()
-    };
+    let mut song_counts = vec![0u32; q.song_bits.map_or(0, |_| index.songs.len())];
     let mut song_active: Vec<u32> = Vec::new();
 
     for_each_counted_play(connection, listener, PlayScope::All, filter, |play| {
@@ -2492,28 +2413,20 @@ fn count_scoped_albums_and_songs(
         Ok(())
     })?;
 
-    let (alw, alt) = if q.album_bits.is_some() {
-        pick_scoped_winners(
-            &album_counts,
-            &album_active,
-            q.album_exact,
-            |e| index.albums.get(e as usize).map_or(0, |a| a.tie_rank),
-            limit,
-        )
-    } else {
-        (Vec::new(), 0)
-    };
-    let (sw, st) = if q.song_bits.is_some() {
-        pick_scoped_winners(
-            &song_counts,
-            &song_active,
-            q.song_exact,
-            |e| index.songs.get(e as usize).map_or(0, |s| s.tie_rank),
-            limit,
-        )
-    } else {
-        (Vec::new(), 0)
-    };
+    let (alw, alt) = pick_scoped_winners(
+        &album_counts,
+        &album_active,
+        q.album_exact,
+        |e| index.albums.get(e as usize).map_or(0, |a| a.tie_rank),
+        limit,
+    );
+    let (sw, st) = pick_scoped_winners(
+        &song_counts,
+        &song_active,
+        q.song_exact,
+        |e| index.songs.get(e as usize).map_or(0, |s| s.tie_rank),
+        limit,
+    );
     Ok((alw, alt, sw, st))
 }
 
@@ -2564,14 +2477,13 @@ impl crate::History<'_> {
         let turn = cache.build_turn()?;
         self.read_snapshot(|connection| {
             let _interrupt = cancel.attach(connection);
-            let _whole = HistorySnapshotToken::take(connection)
-                .map_err(|e| map_interrupted(e, Some(&cancel.cancelled)))?;
-            let (stamp, cacheable) = read_search_stamp(connection, &cache)
-                .map_err(|e| map_interrupted(e, Some(&cancel.cancelled)))?;
+            let _whole = HistorySnapshotToken::take(connection)?;
+            let (stamp, cacheable) = read_search_stamp(connection, &cache)?;
             let build =
                 || HistorySearchIndex::build(connection, listener_key, Some(&cancel.cancelled));
             cache.warm_if_stale(listener_key, stamp, cacheable, turn, build)
         })
+        .map_err(|e| map_interrupted(e, &cancel.cancelled))
     }
 
     /// Rebuilds the in-memory History search index for `listener` by public ID

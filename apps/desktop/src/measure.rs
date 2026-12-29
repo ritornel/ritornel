@@ -281,14 +281,8 @@ impl Stats {
             "skippedDecode": loader.skipped_decode,
             "footprintStartMb": mb(self.footprint_start),
             "footprintEndMb": mb(footprint_end),
+            "memoryEnd": crate::platform::memory_line(),
         });
-        let mut report = report;
-        if let Some(fields) = report.as_object_mut() {
-            fields.insert(
-                "memoryEnd".to_owned(),
-                serde_json::Value::String(crate::platform::memory_line()),
-            );
-        }
         let text = serde_json::to_string_pretty(&report).unwrap_or_default();
         eprintln!("{text}");
         if let Some(out) = &self.out {

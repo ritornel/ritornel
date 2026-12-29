@@ -2,7 +2,7 @@
 //! one up: from its `config.toml`, its flags and its environment.
 
 use ritornel_client::Client;
-use ritornel_contract::methods::{LibraryCreate, LibraryScan, SourcesAdd};
+use ritornel_contract::methods::{LibraryCoverageSubjects, LibraryCreate, LibraryScan, SourcesAdd};
 
 use super::*;
 use crate::identifying::tests::at;
@@ -35,8 +35,7 @@ async fn served(data: &Path, no_lookups: bool, env: &[(&str, &str)]) -> crate::S
     .unwrap()
 }
 
-/// Makes a library of the music in this folder.
-async fn scanned(server: &crate::Server, music: &Path) {
+async fn connected(server: &crate::Server) -> Client {
     let (outgoing, incoming) = server.connect_in_memory(ritornel_contract::TokenRole::Owner);
     let client = Client::over_memory(outgoing, incoming);
     let hello = json!({"name": "test", "kind": "cli", "version": "1",
@@ -44,6 +43,12 @@ async fn scanned(server: &crate::Server, music: &Path) {
         "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION});
     let hello = serde_json::from_value(hello).unwrap();
     client.hello(&hello).await.unwrap();
+    client
+}
+
+/// Makes a library of the music in this folder.
+async fn scanned(server: &crate::Server, music: &Path) {
+    let client = connected(server).await;
     fn params<T: serde::de::DeserializeOwned>(key: u8, mut params: Value) -> T {
         params["commandId"] = json!(CommandId::from(Id::from_bytes([key; 16])));
         serde_json::from_value(params).unwrap()
@@ -58,9 +63,7 @@ async fn scanned(server: &crate::Server, music: &Path) {
 
 /// Waits until a server has nothing left to look up.
 async fn settled(server: &crate::Server) {
-    for stage in [Stage::Identification, Stage::Credits] {
-        idle(server.core(), stage).await;
-    }
+    idle(server.core()).await;
 }
 
 /// The release is looked up for credits. Its artist has no pictures to ask for.
@@ -203,11 +206,13 @@ async fn token_is_read_from_its_file_at_each_start() {
 fn registry(run: crate::Run) -> Providers {
     let dir = Scratch::new();
     let policies = run.artwork.policies().unwrap();
-    Providers::new(&run, policy(""), &policies).with_lastfm(run.lastfm, dir.path())
+    let data_dir = dir.path().to_owned();
+    Providers::new(&run, policy(""), &policies, Default::default(), data_dir)
+        .with_lastfm(run.lastfm, dir.path())
 }
 
 #[test]
-fn automatic_switch_leaves_manual_corrections_and_lastfm_available() {
+fn switch_of_all_leaves_lastfm_alone() {
     let fake = FakeMusicBrainz::start();
     let mut run = crate::Run {
         musicbrainz: crate::MusicBrainzServer::new(Some(&fake.base_url()), Some(0)).unwrap(),
@@ -215,13 +220,15 @@ fn automatic_switch_leaves_manual_corrections_and_lastfm_available() {
     };
     let providers = registry(run.clone());
     assert!(!providers.enabled.value);
-    assert!(providers.catalogue.is_some());
+    assert!(providers.catalogue.is_none());
     assert!(providers.online.is_none());
     assert!(providers.credits.is_none());
     assert!(providers.artwork.is_none());
     assert!(providers.lastfm.is_some());
-    assert!(!providers.has_service("lastfm"));
+    assert!(!providers.has("lastfm"));
 
+    run.lookups.enabled = true;
+    assert!(registry(run.clone()).catalogue.is_some());
     run.lookups.musicbrainz = false;
     assert!(registry(run).catalogue.is_none());
 }
@@ -275,9 +282,101 @@ fn at_mirror(fake: &FakeMusicBrainz) -> CoreServices {
 }
 
 async fn manual(core: &Core) -> Result<ritornel_source::Reply, SourceError> {
-    let catalog = core.services.providers.catalogue.as_ref().unwrap();
+    let catalog = core.providers().catalogue.clone().unwrap();
     let question = catalog.disc(crate::dispatch::corrections::tests::DISC);
     catalog.ask(&question, Priority::Interactive).await
+}
+
+async fn failed_lookup(data: &Path, mirror: &FakeMusicBrainz) {
+    let music = data.join("music");
+    write_tagged(&music, "Album 1", &release_id(1));
+    mirror.reply(&release_id(1), 400, "bad");
+    std::fs::write(data.join("config.toml"), at(mirror)).unwrap();
+    let server = served(data, false, &[]).await;
+    scanned(&server, &music).await;
+    until("asked the mirror", || !mirror.seen().is_empty()).await;
+    settled(&server).await;
+    server
+        .core()
+        .with_stores(|stores| {
+            let store = stores.server();
+            let failures = store.provider_failures(0).unwrap();
+            assert_eq!(failures.len(), 1);
+            let subject = &failures[0].0.subject;
+            let subjects = [subject.clone()].into();
+            let last = store.last_failures(&subjects, &["identify"], Some("musicbrainz"));
+            assert_eq!(last.unwrap()[subject].0, "musicbrainz");
+        })
+        .unwrap();
+    server.stop().await.unwrap();
+
+    let db = std::fs::read(data.join("server.db")).unwrap();
+    let url = url::Url::parse(&mirror.base_url()).unwrap();
+    let origin = url.origin().ascii_serialization();
+    assert!(
+        !db.windows(origin.len())
+            .any(|bytes| bytes == origin.as_bytes())
+    );
+}
+
+async fn identification(server: &crate::Server, state: &str) -> ritornel_contract::CoverageSubject {
+    let params = json!({"measure": "identification", "state": state});
+    let params = serde_json::from_value(params).unwrap();
+    let client = connected(server).await;
+    let page = client
+        .call::<LibraryCoverageSubjects>(&params)
+        .await
+        .unwrap();
+    let [subject] = page.subjects.try_into().unwrap();
+    subject
+}
+
+async fn retry_succeeds(data: &Path, mirror: &FakeMusicBrainz) {
+    let before = mirror.seen().len();
+    mirror.release(&release_id(1), &described(1, &[]));
+    std::fs::write(data.join("config.toml"), at(mirror)).unwrap();
+    let server = served(data, false, &[]).await;
+    settled(&server).await;
+    assert!(mirror.seen().len() > before);
+    assert_eq!(identification(&server, "fetched").await.failure, None);
+    let failures = server
+        .core()
+        .with_stores(|stores| stores.server().provider_failures(0));
+    assert_eq!(failures.unwrap().unwrap(), []);
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_lookup_waits_only_at_the_same_origin() {
+    let scratch = tempfile::tempdir().unwrap();
+    let data = scratch.path();
+    let first = FakeMusicBrainz::start();
+    failed_lookup(data, &first).await;
+    for config in [at(&first), at(&first).replace("/ws/2/", "/alt/ws/2/")] {
+        std::fs::write(data.join("config.toml"), config).unwrap();
+        let server = served(data, false, &[]).await;
+        settled(&server).await;
+        assert_eq!(first.seen().len(), 1);
+        let failure = identification(&server, "failed").await.failure.unwrap();
+        assert_eq!(failure.provider, "musicbrainz");
+        server.stop().await.unwrap();
+    }
+    retry_succeeds(data, &FakeMusicBrainz::start()).await;
+}
+
+#[tokio::test]
+async fn legacy_failure_clears_on_restart() {
+    let scratch = tempfile::tempdir().unwrap();
+    let data = scratch.path();
+    let mirror = FakeMusicBrainz::start();
+    failed_lookup(data, &mirror).await;
+    // Before origin scoping only the 20-byte input version was stored.
+    let db = rusqlite::Connection::open(data.join("server.db")).unwrap();
+    let legacy = "UPDATE provider_attempt SET input_version = substr(input_version, 1, 20)
+                  WHERE provider = 'musicbrainz'";
+    assert_eq!(db.execute(legacy, []).unwrap(), 1);
+    drop(db);
+    retry_succeeds(data, &mirror).await;
 }
 
 #[tokio::test]
@@ -320,7 +419,7 @@ async fn credit_failures_hold_manual_corrections_across_restart() {
     let rig = Rig::new(1, With::Token);
     let reopen = || reopened(&rig.core, &rig.scratch, at_mirror(&fake)).0;
     let core = reopen();
-    let credits = core.services.providers.credits.as_ref().unwrap();
+    let credits = core.providers().credits.clone().unwrap();
     let source = credits.by_key("musicbrainz").unwrap();
     for n in 1..=5 {
         fake.refuse(&release_id(n), 400);
@@ -343,12 +442,7 @@ async fn credit_failures_hold_manual_corrections_across_restart() {
 async fn pause_covers_a_service_connected_later() {
     let fake = FakeMusicBrainz::start();
     let rig = Rig::new(1, With::NoLookups);
-    let pause = |on| {
-        rig.core
-            .with_stores(|s| s.server().pause_provider(None, on))
-            .unwrap()
-            .unwrap()
-    };
+    let pause = |on| crate::testing::pause(&rig.core, None, on);
     pause(true);
     let (core, _) = reopened(&rig.core, &rig.scratch, at_mirror(&fake));
     assert!(manual(&core).await.unwrap_err().is_held());
@@ -368,9 +462,7 @@ async fn a_pause_during_the_first_request_blocks_a_redirect() {
     let active = Arc::clone(&core);
     let task = tokio::spawn(async move { manual(&active).await });
     until("first send", || !fake.seen().is_empty()).await;
-    core.with_stores(|stores| stores.server().pause_provider(Some("musicbrainz"), true))
-        .unwrap()
-        .unwrap();
+    crate::testing::pause(&core, Some("musicbrainz"), true);
     drop(held);
     assert!(task.await.unwrap().unwrap_err().is_held());
     assert_eq!(fake.seen().len(), 1);

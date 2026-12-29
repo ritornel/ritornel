@@ -143,6 +143,8 @@ mdns-sd = { version = "0.23", default-features = false, features = ["async"], op
 socket2 = "0.6.5"
 roxmltree = { version = "0.21.2", default-features = false, features = ["std"], optional = true }
 url = "2.5.9"
+# Decodes the `%XX` escapes of a query. `url` already builds this version.
+percent-encoding = "2.3.2"
 sha1 = { version = "0.10.7", optional = true }
 getrandom = { version = "0.4.3", optional = true }
 # Stages a background service's definition: on Unix a replacement for the

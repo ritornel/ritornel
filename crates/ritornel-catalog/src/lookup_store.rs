@@ -1,6 +1,5 @@
 //! What a catalogue replied about the library's discs, kept as it came,
-//! and the facts read from it; and the switch that lets the library be
-//! asked about at all. See "MusicBrainz lookups" in
+//! and the facts read from it. See "MusicBrainz lookups" in
 //! docs/internals/corrections.md.
 //!
 //! The server asks the catalogue over the network and hands the replies here to keep.
@@ -16,10 +15,6 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::walk::folder_of;
 use crate::{Catalog, Error, Id, WriteRequest, Written};
-
-/// The setting that says whether the library may be asked about. Absent
-/// is off.
-const LOOKUPS_SETTING: &str = "curation.lookups";
 
 /// One reply to keep: what was asked about, its status and its body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,49 +36,13 @@ pub fn reads_as_disc_reply(disc_id: &str, status: u16, body: &str) -> bool {
 
 /// Which catalogue was asked what kind of question, with what inclusions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Asked<'a> {
+pub struct Asked {
     /// The catalog's name: `musicbrainz`.
-    pub catalog: &'a str,
+    pub catalog: &'static str,
     /// The kind of question: `disc`.
-    pub kind: &'a str,
+    pub kind: &'static str,
     /// What it asked to be included.
-    pub includes: &'a str,
-}
-
-/// The same, owned, for a closure that outlives the call.
-#[derive(Debug, Clone)]
-struct AskedOwned {
-    catalog: String,
-    kind: String,
-    includes: String,
-}
-
-impl AskedOwned {
-    fn of(asked: Asked<'_>) -> Self {
-        Self {
-            catalog: asked.catalog.to_owned(),
-            kind: asked.kind.to_owned(),
-            includes: asked.includes.to_owned(),
-        }
-    }
-
-    fn borrow(&self) -> Asked<'_> {
-        Asked {
-            catalog: &self.catalog,
-            kind: &self.kind,
-            includes: &self.includes,
-        }
-    }
-}
-
-fn setting(connection: &Connection, key: &str) -> Result<Option<String>, Error> {
-    Ok(connection
-        .query_row(
-            "SELECT value_json FROM library_setting WHERE key = ?1",
-            [key],
-            |row| row.get(0),
-        )
-        .optional()?)
+    pub includes: &'static str,
 }
 
 type CurrentReply = (i64, u16, [u8; 32]);
@@ -91,7 +50,7 @@ type CurrentReply = (i64, u16, [u8; 32]);
 /// The newest reply ID, status and body hash. Only album reads need the bytes.
 fn current(
     connection: &Connection,
-    asked: Asked<'_>,
+    asked: Asked,
     key: &str,
 ) -> Result<Option<CurrentReply>, Error> {
     Ok(connection
@@ -196,7 +155,7 @@ test_helper! {
 /// own credit, parsed on demand from `lookup_response.body_zstd`.
 fn albums(
     connection: &Connection,
-    asked: Asked<'_>,
+    asked: Asked,
     keys: &[String],
 ) -> Result<HashMap<String, Vec<CatalogAlbum>>, Error> {
     let mut by_key = HashMap::new();
@@ -233,49 +192,7 @@ fn albums(
     Ok(by_key)
 }
 
-pub(crate) fn lookups_enabled_in(connection: &Connection) -> Result<bool, Error> {
-    Ok(setting(connection, LOOKUPS_SETTING)?.is_some_and(|value| value == "true"))
-}
-
 impl Catalog {
-    /// Whether the library may be asked about.
-    pub fn lookups_enabled(&self) -> Result<bool, Error> {
-        Ok(self.lookups_set()? == Some(true))
-    }
-
-    /// Whether the library may be asked about, as a call last set it:
-    /// `None` when none has, and it may not.
-    pub fn lookups_set(&self) -> Result<Option<bool>, Error> {
-        self.read(|connection| {
-            Ok(setting(connection, LOOKUPS_SETTING)?.map(|value| value == "true"))
-        })
-    }
-
-    /// Says whether the library may be asked about. `receipt` is given the
-    /// revision, and returns the result to store and answer with.
-    pub fn set_lookups<R>(
-        &self,
-        request: WriteRequest,
-        enabled: bool,
-        receipt: R,
-    ) -> Result<Written, Error>
-    where
-        R: FnOnce(i64) -> String + Send + 'static,
-    {
-        let scoped = request
-            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
-            .search_when_marked();
-        self.write(scoped, move |write| {
-            crate::resolver_task::set_setting(
-                write.connection(),
-                LOOKUPS_SETTING,
-                if enabled { "true" } else { "false" },
-                write.rev(),
-            )?;
-            Ok(receipt(write.rev()))
-        })
-    }
-
     /// The disc IDs of one album, each once, in the order of their folders:
     /// those of the folders a release's files are in, or of one folder of
     /// a root, named by its name or else the only root that has it.
@@ -363,16 +280,15 @@ impl Catalog {
     }
 
     /// Whether this key has a reply to this request already.
-    pub fn replied(&self, asked: Asked<'_>, key: &str) -> Result<bool, Error> {
-        let (asked, key) = (AskedOwned::of(asked), key.to_owned());
-        self.read(move |connection| Ok(current(connection, asked.borrow(), &key)?.is_some()))
+    pub fn replied(&self, asked: Asked, key: &str) -> Result<bool, Error> {
+        self.read(|connection| Ok(current(connection, asked, key)?.is_some()))
     }
 
     /// Keeps the replies to one request each, in one transaction.
     pub fn keep_replies<F>(
         &self,
         request: WriteRequest,
-        asked: Asked<'_>,
+        asked: Asked,
         replies: Vec<KeptReply>,
         keys: Vec<String>,
         finish: F,
@@ -380,12 +296,10 @@ impl Catalog {
     where
         F: FnOnce(i64, HashMap<String, Vec<CatalogAlbum>>) -> String + Send + 'static,
     {
-        let asked = AskedOwned::of(asked);
         let scoped = request
             .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
             .search_when_marked();
         self.write(scoped, move |write| {
-            let asked = asked.borrow();
             let connection = write.connection();
             for reply in &replies {
                 if read_disc_reply(&reply.key, reply.status, &reply.body).is_err() {

@@ -22,10 +22,10 @@ mod names;
 
 use std::time::Duration;
 
-use ritornel_source::client::{Client, Habits};
+use ritornel_source::client::{Client, Habits, Switch};
 use ritornel_source::{
-    BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureSource,
-    Priority,
+    BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureOffers,
+    PictureSource, Priority, SubjectKind,
 };
 use serde::Deserialize;
 use url::form_urlencoded::Serializer;
@@ -64,7 +64,7 @@ const MAX_REPLY_BYTES: usize = 1024 * 1024;
 #[derive(Debug)]
 pub struct ITunes {
     client: Client,
-    by_names: bool,
+    by_names: Switch,
 }
 
 impl ITunes {
@@ -78,7 +78,10 @@ impl ITunes {
     /// barcode alone, and no name ever leaves the machine.
     pub fn new(by_names: bool) -> Result<Self, Error> {
         let client = Client::new(&DESCRIPTION, BASE_URL, None)?.with(HABITS);
-        Ok(Self { client, by_names })
+        Ok(Self {
+            client,
+            by_names: Switch::new(by_names),
+        })
     }
 
     /// The same for a fake at a loopback address, with no pause but one it asks
@@ -91,11 +94,20 @@ impl ITunes {
             ..DESCRIPTION
         };
         let client = Client::on_loopback(&description, url, None)?.with(HABITS);
-        Ok(Self { client, by_names })
+        Ok(Self {
+            client,
+            by_names: Switch::new(by_names),
+        })
     }
 
-    /// The request that a key makes, if iTunes is asked by it.
-    fn path(&self, key: &PictureKey) -> Option<String> {
+    /// Has it asked by names too from now on, or no more. A search that is queued or to be
+    /// sent again is then broken off, and one by a barcode goes on.
+    pub fn search_by_names(&self, by_names: bool) {
+        self.by_names.set(by_names);
+    }
+
+    /// The request that a key makes, if iTunes can be asked by it.
+    fn path(key: &PictureKey) -> Option<String> {
         let mut query = Serializer::new(String::new());
         let service = match key {
             PictureKey::Barcode { barcode, .. } => {
@@ -104,7 +116,7 @@ impl ITunes {
             }
             PictureKey::Names { artist, title } => {
                 let (artist, title) = (artist.trim(), title.trim());
-                if !self.by_names || artist.is_empty() || title.is_empty() {
+                if artist.is_empty() || title.is_empty() {
                     return None;
                 }
                 query.append_pair("term", &format!("{artist} {title}"));
@@ -119,14 +131,15 @@ impl ITunes {
     }
 
     async fn ask(&self, key: &PictureKey, priority: Priority) -> Result<Vec<PictureOffer>, Error> {
-        let path = self.path(key).ok_or_else(|| {
+        let path = Self::path(key).ok_or_else(|| {
             Error::source("iTunes is asked here only by a barcode, or by an artist and a title")
         })?;
-        let reply = self
-            .client
-            .join(priority)
-            .get(&path, MAX_REPLY_BYTES)
-            .await?;
+        let mut lookup = self.client.join(priority);
+        // Which ends one at once where none are to be sent any more.
+        if matches!(key, PictureKey::Names { .. }) {
+            lookup = lookup.only_while(&self.by_names);
+        }
+        let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
         if reply.status != 200 {
             return Err(Error::source(format!("iTunes failed ({})", reply.status)));
         }
@@ -242,15 +255,19 @@ impl PictureSource for ITunes {
     }
 
     fn takes(&self, key: &PictureKey) -> bool {
-        self.path(key).is_some()
+        let is_allowed = self.by_names.is_on() || !matches!(key, PictureKey::Names { .. });
+        is_allowed && Self::path(key).is_some()
     }
 
     fn offers<'a>(
         &'a self,
         key: &'a PictureKey,
+        _expected: SubjectKind,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        self.client.operation(self.ask(key, priority))
+    ) -> BoxFuture<'a, Result<PictureOffers, Error>> {
+        self.client.operation(async move {
+            Ok(PictureOffers::from_offers(self.ask(key, priority).await?))
+        })
     }
 
     fn download<'a>(

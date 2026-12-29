@@ -1900,9 +1900,7 @@ mod tests {
 
     #[tokio::test]
     async fn v20_history_reads_are_gated_against_v19_hub_and_v19_forwarded_hub() {
-        use ritornel_client::contract::{
-            CONTRACT_VERSION, ClientKind, HelloParams, MIN_CONTRACT_VERSION,
-        };
+        use ritornel_client::contract::{CONTRACT_VERSION, ClientKind, HelloParams};
 
         async fn negotiate(descriptor: Value) -> Client {
             let (outgoing, mut requests) = tokio::sync::mpsc::channel::<String>(2);
@@ -1914,7 +1912,8 @@ mod tests {
                 kind: ClientKind::Cli,
                 version: "0.2.0".to_owned(),
                 contract_version: CONTRACT_VERSION,
-                min_contract_version: MIN_CONTRACT_VERSION,
+                // As low as the hubs made up here, whatever the floor is now.
+                min_contract_version: 18,
             };
             let serve = async {
                 let text = requests.recv().await.unwrap();
@@ -1929,7 +1928,7 @@ mod tests {
             client
         }
 
-        // Direct v19 hub: v19 history.artists allowed, v20 methods refused.
+        // Direct v19 hub: v20 methods refused.
         let v19_hub = negotiate(json!({
             "serverId": "server_11111111111111111111111111111111",
             "name": "old-hub",
@@ -1942,7 +1941,6 @@ mod tests {
             "tokenRole": "owner",
         }))
         .await;
-        assert!(v19_hub.can::<HistoryArtists>());
         assert!(require_method::<HistorySongs>(&v19_hub, "v20").is_err());
         assert!(uses_v20_heard_args(
             &HeardArgs {
@@ -1976,15 +1974,14 @@ mod tests {
             "hubCapabilities": [],
         }))
         .await;
-        assert!(sat_to_v19.can::<HistoryArtists>());
         assert!(require_method::<HistorySongs>(&sat_to_v19, "v20").is_err());
 
-        // v20 hub: all v20 methods allowed.
-        let v20_hub = negotiate(json!({
+        // Current hub: v20 methods allowed.
+        let current_hub = negotiate(json!({
             "serverId": "server_33333333333333333333333333333333",
             "name": "new-hub",
             "role": "hub",
-            "contractVersion": 20,
+            "contractVersion": CONTRACT_VERSION,
             "minContractVersion": 18,
             "capabilities": [],
             "limits": { "maxMessageBytes": 1024 },
@@ -1992,7 +1989,7 @@ mod tests {
             "tokenRole": "owner",
         }))
         .await;
-        assert!(require_method::<HistorySongs>(&v20_hub, "v20").is_ok());
+        assert!(require_method::<HistorySongs>(&current_hub, "v20").is_ok());
     }
 
     #[test]

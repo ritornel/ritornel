@@ -89,7 +89,9 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
         let Some(evidence) = releases.evidence(release) else {
             continue;
         };
-        let line = match runtime.block_on(online.identify(&evidence, &mut Vec::new())) {
+        let line = match runtime.block_on(online.identify(&evidence, &mut Vec::new(), &|| {
+            ritornel_source::Priority::Background
+        })) {
             Ok(Ok(decision)) => Line::of(release.into(), decision),
             Err(error) => return Err(Error::Library(error)),
             Ok(Err(Failed { step, error })) => Line {
@@ -237,8 +239,8 @@ mod tests {
         said.sort_by(|a, b| a.0.cmp(&b.0));
         let album = json!("album");
         let attached = ("\"attached\"".to_owned(), &Value::Null);
-        let nothing = ("\"nothing\"".to_owned(), &album);
-        assert_eq!(said, [attached, nothing.clone(), nothing]);
+        let suggestion = ("\"suggested\"".to_owned(), &album);
+        assert_eq!(said, [attached, suggestion.clone(), suggestion]);
         let releases: std::collections::HashSet<_> = lines
             .iter()
             .map(|line| line["release"].to_string())

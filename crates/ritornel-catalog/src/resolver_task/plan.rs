@@ -71,11 +71,11 @@ fn credit_search_artists(resolution: &Resolution) -> Vec<String> {
         .iter()
         .filter(|s| s.kind == Kind::Artist)
         .filter_map(|s| {
-            let Ref::Row(row) = s.successor else {
-                return None;
+            let target = match s.successor {
+                Ref::Row(row) => *artist_by_row.get(&row.raw())?,
+                Ref::New(at) => at,
             };
-            let target = artist_by_row.get(&row.raw()).copied()?;
-            Some((s.entity.raw(), target))
+            Some((s.entity.row()?.raw(), target))
         })
         .collect();
     let artist_names: Vec<String> = resolution
@@ -139,6 +139,11 @@ pub(crate) struct Plan {
     artist_key_writes: Vec<(usize, ArtistKeyKind, String)>,
     stale_artist_key_deletes: Vec<(ArtistIdKey, String)>,
     successors_changed: bool,
+    regrouped: bool,
+    /// Whether every list column is projected again, and not only what changed: a
+    /// redirect moves all that credits its artist, and an earlier version may have
+    /// filed by other rules.
+    relists: bool,
     old_successors: HashMap<EntityKey, EntityKey>,
     before_live: EntityMembers,
     stale_projected: Vec<(Kind, EntityKey)>,
@@ -204,6 +209,8 @@ impl Plan {
         // credits, release groups, the titles of releases and the names of
         // artists.
         let mut history = HistoryInputs::default();
+        // Whether anything is credited to others than it was, or of another album.
+        let mut regrouped = false;
         let artists = resolution
             .artists
             .iter()
@@ -231,6 +238,7 @@ impl Plan {
                 if let Some(r) = o.r.row()
                     && held.is_none_or(|(_, c)| o.projected && !same_ref(credit(o.credit), *c))
                 {
+                    regrouped = true;
                     history.entities.push(r.raw());
                 }
                 match held {
@@ -280,6 +288,8 @@ impl Plan {
                 if let Some(r) = o.r.row() {
                     let was = held.and_then(|(_, _, c, ..)| *c);
                     let recredited = held.is_some() && !same_ref(credit(o.credit), was);
+                    let is_moved = held.is_none_or(|(of, ..)| !same_ref(grp, Some(*of)));
+                    regrouped |= recredited || is_moved;
                     if recredited {
                         history.credits.extend(was.map(|c| c.raw()));
                         if let Some(c) = was
@@ -289,9 +299,7 @@ impl Plan {
                             recredited_artists.extend(cr.names.iter().map(|n| n.0.raw()));
                         }
                     }
-                    if held.is_none_or(|(hg, t, ..)| {
-                        recredited || *t != o.title || !same_ref(grp, Some(*hg))
-                    }) {
+                    if recredited || is_moved || held.is_some_and(|(_, t, ..)| *t != o.title) {
                         history.entities.push(r.raw());
                     }
                 }
@@ -320,6 +328,7 @@ impl Plan {
             if let Some(r) = o.r.row()
                 && held.is_none_or(|(_, c, ..)| !same_ref(credit(o.credit), *c))
             {
+                regrouped = true;
                 history.entities.push(r.raw());
             }
             appearances.push(
@@ -379,10 +388,40 @@ impl Plan {
 
         let old_successors = shown.successors.clone();
         let successors_changed = resolution.successors.len() != old_successors.len()
-            || resolution.successors.iter().any(|s| match s.successor {
-                Ref::Row(target) => old_successors.get(&s.entity) != Some(&target),
-                Ref::New(_) => true,
+            || resolution
+                .successors
+                .iter()
+                .any(|s| match (s.entity, s.successor) {
+                    (Ref::Row(entity), Ref::Row(target)) => {
+                        old_successors.get(&entity) != Some(&target)
+                    }
+                    _ => true,
+                });
+
+        let artist_successors: HashMap<EntityKey, Ref<EntityKey>> = resolution
+            .successors
+            .iter()
+            .filter(|s| s.kind == Kind::Artist)
+            .filter_map(|s| Some((s.entity.row()?, s.successor)))
+            .collect();
+        // Each artist has the redirect they had, or none and had none.
+        let artist_successors_changed = successors_changed
+            && shown.artists.keys().any(|&row| {
+                let row = EntityKey::from(row);
+                artist_successors.get(&row).copied()
+                    != old_successors.get(&row).copied().map(Ref::Row)
             });
+
+        // A file whose mark for review alone is another is where it was.
+        let mut files = library.items.iter().zip(&resolution.items);
+        regrouped |= successors_changed
+            || files.any(|(was, is)| {
+                let at = was
+                    .current
+                    .map(|of| (Ref::Row(of.recording), of.appearance.map(Ref::Row)));
+                is.changed && at != is.recording.map(|of| (of, is.appearance))
+            })
+            || resolution.credits.iter().any(|c| c.r.row().is_none());
 
         history.everything = wipe_display || successors_changed;
 
@@ -507,6 +546,7 @@ impl Plan {
             .artists
             .iter()
             .filter_map(|o| o.r.row())
+            .filter(|&row| !artist_successors.contains_key(&row.into()))
             .collect();
         let raw_diff = |a: &HashSet<ArtistIdKey>, b: &HashSet<ArtistIdKey>| -> Vec<i64> {
             a.iter()
@@ -537,6 +577,8 @@ impl Plan {
             artist_key_writes,
             stale_artist_key_deletes,
             successors_changed,
+            regrouped,
+            relists: artist_successors_changed,
             old_successors,
             before_live,
             stale_projected,
@@ -556,6 +598,7 @@ impl Plan {
             .is_some_and(|s| *s != versions(resolver));
         let meta_stale = shown.normalizer_version != ritornel_store::NORMALIZER_VERSION
             || shown.derived_schema_version != ritornel_store::DERIVED_SCHEMA_VERSION;
+        plan.relists |= stale;
         plan.versions = stale || (shown.versions.is_none() && !plan.is_empty());
         plan.meta_stale = meta_stale;
         plan
@@ -575,11 +618,16 @@ impl Plan {
             && self.disagreed_releases.is_empty()
     }
 
+    /// Whether any file, album or credit is of another than it was: what the matches and
+    /// disc sets decide. What is shown of each is by its files alone.
+    pub(crate) fn regroups(&self) -> bool {
+        self.regrouped
+    }
+
     pub(crate) fn changes_shown(&self) -> bool {
         let any = |flags: &[bool]| flags.iter().any(|f| *f);
-        self.successors_changed
+        self.regrouped
             || self.resolution.items.iter().any(|i| i.changed)
-            || self.resolution.credits.iter().any(|c| c.r.row().is_none())
             || any(&self.artists)
             || any(&self.recordings)
             || any(&self.groups)
@@ -990,8 +1038,8 @@ impl Plan {
             successor,
         } in &res.successors
         {
-            let target = match *successor {
-                Ref::Row(r) => r.raw(),
+            let row_of = |of: Ref<EntityKey>| match of {
+                Ref::Row(r) => Ok(r.raw()),
                 Ref::New(idx) => {
                     let list = match kind {
                         Kind::Artist => &artist_rows,
@@ -1000,11 +1048,12 @@ impl Plan {
                         Kind::Release => &release_rows,
                         Kind::TrackAppearance => &appearance_rows,
                     };
-                    list.get(idx).copied().ok_or_else(missing)?
+                    list.get(idx).copied().ok_or_else(missing)
                 }
             };
-            if target != entity.raw() {
-                resolved_successors.insert(entity.raw(), (kind.entity_kind(), target));
+            let (entity, target) = (row_of(*entity)?, row_of(*successor)?);
+            if target != entity {
+                resolved_successors.insert(entity, (kind.entity_kind(), target));
             }
         }
         if self.successors_changed {
@@ -1084,7 +1133,7 @@ impl Plan {
                 release_group_id,
                 method: decision.method.as_str(),
                 needs_review: decision.needs_review,
-                across_albums: decision.evidence.across_albums.is_some(),
+                across_albums: decision.evidence.across_albums,
             });
             done.assignments += 1;
         }
@@ -1160,14 +1209,16 @@ impl Plan {
             }
         }
 
-        let mut dirty_artists: HashSet<i64> = res
-            .artists
+        let changed_artists: HashSet<i64> = artist_rows
             .iter()
-            .zip(&artist_rows)
             .zip(&self.artists)
-            .filter_map(|((_, &aid), &d)| d.then_some(aid))
-            .chain(self.recredited_artists.iter().copied())
-            .chain(self.returning_artists.iter().copied())
+            .filter_map(|(&row, &dirty)| dirty.then_some(row))
+            .collect();
+        let mut dirty_artists: HashSet<i64> = changed_artists
+            .iter()
+            .chain(&self.recredited_artists)
+            .chain(&self.returning_artists)
+            .copied()
             .collect();
         let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
         let mut dt = (HashSet::new(), HashSet::new());
@@ -1185,13 +1236,19 @@ impl Plan {
                 mark(&mut dt, None, Some(gid), true);
             }
         }
+        // A credit is filed by the artist it is of now.
+        let is_changed = |at: usize| {
+            artist_rows.get(at).is_some_and(|row| {
+                let now = resolved_successors.get(row).map_or(row, |(_, to)| to);
+                changed_artists.contains(now)
+            })
+        };
         for (i, (rel, &rid)) in res.releases.iter().zip(&release_rows).enumerate() {
             let gid = group_rows.get(rel.group).copied();
             let rk = (Kind::Release, EntityKey::from_raw(rid));
             let new_live = after_live.contains_key(&rk) && !self.before_live.contains_key(&rk);
             let cred = rel.credit.and_then(|ci| res.credits.get(ci));
-            let c_dirty =
-                cred.is_some_and(|c| c.names.iter().any(|(a, ..)| flag(&self.artists, *a)));
+            let c_dirty = cred.is_some_and(|c| c.names.iter().any(|(a, ..)| is_changed(*a)));
             let rel_dirty = flag(&self.releases, i) || new_live || c_dirty;
             if rel_dirty || gid.is_some_and(|g| dt.0.contains(&g)) {
                 mark(&mut dt, Some(rid), gid, true);
@@ -1273,7 +1330,8 @@ impl Plan {
             groups: &group_rows,
             releases: &release_rows,
             appearances: &appearance_rows,
-            full_sync: self.wipe_display || self.meta_stale,
+            successors: &resolved_successors,
+            full_sync: self.wipe_display || self.meta_stale || self.relists,
             departed_artists: &self.departed_artists,
             departed_releases: &departed_releases,
             departed_tracks: &departed_tracks,

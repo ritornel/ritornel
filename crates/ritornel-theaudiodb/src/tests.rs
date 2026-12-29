@@ -48,7 +48,11 @@ async fn portrait_and_headers_are_offered() {
     let key = artist(&ID.to_uppercase());
     let audiodb = audiodb(&fake);
     assert!(audiodb.takes(&key));
-    let offers = audiodb.offers(&key, Interactive).await.unwrap();
+    let offers = audiodb
+        .offers(&key, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap()
+        .into_offers();
     let offer = |kind, name: &str| PictureOffer {
         kind,
         found_by: key.clone(),
@@ -71,7 +75,9 @@ async fn page_with_a_404_does_not_refuse_the_key() {
     let fake = fake();
     let html = [("Content-Type", "text/html")];
     fake.reply(PATH.to_owned(), 404, &html, "<h1>Not Found</h1>");
-    let failed = audiodb(&fake).offers(&artist(ID), Interactive).await;
+    let failed = audiodb(&fake)
+        .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+        .await;
     let failed = failed.unwrap_err();
     assert!(!failed.is_denied() && !failed.is_unreadable(), "{failed}");
 }
@@ -81,8 +87,10 @@ async fn unknown_artist_is_an_answer() {
     let fake = fake();
     for artists in [json!(null), json!([]), json!([{"idArtist": "7"}])] {
         fake.reply(PATH.to_owned(), 200, &JSON, reply(artists.clone()));
-        let offers = audiodb(&fake).offers(&artist(ID), Interactive).await;
-        assert_eq!(offers, Ok(Vec::new()), "{artists}");
+        let offers = audiodb(&fake)
+            .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+            .await;
+        assert_eq!(offers.unwrap().into_offers(), Vec::new(), "{artists}");
     }
 }
 
@@ -93,14 +101,20 @@ async fn failure_does_not_show_the_key() {
     let mut shown = vec![format!("{audiodb:?}")];
     for status in [400, 401, 403, 404, 429, 500] {
         fake.reply(PATH.to_owned(), status, &JSON, r#"{"Message":"SENTINEL"}"#);
-        let failed = audiodb.offers(&artist(ID), Interactive).await.unwrap_err();
+        let failed = audiodb
+            .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+            .await
+            .unwrap_err();
         let is_denied = matches!(status, 401 | 403 | 404);
         assert_eq!(failed.is_denied(), is_denied, "{status}");
         shown.push(format!("{failed} {failed:?}"));
     }
     for body in ["{}", "SENTINEL", r#"{"artists":"SENTINEL"}"#] {
         fake.reply(PATH.to_owned(), 200, &JSON, body);
-        let failed = audiodb.offers(&artist(ID), Interactive).await.unwrap_err();
+        let failed = audiodb
+            .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+            .await
+            .unwrap_err();
         assert!(failed.is_unreadable(), "{failed}");
         shown.push(format!("{failed} {failed:?}"));
     }
@@ -138,7 +152,13 @@ async fn nothing_is_sent_for_what_it_is_not_asked_by() {
     let release = PictureKey::Id(ExternalId::new("musicbrainz:release", ID));
     for key in [names, release, artist(""), artist("1&s=moss")] {
         assert!(!audiodb.takes(&key), "{key:?}");
-        assert!(audiodb.offers(&key, Interactive).await.is_err(), "{key:?}");
+        assert!(
+            audiodb
+                .offers(&key, SubjectKind::Unknown, Interactive)
+                .await
+                .is_err(),
+            "{key:?}"
+        );
     }
     assert_eq!(fake.seen(), []);
 }
@@ -148,7 +168,10 @@ async fn stopped_source_sends_nothing() {
     let fake = fake();
     let audiodb = audiodb(&fake);
     audiodb.stop();
-    let stopped = audiodb.offers(&artist(ID), Interactive).await.unwrap_err();
+    let stopped = audiodb
+        .offers(&artist(ID), SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap_err();
     assert_eq!(stopped.to_string(), "TheAudioDB lookup stopped");
     assert_eq!(fake.seen(), []);
 }

@@ -1,24 +1,22 @@
 //! Finds a cover for each album that has no art of its own or only a small cover, and a
 //! portrait and a header for each artist, in the background, and has them show. Somebody
-//! that an album credits has a portrait looked for once its credits are read. See "How
+//! that an album credits has a portrait looked for while a client has that album in focus. See "How
 //! pictures are fetched" in docs/internals/artwork.md.
 //!
 //! It is a stage of `reconciler.rs`. Each answer is stored as it comes, and
-//! `lookups.status` says how far it is.
+//! `library.coverage` says how far it is.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ritornel_contract::{
-    AlbumRef, ArtworkKind, ArtworkKindProgress, ArtworkState, ArtworkStateCount,
-};
+use ritornel_contract::{AlbumRef, CoverageState, LibrarySubject};
 use ritornel_engine::artist_links::{links_in as artist_links_in, store_links};
 use ritornel_engine::artwork::{
     AlbumCoverInput, Answer, ArtistInput, ArtworkAnswer, ArtworkKey, ArtworkOf, ArtworkOffer,
     ArtworkPolicy, ArtworkRecord, ArtworkRole, Asked, AskedBy, At, KeyKind, KnownBy, LinkedRelease,
-    LookedFor, MatchedAlbum, MissingPick, OfferId, Offered, PersonId, Picture, ShownPicture,
-    StoredAnswer, StoredOffer, artwork_keys, kept_keys, kind_for, stored_offers,
+    LookedFor, MatchedAlbum, MissingPick, OfferId, Offered, Picture, ShownPicture, StoredAnswer,
+    StoredOffer, artwork_keys, kept_keys, kind_for, stored_offers,
 };
 use ritornel_engine::covers::CoverError;
 use ritornel_engine::credit_page::links_in;
@@ -35,13 +33,13 @@ use ritornel_source::{
 };
 use tokio::sync::watch;
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::covers::ArtworkPolicies;
 use crate::crediting::{known, read};
 use crate::dispatch::{Core, lock, stopped};
 use crate::providers::CREDIT_SOURCES;
-use crate::reconciler::{Plan, RETRY_AFTER, Stage, Task};
+use crate::reconciler::{Plan, RETRY_AFTER, Task};
 
 mod chooser;
 mod crop;
@@ -78,7 +76,7 @@ impl ArtworkServices {
 
     /// Those that are asked for a picture of this role. A build without a face
     /// detector asks nobody for one of an artist.
-    fn sources_for(&self, role: ArtworkRole) -> &[Arc<dyn PictureSource>] {
+    pub(crate) fn sources_for(&self, role: ArtworkRole) -> &[Arc<dyn PictureSource>] {
         if role == ArtworkRole::Cover || self.cuts_artists {
             return &self.sources;
         }
@@ -117,8 +115,7 @@ impl ArtworkServices {
     }
 }
 
-/// How many people who are credited are looked for at once. Those of the albums that were
-/// read longest ago are left out first.
+/// How many people who are credited are looked for at once, of all the albums in view.
 const MAX_PEOPLE: usize = 256;
 
 /// What this stage shares with the rest of the server.
@@ -126,13 +123,6 @@ const MAX_PEOPLE: usize = 256;
 pub(crate) struct Artwork {
     /// Tells when another picture shows for anything.
     shown: watch::Sender<()>,
-    /// The release or the artist that somebody looked at last.
-    looked_at: Mutex<Option<Id>>,
-    /// Whoever is credited on an album whose credits were read, and may still get a
-    /// portrait: those of the album that was read last first, [`MAX_PEOPLE`] at most.
-    /// Nobody else is looked for, and nobody is after a restart until their album is read
-    /// again.
-    people: Mutex<Vec<ArtworkOf>>,
     /// The choices whose picked picture is not at its address any more. It is not asked for
     /// again in this run, unless a listener looks at the pictures there are.
     gone: Mutex<HashSet<Id>>,
@@ -147,12 +137,6 @@ pub(crate) struct Artwork {
 type Kept = (i64, Option<Arc<ReleaseCredits>>);
 
 impl Artwork {
-    /// Has nobody look for this person any more: they have a portrait by now, or nobody
-    /// has one.
-    fn is_done_with(&self, person: ArtworkOf) {
-        lock(&self.people).retain(|of| *of != person);
-    }
-
     /// How many listeners look at pictures.
     pub(crate) fn looks(&self) -> watch::Receiver<usize> {
         self.looks.count()
@@ -164,29 +148,6 @@ impl Artwork {
     }
 }
 
-/// Has the pictures of this release or artist looked for first.
-pub(crate) fn look_at(core: &Core, id: Id) {
-    if lock(&core.artwork().looked_at).replace(id) != Some(id) {
-        core.reconciler().wake(Stage::Artwork);
-    }
-}
-
-/// Has the portraits of these people looked for first, in this order, unless they were
-/// first already.
-fn look_for(core: &Core, mut people: Vec<ArtworkOf>) {
-    people.truncate(MAX_PEOPLE);
-    let mut wanted = lock(&core.artwork().people);
-    if wanted.starts_with(&people) {
-        return;
-    }
-    wanted.retain(|of| !people.contains(of));
-    people.append(&mut wanted);
-    people.truncate(MAX_PEOPLE);
-    *wanted = people;
-    drop(wanted);
-    core.reconciler().wake(Stage::Artwork);
-}
-
 /// The other picture of the same artist, which a source tells of in the same answer.
 fn sibling(of: ArtworkOf) -> Option<ArtworkOf> {
     match of {
@@ -194,6 +155,25 @@ fn sibling(of: ArtworkOf) -> Option<ArtworkOf> {
         ArtworkOf::Header(id) => Some(ArtworkOf::Portrait(id)),
         ArtworkOf::Cover(_) | ArtworkOf::Person(_) => None,
     }
+}
+
+/// Why a fetched picture candidate was rejected instead of stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RejectionReason {
+    /// The picture host answered that the asset is gone (404 / 410).
+    AssetNotFound,
+    /// The download exceeded the size cap.
+    TooLarge,
+    /// The source returned an unreadable reply.
+    UnreadableReply,
+    /// The bytes did not decode as a supported picture within limits.
+    DecodeFailed,
+    /// The picture could not be cropped for this role.
+    CropRejected,
+    /// No face was detected on a portrait candidate that required one.
+    NoFaceDetected,
+    /// The primary candidate of a business/artwork-only credit had no face.
+    PrimaryNoFace,
 }
 
 /// An album or an artist that a picture is wanted for.
@@ -208,6 +188,9 @@ pub(crate) struct Wanted {
     is_unidentified: bool,
     /// What MusicBrainz said of an artist, if it was asked.
     links: Option<SubjectLinks>,
+    /// Whether only the primary offer is tried (untyped Discogs-only credit appearing
+    /// solely under `Artwork` or `Business`).
+    primary_face_only: bool,
 }
 
 /// What is to be done next.
@@ -259,7 +242,7 @@ enum Next {
 /// How far an album or an artist is.
 #[derive(Debug)]
 struct Outlook {
-    state: ArtworkState,
+    state: CoverageState,
     next: Next,
 }
 
@@ -271,7 +254,14 @@ impl Wanted {
             release: None,
             linked: Vec::new(),
             is_unidentified: false,
+            primary_face_only: false,
         }
+    }
+
+    fn subject_kind(&self) -> SubjectKind {
+        self.links
+            .as_ref()
+            .map_or(SubjectKind::Unknown, |links| links.kind)
     }
 
     fn of(&self) -> ArtworkOf {
@@ -467,7 +457,12 @@ impl Wanted {
                 at_ms: stored.asked_at_ms,
             },
             Some(stored) => {
-                let offers = stored.offers.iter().map(|of| Offered {
+                let limit = if self.primary_face_only {
+                    1
+                } else {
+                    stored.offers.len()
+                };
+                let offers = stored.offers.iter().take(limit).map(|of| Offered {
                     picture: of.picture,
                     size: of.offer.size,
                 });
@@ -505,10 +500,13 @@ impl Wanted {
     fn outlook(&self, core: &Core, services: &ArtworkServices) -> Outlook {
         let next = self.next(core, services);
         let state = match &next {
-            _ if self.record.shown.is_some() => ArtworkState::Fetched,
-            Next::Do(_) | Next::Identify | Next::Paused => ArtworkState::Waiting,
-            Next::Until(_) => ArtworkState::Failed,
-            Next::Nothing(_) => ArtworkState::Absent,
+            _ if self.record.shown.is_some() => CoverageState::Fetched,
+            Next::Do(_) | Next::Identify => CoverageState::Waiting,
+            Next::Paused => CoverageState::Paused,
+            Next::Until(_) => CoverageState::Failed,
+            // Nobody was asked, as nothing that is known leads to anybody who can be.
+            Next::Nothing(_) if self.record.answers.is_empty() => CoverageState::Blocked,
+            Next::Nothing(_) => CoverageState::Absent,
         };
         Outlook { state, next }
     }
@@ -707,7 +705,7 @@ fn one(
     };
     let album = AlbumRef::Release { id: release.into() };
     let sources: Vec<&str> = CREDIT_SOURCES.iter().map(|known| known.key).collect();
-    let lookups = core.services.providers.online.is_some();
+    let lookups = core.providers().online.is_some();
     let Some(evidence) = library.credit_evidence(album, lookups, &sources, links_in)? else {
         return Ok(None);
     };
@@ -737,7 +735,8 @@ impl<'a> Releases<'a> {
         let (Credited { albums, .. }, stored) = read(core, library)?;
         let sources = stored.asked.keys().map(|of| of.source.clone()).collect();
         let albums = albums.into_iter().map(|album| (album.to.clone(), album));
-        let online = core.services.providers.online.as_ref();
+        let providers = core.providers();
+        let online = providers.online.as_ref();
         let pending = online.zip(core.identifying().pending());
         let left = pending.map(|(online, (mark, pending))| {
             let left = library.yet_to_identify((&pending, online.versions()))?;
@@ -856,99 +855,105 @@ fn survey(
     Ok(far.collect())
 }
 
-/// Counts the albums and the artists by how far each is, for `lookups.status`. It asks
-/// nobody and changes nothing that the task goes by. People who are only credited are
-/// not counted, as nobody is to have a portrait before their album is looked at.
-pub(crate) fn tally(
-    core: &Core,
-    library: &LibraryStore,
-) -> Result<Vec<ArtworkKindProgress>, Error> {
-    let kinds = [
-        (ArtworkRole::Cover, ArtworkKind::Cover),
-        (ArtworkRole::Portrait, ArtworkKind::Portrait),
-        (ArtworkRole::Header, ArtworkKind::Header),
-    ];
-    let kinds = kinds.into_iter();
-    kinds.map(|of| tally_of(core, library, of)).collect()
+/// How far the search for a picture is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Far {
+    /// How far.
+    pub(crate) state: CoverageState,
+    /// Whether anybody is still to be asked, or a picture to be downloaded.
+    pub(crate) is_left: bool,
+    /// When that may be, where it may not now.
+    pub(crate) retry_at: Option<Instant>,
 }
 
-fn tally_of(
+/// How far each album or artist is that a picture of this role is looked for. It asks nobody
+/// and changes nothing that the stage goes by. People who are only credited are not among
+/// them, as nobody is to have a portrait before their album is looked at.
+pub(crate) fn far(
     core: &Core,
     library: &LibraryStore,
-    (role, kind): (ArtworkRole, ArtworkKind),
-) -> Result<ArtworkKindProgress, Error> {
-    let far: Vec<(ArtworkState, bool)> = match &core.services.providers.artwork {
+    role: ArtworkRole,
+) -> Result<BTreeMap<Id, Far>, Error> {
+    let providers = core.providers();
+    let far: Vec<(ArtworkOf, Far)> = match &providers.artwork {
         Some(services) => survey(core, library, services, role)?
             .into_iter()
-            .map(|(_, of)| (of.state, !matches!(of.next, Next::Nothing(_))))
+            .map(|(wanted, of)| {
+                let retry_at = match of.next {
+                    Next::Until(at) => Some(at),
+                    _ => None,
+                };
+                let far = Far {
+                    state: of.state,
+                    is_left: !matches!(of.next, Next::Nothing(_)),
+                    retry_at,
+                };
+                (wanted.of(), far)
+            })
             .collect(),
         None => {
-            let records: Vec<ArtworkRecord> = if role == ArtworkRole::Cover {
-                library.artwork_wanted(role)?
-            } else {
-                let artists = artists(library, role)?.into_iter();
-                artists.map(|of| of.record).collect()
-            };
-            let states = records.into_iter().map(|of| match of.shown {
-                Some(_) => ArtworkState::Fetched,
-                None => ArtworkState::LookupsOff,
+            let shown = library.artwork_wanted(role)?.into_iter();
+            let shown = shown.map(|of| {
+                let state = match of.shown {
+                    Some(_) => CoverageState::Fetched,
+                    None => CoverageState::Off,
+                };
+                let far = Far {
+                    state,
+                    is_left: false,
+                    retry_at: None,
+                };
+                (of.of.of, far)
             });
-            states.map(|state| (state, false)).collect()
+            shown.collect()
         }
     };
-    let mut states: BTreeMap<ArtworkState, u32> = BTreeMap::new();
-    let (mut subjects, mut outstanding) = (0, 0);
-    for (state, is_outstanding) in far {
-        *states.entry(state).or_default() += 1;
-        subjects += 1;
-        outstanding += u32::from(is_outstanding);
-    }
-    let states = states.into_iter();
-    Ok(ArtworkKindProgress {
-        kind,
-        subjects,
-        states: states
-            .map(|(state, count)| ArtworkStateCount { state, count })
-            .collect(),
-        outstanding,
-    })
+    let far = far.into_iter();
+    Ok(far
+        .filter_map(|(of, far)| Some((of.library_id()?, far)))
+        .collect())
 }
 
-/// Has portraits looked for of these people, whom an album credits whose credits are
-/// read now, and of nobody else. One of whom nothing is left to ask is passed over.
-pub(crate) fn look_for_people(
+/// Whoever is credited on an album that is in view and has no portrait, in the order of its
+/// page, with the focuses that they are looked for because of and whether they are an
+/// untyped Discogs-only credit appearing solely under `Artwork` or `Business`. Nobody else
+/// is looked for.
+fn people_in_view(
     core: &Core,
     library: &LibraryStore,
-    people: Vec<PersonId>,
-) -> Result<(), Error> {
-    let Some(services) = &core.services.providers.artwork else {
-        return Ok(());
-    };
+    services: &ArtworkServices,
+) -> Result<Vec<(ArtworkOf, Vec<LibrarySubject>, bool)>, Error> {
+    let mut people: Vec<(ArtworkOf, Vec<LibrarySubject>, bool)> = Vec::new();
     if services.sources_for(ArtworkRole::Person).is_empty() {
-        return Ok(());
+        return Ok(people);
     }
-    let mut wanted = Vec::new();
-    for of in people.into_iter().map(ArtworkOf::Person) {
-        if next_for(core, library, services, of)?.is_some() {
-            wanted.push(of);
+    for (subject, album) in core.reconciler().focuses.view().albums {
+        for (person, primary_only) in core.people_without_portrait(library, album)? {
+            let person = ArtworkOf::Person(person);
+            match people.iter_mut().find(|(of, ..)| *of == person) {
+                Some((_, subjects, only)) => {
+                    subjects.push(subject);
+                    *only &= primary_only;
+                }
+                None => people.push((person, vec![subject], primary_only)),
+            }
         }
     }
-    if !wanted.is_empty() {
-        look_for(core, wanted);
-    }
-    Ok(())
+    people.truncate(MAX_PEOPLE);
+    Ok(people)
 }
 
 /// Somebody credited, and what is next for a portrait of them. `None` when nothing is.
-/// A source that had none is asked again only once their album is read after that.
 fn next_for(
     core: &Core,
     library: &LibraryStore,
     services: &ArtworkServices,
     of: ArtworkOf,
+    primary_face_only: bool,
 ) -> Result<Option<(Wanted, Next)>, Error> {
     let record = library.artwork_record(of)?;
-    let next = record.map(Wanted::new).map(|wanted| {
+    let next = record.map(Wanted::new).map(|mut wanted| {
+        wanted.primary_face_only = primary_face_only;
         let next = wanted.next(core, services);
         (wanted, next)
     });
@@ -959,8 +964,9 @@ fn next_for(
 #[derive(Debug)]
 pub(crate) enum Search {
     /// This album, artist or person, as far as this service can be asked, or for what is
-    /// done here.
-    For(String, Box<Wanted>),
+    /// done here. Somebody who is only credited is looked for because of these focuses, and
+    /// for as long as one of them lasts. There are none of anything else.
+    For(String, Box<Wanted>, Vec<LibrarySubject>),
     /// The one that a listener picked.
     Pick(MissingPick),
 }
@@ -969,7 +975,8 @@ pub(crate) enum Search {
 /// yet to say which albums have art. Its end wakes the stage.
 pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
     let mut plan = Plan::default();
-    let Some(services) = &core.services.providers.artwork else {
+    let providers = core.providers();
+    let Some(services) = &providers.artwork else {
         return Ok(plan);
     };
     if core.is_scanning() {
@@ -979,8 +986,11 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
     let survey = core.with_library(|_, library| {
         let roles = ArtworkRole::OF_LIBRARY.into_iter();
         let surveys = roles.map(|role| survey(core, library, services, role));
-        let people = lock(&core.artwork().people).clone().into_iter();
-        let people = people.map(|of| Ok((of, next_for(core, library, services, of)?)));
+        let people = people_in_view(core, library, services)?.into_iter();
+        let people = people.map(|(of, subjects, primary_face_only)| {
+            let next = next_for(core, library, services, of, primary_face_only)?;
+            Ok(next.map(|next| (next, subjects)))
+        });
         Ok::<_, Error>((
             library.missing_picks()?,
             surveys.collect::<Result<Vec<_>, _>>()?,
@@ -988,9 +998,10 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
         ))
     });
     let (picks, surveys, people) = survey.transpose()?.unwrap_or_default();
-    let push = |plan: &mut Plan, step: &Step, wanted: Wanted| {
+    let push = |plan: &mut Plan, step: &Step, wanted: Wanted, because_of| {
         plan.push_first(step.service(), || {
-            let search = Search::For(step.service().to_owned(), Box::new(wanted));
+            let service = step.service().to_owned();
+            let search = Search::For(service, Box::new(wanted), because_of);
             Task::Picture(Box::new(search))
         });
     };
@@ -1003,16 +1014,6 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
                 plan.push_first(&service, || Task::Picture(Box::new(Search::Pick(pick))));
             }
             None => {}
-        }
-    }
-    // The people of the page that is open go before the rest.
-    for (of, next) in people {
-        match next {
-            Some((wanted, Next::Do(step))) => push(&mut plan, &step, wanted),
-            Some((_, Next::Until(at))) => plan.waits_until(at),
-            Some((_, Next::Paused)) => {}
-            // They have one by now, or nobody has any.
-            _ => core.artwork().is_done_with(of),
         }
     }
     let mut asks_again_ms: Option<i64> = None;
@@ -1035,11 +1036,26 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
         let ahead = at.saturating_sub(core.clock_ms()).max(0);
         now + Duration::from_millis(ahead.unsigned_abs())
     });
-    let looked_at = *lock(&core.artwork().looked_at);
     // Covers, portraits and headers take turns, so that none waits for all the others.
-    now_do.sort_by_key(|(place, _, wanted)| (wanted.of().library_id() != looked_at, *place));
-    for (_, step, wanted) in now_do {
-        push(&mut plan, &step, wanted);
+    now_do.sort_by_key(|(place, _, _)| *place);
+    let view = core.reconciler().focuses.view();
+    let (in_view, others): (Vec<_>, Vec<_>) = now_do
+        .into_iter()
+        .partition(|(_, _, wanted)| view.has(wanted.of()));
+    for (_, step, wanted) in in_view {
+        push(&mut plan, &step, wanted, Vec::new());
+    }
+    // The people of an album that is in view go after its cover, and before the rest.
+    for ((wanted, next), subjects) in people.into_iter().flatten() {
+        match next {
+            Next::Do(step) => push(&mut plan, &step, wanted, subjects),
+            Next::Until(at) => plan.waits_until(at),
+            // They have one by now, or nobody has any.
+            Next::Paused | Next::Identify | Next::Nothing(_) => {}
+        }
+    }
+    for (_, step, wanted) in others {
+        push(&mut plan, &step, wanted, Vec::new());
     }
     Ok(plan)
 }
@@ -1085,39 +1101,60 @@ pub(crate) async fn follow(core: Arc<Core>) {
     }
 }
 
-// Only what is looked for in the background gives way to a listener who looks. Withdraw
-// queued sends at admission without discarding an in-flight reply.
-tokio::task_local! {
-    static LOOKS: watch::Receiver<usize>;
+/// What a search in the background goes on for.
+struct Grounds {
+    /// It gives way to a listener who looks.
+    looks: watch::Receiver<usize>,
+    /// It ends with the last of these focuses, if it is because of any.
+    because_of: Vec<LibrarySubject>,
 }
 
-pub(crate) fn superseded() -> bool {
-    LOOKS
-        .try_with(|looks| looks.has_changed().unwrap_or(true))
-        .unwrap_or(false)
+// Withdraw queued sends at admission without discarding an in-flight reply.
+tokio::task_local! {
+    static GROUNDS: Grounds;
+}
+
+pub(crate) fn superseded(core: &Core) -> bool {
+    let is_over = |of: &Grounds| {
+        let is_in_focus = || core.reconciler().focuses.has_any(&of.because_of);
+        of.looks.has_changed().unwrap_or(true) || !of.because_of.is_empty() && !is_in_focus()
+    };
+    GROUNDS.try_with(is_over).unwrap_or(false)
 }
 
 /// Looks for one picture, for as long as its service is the one to ask.
 pub(crate) async fn carry(core: &Arc<Core>, search: Search) -> Result<bool, Error> {
-    let Some(services) = &core.services.providers.artwork else {
+    let providers = core.providers();
+    let Some(services) = &providers.artwork else {
         return Ok(false);
     };
     let looks = core.artwork().looks();
     if *looks.borrow() > 0 {
         return Ok(true);
     }
+    let because_of = match &search {
+        Search::For(_, _, because_of) => because_of.clone(),
+        Search::Pick(_) => Vec::new(),
+    };
     let asking = Asking {
         core,
         services,
-        priority: Priority::Background,
+        priority: match because_of.is_empty() {
+            true => Priority::Background,
+            false => Priority::InView,
+        },
     };
     let done = async {
         match search {
             Search::Pick(pick) => asking.fetch_pick(pick).await,
-            Search::For(service, wanted) => asking.look_for(&service, *wanted).await,
+            Search::For(service, wanted, _) => {
+                // What is set otherwise meanwhile is planned again with who is asked then.
+                let is_current = || Arc::ptr_eq(&providers, &core.providers());
+                asking.look_for(&service, *wanted, is_current).await
+            }
         }
     };
-    LOOKS.scope(looks, done).await?;
+    GROUNDS.scope(Grounds { looks, because_of }, done).await?;
     Ok(true)
 }
 
@@ -1130,31 +1167,32 @@ struct Asking<'a> {
 }
 
 impl Asking<'_> {
-    async fn look_for(&self, service: &str, mut wanted: Wanted) -> Result<(), Error> {
+    async fn look_for(
+        &self,
+        service: &str,
+        mut wanted: Wanted,
+        is_current: impl Fn() -> bool,
+    ) -> Result<(), Error> {
         let Self { core, services, .. } = *self;
         // The other picture of the artist may have come with an answer for this one, and
         // what they link to with one for whoever is credited by the same ID.
         while self.read_again(&mut wanted).await? {
             let step = match wanted.next(core, services) {
                 Next::Do(step) if ["", service].contains(&step.service()) => step,
-                Next::Nothing(_) => {
-                    // At once, so that reading the same album again wakes nobody.
-                    core.artwork().is_done_with(wanted.of());
-                    return Ok(());
-                }
                 _ => return Ok(()),
             };
-            if core.is_stopping() || superseded() {
+            if core.is_stopping() || superseded(core) || !is_current() {
                 return Ok(());
             }
             let mut asking = *self;
-            if let Some(view) = *lock(&core.artwork().looked_at)
-                && wanted.of().library_id() == Some(view)
-            {
+            if core.reconciler().focuses.view().has(wanted.of()) {
                 asking.priority = Priority::InView;
             }
-            asking.take(&wanted, *step).await?;
-            core.lookup_hints().counted();
+            let may_go_on = asking.take(&wanted, *step).await?;
+            core.provider_hints().changed();
+            if !may_go_on {
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -1186,7 +1224,10 @@ impl Asking<'_> {
         done.await.flatten().transpose()
     }
 
-    async fn take(&self, wanted: &Wanted, step: Step) -> Result<(), Error> {
+    /// Takes one step. Says whether the next may be taken by the same services: not once a
+    /// request is held for as long as nothing is set otherwise, as that is no failure and
+    /// would be made again at once.
+    async fn take(&self, wanted: &Wanted, step: Step) -> Result<bool, Error> {
         let of = wanted.of();
         let attempts = &self.core.reconciler().attempts;
         match step {
@@ -1196,7 +1237,7 @@ impl Asking<'_> {
             }
             Step::Ask(key) => {
                 let Some(source) = self.services.by_key(of.role(), &key.key.source) else {
-                    return Ok(());
+                    return Ok(true);
                 };
                 let need = wanted.offers_need(&key.asked_by());
                 // It is the same answer for the other picture of an artist.
@@ -1205,8 +1246,25 @@ impl Asking<'_> {
                     ..need.clone()
                 });
                 let needs = other.into_iter().chain([need]);
-                match self.request(source.offers(&key.by, self.priority)).await {
+                let mut may_go_on = true;
+                match self
+                    .request(source.offers(&key.by, wanted.subject_kind(), self.priority))
+                    .await
+                {
                     Some(Ok(offers)) => {
+                        if let Some(reason) = offers.empty_reason() {
+                            let by = key.asked_by();
+                            debug!(
+                                subject = %of.key(),
+                                role = of.role().name(),
+                                source = %by.source,
+                                key_kind = by.kind.name(),
+                                lookup_key = %by.value,
+                                ?reason,
+                                "artwork source returned no offers"
+                            );
+                        }
+                        let offers = offers.into_offers();
                         self.keep(wanted, &key, &offers).await?;
                         for need in needs {
                             attempts.answered(self.core, &need).await;
@@ -1214,16 +1272,17 @@ impl Asking<'_> {
                     }
                     Some(Err(error)) => {
                         for need in needs {
-                            self.came_to_nothing(&need, &error).await;
+                            may_go_on = self.came_to_nothing(&need, &error).await;
                         }
                     }
                     None => {}
                 }
-                Ok(())
+                Ok(may_go_on)
             }
             Step::Keep(key) => {
                 let told = key.told.as_deref().unwrap_or_default();
-                self.keep(wanted, &key, told).await
+                self.keep(wanted, &key, told).await?;
+                Ok(true)
             }
             Step::Download(key, offer) => self.download(wanted, key, offer).await,
             Step::Show(offer) => {
@@ -1236,11 +1295,12 @@ impl Asking<'_> {
                     let need = wanted.download_need(&offer.by, &offer.reference);
                     attempts.put_off(&need, Instant::now() + RETRY_AFTER);
                 }
-                Ok(())
+                Ok(true)
             }
             Step::Hide(shown) => {
                 let hide = self.library(move |_, _, library| library.hide_artwork(of, shown));
-                hide.await.map(drop)
+                hide.await?;
+                Ok(true)
             }
         }
     }
@@ -1259,14 +1319,17 @@ impl Asking<'_> {
     }
 
     /// Notes that a request gave nothing. One on hold is no failure of the album's or the
-    /// artist's.
-    async fn came_to_nothing(&self, need: &Need, error: &SourceError) {
+    /// artist's. Says whether anything says when it may be made again.
+    async fn came_to_nothing(&self, need: &Need, error: &SourceError) -> bool {
         let attempts = &self.core.reconciler().attempts;
         if !error.is_held() {
             attempts.failed(self.core, need, error.to_string()).await;
         } else if let Some(wait) = error.retry_after() {
             attempts.put_off(need, Instant::now() + wait);
+        } else {
+            return false;
         }
+        true
     }
 
     /// Notes that a file came, whatever is made of it. A cache that is full may let go of it
@@ -1286,9 +1349,9 @@ impl Asking<'_> {
         need: &Need,
         source: &'static str,
         artist: Identifier,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let Some(links) = &self.services.links else {
-            return Ok(());
+            return Ok(true);
         };
         let id = ExternalId::new(&artist.scheme, &artist.value);
         match self.request(links.links(&id, self.priority)).await {
@@ -1299,9 +1362,9 @@ impl Asking<'_> {
                 let attempts = &self.core.reconciler().attempts;
                 attempts.answered(self.core, need).await;
             }
-            Some(Err(error)) => self.came_to_nothing(need, &error).await,
+            Some(Err(error)) => return Ok(self.came_to_nothing(need, &error).await),
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Stores what a source has, unless its subject is another by now. What it told of
@@ -1341,17 +1404,19 @@ impl Asking<'_> {
         store.await.map(drop)
     }
 
-    /// Downloads a picture. `Some(Ok(None))` is one that can never be used.
+    /// Downloads a picture. `Some(Ok(Err(reason)))` is one that can never be used.
     async fn fetch(
         &self,
         source: &Arc<dyn PictureSource>,
         picture: &PictureOffer,
-    ) -> Option<Result<Option<Download>, SourceError>> {
+    ) -> Option<Result<Result<Download, RejectionReason>, SourceError>> {
         let said = async {
             match source.download(picture, self.priority).await {
-                // It is there, and too large to be of use.
-                Err(error) if error.is_unreadable() => Ok(None),
-                said => said,
+                Ok(Some(file)) => Ok(Ok(file)),
+                Ok(None) => Ok(Err(RejectionReason::AssetNotFound)),
+                Err(error) if error.is_too_large() => Ok(Err(RejectionReason::TooLarge)),
+                Err(error) if error.is_unreadable() => Ok(Err(RejectionReason::UnreadableReply)),
+                Err(error) => Err(error),
             }
         };
         self.request(said).await
@@ -1362,12 +1427,18 @@ impl Asking<'_> {
     /// to find a face, and to read the model for the first.
     async fn cut(
         &self,
-        file: Option<Download>,
+        file: Result<Download, RejectionReason>,
         role: ArtworkRole,
-    ) -> Result<Option<crop::Cut>, CoverError> {
-        let cut = self.core.run_in_flight(move |core| match opened(file) {
-            Some(file) => core.artwork().cropper.cut(file, role),
-            None => Ok(None),
+    ) -> Result<Result<crop::Cut, RejectionReason>, CoverError> {
+        let cut = self.core.run_in_flight(move |core| match file {
+            Err(reason) => Ok(Err(reason)),
+            Ok(download) => match opened(download) {
+                Ok(bytes) => match core.artwork().cropper.cut(bytes, role)? {
+                    Some(cut) => Ok(Ok(cut)),
+                    None => Ok(Err(RejectionReason::CropRejected)),
+                },
+                Err(reason) => Ok(Err(reason)),
+            },
         });
         let failed = || Err(CoverError::Failed("it was not looked at".to_owned()));
         cut.await.unwrap_or_else(failed)
@@ -1378,10 +1449,10 @@ impl Asking<'_> {
         wanted: &Wanted,
         key: ArtworkKey,
         offer: ArtworkOffer,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let (of, state) = (wanted.of(), wanted.record.of.clone());
         let Some(source) = self.services.by_key(of.role(), &key.key.source) else {
-            return Ok(());
+            return Ok(true);
         };
         let id = OfferId {
             of,
@@ -1393,24 +1464,47 @@ impl Asking<'_> {
         // A record has no such picture as one that waits.
         let Some(picture) = key.picture(of.role(), &offer) else {
             attempts.put_off(&need, Instant::now() + RETRY_AFTER);
-            return Ok(());
+            return Ok(true);
         };
         let file = match self.fetch(source, &picture).await {
-            None => return Ok(()),
+            None => return Ok(true),
             Some(Err(error)) => {
-                self.came_to_nothing(&need, &error).await;
-                return Ok(());
+                return Ok(self.came_to_nothing(&need, &error).await);
             }
             Some(Ok(file)) => file,
         };
-        let is_usable = |cut: &crop::Cut| !cut.lacks_face || !wanted.needs_face(self.services);
         let stored = match self.cut(file, of.role()).await {
             Ok(cut) => {
-                let Some(cut) = cut.filter(is_usable) else {
-                    let drop = self.library(move |_, _, library| library.drop_offer(state, id));
-                    drop.await?;
-                    attempts.answered(self.core, &need).await;
-                    return Ok(());
+                let usable_cut = cut.and_then(|cut| {
+                    if cut.lacks_face && wanted.needs_face(self.services) {
+                        let reason = if wanted.primary_face_only {
+                            RejectionReason::PrimaryNoFace
+                        } else {
+                            RejectionReason::NoFaceDetected
+                        };
+                        Err(reason)
+                    } else {
+                        Ok(cut)
+                    }
+                });
+                let cut = match usable_cut {
+                    Ok(cut) => cut,
+                    Err(reason) => {
+                        debug!(
+                            subject = %of.key(),
+                            role = of.role().name(),
+                            source = %id.by.source,
+                            key_kind = id.by.kind.name(),
+                            lookup_key = %id.by.value,
+                            reference = %id.reference,
+                            ?reason,
+                            "artwork offer rejected"
+                        );
+                        let drop = self.library(move |_, _, library| library.drop_offer(state, id));
+                        drop.await?;
+                        attempts.answered(self.core, &need).await;
+                        return Ok(true);
+                    }
                 };
                 let store = self.library(move |core, server, library| {
                     let covers = core.covers();
@@ -1422,7 +1516,7 @@ impl Asking<'_> {
             Err(error) => Err(error),
         };
         self.came(&need, stored).await;
-        Ok(())
+        Ok(true)
     }
 
     /// Downloads a picture that a listener picked, by what the choice says of it, and
@@ -1455,8 +1549,16 @@ impl Asking<'_> {
             Some(Ok(file)) => file,
         };
         let stored = match self.cut(file, role).await {
-            Ok(Some(cut)) => self.store_pick(pick, cut).await?,
-            Ok(None) => {
+            Ok(Ok(cut)) => self.store_pick(pick, cut).await?,
+            Ok(Err(reason)) => {
+                debug!(
+                    subject = %pick.of.key(),
+                    role = role.name(),
+                    source = %pick.picked.source,
+                    reference = %pick.picked.asset,
+                    ?reason,
+                    "picked artwork rejected"
+                );
                 lock(&artwork.gone).insert(decision);
                 Ok(None)
             }
@@ -1484,19 +1586,19 @@ impl Asking<'_> {
     }
 }
 
-/// The bytes of a file that was downloaded, if it is there and can be read.
+/// The bytes of a file that was downloaded, if it can be read as a supported picture.
 #[cfg(any(feature = "musicbrainz", feature = "discogs", feature = "itunes"))]
-fn opened(file: Option<Download>) -> Option<Vec<u8>> {
-    let file = file?.decode();
-    let file =
-        file.inspect_err(|error| tracing::debug!(%error, "what was offered as a picture is none"));
-    Some(file.ok()?.bytes)
+fn opened(file: Download) -> Result<Vec<u8>, RejectionReason> {
+    file.decode().map_err(|error| {
+        debug!(%error, "what was offered as a picture failed to decode");
+        RejectionReason::DecodeFailed
+    })
 }
 
 /// Without a service there is none to download from.
 #[cfg(not(any(feature = "musicbrainz", feature = "discogs", feature = "itunes")))]
-fn opened(_: Option<Download>) -> Option<Vec<u8>> {
-    None
+fn opened(_: Download) -> Result<Vec<u8>, RejectionReason> {
+    Err(RejectionReason::DecodeFailed)
 }
 
 /// Tells a failure of the cache, which is this picture's, from one of the library.

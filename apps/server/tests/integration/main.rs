@@ -31,6 +31,7 @@ mod playback;
 mod process;
 #[cfg(feature = "lastfm")]
 mod restore_diff;
+mod startup;
 mod ticket;
 #[path = "../../../../fixtures/support/tone.rs"]
 mod tone;

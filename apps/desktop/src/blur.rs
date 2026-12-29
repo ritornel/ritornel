@@ -109,7 +109,7 @@ pub(crate) fn soft_page(
     let soft = crate::theme::soft_pixels(name, SIDE);
     let tone = wash_tone(dark);
     (
-        pixels(&soft, radii.0, BANNER.1),
+        toned(&soft, radii.0, BANNER.1, 1.),
         toned(&soft, radii.1, tone.0, tone.1),
     )
 }
@@ -145,11 +145,6 @@ fn blurred(
         .resize_exact(SIDE, SIDE, image::imageops::FilterType::Triangle)
         .into_rgba8();
     Some(toned(&rgba, radius, saturation, brightness))
-}
-
-/// An RGBA picture, blurred and saturated, as BGRA for GPUI.
-pub(crate) fn pixels(rgba: &image::RgbaImage, radius: usize, saturation: f32) -> RenderImage {
-    toned(rgba, radius, saturation, 1.)
 }
 
 /// An RGBA picture, blurred, saturated and then brightened, in CSS's order

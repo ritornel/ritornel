@@ -3,14 +3,15 @@
 //! sent, and what becomes of it when a backup is put back.
 
 use ritornel_client::contract::methods::{
-    AlbumsGet, AlbumsList, ArtworkChoose, ArtworkLook, ArtworkOffersCall, LookupsStatusCall,
+    AlbumsGet, AlbumsList, ArtworkChoose, ArtworkLook, ArtworkOffersCall, LibraryCoverage,
     MediaTokenCall, PlaybackGet, PlaybackPlay,
 };
 use ritornel_client::contract::{
     AlbumGetParams, AlbumPage, ArtworkChoice, ArtworkChooseParams, ArtworkInForce,
     ArtworkKeyProgress, ArtworkKeyState, ArtworkLookParams, ArtworkOffers, ArtworkOffersParams,
-    ArtworkState, ArtworkSubject, CoverSource, ImageId, ListParams, LookupState, LookupsStatus,
-    MEDIA_TOKEN_PARAM, PlaySource, PlaybackGetParams, PlaybackPlayParams, route,
+    ArtworkSubject, CoverSource, CoverageMeasure, CoverageOf, CoverageParams, CoverageState,
+    ImageId, ListParams, MEDIA_TOKEN_PARAM, PlaySource, PlaybackGetParams, PlaybackPlayParams,
+    route,
 };
 use ritornel_musicbrainz::fake::FakeMusicBrainz;
 use ritornel_playback::Output;
@@ -132,16 +133,18 @@ fn write_tagged(music: &Path) {
 }
 
 impl Rig {
-    async fn lookups(&self) -> LookupsStatus {
-        let status = self.client.call::<LookupsStatusCall>(&NoParams {}).await;
-        status.unwrap()
+    async fn coverage(&self, measure: CoverageMeasure) -> CoverageOf {
+        let params = CoverageParams::default();
+        let coverage = self.client.call::<LibraryCoverage>(&params).await;
+        let mut measures = coverage.unwrap().measures.into_iter();
+        measures.find(|of| of.measure == measure).unwrap()
     }
 
     /// How far the only album's cover is.
-    async fn cover_state(&self) -> ArtworkState {
-        let artwork = self.lookups().await.artwork.unwrap();
-        assert_eq!(artwork.kinds[0].subjects, 1);
-        artwork.kinds[0].states[0].state.clone()
+    async fn cover_state(&self) -> CoverageState {
+        let covers = self.coverage(CoverageMeasure::Covers).await;
+        assert_eq!(covers.total, 1);
+        covers.states[0].state.clone()
     }
 
     async fn wall(&self) -> Option<ImageId> {
@@ -199,9 +202,7 @@ async fn matched_album_without_art_gains_a_cover_everywhere_but_on_devices() {
         while fakes.archive.seen().is_empty() {
             tick().await;
         }
-        let status = rig.lookups().await.artwork.unwrap();
-        assert_eq!(status.activity.state, LookupState::Running);
-        assert_eq!(rig.cover_state().await, ArtworkState::Waiting);
+        assert_eq!(rig.cover_state().await, CoverageState::Waiting);
         assert_eq!(rig.wall().await, None);
         let page = rig.page().await;
         assert_eq!(page.cover_source, None);
@@ -247,8 +248,8 @@ async fn matched_album_without_art_gains_a_cover_everywhere_but_on_devices() {
         assert_eq!(track.image_id, Some(art));
         let (status, jpeg) = rig.image(art).await;
         assert_eq!((status, &jpeg[..2]), (200, &[0xff, 0xd8][..]));
-        assert_eq!(rig.cover_state().await, ArtworkState::Fetched);
-        while rig.lookups().await.artwork.unwrap().activity.state != LookupState::Idle {
+        assert_eq!(rig.cover_state().await, CoverageState::Fetched);
+        while rig.coverage(CoverageMeasure::Covers).await.outstanding > 0 {
             tick().await;
         }
 
@@ -273,7 +274,7 @@ async fn choice_over_own_art_leaves_devices_as_they_are() {
         };
         let rig = Rig::with_music(fakes.run(true), None, with_art).await;
         let own = rig.until_covered().await;
-        while rig.lookups().await.credits.albums == 0 {
+        while rig.coverage(CoverageMeasure::Identification).await.covered == 0 {
             tick().await;
         }
         let (device, _) = rig.folder("player").await;
@@ -290,21 +291,19 @@ async fn choice_over_own_art_leaves_devices_as_they_are() {
         let offers = loop {
             let offers = rig.offers().await;
             let is_asking = |key: &ArtworkKeyProgress| key.state == ArtworkKeyState::Asking;
-            if !offers.keys.iter().any(is_asking) {
+            if offers.pick_state != Some(ArtworkKeyState::Asking)
+                && !offers.keys.iter().any(is_asking)
+            {
                 break offers;
             }
             tick().await;
         };
         assert_eq!(offers.in_force, ArtworkInForce::Own);
-        let tile_id = offers.tiles[1].tile_id.clone();
-        for (choice, shows) in [
-            (ArtworkChoice::Tile { tile_id }, offers.tiles[1].image_id),
-            (ArtworkChoice::None {}, None),
-        ] {
+        let check = async |offers: ArtworkOffers, choice, shows| {
             let choose = ArtworkChooseParams {
                 command_id: key().into(),
                 target: *offers.target.known().unwrap(),
-                seen: rig.offers().await.seen,
+                seen: offers.seen,
                 choice,
             };
             rig.client.call::<ArtworkChoose>(&choose).await.unwrap();
@@ -313,7 +312,11 @@ async fn choice_over_own_art_leaves_devices_as_they_are() {
             let after = rig.ready(device).await.plan.unwrap();
             assert_eq!(after, before);
             assert_eq!(rig.rows(device, Of::Plan(after.plan_revision)).await, rows);
-        }
+        };
+        let tile_id = offers.tiles[1].tile_id.clone();
+        let image = offers.tiles[1].image_id.expect("front was downloaded");
+        check(offers, ArtworkChoice::Tile { tile_id }, Some(image)).await;
+        check(rig.offers().await, ArtworkChoice::None {}, None).await;
     })
     .await;
 }
@@ -338,7 +341,7 @@ async fn restored_hub_shows_a_cover_only_once_it_has_it_again() {
         assert_eq!(rig.page().await.cover_source, None);
         // Of a client that knows the picture from before.
         assert_eq!(rig.image(art).await.0, 404);
-        assert_eq!(rig.cover_state().await, ArtworkState::LookupsOff);
+        assert_eq!(rig.cover_state().await, CoverageState::Off);
         assert_eq!(fakes.archive.seen().len(), asked);
         rig.stop().await;
 

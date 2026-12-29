@@ -312,15 +312,6 @@ pub(super) fn render(
                 .child(scan_button),
         ),
     );
-    if let Some(status) = &model.lookups {
-        rows.push(
-            row().child(grow().child("Album lookups")).child(
-                div()
-                    .text_color(theme::dim())
-                    .child(super::words::lookups(status, clock)),
-            ),
-        );
-    }
     if is_satellite {
         rows.push(
             row()

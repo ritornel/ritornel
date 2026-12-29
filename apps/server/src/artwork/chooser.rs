@@ -10,7 +10,7 @@ use ritornel_engine::artwork::{
 use ritornel_engine::artwork_tiles::{Tiles, tiles};
 use ritornel_engine::covers::CoverError;
 use ritornel_engine::needs::{Need, Operation};
-use ritornel_engine::{LibraryStore, ServerStore};
+use ritornel_engine::{Error, LibraryStore, ServerStore};
 use tokio::time::Instant;
 
 use super::{Wanted, look, one, pick_opens};
@@ -37,12 +37,25 @@ pub(crate) fn chooser(
     library: &LibraryStore,
     subject: ArtworkSubject,
 ) -> Result<Option<Chooser>, CoverError> {
-    let Some(choices) = library.artwork_choices(subject)? else {
+    read(core, server, library, || library.artwork_choices(subject))
+}
+
+pub(super) fn read(
+    core: &Core,
+    server: &ServerStore,
+    library: &LibraryStore,
+    choices: impl FnOnce() -> Result<Option<ArtworkChoices>, Error>,
+) -> Result<Option<Chooser>, CoverError> {
+    // A lane stores each answer before marking it tried or ending. Read in reverse
+    // order so completion cannot get ahead of the pictures in this response.
+    let mut looks = core.artwork().looks.snapshot();
+    let Some(choices) = choices()? else {
         return Ok(None);
     };
     let Some(wanted) = one(core, library, choices.record.clone())? else {
         return Ok(None);
     };
+    let progress = looks.remove(&wanted.of()).unwrap_or_default();
     let shipped;
     let policies = match &core.services.artwork_policies {
         Some(policies) => policies,
@@ -68,8 +81,8 @@ pub(crate) fn chooser(
         });
     Ok(Some(Chooser {
         tiles,
-        keys: keys(core, &wanted, policy),
-        pick_state: pick.map(|pick| pick_state(core, &pick)),
+        keys: keys(core, &wanted, policy, &progress),
+        pick_state: pick.map(|pick| pick_state(core, &pick, &progress)),
         choices,
     }))
 }
@@ -80,13 +93,15 @@ fn keys(
     core: &Core,
     wanted: &Wanted,
     policy: &ArtworkPolicy,
+    progress: &look::Progress,
 ) -> Vec<(String, KeyKind, ArtworkKeyState)> {
     let input = wanted.input();
-    let services = core.services.providers.artwork.as_ref();
+    let providers = core.providers();
+    let services = providers.artwork.as_ref();
     let sources = services.map(|of| of.sources_for(wanted.of().role()));
     let open = artwork_keys(&*input, policy, sources.unwrap_or_default());
     // Nobody is asked for a picture of an artist before that is known.
-    let learns = learns(core, wanted);
+    let learns = learns(core, wanted, progress);
     let role = wanted.of().role();
     let state = |rule: Rule<'_>| {
         if let Some(state) = &learns {
@@ -96,10 +111,10 @@ fn keys(
             |key: &&ArtworkKey| (key.key.source.as_str(), key.key.kind) == (rule.source, rule.kind);
         let asked = open.iter().find(is_of);
         if let Some(key) = asked {
-            return Some(state_of(core, wanted, key, policy, true));
+            return Some(state_of(core, wanted, key, policy, progress, true));
         }
         if let Some(key) = input.key_of(rule) {
-            return Some(state_of(core, wanted, &key, policy, false));
+            return Some(state_of(core, wanted, &key, policy, progress, false));
         }
         // Nothing leads to a linked release that nobody may ask about.
         let of = &wanted.record.of;
@@ -118,6 +133,7 @@ fn state_of(
     wanted: &Wanted,
     key: &ArtworkKey,
     policy: &ArtworkPolicy,
+    progress: &look::Progress,
     is_taken: bool,
 ) -> ArtworkKeyState {
     use ArtworkKeyState as State;
@@ -125,11 +141,9 @@ fn state_of(
     let source = &*key.key.source;
     let by = key.asked_by();
     let now_ms = core.clock_ms();
-    let artwork = core.artwork();
-    let tried = artwork.looks.tried(wanted.of(), source);
     // Another key of the source may be what it is asked by.
-    let tried = tried.filter(|_| is_taken);
-    if tried.is_some_and(|tried| look::left(wanted, key, policy, &tried, now_ms).is_some()) {
+    let tried = progress.get(source).filter(|_| is_taken);
+    if tried.is_some_and(|tried| look::left(wanted, key, policy, tried, now_ms).is_some()) {
         return State::Asking;
     }
     let has_any = |answer: &StoredAnswer| {
@@ -157,16 +171,16 @@ fn state_of(
 /// picture of them for want of that. While a listener has that asked, all wait for it,
 /// also where it was known before: what was found by it may change, and they are asked
 /// next.
-fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
+fn learns(core: &Core, wanted: &Wanted, progress: &look::Progress) -> Option<ArtworkKeyState> {
     use ArtworkKeyState as State;
 
     if !matches!(wanted.record.of.known_by, KnownBy::Artist(_)) {
         return None;
     }
-    let services = core.services.providers.artwork.as_ref()?;
+    let providers = core.providers();
+    let services = providers.artwork.as_ref()?;
     let source = services.links.as_ref()?.description().key;
-    let artwork = core.artwork();
-    if artwork.looks.tried(wanted.of(), source).is_some() {
+    if progress.contains_key(source) {
         return Some(State::Asking);
     }
     if wanted.links.is_some() {
@@ -195,9 +209,10 @@ fn in_the_way(
     (role, source): (ArtworkRole, &str),
     is_taken: bool,
 ) -> Option<ArtworkKeyState> {
-    let services = core.services.providers.artwork.as_ref();
+    let providers = core.providers();
+    let services = providers.artwork.as_ref();
     let Some(service) = services.and_then(|services| services.by_key(role, source)) else {
-        let lacks_token = core.services.providers.lacks_token(source);
+        let lacks_token = providers.lacks_token(source);
         return Some(if lacks_token {
             ArtworkKeyState::NoToken
         } else {
@@ -216,13 +231,14 @@ fn in_the_way(
 }
 
 /// Why a picked picture does not show.
-fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
+fn pick_state(core: &Core, pick: &MissingPick, progress: &look::Progress) -> ArtworkKeyState {
     let source = &pick.picked.source;
+    let providers = core.providers();
     // Nothing says where it is, or this version does not know its source at all.
-    if pick.picked.address.is_none() || !core.services.providers.has_service(source) {
+    if pick.picked.address.is_none() || !providers.has(source) {
         return ArtworkKeyState::NotThere;
     }
-    let looked_for = core.artwork().looks.tried(pick.of, source);
+    let looked_for = progress.get(source.as_str());
     if looked_for.is_some_and(|tried| !tried.contains(&look::Tried::pick(pick))) {
         return ArtworkKeyState::Asking;
     }
@@ -232,7 +248,7 @@ fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     if let Some(state) = in_the_way(core, (pick.of.role(), source), true) {
         return state;
     }
-    let services = core.services.providers.artwork.as_ref();
+    let services = providers.artwork.as_ref();
     let now = Instant::now();
     match services.and_then(|services| pick_opens(core, services, pick, now)) {
         Some(at) if at > now => ArtworkKeyState::NotNow,

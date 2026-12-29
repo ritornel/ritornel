@@ -19,11 +19,11 @@ use ritornel_engine::identification::{
 use ritornel_engine::match_candidates::{self, About};
 use ritornel_engine::needs::{self, LibraryFacts, Need, ProviderFacts, SubjectId};
 use ritornel_engine::{Error, Id, LibraryStore};
-use ritornel_source::{AlbumSource, CreditSource, DiscSource, ExternalId, SubjectSource};
+use ritornel_source::{AlbumSource, CreditSource, DiscSource, ExternalId, Priority, SubjectSource};
 use tokio::time::Instant;
 
 use crate::dispatch::{Core, lock, stopped};
-use crate::reconciler::{Plan, Stage, Task, on_library};
+use crate::reconciler::{Plan, RETRY_AFTER, Stage, Task, on_library};
 #[cfg(feature = "musicbrainz")]
 use crate::shared_reads::SharedReads;
 
@@ -56,6 +56,7 @@ impl Online {
             releases: &[&*source],
             discs: &*source,
             albums: &*source,
+            priority: &|| Priority::Background,
         };
         let versions = services.versions(&policy);
         Self {
@@ -70,16 +71,18 @@ impl Online {
 
     /// Decides about one release. `ritornel-server identify` does it by this
     /// too, so what it prints is what a hub stores. What was said of releases
-    /// goes into `said`, to keep.
+    /// goes into `said`, to keep. `priority` is asked before each request.
     pub(crate) async fn identify(
         &self,
         evidence: &Evidence,
         said: &mut Vec<Document>,
+        priority: &(dyn Fn() -> Priority + Sync),
     ) -> Result<Result<StoredDecision, Failed>, Error> {
         let services = Services {
             releases: &[&*self.releases],
             discs: &*self.discs,
             albums: &*self.albums,
+            priority,
         };
         match identify(evidence, &self.policy, services, said).await {
             Ok(found) => found.into_stored(evidence, self.versions.clone()).map(Ok),
@@ -88,7 +91,7 @@ impl Online {
     }
 
     /// The key of who is asked.
-    fn key(&self) -> &'static str {
+    pub(crate) fn key(&self) -> &'static str {
         self.releases.description().key
     }
 
@@ -148,13 +151,17 @@ pub(crate) struct Identifying {
     /// none before the first.
     checked: Mutex<Option<Arc<LastCheck>>>,
     decided: Mutex<Decided>,
-    /// The release of the album that somebody opened last.
-    opened: Mutex<Option<Id>>,
+    /// Until when no album is looked up, whatever wakes the stage, as what is found cannot be
+    /// kept.
+    held_until: Mutex<Option<Instant>>,
 }
 
 #[derive(Debug)]
 struct LastCheck {
     mark: Mark,
+    /// How replies were read then, or none while nobody was asked. What stands depends on
+    /// it.
+    reader: Option<String>,
     /// What each release was to be identified by, in the order to do it.
     evidence: Vec<(Id, Evidence)>,
     pending: Arc<PendingEvidence>,
@@ -188,6 +195,20 @@ impl Identifying {
         checked
             .as_ref()
             .map(|of| (of.mark, Arc::clone(&of.pending)))
+    }
+
+    /// Until when no album is looked up at all, if none is now.
+    pub(crate) fn held_until(&self) -> Option<Instant> {
+        lock(&self.held_until).filter(|at| *at > Instant::now())
+    }
+
+    /// Has no album looked up for an hour, unless none is already. Says until when, and
+    /// whether that is new.
+    pub(crate) fn hold(&self) -> (Instant, bool) {
+        let held = self.held_until();
+        let at = held.unwrap_or_else(|| Instant::now() + RETRY_AFTER);
+        *lock(&self.held_until) = Some(at);
+        (at, held.is_none())
     }
 
     /// When what is decided so far is to be stored: at once if nothing more is on its way.
@@ -228,12 +249,11 @@ impl Identifying {
     }
 }
 
-/// Stores what was decided about the album that somebody opens, so that nobody reads that
-/// it waits to be looked up. Says whether anything was decided of late, so that what was read
-/// before may be otherwise. What is decided of it from now on is stored at once.
-pub(crate) fn open(core: &Core, library: &LibraryStore, release: Id) -> Result<bool, Error> {
+/// Stores what was decided about an album that is read, so that nobody reads that it waits
+/// to be looked up. Says whether anything was decided of late, so that what was read before
+/// may be otherwise. It has nothing asked, and nothing asked sooner.
+pub(crate) fn settle(core: &Core, library: &LibraryStore, release: Id) -> Result<bool, Error> {
     let identifying = core.identifying();
-    lock(&identifying.opened).replace(release);
     let decision = {
         let decided = lock(&identifying.decided);
         if !decided.has(release) {
@@ -292,7 +312,8 @@ pub(crate) struct Release {
 /// identified now.
 pub(crate) fn plan(core: &Core, policy: &Policy) -> Result<Plan, Error> {
     let mut plan = Plan::default();
-    let online = core.services.providers.online.as_ref();
+    let providers = core.providers();
+    let online = providers.online.as_ref();
     let checked = core.with_library(|_, library| {
         // Without either there is nothing that the files could change.
         if online.is_none() && !library.any_decision()? {
@@ -303,31 +324,14 @@ pub(crate) fn plan(core: &Core, policy: &Policy) -> Result<Plan, Error> {
     let Some((checked, online)) = checked.transpose()?.flatten().zip(online) else {
         return Ok(plan);
     };
-    let providers = [ProviderFacts {
-        key: online.key().to_owned(),
-        identifies: Some(online.versions.reader.clone()),
-        ..ProviderFacts::default()
-    }];
-    let policy = needs::Policy {
-        identification: Some(policy),
-        artwork: &[],
-        now_ms: core.clock_ms(),
-    };
-    let needs = needs::needs(&checked.facts, &policy, &providers);
-    let mut needs: BTreeMap<Id, Need> = needs
-        .into_iter()
-        .filter_map(|need| match need.subject {
-            SubjectId::Release(id) => Some((id, need)),
-            _ => None,
-        })
-        .collect();
+    let mut needs = needs_of(core, online, &checked);
+    let view = core.reconciler().focuses.view();
     let now = Instant::now();
     let opens = lock(&core.reconciler().availability).opens(now, online.key());
     let attempts = &core.reconciler().attempts;
-    let decided = lock(&core.identifying().decided);
     let mut ready = Vec::new();
     for (id, evidence) in &checked.evidence {
-        let Some(need) = needs.remove(id).filter(|_| !decided.has(*id)) else {
+        let Some(need) = needs.remove(id) else {
             continue;
         };
         match (opens, attempts.until(&need)) {
@@ -338,7 +342,7 @@ pub(crate) fn plan(core: &Core, policy: &Policy) -> Result<Plan, Error> {
             (Some(_), _) => {
                 let evidence = evidence.clone();
                 ready.push((
-                    attempts.failed_at(&need),
+                    (!view.releases.contains(id), attempts.failed_at(&need)),
                     Release {
                         id: *id,
                         need,
@@ -348,12 +352,60 @@ pub(crate) fn plan(core: &Core, policy: &Policy) -> Result<Plan, Error> {
             }
         }
     }
-    // Stable, so the most played come first of those that are alike.
-    ready.sort_by_key(|(failed_at, _)| *failed_at);
+    // Stable, so those that are alike stay in the order of the catalog.
+    ready.sort_by_key(|(place, _)| *place);
     for (_, release) in ready {
         plan.push(online.key(), Task::Identify(Box::new(release)));
     }
     Ok(plan)
+}
+
+/// What is still to be found out of each release, by what the last check found and what was
+/// decided since.
+fn needs_of(core: &Core, online: &Online, checked: &LastCheck) -> BTreeMap<Id, Need> {
+    let providers = [ProviderFacts {
+        key: online.key().to_owned(),
+        identifies: Some(online.versions.reader.clone()),
+        ..ProviderFacts::default()
+    }];
+    let policy = needs::Policy {
+        identification: Some(&online.policy),
+        artwork: &[],
+        now_ms: core.clock_ms(),
+    };
+    let needs = needs::needs(&checked.facts, &policy, &providers).into_iter();
+    let needs = needs.filter_map(|need| match need.subject {
+        SubjectId::Release(id) => Some((id, need)),
+        _ => None,
+    });
+    let mut needs: BTreeMap<Id, Need> = needs.collect();
+    let decided = lock(&core.identifying().decided);
+    needs.retain(|id, _| !decided.has(*id));
+    needs
+}
+
+/// What is still to be found out of each release. `None` when that is not known: there was no
+/// look yet at which are left, or the library has changed since. It checks nothing.
+pub(crate) fn left(
+    core: &Core,
+    library: &LibraryStore,
+) -> Result<Option<BTreeMap<Id, Need>>, Error> {
+    let providers = core.providers();
+    let Some(online) = &providers.online else {
+        return Ok(Some(BTreeMap::new()));
+    };
+    let checked = lock(&core.identifying().checked).clone();
+    let checked = checked.filter(|of| of.is_by(Some(online)));
+    let mark = library.identification_mark()?;
+    let checked = checked.filter(|of| Some(of.mark) == mark);
+    Ok(checked.map(|checked| needs_of(core, online, &checked)))
+}
+
+impl LastCheck {
+    /// Whether it was made for whoever is asked now.
+    fn is_by(&self, online: Option<&Online>) -> bool {
+        self.reader.as_deref() == online.map(|online| online.versions.reader.as_str())
+    }
 }
 
 /// Checks the stored decisions against the library and the policy in force, and withdraws
@@ -365,7 +417,8 @@ fn check_library(
     library: &LibraryStore,
     policy: &Policy,
 ) -> Result<Option<Arc<LastCheck>>, Error> {
-    let online = core.services.providers.online.as_ref();
+    let providers = core.providers();
+    let online = providers.online.as_ref();
     let reader = online.map(|online| online.versions.reader.as_str());
     let identifying = core.identifying();
     loop {
@@ -374,6 +427,7 @@ fn check_library(
         }
         let before = lock(&identifying.checked).clone();
         if let Some(before) = before
+            && before.is_by(online)
             && library.identification_mark()? == Some(before.mark)
         {
             return Ok(Some(before));
@@ -399,6 +453,7 @@ fn check_library(
         let hashes: PendingEvidence = hashes.collect::<Result<_, Error>>()?;
         let checked = Arc::new(LastCheck {
             mark,
+            reader: reader.map(str::to_owned),
             evidence: pending,
             pending: Arc::new(hashes),
             facts,
@@ -414,7 +469,7 @@ fn check_library(
             last.replace(Arc::clone(&checked));
         }
         if online.is_some() {
-            core.lookup_hints().counted();
+            core.provider_hints().changed();
             // No name is sent for a cover before its album was looked at here,
             // also where there turns out to be nothing to identify it by.
             core.reconciler().wake(Stage::Artwork);
@@ -428,8 +483,17 @@ pub(crate) async fn carry(core: &Arc<Core>, release: Release) -> Result<bool, Er
     let Release { id, need, evidence } = release;
     let hashes = evidence.hashes()?;
     let identifying = core.identifying();
-    let Some(online) = &core.services.providers.online else {
+    let providers = core.providers();
+    let Some(online) = &providers.online else {
         return Ok(false);
+    };
+    let is_in_view = || core.reconciler().focuses.view().releases.contains(&id);
+    let priority = || {
+        if is_in_view() {
+            Priority::InView
+        } else {
+            Priority::Background
+        }
     };
     if identifying.if_open(id, hashes, |_| ()).is_none() {
         return Ok(false);
@@ -441,7 +505,7 @@ pub(crate) async fn carry(core: &Arc<Core>, release: Release) -> Result<bool, Er
         // stop.
         biased;
         () = stopped(&mut stop) => None,
-        found = online.identify(&evidence, &mut said) => Some(found?),
+        found = online.identify(&evidence, &mut said, &priority) => Some(found?),
     };
     // Whatever comes of it, it says who made the album too.
     let is_said = !said.is_empty();
@@ -454,12 +518,12 @@ pub(crate) async fn carry(core: &Arc<Core>, release: Release) -> Result<bool, Er
         None => Ok(false),
         Some(Ok(decision)) => {
             attempts.answered(core, &need).await;
+            core.provider_hints().changed();
             let is_due = identifying.if_open(id, hashes, |decided| {
                 Arc::make_mut(&mut decided.batch).insert(id, decision);
                 decided.since.get_or_insert_with(Instant::now);
                 decided.retry_at = None;
-                // Read last, so that whoever opens it finds it here or has it stored.
-                *lock(&identifying.opened) == Some(id) || decided.batch.len() >= STORE_AT
+                is_in_view() || decided.batch.len() >= STORE_AT
             });
             // The files may be others by now, or a listener may have said what they are.
             let Some(is_due) = is_due else {
@@ -475,6 +539,7 @@ pub(crate) async fn carry(core: &Arc<Core>, release: Release) -> Result<bool, Er
                 attempts
                     .failed(core, &need, format!("{error} ({step})"))
                     .await;
+                core.provider_hints().changed();
             } else if let Some(wait) = error.retry_after() {
                 attempts.put_off(&need, Instant::now() + wait);
             }

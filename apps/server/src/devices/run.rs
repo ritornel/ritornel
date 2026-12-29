@@ -286,7 +286,12 @@ pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) 
     };
     if let Err(failed) = spawn() {
         error!(job_id = %job_id, error = %failed, "a sync could not begin");
-        finish_job(core, row, JobState::Failed, Some(failed.to_string()));
+        crate::jobs::finish(
+            core,
+            (row, job_id),
+            JobState::Failed,
+            Some(failed.to_string()),
+        );
         if let Some(device) = device {
             let_go(core, &device, job_id);
         }
@@ -294,8 +299,12 @@ pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) 
 }
 
 /// Lets go of a device whose run never began, or panicked, with whatever it
-/// left open: the next read settles what it was at.
+/// left open: the next read settles what it was at. What a stop left open is
+/// closed as the server starts again.
 fn let_go(core: &Core, device: &Device, job: Id) {
+    if core.is_stopping() {
+        return;
+    }
     let mut state = device.state();
     let (was_frozen, last_step) = match state.run.as_ref() {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -306,17 +315,19 @@ fn let_go(core: &Core, device: &Device, job: Id) {
     state.run = None;
     state.read = None;
     drop(state);
-    let _ = core.with_library(|_, library| {
-        library.close_sync_run(
-            run_of(job),
-            DeviceOutcome::CutOff,
-            Some(SyncRunError {
-                code: SyncRunErrorCode::CutOff,
-                detail: None,
-            }),
-            last_step,
-            None,
-        )
+    crate::jobs::until_saved(core, job, "a run's end", || {
+        core.with_library(|_, library| {
+            library.close_sync_run(
+                run_of(job),
+                DeviceOutcome::CutOff,
+                Some(SyncRunError {
+                    code: SyncRunErrorCode::CutOff,
+                    detail: None,
+                }),
+                last_step.clone(),
+                None,
+            )
+        })
     });
     if was_frozen {
         core.synced().changed(
@@ -369,37 +380,21 @@ pub(crate) fn stopping(core: &Core, job: &Job) {
     core.synced().changed(&device, &[DeviceChange::State]);
 }
 
-fn finish_job(core: &Core, row: i64, state: JobState, failure: Option<String>) {
-    match core.with_stores(|stores| stores.server().finish_job(row, state, failure)) {
-        Some(Ok(job)) => core.publish_job(&job),
-        Some(Err(failed)) => error!(error = %failed, "a sync's end could not be saved"),
-        None => {}
-    }
-}
-
 /// Carries a claimed job to its end.
 fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
+    let finish = |state, why| crate::jobs::finish(core, (job.id, job.public_id), state, why);
     let params: RunParams = match serde_json::from_str(&job.params_json) {
         Ok(params) => params,
-        Err(failed) => {
-            return finish_job(core, job.id, JobState::Failed, Some(failed.to_string()));
-        }
+        Err(failed) => return finish(JobState::Failed, Some(failed.to_string())),
     };
     let device = core.synced().get(params.device_id);
     let (Some(device), true) = (device, core.synced().boot() == Some(params.boot)) else {
         // Its run, if it opened one, was closed as this server started.
-        return finish_job(
-            core,
-            job.id,
-            JobState::Failed,
-            Some(SERVER_STOPPED.to_owned()),
-        );
+        return finish(JobState::Failed, Some(SERVER_STOPPED.to_owned()));
     };
     let cancel = match crate::jobs::cancel_handle(core, job.id, shutdown) {
         Some(Ok(cancel)) => cancel,
-        Some(Err(failed)) => {
-            return finish_job(core, job.id, JobState::Failed, Some(failed.to_string()));
-        }
+        Some(Err(failed)) => return finish(JobState::Failed, Some(failed.to_string())),
         None => return,
     };
     // Its session ends with it, before the next read opens another.
@@ -444,7 +439,11 @@ fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
     }
     // The job ends first: a sync that is asked for as soon as the device may
     // be claimed is a job of its own.
-    finish_job(core, job.id, state, failure);
+    finish(state, failure);
+    // After a stop, the device is the next server's to plan for.
+    if core.is_stopping() {
+        return;
+    }
     core.device_done(&device, None);
     core.look_at_devices();
 }
@@ -525,8 +524,9 @@ impl<'a> Run<'a> {
             .changed(self.device, &[DeviceChange::State]);
     }
 
-    /// Opens the run, carries it out and closes it. `None` where a test ended
-    /// it as a crash would.
+    /// Opens the run, carries it out and closes it. `None` where a stop kept
+    /// it from being closed, which leaves its job as well, or where a test
+    /// ended it as a crash would.
     fn carry_out(mut self) -> Option<(DeviceOutcome, Option<String>)> {
         // Guard opening the run under `writing_both` so an online backup that
         // snapshotted `server.db` before this sync job was queued cannot
@@ -586,23 +586,23 @@ impl<'a> Run<'a> {
             self.device.state().read = None;
         }
         let why = run_error.as_ref().map(run_error_text);
-        match outcome {
-            // Recorded with the last of what it did.
-            DeviceOutcome::Complete | DeviceOutcome::FailedInPart => {}
-            _ => {
-                let closed = self.library(|_, library| {
-                    library.close_sync_run(
-                        self.run,
-                        outcome,
-                        run_error.clone(),
-                        self.last_step.clone(),
-                        self.write_bps,
-                    )
-                });
-                if let Err(Ended::Failed(_, Some(failed))) = closed {
-                    error!(run = %self.run, error = %failed, "a run could not be closed");
+        let closed = crate::jobs::until_saved(self.core, self.job.public_id, "a run's end", || {
+            self.core.with_library(|server, library| {
+                library.close_sync_run(
+                    self.run,
+                    outcome,
+                    run_error.clone(),
+                    self.last_step.clone(),
+                    self.write_bps,
+                )?;
+                if outcome == DeviceOutcome::Complete {
+                    server.choices_carried_out(self.device.id);
                 }
-            }
+                Ok(())
+            })
+        });
+        if closed.is_none() && self.core.is_stopping() {
+            return None;
         }
         info!(device = %self.device.id, run = %self.run, ?outcome, why, "a sync has ended");
         Some((outcome, why))
@@ -891,7 +891,7 @@ impl<'a> Run<'a> {
             .writing_both(|server, library| -> Result<_, Ended> {
                 let root = match held {
                     Some(root) if !library.sync_root_used(root)? => root,
-                    _ => Token(*server.fresh_id()?.as_bytes()),
+                    _ => Token(*server.new_id()?.as_bytes()),
                 };
                 if let Some(held) = held.filter(|held| *held != root && here.is_some()) {
                     server.expect_sync_root(self.device.id, held, root)?;
@@ -925,8 +925,8 @@ impl<'a> Run<'a> {
         Ok((root, epoch))
     }
 
-    /// Makes sure of what was written, and says on the device and in the
-    /// library that the run came to its end.
+    /// Makes sure of what was written, says on the device that the run came to
+    /// its end, and returns how it ended. The library is told by `carry_out`.
     fn finish(
         &self,
         open: &mut Open,
@@ -960,25 +960,11 @@ impl<'a> Run<'a> {
             .write_marker(authority, Marker::Root, &marker)?;
         #[cfg(any(test, feature = "test-hooks"))]
         self.at(RunPoint::MarkerWritten)?;
-        let outcome = if done.in_part {
+        Ok(if done.in_part {
             DeviceOutcome::FailedInPart
         } else {
             DeviceOutcome::Complete
-        };
-        self.library(|server, library| {
-            library.close_sync_run(
-                self.run,
-                outcome,
-                None,
-                Some(SyncStepName::Finish),
-                self.write_bps,
-            )?;
-            if outcome == DeviceOutcome::Complete {
-                server.choices_carried_out(self.device.id);
-            }
-            Ok(())
-        })?;
-        Ok(outcome)
+        })
     }
 
     /// Saves the job's counters, about once a second.

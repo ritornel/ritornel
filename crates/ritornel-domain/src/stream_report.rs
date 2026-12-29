@@ -13,8 +13,8 @@ use ritornel_contract::{
 use crate::history::{Correction, Outcome, TimeZonePeriod, assumed_zone};
 use crate::key::{ListenerKey, ObservationKey};
 use crate::streams::{
-    Event, Matched, Scrobble, Stream, Tier, Tiers, judge_alone, kept, lengths, match_streams,
-    name_key, repeat_order,
+    Event, Matched, Scrobble, Stream, Tier, judge_alone, kept, lengths, match_streams, name_key,
+    repeat_order,
 };
 
 /// How many joins of tiers B and C a report shows, for judging them.
@@ -368,12 +368,7 @@ pub fn dry_run(input: &DryRunInput<'_>) -> ImportReport {
                 .filter_map(|stream| Some((*input.observations.get(&stream.key)?, stream))),
         )
     };
-    let matched = match_streams(
-        input.streams,
-        input.scrobbles,
-        Tiers::ALL,
-        &pins(input.streams),
-    );
+    let matched = match_streams(input.streams, input.scrobbles, &pins(input.streams));
     // A track's length, from these streams and every other listener's in
     // force, and once applied those the run brings back to them.
     let lengths_of = |streams: &[Stream], events: &[Event], applied: bool| {
@@ -478,12 +473,7 @@ pub fn dry_run(input: &DryRunInput<'_>) -> ImportReport {
     let in_force = if input.in_force.is_empty() {
         Matched::default()
     } else {
-        match_streams(
-            input.in_force,
-            input.scrobbles,
-            Tiers::ALL,
-            &pins(input.in_force),
-        )
+        match_streams(input.in_force, input.scrobbles, &pins(input.in_force))
     };
     let lengths_now = lengths_of(input.in_force, &in_force.events, false);
     let mut now = added(
@@ -500,7 +490,7 @@ pub fn dry_run(input: &DryRunInput<'_>) -> ImportReport {
             if streams.is_empty() {
                 Matched::default()
             } else {
-                match_streams(streams, &other.scrobbles, Tiers::ALL, &pins(streams))
+                match_streams(streams, &other.scrobbles, &pins(streams))
             }
         };
         let matched_now = match_theirs(&other.streams);

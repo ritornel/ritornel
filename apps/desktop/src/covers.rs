@@ -843,10 +843,6 @@ impl Cache {
         true
     }
 
-    pub(crate) fn has(&self, art: Id, px: u32) -> bool {
-        self.ready.get(&art).is_some_and(|ready| ready.px == px)
-    }
-
     /// Takes a cover in. `expected_px`, when nonzero, is the size the wall
     /// currently draws at so a stale-scale completion cannot displace a sharp
     /// cover. `on_screen` says whether its tile is in view now.
@@ -897,7 +893,7 @@ impl Cache {
         }
     }
 
-    /// At rest, keeps little more than what is on screen.
+    /// At rest, keeps little more than what is on screen and near it.
     pub(crate) fn trim(
         &mut self,
         frame: u64,
@@ -905,11 +901,14 @@ impl Cache {
         window: &mut gpui::Window,
         cx: &mut App,
     ) {
-        if self.bytes > keep {
-            let before = self.bytes;
+        let before = self.bytes;
+        if before > keep {
             // Inside a window's update, GPUI only drops the image from that
             // window's atlas if it is handed the window.
             self.shrink(frame, keep, Some(window), cx);
+        }
+        // What is wanted may stay over `keep`, with nothing to give back.
+        if self.bytes < before {
             crate::platform::give_back();
             crate::debug(format_args!(
                 "trim: {} MB to {} MB",
@@ -967,6 +966,7 @@ impl Cache {
 }
 
 struct CachedImage {
+    arrived: Instant,
     image: Arc<RenderImage>,
     bytes: usize,
     used: u64,
@@ -1121,6 +1121,10 @@ impl ImageCache {
             .map(|entry| Arc::clone(&entry.image))
     }
 
+    pub(crate) fn arrived(&self, art: Id, px: u32) -> Option<Instant> {
+        self.entries.get(&(art, px)).map(|entry| entry.arrived)
+    }
+
     /// Returns the largest cached variant of `art` at any pixel size.
     pub(crate) fn get_any(&self, art: Id) -> Option<Arc<RenderImage>> {
         self.entries
@@ -1187,7 +1191,7 @@ impl ImageCache {
                     out.evicted.push(image);
                     return out;
                 }
-                self.insert(art, px, image, bytes, &mut out.evicted);
+                self.insert(art, px, image, bytes, now, &mut out.evicted);
                 out.notify = true;
             }
             Err(NoArt::Missing) if !self.immediate_retry => {
@@ -1221,6 +1225,7 @@ impl ImageCache {
         px: u32,
         image: Arc<RenderImage>,
         bytes: usize,
+        mut arrived: Instant,
         evicted: &mut Vec<Arc<RenderImage>>,
     ) {
         if !self.sizes.is_empty() {
@@ -1231,6 +1236,10 @@ impl ImageCache {
                 .filter(|&(id, size)| id == art && size != px && !self.sizes.contains(&size))
                 .collect();
             for key in stale {
+                // A sharper copy replaces the fallback without another fade.
+                if let Some(entry) = self.entries.get(&key) {
+                    arrived = arrived.min(entry.arrived);
+                }
                 self.remove_entry(key, evicted);
             }
         }
@@ -1238,6 +1247,7 @@ impl ImageCache {
             self.clock = self.clock.wrapping_add(1);
         }
         let entry = CachedImage {
+            arrived,
             image,
             bytes,
             used: self.clock,
@@ -2113,8 +2123,8 @@ mod tests {
                 cx,
             );
         });
-        assert!(cache.has(art, 200));
-        assert!(!cache.has(art, 100));
+        assert!(cache.touch(art, 200, 2));
+        assert!(!cache.touch(art, 100, 2));
         assert!(
             cache
                 .image(art)

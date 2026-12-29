@@ -147,8 +147,10 @@ open_enum! {
         NoTimeZones = "no_time_zones",
         /// A scan is running.
         ScanRunning = "scan_running",
-        /// MusicBrainz lookups are turned off.
+        /// The provider is switched off, or all of them are.
         LookupsOff = "lookups_off",
+        /// A flag, the environment or a file sets it, so no call does.
+        SetElsewhere = "set_elsewhere",
         /// That album is chosen for the release already, or that cover. Since
         /// contract 21.
         AlreadyChosen = "already_chosen",
@@ -181,7 +183,7 @@ open_enum! {
         UnknownFamily = "unknown_family",
         /// The device is syncing.
         Syncing = "syncing",
-        /// The library's volume levels are still being read.
+        /// Some of the library's volume levels have not been read.
         ReplayGainUnread = "replay_gain_unread",
         /// The device's play log is too long to read.
         LogTooLong = "log_too_long",

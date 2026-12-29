@@ -882,17 +882,15 @@ impl SearchCacheSlot {
     /// in the shared cache (`false` when a concurrent reader pinned a WAL
     /// snapshot behind a newer search-invalidating commit).
     pub fn stamp_for_snapshot(&self, meta: SearchSnapshotMeta) -> (SearchIndexStamp, bool) {
+        let external = SearchIndexStamp::External {
+            library_uuid: meta.library_uuid,
+            hub_epoch: meta.hub_epoch,
+            rev: meta.rev,
+            history_input_revision: meta.history_input_revision,
+            projected_catalog_revision: meta.projected_catalog_revision,
+        };
         let Ok(tracker) = self.tracker.lock() else {
-            return (
-                SearchIndexStamp::External {
-                    library_uuid: meta.library_uuid,
-                    hub_epoch: meta.hub_epoch,
-                    rev: meta.rev,
-                    history_input_revision: meta.history_input_revision,
-                    projected_catalog_revision: meta.projected_catalog_revision,
-                },
-                false,
-            );
+            return (external, false);
         };
         if tracker.attached
             && meta.rev >= tracker.search_dirty_rev
@@ -911,16 +909,7 @@ impl SearchCacheSlot {
             );
         }
         let cacheable = !tracker.attached || meta.rev >= tracker.search_dirty_rev;
-        (
-            SearchIndexStamp::External {
-                library_uuid: meta.library_uuid,
-                hub_epoch: meta.hub_epoch,
-                rev: meta.rev,
-                history_input_revision: meta.history_input_revision,
-                projected_catalog_revision: meta.projected_catalog_revision,
-            },
-            cacheable,
-        )
+        (external, cacheable)
     }
 
     /// Records that `listener` ran `history.search` at `at`, restarting or
@@ -1064,19 +1053,6 @@ impl SearchCacheSlot {
         Ok(guard
             .get(&listener)
             .and_then(|(_, val)| Arc::clone(val).downcast::<T>().ok()))
-    }
-
-    /// Drops every cached search index and advances the invalidation epoch
-    /// without blocking on an in-flight build.
-    pub fn clear(&self) {
-        if let Ok(mut tracker) = self.tracker.lock()
-            && tracker.attached
-        {
-            tracker.search_epoch = tracker.search_epoch.wrapping_add(1);
-        }
-        if let Ok(mut guard) = self.entries.write() {
-            guard.clear();
-        }
     }
 }
 
@@ -1613,7 +1589,7 @@ impl LibraryStore {
             }
 
             let (output, mut delta) = {
-                let guard = CatalogAuthorizerGuard::install_catalog(tx.conn)?;
+                let guard = AuthorizerGuard::install(tx.conn, catalog_projection_authorizer)?;
                 let projection = CatalogProjection {
                     connection: guard.connection,
                     rev,
@@ -2094,19 +2070,16 @@ impl Drop for CatalogWatch<'_> {
 
 /// Whether a statement would change what catalog projection writes, or the
 /// curation decisions it reads, which no [`WriteScope::NonCatalog`] write
-/// does. Two kinds of change leave the catalog as it is: history's plays
-/// totals (`plays` and `rev` of `track` and `release`), and a file's
-/// ReplayGain, kept in its `source_item_facts` (the gain columns, in a row of
-/// its own where none was read yet). Items history imports, such as
-/// scrobbled songs, are kept in `source_item` too, so items are not checked.
+/// does. History's plays totals (`plays` and `rev` of `track` and `release`)
+/// leave the catalog as it is. Items history imports, such as scrobbled
+/// songs, are kept in `source_item` too, so items are not checked.
 fn changes_catalog(ctx: &AuthContext<'_>) -> bool {
     let catalog = |table: &str| table == "curation_decision" || is_catalog_projection_table(table);
     ctx.database_name.is_none_or(|db| db == "main")
         && match ctx.action {
-            AuthAction::Insert { table_name } => {
-                table_name != "source_item_facts" && catalog(table_name)
+            AuthAction::Insert { table_name } | AuthAction::Delete { table_name } => {
+                catalog(table_name)
             }
-            AuthAction::Delete { table_name } => catalog(table_name),
             AuthAction::Update {
                 table_name,
                 column_name,
@@ -2115,26 +2088,10 @@ fn changes_catalog(ctx: &AuthContext<'_>) -> bool {
                     && !matches!(
                         (table_name, column_name),
                         ("track" | "release", "plays" | "rev")
-                            | (
-                                "source_item_facts",
-                                "gain_read"
-                                    | "track_gain_db"
-                                    | "track_peak"
-                                    | "album_gain_db"
-                                    | "album_peak"
-                            )
                     )
             }
             _ => false,
         }
-}
-
-type CatalogAuthorizerGuard<'a> = AuthorizerGuard<'a>;
-
-impl<'a> CatalogAuthorizerGuard<'a> {
-    fn install_catalog(connection: &'a mut Connection) -> Result<Self, Error> {
-        Self::install(connection, catalog_projection_authorizer)
-    }
 }
 
 fn is_catalog_projection_table(name: &str) -> bool {

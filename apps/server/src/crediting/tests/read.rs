@@ -131,14 +131,14 @@ async fn editions_count_once_all_of_them_are_in() {
     drop(held);
     rig.settled(1).await;
     let after = credits(&rig, &release);
-    assert_eq!(names(&after), ["Tom Reed"]);
+    assert_eq!(names(&after), ["Tom Reed", "Ada Quill"]);
     assert_eq!(states(&after), ["fetched", "fetched"]);
     let keys = [0, 1].map(|at| after["providers"][at]["key"].as_str().unwrap());
     assert_eq!(keys, ["musicbrainz", "discogs"]);
-    // Nobody is shown by MusicBrainz's word any more.
+    // Whoever is shown by MusicBrainz's word stays beside them.
     let editions = [1, 2, 3].map(|nth| edition_page(edition(1, nth)));
-    assert_eq!(pages(&after), [vec![], editions.to_vec()]);
     let page = format!("https://musicbrainz.org/release/{}", release_id(1));
+    assert_eq!(pages(&after), [vec![page.clone()], editions.to_vec()]);
     assert_eq!(pages(&before), [vec![page], vec![]]);
     let row = rig.call("identification.list", json!({"releaseId": release}));
     assert_eq!(after["identification"], row["identifications"][0]);
@@ -162,7 +162,7 @@ async fn failure_leaves_the_last_page_as_it_was() {
         rig.settled(1).await;
         let release = releases(&rig)[&1].clone();
         let before = credits(&rig, &release);
-        assert_eq!(names(&before), ["Tom Reed"]);
+        assert_eq!(names(&before), ["Tom Reed", "Ada Quill"]);
         let asked = (rig.asked().len(), rig.asked_discogs().len());
         rig.old_reader(service);
         fail(&rig);
@@ -192,7 +192,7 @@ async fn edition_that_fails_takes_no_credits_away() {
     rig.settled(1).await;
     let release = releases(&rig)[&1].clone();
     let before = credits(&rig, &release);
-    assert_eq!(names(&before), ["Tom Reed"]);
+    assert_eq!(names(&before), ["Tom Reed", "Ada Quill"]);
     let fourth = edition(1, 4);
     let listed = [(edition(1, 1), 1987), (fourth, 1988)];
     rig.discogs.versions(master(1), 1, &versions(&listed));
@@ -214,7 +214,7 @@ async fn edition_that_fails_takes_no_credits_away() {
     rig.settled(1).await;
     // The fourth credits nobody.
     let read = credits(&rig, &release);
-    assert_eq!(pages(&read), [vec![], vec![edition_page(edition(1, 1))]]);
+    assert_eq!(pages(&read)[1], [edition_page(edition(1, 1))]);
     rig.stop().await;
 }
 
@@ -287,13 +287,11 @@ async fn service_that_is_switched_off_says_so() {
     rig.restart(With::NoDiscogs).await;
     rig.settled(1).await;
     assert_eq!(states(&read(&rig)), ["fetched", "fetched"]);
-    assert_eq!(names(&read(&rig)), ["Tom Reed"]);
+    assert_eq!(names(&read(&rig)), ["Tom Reed", "Ada Quill"]);
 
     rig.crash(With::NoMusicBrainz).await;
     rig.tamper("DELETE FROM credit_document; DELETE FROM credit_album");
     assert_eq!(states(&read(&rig)), ["lookups_off", "blocked"]);
-    // Nobody is asked first for it either.
-    assert_eq!(*lock(&rig.core.crediting().looked_at), None);
 }
 
 /// An album that is matched to one of which no release is known has a page of
@@ -321,12 +319,11 @@ async fn album_without_an_edition_has_nobody() {
         for part in ["sections", "trackIds"] {
             assert_eq!(read[part], json!([]), "{part}");
         }
-        assert_eq!(*lock(&rig.core.crediting().looked_at), None);
     }
 }
 
 /// Discogs is asked by what MusicBrainz's release names. While there is nothing
-/// to go by it is not waited for, and the album goes before no other.
+/// to go by it is not waited for.
 #[tokio::test]
 async fn editions_are_blocked_without_a_release() {
     type Answer = fn(&FakeMusicBrainz);
@@ -348,7 +345,6 @@ async fn editions_are_blocked_without_a_release() {
         rig.start();
         rig.settled(1).await;
         assert_eq!(states(&credits(&rig, &release)), [state, "blocked"]);
-        assert_eq!(*lock(&rig.core.crediting().looked_at), None, "{state}");
         rig.old_reader("musicbrainz");
         rig.crash(With::Token).await;
         // A failure is known from the start.
@@ -469,8 +465,9 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
         rig.crash(With::Token).await;
         change(&rig);
         let page = credits(&rig, &only_release(&rig));
-        let shown = if is_usable { "Tom Reed" } else { "Ada Quill" };
-        assert_eq!(names(&page), [shown], "{what}");
+        let shown = ["Tom Reed", "Ada Quill"];
+        let shown = &shown[usize::from(!is_usable)..];
+        assert_eq!(names(&page), shown, "{what}");
         let state = if is_usable { "fetched" } else { "waiting" };
         assert_eq!(states(&page), ["fetched", state], "{what}");
         let told = rig
@@ -489,7 +486,7 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
         rig.settled(1).await;
         let expected = if what == "one is another album" { 2 } else { 3 };
         let page = credits(&rig, &only_release(&rig));
-        assert_eq!(names(&page), ["Tom Reed"], "{what}");
+        assert_eq!(names(&page), ["Tom Reed", "Ada Quill"], "{what}");
         assert_eq!(pages(&page)[1].len(), expected, "{what}");
         if expected == 2 {
             // It is the album after all by the next reply, in the same run.
@@ -516,7 +513,7 @@ async fn other_album_is_not_shown_under_another_id() {
     rig.start();
     rig.settled(1).await;
     let page = credits(&rig, &only_release(&rig));
-    assert_eq!(names(&page), ["Tom Reed"]);
+    assert_eq!(names(&page), ["Tom Reed", "Ada Quill"]);
     assert_eq!(states(&page), ["fetched", "fetched"]);
     assert_eq!(pages(&page)[1], [edition_page(third)]);
     rig.stop().await;
@@ -539,7 +536,7 @@ async fn other_album_leaves_the_page_though_the_rest_fails() {
     rig.settled(1).await;
     assert!(is_complete_but_for_time(&rig));
     let page = credits(&rig, &only_release(&rig));
-    assert_eq!(names(&page), ["Tom Reed"]);
+    assert_eq!(names(&page), ["Tom Reed", "Ada Quill"]);
     assert_eq!(states(&page), ["fetched", "fetched"]);
     assert_eq!(pages(&page)[1], [second, third].map(edition_page));
     rig.stop().await;
@@ -557,7 +554,7 @@ async fn damaged_edition_turns_no_vote() {
     rig.start();
     rig.settled(1).await;
     let before = credits(&rig, &only_release(&rig));
-    assert_eq!(names(&before), ["Tom Reed"]);
+    assert_eq!(names(&before), ["Tom Reed", "Ada Quill"]);
     replace(&rig, subject_of("discogs:release", edition(1, 3)), "{}");
     let page = credits(&rig, &only_release(&rig));
     assert!(!names(&page).contains(&"Minority".to_owned()));
@@ -589,7 +586,7 @@ async fn repaired_link_changes_the_page() {
     assert_eq!(states(&credits(&rig, &id)), ["fetched", "waiting"]);
     rig.start();
     rig.settled(1).await;
-    assert_eq!(names(&credits(&rig, &id)), ["Right Person"]);
+    assert_eq!(names(&credits(&rig, &id)), ["Right Person", "Ada Quill"]);
     rig.stop().await;
 }
 
@@ -659,7 +656,7 @@ async fn edition_of_another_album_leaves_the_page_without_a_token_too() {
     without_a_list(&rig, &subject_of("discogs:release", eighth));
     let id = only_release(&rig);
     assert_eq!(rig.editions(1), Some(vec![eighth]));
-    assert_eq!(names(&credits(&rig, &id)), ["Tom Reed"]);
+    assert_eq!(names(&credits(&rig, &id)), ["Tom Reed", "Ada Quill"]);
 
     rig.restart(With::NoToken).await;
     let mut renamed = described(1, &master_and_eight());
@@ -669,17 +666,14 @@ async fn edition_of_another_album_leaves_the_page_without_a_token_too() {
     look_up(&rig, 0x9c, &release_id(1)).await;
     rig.settled(1).await;
     // Of all albums together that is known once the page is read, and is told.
-    let of_discogs = |rig: &Rig| {
-        let status = rig.call("lookups.status", json!({}));
-        status["credits"]["services"][1]["states"][0]["state"].clone()
-    };
-    for (with, state) in [(With::NoToken, "no_token"), (With::Token, "waiting")] {
+    let of_discogs = |rig: &Rig| rig.coverage()["providers"][1]["states"][0]["state"].clone();
+    for (with, state) in [(With::NoToken, "no_credential"), (With::Token, "waiting")] {
         rig.crash(with).await;
         assert_eq!(of_discogs(&rig), "fetched");
         for is_new in [true, false] {
-            rig.core.lookup_hints().sent();
+            rig.core.provider_hints().take_owed();
             assert_eq!(names(&credits(&rig, &id)), [""; 0]);
-            assert_eq!(rig.core.lookup_hints().is_owed(), is_new);
+            assert_eq!(rig.core.provider_hints().take_owed(), is_new);
             assert_eq!(of_discogs(&rig), state);
         }
     }
@@ -721,10 +715,9 @@ async fn damaged_bytes_are_waited_for() {
         "UPDATE credit_document SET document_zstd = X'28B52FFD' WHERE source = 'musicbrainz'",
     );
     let page = credits(&rig, &only_release(&rig));
-    assert!(rig.core.lookup_hints().is_owed());
-    rig.core.lookup_hints().sent();
+    assert!(rig.core.provider_hints().take_owed());
     assert_eq!(credits(&rig, &only_release(&rig)), page);
-    assert!(!rig.core.lookup_hints().is_owed());
+    assert!(!rig.core.provider_hints().take_owed());
     assert_eq!(states(&page), ["waiting", "fetched"]);
     assert_eq!(names(&page), ["Tom Reed"]);
     rig.start();
@@ -926,10 +919,11 @@ async fn classes_about_an_edition_are_the_editions_alone() {
     rig.stop().await;
 }
 
-/// Reading an album's credits has it asked about next, ahead of an album whose
-/// editions are being fetched and of every release that is left.
+/// An album that a client opens is asked about next, ahead of an album whose
+/// editions are being fetched and of every release that is left. Reading its credits does
+/// nothing of the kind.
 #[tokio::test]
-async fn album_that_is_looked_at_goes_first() {
+async fn album_in_focus_goes_first() {
     let mut rig = Rig::started(4, With::NoToken);
     rig.settled(4).await;
     let (numbers, releases) = by_age(&rig);
@@ -937,7 +931,15 @@ async fn album_that_is_looked_at_goes_first() {
     let held = rig.discogs.hold(edition(newest, 2));
     rig.restart(With::Token).await;
     until("asked for the second", || rig.asked_discogs().len() == 3).await;
+    let woken = rig.core.reconciler().woken();
     credits(&rig, &releases[&oldest]);
+    assert!(!woken.has_changed().unwrap());
+    rig.focus(&releases[&oldest]);
+    until("put first", || {
+        let in_view = lock(&rig.core.crediting().in_view).clone();
+        in_view.services.contains("discogs")
+    })
+    .await;
     drop(held);
     rig.settled(4).await;
     let asked = rig.asked_discogs();
@@ -953,23 +955,23 @@ async fn album_that_is_looked_at_goes_first() {
     ];
     assert_eq!(asked[3..9], expected);
     assert_eq!(asked.len(), 17);
-    // Another look at what is all there asks for nothing.
+    // It is told again when the client says so again, and asks for nothing.
     let woken = rig.core.reconciler().woken();
-    credits(&rig, &releases[&oldest]);
+    rig.focus(&releases[&oldest]);
     assert!(!woken.has_changed().unwrap());
     rig.stop().await;
 }
 
 /// Its editions go before the releases of the others too.
 #[tokio::test]
-async fn album_that_is_looked_at_is_asked_about_to_its_end() {
+async fn album_in_focus_is_asked_about_to_its_end() {
     let mut rig = Rig::started(3, With::NoToken);
     rig.settled(3).await;
     let releases = releases(&rig);
     rig.crash(With::Token).await;
     rig.tamper("DELETE FROM credit_document");
     let held = [2, 3].map(|n| rig.musicbrainz.hold(&release_id(n)));
-    credits(&rig, &releases[&1]);
+    rig.focus(&releases[&1]);
     rig.start();
     until("asked for its editions", || rig.asked_discogs().len() == 4).await;
     drop(held);
@@ -979,7 +981,7 @@ async fn album_that_is_looked_at_is_asked_about_to_its_end() {
 
 /// It has yet to have a release that names its editions, so Discogs goes on with the others.
 #[tokio::test]
-async fn album_that_is_looked_at_holds_no_service_that_it_does_not_need() {
+async fn album_in_focus_holds_no_service_that_it_does_not_need() {
     let mut rig = Rig::started(3, With::NoToken);
     rig.settled(3).await;
     let releases = releases(&rig);
@@ -987,7 +989,7 @@ async fn album_that_is_looked_at_holds_no_service_that_it_does_not_need() {
     let id = release_id(1);
     rig.tamper(&format!("DELETE FROM credit_document WHERE value = '{id}'"));
     let held = rig.musicbrainz.hold(&id);
-    credits(&rig, &releases[&1]);
+    rig.focus(&releases[&1]);
     rig.start();
     until("asked about the others", || rig.asked_discogs().len() == 8).await;
     assert!(rig.editions(1).is_none());
@@ -1015,6 +1017,12 @@ async fn album_with_a_page_to_be_read_again_goes_first_too() {
     .await;
     let read = credits(&rig, &releases[&oldest]);
     assert_eq!(states(&read), ["fetched", "fetched"]);
+    rig.focus(&releases[&oldest]);
+    until("put first", || {
+        let in_view = lock(&rig.core.crediting().in_view).clone();
+        in_view.services.contains("discogs")
+    })
+    .await;
     drop(held);
     rig.settled(3).await;
     assert_eq!(rig.asked_discogs()[asked + 1], release(edition(oldest, 1)));
@@ -1023,17 +1031,17 @@ async fn album_with_a_page_to_be_read_again_goes_first_too() {
 
 /// Once nothing is left of it, it cuts no other album short.
 #[tokio::test]
-async fn album_that_was_looked_at_is_let_go() {
+async fn album_in_focus_with_nothing_left_is_let_go() {
     let mut rig = Rig::started(2, With::NoToken);
     rig.settled(2).await;
     let (numbers, releases) = by_age(&rig);
     let (newest, oldest) = (numbers[0], numbers[1]);
     rig.crash(With::Token).await;
-    credits(&rig, &releases[&oldest]);
+    rig.focus(&releases[&oldest]);
     let held = rig.discogs.hold(edition(newest, 2));
     rig.start();
     until("asked for the newest", || rig.asked_discogs().len() == 7).await;
-    assert_eq!(*lock(&rig.core.crediting().looked_at), None);
+    assert!(lock(&rig.core.crediting().in_view).services.is_empty());
     // As for a match that changed elsewhere.
     rig.wake();
     drop(held);
@@ -1093,10 +1101,10 @@ async fn clients_are_told_every_half_minute_at_most() {
     rig.stop().await;
 }
 
-/// Whoever looks at an album is told of it at once. What else has changed can
+/// Whoever has an album open is told of it at once. What else has changed can
 /// wait.
 #[tokio::test]
-async fn album_that_is_looked_at_is_told_at_once() {
+async fn album_in_focus_is_told_at_once() {
     let mut rig = Rig::started(3, With::NoToken);
     rig.settled(3).await;
     let (numbers, releases) = by_age(&rig);
@@ -1112,7 +1120,12 @@ async fn album_that_is_looked_at_is_told_at_once() {
     until("is at the second album", || is_asked(&rig, 2)).await;
     // They were told of something else only now.
     lock(&rig.core.crediting().known).told_at = Some(Instant::now());
-    credits(&rig, &releases[&numbers[2]]);
+    rig.focus(&releases[&numbers[2]]);
+    until("put first", || {
+        let in_view = lock(&rig.core.crediting().in_view).clone();
+        in_view.services.contains("discogs")
+    })
+    .await;
     assert!(!told(&rig));
     drop(second);
     until("went on with the second album", || is_asked(&rig, 3)).await;

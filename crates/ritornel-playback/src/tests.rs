@@ -5,6 +5,7 @@
 //! docs/internals/history.md.
 
 use ritornel_store::{InvalidationSet, WriteScope};
+mod catalog_reads;
 mod external;
 
 use std::sync::Arc;

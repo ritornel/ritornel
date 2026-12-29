@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use ritornel_contract::{
     AlbumRef, AlbumTile, ArtistRow, CopyRole, Credit, Format, Id, Quality, TrackCopy, TrackRow,
 };
-use ritornel_store::shown_cover;
+use ritornel_store::{folder_portrait, shown_cover};
 use rusqlite::Connection;
 
 use super::{discography, for_each_in};
@@ -134,12 +134,15 @@ pub(super) fn artists(
     let mut portraits: HashMap<i64, Option<Id>> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT a.id, p.public_uuid FROM artist a
+        concat!(
+            "SELECT a.id, p.public_uuid FROM artist a
          LEFT JOIN artwork_display ad ON ad.subject_kind = 'artist_portrait' AND ad.entity_id = a.id
-         LEFT JOIN artist_image ap ON ap.artist_id = a.id AND ap.kind = 'portrait'
          LEFT JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
-           ELSE coalesce(ap.image_id, ad.image_id) END
-         WHERE a.id IN ({}) AND (p.id IS NOT NULL OR ad.override_own = 1)",
+           ELSE coalesce(",
+            folder_portrait!("a.id"),
+            ", ad.image_id) END
+         WHERE a.id IN ({}) AND (p.id IS NOT NULL OR ad.override_own = 1)"
+        ),
         &live,
         |row| {
             portraits.insert(row.get(0)?, row.get::<_, Option<_>>(1)?.map(id));
@@ -164,7 +167,7 @@ pub(super) fn artists(
             let track_count = tiles.map_or(0, |tiles| {
                 tiles
                     .iter()
-                    .map(|tile| tracks.get(&tile.release).map_or(0, |(count, _)| *count))
+                    .map(|tile| tracks.get(&tile.release).copied().unwrap_or(0))
                     .sum()
             });
             // Their portrait, else their earliest record that has a cover:
@@ -201,24 +204,20 @@ pub(super) fn artists(
         .collect())
 }
 
-/// How many tracks each of these releases has, and how long they are.
+/// How many tracks each of these releases has.
 pub(super) fn track_counts(
     connection: &Connection,
     releases: &[i64],
-) -> Result<HashMap<i64, (u64, u64)>, Error> {
+) -> Result<HashMap<i64, u64>, Error> {
     let mut counts = HashMap::new();
     for_each_in(
         connection,
-        "SELECT release_id, count(*), total(display_duration_ms) FROM track
+        "SELECT release_id, count(*) FROM track
          WHERE release_id IN ({}) AND filed_title IS NOT NULL
          GROUP BY release_id",
         releases,
         |row| {
-            let duration: f64 = row.get(2)?;
-            counts.insert(
-                row.get::<_, i64>(0)?,
-                (count(row.get(1)?), duration.max(0.0) as u64),
-            );
+            counts.insert(row.get(0)?, count(row.get(1)?));
             Ok(())
         },
     )?;

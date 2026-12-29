@@ -180,11 +180,48 @@ fn rotation_error(path: &Path, published: bool, error: ritornel_engine::Error) -
     }
 }
 
-/// Writes the token under a temporary name, readable by the OS user alone
-/// from the moment it exists, then renames it into place.
+/// Writes the token, and says when the file has it, which it may though this fails.
 fn write(path: &Path, token: &SessionToken, published: &AtomicBool) -> io::Result<()> {
-    let temporary = path.with_extension("tmp");
-    match std::fs::remove_file(&temporary) {
+    write_whole(path, token.expose(), &path.with_extension("tmp"), published)
+}
+
+/// The name that a provider's credential is written under before it is in place.
+fn unfinished(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    name.into()
+}
+
+/// Keeps the credential of a provider in a file that the OS user alone can read, in place
+/// of the one before.
+pub(crate) fn write_secret(path: &Path, secret: &str) -> io::Result<()> {
+    write_whole(path, secret, &unfinished(path), &AtomicBool::new(false))
+}
+
+/// Forgets the credential of a provider, if there is any, and one that a crash left half
+/// written. That goes first, so that where this fails the one in place is as it was.
+pub(crate) fn remove_secret(path: &Path) -> io::Result<()> {
+    for path in [&unfinished(path), path] {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = platform::sync_dir(parent);
+    }
+    Ok(())
+}
+
+/// Writes a secret under a temporary name, readable by the OS user alone
+/// from the moment it exists, then renames it into place.
+fn write_whole(
+    path: &Path,
+    secret: &str,
+    temporary: &Path,
+    published: &AtomicBool,
+) -> io::Result<()> {
+    match std::fs::remove_file(temporary) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
             return Err(error);
         }
@@ -192,11 +229,11 @@ fn write(path: &Path, token: &SessionToken, published: &AtomicBool) -> io::Resul
     }
     let written = (|| {
         {
-            let mut file = platform::create_private_file(&temporary)?;
-            writeln!(file, "{}", token.expose())?;
+            let mut file = platform::create_private_file(temporary)?;
+            writeln!(file, "{}", secret)?;
             file.sync_all()?;
         }
-        std::fs::rename(&temporary, path)?;
+        std::fs::rename(temporary, path)?;
         published.store(true, Ordering::Release);
         if let Some(parent) = path.parent() {
             // Best effort: the file is already replaced, so a directory sync
@@ -206,7 +243,7 @@ fn write(path: &Path, token: &SessionToken, published: &AtomicBool) -> io::Resul
         Ok(())
     })();
     if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(temporary);
     }
     written
 }
@@ -220,6 +257,28 @@ mod tests {
     use super::*;
     use crate::platform::assert_private_mode;
     use crate::testing::Scratch;
+
+    #[test]
+    fn clearing_leaves_no_half_written_secret() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("discogs.token");
+        write_secret(&path, "FIRST").unwrap();
+        std::fs::write(unfinished(&path), "SECOND").unwrap();
+        remove_secret(&path).unwrap();
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+        remove_secret(&path).unwrap();
+    }
+
+    #[test]
+    fn credential_stays_where_its_half_written_one_cannot_be_removed() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("discogs.token");
+        write_secret(&path, "FIRST").unwrap();
+        // No file is removed by the name of a folder.
+        std::fs::create_dir(unfinished(&path)).unwrap();
+        remove_secret(&path).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "FIRST\n");
+    }
 
     fn store() -> ServerStore {
         ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap()

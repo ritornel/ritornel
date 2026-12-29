@@ -196,7 +196,7 @@ fn listen_only_write_preserves_evidence_cache_and_bumps_revision() {
     );
 }
 
-fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<String>)> {
+pub(crate) fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<String>)> {
     let queries: &[(&str, &str)] = &[
         (
             "artist",
@@ -652,7 +652,7 @@ fn worker_panic_recovers_without_hanging_explicit_resolve() {
 fn concurrent_decline_during_projection_is_not_skipped() {
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.curation_list().unwrap();
+    let props = store.curation_list(true).unwrap();
     assert!(!props.proposals.is_empty());
     let prop = props.proposals[0].clone();
     let cand = prop.candidates[0].clone();
@@ -729,7 +729,7 @@ fn concurrent_decline_during_projection_is_not_skipped() {
         assert!(edit.projected);
     });
 
-    let after = store.curation_list().unwrap();
+    let after = store.curation_list(true).unwrap();
     let still_offered = after.proposals.iter().any(|p| {
         p.proposal_id == prop.proposal_id
             && p.candidates.iter().any(|c| {
@@ -749,7 +749,7 @@ fn confirm_rejects_stale_evidence_after_replacement_lookup_or_stop_asking() {
 
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.curation_list().unwrap();
+    let props = store.curation_list(true).unwrap();
     let prop = props
         .proposals
         .iter()
@@ -796,7 +796,7 @@ fn decline_command_replay_returns_original_receipt_after_proposal_vanishes() {
 
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.curation_list().unwrap();
+    let props = store.curation_list(true).unwrap();
     let prop = props.proposals[0].clone();
     let cand = prop.candidates[0].clone();
     let cmd_id = Id::new_v7(30_000, [3; 10]);
@@ -825,7 +825,7 @@ fn decline_command_replay_returns_original_receipt_after_proposal_vanishes() {
     // Proposal is now gone (sole candidate declined).
     assert!(
         !store
-            .curation_list()
+            .curation_list(true)
             .unwrap()
             .proposals
             .iter()
@@ -845,7 +845,7 @@ fn replayed_confirm_preserves_original_catalog_revision() {
 
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.curation_list().unwrap();
+    let props = store.curation_list(true).unwrap();
     let prop = props
         .proposals
         .iter()
@@ -931,6 +931,43 @@ fn catch_up_with_equal_watermarks_runs_when_versions_are_stale() {
 }
 
 #[test]
+fn catalog_is_current_only_as_this_build_left_it_projected() {
+    let current_after = |change: String| {
+        let (rig, _, _) = two_album_rig();
+        let scoped = req("test.stale").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
+        rig.library
+            .write(scoped, move |write| {
+                write.connection().execute_batch(&change)?;
+                Ok(String::new())
+            })
+            .unwrap();
+        rig.library.catalog_is_current().unwrap()
+    };
+    assert!(current_after(String::new()));
+    // Another build's, whether older or newer.
+    for by in ["- 1", "+ 1"] {
+        for version in ["extractor", "resolver", "catalog"] {
+            let change = format!(
+                "UPDATE library_setting SET value_json = json_set(
+                   value_json, '$.{version}', value_json ->> '$.{version}' {by})
+                 WHERE key = 'identity.versions'"
+            );
+            assert!(!current_after(change), "{version} {by}");
+        }
+        let change =
+            format!("UPDATE library_meta SET normalizer_version = normalizer_version {by}");
+        assert!(!current_after(change), "normalizer {by}");
+    }
+    for change in [
+        "UPDATE library_meta SET derived_schema_version = derived_schema_version + 1",
+        "UPDATE library_meta SET catalog_revision = catalog_revision + 1",
+        "DELETE FROM library_setting WHERE key = 'identity.versions'",
+    ] {
+        assert!(!current_after(change.to_owned()), "{change}");
+    }
+}
+
+#[test]
 fn catch_up_restores_replay_gain_from_scan_payloads() {
     use lofty::prelude::{ItemKey, TagExt};
     use lofty::tag::{Tag, TagType};
@@ -995,43 +1032,6 @@ fn catch_up_restores_replay_gain_from_scan_payloads() {
         );
         assert_eq!(output_gain, header);
     }
-}
-
-#[test]
-fn replay_gain_backfill_keeps_resolver_resident() {
-    let (rig, release, _) = two_album_rig();
-    let scoped = req("test.clearGain").scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
-    rig.library
-        .write(scoped, |write| {
-            write
-                .connection()
-                .execute("UPDATE source_item_facts SET gain_read = 0", [])?;
-            Ok(String::new())
-        })
-        .unwrap();
-    let facts_revs = "SELECT revision_id, rev FROM source_item_facts ORDER BY revision_id";
-    let before = rig.rows(facts_revs);
-    let rehydrates = rig.library.resident_rehydrate_count();
-    let before_read = rig.revision();
-    assert_eq!(rig.library.read_replay_gain().unwrap(), 2);
-    assert_eq!(
-        rig.library.write_revs_since(before_read),
-        (false, false, false)
-    );
-    assert_eq!(rig.rows(facts_revs), before);
-    assert!(
-        rig.library
-            .set_metadata_edit(
-                req("edit.next"),
-                Kind::Release,
-                release,
-                "album",
-                "New title",
-            )
-            .unwrap()
-            .projected
-    );
-    assert_eq!(rig.library.resident_rehydrate_count(), rehydrates);
 }
 
 #[test]
@@ -1253,7 +1253,7 @@ fn replayed_confirm_recovers_from_paused_transient_projection_failure() {
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
     let prop = store
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()
@@ -1526,7 +1526,7 @@ fn confirm_rejects_stale_projection_without_writing_decision() {
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
     let prop = store
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()

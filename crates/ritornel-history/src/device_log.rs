@@ -21,6 +21,7 @@ use ritornel_device::{ClockPair, DeviceDriver, PlayLine};
 use ritornel_domain::history::{self as derive, PlayRule, TimeZonePeriod};
 use ritornel_store::{HistorySnapshotToken, InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::delivery_store::SEND_WITHIN_MS;
 use crate::history_store::{INGEST_METHOD, record_of};
@@ -63,7 +64,7 @@ pub struct DeviceLogInventory {
 }
 
 /// What a read of a log brought in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceLogIngested {
     /// Lines kept as observations.
     pub lines: u64,
@@ -1116,8 +1117,7 @@ impl crate::History<'_> {
                 let mut before = None;
                 let mut all = Vec::new();
                 for one in &to_ingest {
-                    let done = one.store(write, &mut before)?;
-                    all.push((done.lines, done.matched, done.possible_repeats, done.copies));
+                    all.push(one.store(write, &mut before)?);
                 }
                 for one in &to_ingest {
                     one.store_empty(write)?;
@@ -1125,18 +1125,7 @@ impl crate::History<'_> {
                 Ok(serde_json::to_string(&all)?)
             },
         )?;
-        let all: Vec<(u64, u64, u64, u64)> = serde_json::from_str(&written.result_json)?;
-        Ok(all
-            .into_iter()
-            .map(
-                |(lines, matched, possible_repeats, copies)| DeviceLogIngested {
-                    lines,
-                    matched,
-                    possible_repeats,
-                    copies,
-                },
-            )
-            .collect())
+        Ok(serde_json::from_str(&written.result_json)?)
     }
 
     /// Archives the raw bytes of a log at epoch start (`set_up` /

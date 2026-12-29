@@ -335,24 +335,8 @@ impl Descriptor {
     /// [`Capability::Players`]. `link_only` methods return `false` for ordinary
     /// clients.
     pub fn can<M: Method>(&self) -> bool {
-        self.can_for_session::<M>(false)
-    }
-
-    /// Like [`can`](Self::can), checking authenticated link-session rules
-    /// (`M::LINK_ACCESS`) when `is_link` is `true`.
-    pub(crate) fn can_for_session<M: Method>(&self, is_link: bool) -> bool {
-        if M::LINK_ONLY && !is_link {
+        if M::LINK_ONLY {
             return false;
-        }
-        if is_link {
-            let allowed = match self.server.role {
-                ServerRole::Hub => M::LINK_ACCESS.allows_satellite_to_hub(),
-                ServerRole::Satellite => M::LINK_ACCESS.allows_hub_to_satellite(),
-                ServerRole::Unassigned => false,
-            };
-            if !allowed {
-                return false;
-            }
         }
         if M::REQUIRES_HUB && self.server.role != ServerRole::Hub {
             return false;
@@ -361,14 +345,8 @@ impl Descriptor {
             crate::ContractRange::new(version, min_version).supports_since(M::SINCE)
                 && PermissionSet::from_slice(permissions).contains_all(M::NEEDS)
         };
-        let required_capability =
-            if is_link && self.server.role == ServerRole::Hub && M::PLAYER_ROUTED {
-                Some(Capability::Players)
-            } else {
-                M::REQUIRES_CAPABILITY
-            };
         let has_capability = |capabilities: &[String]| {
-            required_capability
+            M::REQUIRES_CAPABILITY
                 .is_none_or(|cap| capabilities.iter().any(|flag| flag == cap.as_str()))
         };
         if !supports(
@@ -1227,7 +1205,7 @@ mod tests {
     fn list_predicates_follow_the_linked_hub() {
         let mut descriptor = Descriptor {
             server: PublicDescriptor {
-                contract_version: 19,
+                contract_version: crate::CONTRACT_VERSION,
                 min_contract_version: 18,
                 lists: ListSupport::all(),
                 ..public()
@@ -1257,7 +1235,7 @@ mod tests {
             });
             assert_eq!(
                 descriptor.server.lists,
-                ListSupport::for_version(version.unwrap_or(18))
+                ListSupport::for_version(version.unwrap_or(crate::MIN_CONTRACT_VERSION))
             );
         }
     }
@@ -1301,22 +1279,14 @@ mod tests {
         assert!(!sat.can::<SourcesAdd>()); // Refused on satellite.
         assert!(!sat.can::<LinkInvite>()); // requires_hub.
         assert!(!sat.can::<LinkTracksCall>()); // link_only.
-        assert!(!sat.can_for_session::<LinkTracksCall>(true)); // satellite-to-hub only.
         assert!(!sat.can::<LinkHandoff>()); // link_only + HubToSatellite.
-        assert!(sat.can_for_session::<LinkHandoff>(true));
-        let mut headless_sat = sat.clone();
-        headless_sat
-            .server
-            .capabilities
-            .retain(|c| c != capability::PLAYBACK);
-        assert!(!headless_sat.can_for_session::<LinkHandoff>(true));
         // Local capability on satellite.
         assert!(sat.can_feature(Capability::Playback));
         // Forwarded capability present only on hub, not locally compiled into satellite.
         assert!(sat.can_feature(Capability::CurationLookup));
         assert!(!sat.can_feature(Capability::Lastfm));
 
-        // On a hub, link_access, requires_hub, and capability gates match dispatch.
+        // On a hub, requires_hub and capability gates match dispatch.
         let mut hub = Descriptor {
             server: PublicDescriptor {
                 role: ServerRole::Hub,
@@ -1334,16 +1304,12 @@ mod tests {
         };
         assert!(hub.can::<LinkInvite>());
         assert!(!hub.can::<PlaybackGet>()); // headless hub has no local playback.
-        assert!(hub.can_for_session::<PlaybackGet>(true)); // Play On link routing uses `players`.
-        assert!(!hub.can_for_session::<ServerStatus>(true)); // not in hub link allowlist.
-        assert!(hub.can_for_session::<LinkTracksCall>(true));
-        assert!(!hub.can_for_session::<LinkHandoff>(true));
         assert!(hub.can::<LastfmStatusCall>());
         assert!(!hub.can::<LastfmSignInStart>());
         hub.server.capabilities.push(capability::LASTFM.to_owned());
         assert!(hub.can::<LastfmSignInStart>());
 
-        // Unassigned servers cannot invite satellites, play without a player, or open links.
+        // Unassigned servers cannot invite satellites or play without a player.
         let unassigned = Descriptor {
             server: public(),
             permissions: Permission::ALL.to_vec(),
@@ -1355,7 +1321,6 @@ mod tests {
         };
         assert!(!unassigned.can::<LinkInvite>());
         assert!(!unassigned.can::<PlaybackGet>());
-        assert!(!unassigned.can_for_session::<LinkTracksCall>(true));
 
         // Unknown/disconnected hub blocks forwarded calls and forwarded features.
         sat.hub_contract_version = None;

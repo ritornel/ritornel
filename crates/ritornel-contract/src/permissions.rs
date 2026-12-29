@@ -152,11 +152,6 @@ impl PermissionSet {
         (self.0 & other.0) == other.0
     }
 
-    /// Whether this set holds no permissions.
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
     /// Returns the permissions in canonical order.
     pub fn to_vec(self) -> Vec<Permission> {
         Permission::ALL
@@ -194,7 +189,10 @@ mod tests {
         let held = PermissionSet::from_slice(&[unknown.clone(), Permission::LibraryRead]);
         assert_eq!(held, PermissionSet::from_slice(&[Permission::LibraryRead]));
         assert_eq!(held.to_vec(), [Permission::LibraryRead]);
-        assert!(PermissionSet::from_slice(std::slice::from_ref(&unknown)).is_empty());
+        assert_eq!(
+            PermissionSet::from_slice(std::slice::from_ref(&unknown)).0,
+            0
+        );
         for set in [held, PermissionSet::ALL] {
             assert!(!set.contains(&unknown));
             assert!(!set.contains_all(std::slice::from_ref(&unknown)));
@@ -231,7 +229,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&unknown).unwrap(), "\"curator\"");
         assert!(unknown.permissions().is_empty());
         let none = PermissionSet::for_role(&unknown);
-        assert!(none.is_empty());
+        assert_eq!(none.0, 0);
         assert_eq!(none.exact_role(Some(&unknown)), None);
         assert_eq!(none.matching_role(), None);
     }

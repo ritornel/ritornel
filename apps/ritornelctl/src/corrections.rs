@@ -2,10 +2,8 @@
 //! sidecars give, and the disc ID each would be asked about by. See "Disc
 //! layouts" in docs/internals/corrections.md.
 //!
-//! `ritornelctl curation musicbrainz` and `lookup`: the switch that
-//! lets the library be asked about at MusicBrainz, and asking about one
-//! album or folder, which is the only way it is asked. See "MusicBrainz
-//! lookups" there.
+//! `ritornelctl curation lookup`: asking MusicBrainz about the discs of one
+//! album or folder. See "MusicBrainz lookups" there.
 //!
 //! `ritornelctl curation list`, `show` and `preview`: what the replies
 //! propose each disc is, and what a yes would change. See "Album
@@ -19,21 +17,21 @@ use std::io::Write;
 
 use ritornel_client::contract::methods::{
     CurationAnswer, CurationAnswers, CurationApply, CurationDiscs, CurationGet, CurationListCall,
-    CurationLookup, CurationPreview, LibrarySetSettings,
+    CurationLookup, CurationPreview,
 };
 use ritornel_client::contract::{
     AlbumShape, Answer, AnswerGot, AnswerList, AnswerParams, AnswerVerb, Answered, AnswersParams,
-    Choice, ConfirmParams, Confirmation, CurationApplyParams, CurationList, DecisionId,
-    DeclineParams, Disc, DiscList, DiscsParams, ErrorCode, FileValue, Id, KeepApartParams,
-    LayoutMethod, LibrarySettingsSet, LookupDone, LookupOutcome, LookupParams, NoParams,
+    ArtistId, ArtistShape, Choice, CommandId, ConfirmParams, Confirmation, CurationApplyParams,
+    CurationList, DecisionId, DeclineParams, Disc, DiscList, DiscsParams, ErrorCode, FileValue, Id,
+    KeepApartParams, LayoutMethod, LookupDone, LookupOutcome, LookupParams, MergeParams, NoParams,
     PreviewParams, PreviewShown, Proposal, ProposalCandidate, ProposalChange, ProposalGetParams,
-    ProposalGot, ProposalId, ReleaseId, RpcError, SetLibrarySettingsParams, UndoParams,
+    ProposalGot, ProposalId, ReleaseId, RpcError, SplitParams, UndoParams,
 };
 use ritornel_client::local;
 
 use crate::cli::{
     AnswerArgs, AnswersArgs, ApartArgs, ConfirmArgs, DeclineArgs, DiscsArgs, Error, LookupArgs,
-    PreviewArgs, ProposalArgs, ServerArgs, SwitchArgs, UndoArgs,
+    MergeArgs, PreviewArgs, ProposalArgs, ServerArgs, SplitArgs, UndoArgs,
 };
 use crate::server;
 
@@ -50,42 +48,6 @@ pub(crate) fn discs(
     })?;
     server::print(&args.server, out, &list, render)
 }
-
-pub(crate) fn musicbrainz(
-    args: &SwitchArgs,
-    env: local::Env<'_>,
-    out: &mut dyn Write,
-) -> Result<(), Error> {
-    let enabled = match args.state.as_str() {
-        "on" => true,
-        "off" => false,
-        _ => return Err(Error::Usage("musicbrainz is `on` or `off`")),
-    };
-    let set = server::ask(&args.server, env, async |client| {
-        client
-            .call::<LibrarySetSettings>(&SetLibrarySettingsParams {
-                command_id: (ritornel_client::idempotency_key()?).into(),
-                lookups: Some(enabled),
-            })
-            .await
-    })?;
-    server::print(&args.server, out, &set, |set: &LibrarySettingsSet| {
-        disc_lookups(set.settings.lookups.value)
-    })
-}
-
-/// What the switch is about, which is not what the hub looks up by itself.
-fn disc_lookups(on: bool) -> String {
-    let what = if on {
-        "On: `ritornelctl curation lookup` asks MusicBrainz about one album or folder at a time."
-    } else {
-        "Off: `ritornelctl curation lookup` asks MusicBrainz nothing."
-    };
-    format!("{what}\n{HUB_LOOKUPS}\n")
-}
-
-const HUB_LOOKUPS: &str = "The hub looks albums up by itself as its config.toml says, whatever \
-                           this is: see `ritornelctl identification lookups`.";
 
 pub(crate) fn lookup(
     args: &LookupArgs,
@@ -203,8 +165,8 @@ pub(crate) fn preview(
         let shown = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
             client
                 .call::<CurationPreview>(&PreviewParams {
-                    choices: Vec::new(),
                     undo_decision_ids: undo,
+                    ..PreviewParams::default()
                 })
                 .await
         })?;
@@ -227,7 +189,7 @@ pub(crate) fn preview(
         client
             .call::<CurationPreview>(&PreviewParams {
                 choices,
-                undo_decision_ids: Vec::new(),
+                ..PreviewParams::default()
             })
             .await
     })?;
@@ -439,31 +401,115 @@ pub(crate) fn stop(
     })
 }
 
-/// Keeps two albums apart.
+/// Two artists or two releases, by the kind that their IDs are of.
+struct Both {
+    artists: Vec<ArtistId>,
+    releases: Vec<ReleaseId>,
+}
+
+impl Both {
+    fn of(ids: &[&str]) -> Result<Self, Error> {
+        let (artists, releases) = (
+            ids.iter().filter_map(|text| text.parse().ok()).collect(),
+            ids.iter().filter_map(|text| text.parse().ok()).collect(),
+        );
+        let both = Self { artists, releases };
+        if both.artists.len() == ids.len() || both.releases.len() == ids.len() {
+            Ok(both)
+        } else {
+            Err(Error::Usage(
+                "name two artists, or two releases, by their IDs",
+            ))
+        }
+    }
+
+    fn are(&self) -> &'static str {
+        if self.artists.is_empty() {
+            "albums"
+        } else {
+            "artists"
+        }
+    }
+}
+
+/// Keeps two albums, or two artists, apart.
 pub(crate) fn apart(
     args: &ApartArgs,
     env: local::Env<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let releases = args
-        .releases
-        .iter()
-        .map(|text| {
-            text.parse::<ReleaseId>()
-                .map_err(|_| Error::Usage("keep-apart needs two release IDs"))
+    let ids: Vec<&str> = args.ids.iter().map(String::as_str).collect();
+    let both = Both::of(&ids)?;
+    let said = format!("keep these two {} apart", both.are());
+    let apply = |command_id| {
+        CurationApplyParams::KeepApart(KeepApartParams {
+            command_id,
+            release_ids: both.releases,
+            artist_ids: both.artists,
         })
-        .collect::<Result<Vec<_>, Error>>()?;
-    let done = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
-        client
-            .call::<CurationApply>(&CurationApplyParams::KeepApart(KeepApartParams {
-                command_id: (ritornel_client::idempotency_key()?).into(),
-                release_ids: releases,
-            }))
-            .await
+    };
+    answer_about(&args.server, apply, &said, env, out)
+}
+
+/// Merges two artists or two releases.
+pub(crate) fn merge(
+    args: &MergeArgs,
+    env: local::Env<'_>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let both = Both::of(&[&args.from, &args.into])?;
+    if args.dry_run {
+        let shown = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
+            client
+                .call::<CurationPreview>(&PreviewParams {
+                    merge_artist_ids: both.artists,
+                    merge_release_ids: both.releases,
+                    ..PreviewParams::default()
+                })
+                .await
+        })?;
+        return server::print(&args.server, out, &shown, render_preview);
+    }
+    let said = format!("merge these two {}", both.are());
+    let apply = |command_id| {
+        CurationApplyParams::Merge(MergeParams {
+            command_id,
+            artist_ids: both.artists,
+            release_ids: both.releases,
+        })
+    };
+    answer_about(&args.server, apply, &said, env, out)
+}
+
+/// Splits a joined multi-disc release.
+pub(crate) fn split(
+    args: &SplitArgs,
+    env: local::Env<'_>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let release_id = args.release.parse();
+    let release_id = release_id.map_err(|_| Error::Usage("name the release by its ID"))?;
+    let apply = |command_id| {
+        CurationApplyParams::Split(SplitParams {
+            command_id,
+            release_id,
+        })
+    };
+    answer_about(&args.server, apply, "keep its discs apart", env, out)
+}
+
+fn answer_about(
+    args: &ServerArgs,
+    apply: impl FnOnce(CommandId) -> CurationApplyParams,
+    said: &str,
+    env: local::Env<'_>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let done = server::ask_for(args, env, Some(LOOKUP_WAIT), async |client| {
+        let command_id = ritornel_client::idempotency_key()?.into();
+        client.call::<CurationApply>(&apply(command_id)).await
     })?;
-    server::print(&args.server, out, &done, |done: &Answered| {
-        render_no(done, "keep these two albums apart")
-    })
+    server::print(args, out, &done, |done: &Answered| render_no(done, said))
 }
 
 pub(crate) fn answers(
@@ -664,7 +710,14 @@ fn answer_line(answer: &Answer) -> String {
             plural(answer.files, "file", "files")
         ),
         AnswerVerb::StopAsking => "no: ask no more about these files".to_owned(),
-        AnswerVerb::KeepApart => "no: keep two albums apart".to_owned(),
+        AnswerVerb::KeepApart => format!(
+            "no: keep apart {}",
+            server::safe_or(answer.title.as_deref(), "two albums")
+        ),
+        AnswerVerb::Merge => format!(
+            "yes: merge {}",
+            server::safe_or(answer.title.as_deref(), "two")
+        ),
         AnswerVerb::Undo => format!(
             "undid {}",
             answer
@@ -835,6 +888,15 @@ fn change_of(value: &FileValue) -> String {
     }
 }
 
+fn artist_shape(artist: &ArtistShape) -> String {
+    format!(
+        "  {}: {}, {}\n",
+        server::safe_text(&artist.name),
+        plural(artist.albums, "album", "albums"),
+        plural(artist.tracks, "song", "songs")
+    )
+}
+
 fn render_preview(shown: &PreviewShown) -> String {
     let mut text = String::new();
     if !shown.undoes_decision_ids.is_empty() {
@@ -845,13 +907,11 @@ fn render_preview(shown: &PreviewShown) -> String {
         text.push('\n');
     }
     text.push_str("Now:\n");
-    for album in &shown.now {
-        text.push_str(&shape(album));
-    }
+    text.extend(shown.artists_now.iter().map(artist_shape));
+    text.extend(shown.now.iter().map(shape));
     text.push_str("\nAfter:\n");
-    for album in &shown.after {
-        text.push_str(&shape(album));
-    }
+    text.extend(shown.artists_after.iter().map(artist_shape));
+    text.extend(shown.after.iter().map(shape));
     // Songs that would be joined or parted are said first, as they move
     // what a song's plays and ratings are counted on.
     if shown.recordings_joined > 0 {
@@ -955,17 +1015,6 @@ mod tests {
 
     use super::*;
 
-    /// Neither way says that nothing at all is asked about the library.
-    #[test]
-    fn disc_lookup_switch_says_that_the_hub_looks_albums_up_apart_from_it() {
-        assert!(disc_lookups(true).starts_with("On: `ritornelctl curation lookup` asks"));
-        assert!(disc_lookups(false).starts_with("Off: `ritornelctl curation lookup` asks"));
-        for on in [true, false] {
-            let text = disc_lookups(on);
-            assert!(text.contains("The hub looks albums up by itself as its config.toml says"));
-        }
-    }
-
     #[test]
     fn unknown_verb_and_method_are_shown_escaped() {
         let answer: Answer = serde_json::from_value(serde_json::json!({
@@ -1016,6 +1065,53 @@ mod tests {
              1  Someone/An Album/01.flac\n      \
              2  Someone/An Album/02.flac\n"
         );
+    }
+
+    #[test]
+    fn merge_is_told_in_the_ledger() {
+        let answer: Answer = serde_json::from_value(serde_json::json!({
+            "decisionId": DecisionId::from(Id::from_bytes([3; 16])), "verb": "merge",
+            "title": "Iris Vane / Moss Trio", "files": 0, "answeredAtMs": 1,
+        }))
+        .unwrap();
+        let line = answer_line(&answer);
+        assert!(
+            line.ends_with("  yes: merge Iris Vane / Moss Trio\n"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn two_ids_of_one_kind_are_named() {
+        let artist = |byte| ArtistId::from(Id::from_bytes([byte; 16])).to_string();
+        let release = |byte| ReleaseId::from(Id::from_bytes([byte; 16])).to_string();
+        let artists = Both::of(&[&artist(1), &artist(2)]).unwrap();
+        assert_eq!((artists.artists.len(), artists.are()), (2, "artists"));
+        let releases = Both::of(&[&release(1), &release(2)]).unwrap();
+        assert_eq!((releases.releases.len(), releases.are()), (2, "albums"));
+        for mixed in [[artist(1), release(2)], [release(1), "b".to_owned()]] {
+            let ids = mixed.each_ref().map(String::as_str);
+            assert!(Both::of(&ids).is_err(), "{mixed:?}");
+        }
+    }
+
+    #[test]
+    fn preview_of_a_merge_shows_the_artists() {
+        let shown: PreviewShown = serde_json::from_value(serde_json::json!({
+            "libraryRevision": 1, "now": [], "after": [], "undoesDecisionIds": [],
+            "recordingsJoined": 0, "recordingsParted": 0, "values": [],
+            "artistsNow": [
+                {"name": "Iris Vane", "albums": 1, "tracks": 9},
+                {"name": "Moss Trio", "albums": 1, "tracks": 1},
+            ],
+            "artistsAfter": [{"name": "Moss Trio", "albums": 2, "tracks": 10}],
+        }))
+        .unwrap();
+        let text = render_preview(&shown);
+        assert!(text.starts_with(
+            "Now:\n  Iris Vane: 1 album, 9 songs\n  Moss Trio: 1 album, 1 song\n\n\
+             After:\n  Moss Trio: 2 albums, 10 songs\n"
+        ));
     }
 
     #[test]

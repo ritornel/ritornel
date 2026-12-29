@@ -1,8 +1,6 @@
 //! How large a file will be and how long a sync takes, before the file is
 //! made.
 
-use ritornel_device::mounted::on_disk;
-
 use crate::transcode::{Mp3, Profile, Target};
 
 /// The bytes of a file on a device, and whether they are known.
@@ -124,11 +122,6 @@ impl Speed {
     }
 }
 
-/// What a file takes on a device whose cluster is `cluster`.
-pub(super) fn takes(bytes: u64, cluster: u64) -> u64 {
-    on_disk(bytes, cluster)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,9 +199,5 @@ mod tests {
             encode_rate: 0.0,
         };
         assert!(stopped.estimate_ms(1, 1, 1) > 0);
-        assert_eq!(takes(1, 16_384), 16_384);
-        assert_eq!(takes(16_385, 16_384), 32_768);
-        assert_eq!(takes(0, 16_384), 0);
-        assert_eq!(takes(5, 0), 5);
     }
 }

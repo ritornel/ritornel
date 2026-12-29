@@ -115,9 +115,11 @@ async fn one_of_each() -> Rig {
     let one = pressing("1", "g", 1987, &[&FIRST]);
     let two = [one.clone(), pressing("2", "h", 1987, &[&FIRST])];
     let one = std::slice::from_ref(&one);
+    // Copies matched to one album would be one album here.
+    let another = known(&[pressing("3", "a", 1987, &[&FIRST])]);
     let (attach, ask) = (attaching(""), attaching("disc_id.outcome = \"ask\""));
     for (title, fake, policy) in [
-        ("Attached", known(one), &attach),
+        ("Attached", another, &attach),
         ("Nothing", Fake::default(), &attach),
         ("Refused", known(one), &attach),
         ("Suggested", known(one), &ask),
@@ -158,6 +160,14 @@ async fn row_and_list_say_the_same() {
     }
 }
 
+/// How many releases nothing is decided about.
+fn undecided_of(rig: &Rig) -> usize {
+    let covered = rig.library.covered(None).unwrap().unwrap();
+    let mut outcomes = covered.releases.iter().map(|of| &of.outcome);
+    let is_undecided = |of: &&_| **of == IdentificationOutcome::Pending;
+    outcomes.by_ref().filter(is_undecided).count()
+}
+
 /// After a check, those that the hub is looking for are all that it has left of
 /// the undecided.
 #[tokio::test]
@@ -184,14 +194,11 @@ async fn undecided_that_are_outstanding_are_looked_for() {
         .filter(|(id, _)| undecided.contains(id))
         .map(|(id, evidence)| (id, evidence.hashes().unwrap()))
         .collect();
-    let counts = rig
-        .library
-        .identification_counts(Some((&pending, &versions)));
-    let counts = counts.unwrap();
+    let left = rig.library.yet_to_identify((&pending, &versions)).unwrap();
     let [_, _, looking, unmatched] = listed(&rig, true);
-    assert_eq!(counts.outstanding, Some(looking.len() as u32));
+    assert_eq!(left.len(), looking.len());
     // The one without all its files is undecided too, and is not looked up.
-    assert_eq!(counts.undecided, looking.len() as u32 + 1);
+    assert_eq!(undecided_of(&rig), looking.len() + 1);
     assert!(unmatched.contains(&"Gone".to_owned()));
 }
 
@@ -319,8 +326,7 @@ async fn undecided_are_listed_as_pending() {
         assert_eq!(all[2].release.as_ref().unwrap().missing_track_count, 1);
     }
     // They are those that the counts have as undecided.
-    let counts = rig.library.identification_counts(None).unwrap();
-    assert_eq!(counts.undecided, 3);
+    assert_eq!(undecided_of(&rig), 3);
     let others = pages(&rig, None, 50).concat();
     let others: Vec<_> = others.iter().map(title).collect();
     let decided = [

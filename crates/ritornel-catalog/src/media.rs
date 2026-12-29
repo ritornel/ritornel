@@ -37,7 +37,6 @@ pub(crate) struct ScanColors {
     seen: Mutex<HashMap<String, Arc<OnceLock<Option<Measurement>>>>>,
     active: Mutex<usize>,
     available: Condvar,
-    max_concurrent: usize,
     #[cfg(test)]
     decodes: AtomicUsize,
     #[cfg(test)]
@@ -51,7 +50,6 @@ impl ScanColors {
             seen: Mutex::new(HashMap::new()),
             active: Mutex::new(0),
             available: Condvar::new(),
-            max_concurrent: MAX_SCAN_COLOR_DECODES,
             #[cfg(test)]
             decodes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -149,7 +147,7 @@ impl ScanColors {
 
     fn acquire_permit(&self) -> Option<DecodePermit<'_>> {
         let mut active = self.active.lock().ok()?;
-        while *active >= self.max_concurrent {
+        while *active >= MAX_SCAN_COLOR_DECODES {
             active = self.available.wait(active).ok()?;
         }
         *active += 1;

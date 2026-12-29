@@ -42,6 +42,8 @@ mod answer_tests;
 pub mod artist_links;
 #[cfg(test)]
 mod artist_pictures_tests;
+#[cfg(test)]
+mod artist_redirect_tests;
 pub mod artwork;
 #[cfg(test)]
 mod artwork_choice_tests;
@@ -80,7 +82,8 @@ mod media_fixtures;
 mod platform;
 #[cfg(test)]
 mod proposal_tests;
-#[cfg(test)]
+pub mod reconciliation;
+#[cfg(all(test, feature = "transcode"))]
 mod replay_gain_tests;
 #[cfg(test)]
 mod resolver_task_tests;
@@ -100,6 +103,7 @@ mod testing;
 #[cfg(feature = "transcode")]
 pub(crate) use ritornel_transcode as transcode;
 
+pub use ritornel_catalog::coverage;
 pub use ritornel_catalog::covers;
 #[cfg(test)]
 pub(crate) use ritornel_catalog::media;
@@ -148,16 +152,15 @@ pub use ritornel_domain::{
 };
 pub use ritornel_history::{
     APPLY_METHOD, ContextId, CorrectionTargets, DELIVERY_METHOD, Dismissal, Doubtful, Due,
-    ELIGIBILITY_VERSION, EXPORT_FORMAT, EXPORT_VERSION, Exported, Failing, Held, History,
-    ImportReport, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, LONGEST_RETRY_MS, LOVES_METHOD,
-    ListenRecord, ListenRow, ListenerZones, LostScrobbles, LoveRow, MATCH_METHOD, Observations,
-    PlayCursor, PlayRow, Playing, RECHECK_AFTER_MS, Rebuilt, SEND_WITHIN_MS, SERVICES, Said,
-    SearchWarmCancel, SendStamps, Settled, StoredRun, StoredStream, Today, TrackDetail,
-    UNDO_METHOD, ZonePeriodRow, dismiss_record, failing_deliveries, failing_jobs, recent_answer,
-    record_dismissal, session_refused, validate_history_albums, validate_history_artists,
-    validate_history_neighbors, validate_history_plays, validate_history_search,
-    validate_history_session, validate_history_sessions, validate_history_songs,
-    validate_history_span,
+    EXPORT_FORMAT, EXPORT_VERSION, Exported, Failing, Held, History, ImportReport, IngestOutcome,
+    Ingested, LISTEN_RECORD_VERSION, LONGEST_RETRY_MS, LOVES_METHOD, ListenRecord, ListenRow,
+    ListenerZones, LostScrobbles, LoveRow, MATCH_METHOD, Observations, PlayCursor, PlayRow,
+    Playing, RECHECK_AFTER_MS, Rebuilt, SEND_WITHIN_MS, SERVICES, Said, SearchWarmCancel,
+    SendStamps, Settled, StoredRun, StoredStream, Today, TrackDetail, UNDO_METHOD, ZonePeriodRow,
+    dismiss_record, failing_deliveries, failing_jobs, recent_answer, record_dismissal,
+    session_refused, validate_history_albums, validate_history_artists, validate_history_neighbors,
+    validate_history_plays, validate_history_search, validate_history_session,
+    validate_history_sessions, validate_history_songs, validate_history_span,
 };
 #[cfg(feature = "portable-sync")]
 pub use ritornel_history::{

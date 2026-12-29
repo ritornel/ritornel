@@ -18,11 +18,12 @@ use ritornel_contract::methods::{
     PlaybackMove, ServerBackup,
 };
 use ritornel_contract::{
-    CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason, Event, Frame,
-    FreeDisk, HelloParams, IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated, LibraryStatus,
-    Limits, ListSupport, MAX_CLIENT_TEXT, MAX_MESSAGE_BYTES, MIN_CONTRACT_VERSION, OnSatellite,
-    Permission, PublicDescriptor, QueueEditParams, Receipt, Request, Response, RpcError,
-    ServerInfo, ServerRole, ServersEvent, Topic, Versions, capability, descriptor_proof, hex,
+    Acknowledged, CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason,
+    Event, Frame, FreeDisk, HelloParams, IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated,
+    LibraryStatus, Limits, ListSupport, MAX_CLIENT_TEXT, MAX_MESSAGE_BYTES, MIN_CONTRACT_VERSION,
+    MethodKind, OnSatellite, Permission, PublicDescriptor, QueueEditParams, Receipt, Request,
+    Response, RpcError, ServerInfo, ServerRole, ServersEvent, Topic, Versions, capability,
+    descriptor_proof, hex,
 };
 use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, MAX_PAGE_ROWS, Role, SQLITE_VERSION,
@@ -49,6 +50,7 @@ mod calls;
 #[cfg(feature = "invent")]
 mod churn;
 pub(crate) mod corrections;
+mod coverage;
 #[cfg(feature = "portable-sync")]
 mod devices;
 #[cfg(not(feature = "portable-sync"))]
@@ -84,7 +86,6 @@ mod inspect;
 mod lastfm;
 mod link;
 mod lists;
-mod lookups;
 #[cfg(feature = "media-session")]
 mod media_keys;
 #[cfg(feature = "media-session")]
@@ -92,6 +93,7 @@ mod media_target;
 mod pages;
 mod playback;
 mod players;
+mod providers;
 mod ratings;
 mod record;
 pub(crate) mod routed_source;
@@ -181,6 +183,7 @@ impl Drop for ScanGuard<'_> {
         {
             self.0.wake_color_fill();
             self.0.reconciler.wake_all();
+            self.0.provider_hints().changed();
         }
     }
 }
@@ -209,6 +212,35 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | OpsRuntime::NAME
             | OpsLogsCall::NAME
     )
+}
+
+/// Whether a call is a library or history read that can take tens of
+/// milliseconds on a large library, and so runs beside a session's ordered
+/// calls (docs/internals/contract.md, "Transport-neutral dispatcher"). A read
+/// of a player's state, such as its queue, is never one of these.
+pub(crate) fn is_heavy_read(method: &str) -> bool {
+    matches!(
+        method,
+        methods::LibraryStats::NAME
+            | methods::LibraryCoverage::NAME
+            | methods::LibraryCoverageSubjects::NAME
+            | methods::LibrarySearch::NAME
+            | methods::HistoryAlbums::NAME
+            | methods::HistoryArtists::NAME
+            | methods::HistorySearch::NAME
+            | methods::HistorySongs::NAME
+            | methods::HistorySpanCall::NAME
+            | methods::OpsIdentityReview::NAME
+    )
+}
+
+/// Whether a call waits for the heavy reads sent before it: every command but
+/// those for a player. So no read sent before a change is answered after it.
+pub(crate) fn waits_for_reads(method: &str) -> bool {
+    MethodId::from_name(method).is_some_and(|id| {
+        let row = id.info();
+        row.kind == MethodKind::Command && !row.needs.contains(&Permission::PlaybackControl)
+    })
 }
 
 /// Cloned database handles released from `Core.stores` and `Core.topology`
@@ -271,6 +303,8 @@ pub(crate) struct CoreServices {
     pub(crate) audio_pace: Option<Duration>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fail_after_ingest: bool,
+    /// The providers that the core starts with. It takes them out, as they change:
+    /// [`Core::providers`] has those of now.
     pub(crate) providers: crate::providers::Providers,
     /// Which picture comes before which, also with lookups off. None are the policies
     /// as shipped.
@@ -478,8 +512,10 @@ pub(crate) struct Core {
     search_warm: Arc<crate::search_warm::SearchWarmer>,
     /// What has online services asked for what the library needs.
     reconciler: Arc<crate::reconciler::Reconciler>,
-    /// What tells clients how far that is.
-    lookup_hints: Arc<crate::lookup_hints::LookupHints>,
+    /// What tells clients of the providers and of how far the library is.
+    provider_hints: Arc<crate::provider_hints::ProviderHints>,
+    /// Whom that is asked.
+    registry: crate::providers::Registry,
     media_tokens: MediaTokens,
     covers: ritornel_engine::covers::Covers,
     cover_pool: CoverPool,
@@ -533,9 +569,6 @@ pub(crate) struct Core {
     /// Held by a lookup from its receipt's check to its commit, so that no
     /// two lookups ask the same thing at once.
     lookup: tokio::sync::Mutex<()>,
-    /// Told each time lookups are turned off, once that is committed, which
-    /// ends a lookup that waits to send a request.
-    lookups_off: tokio_watch::Sender<()>,
     /// Held by a yes, an undo or a keep-apart from its check that no scan
     /// runs to the end of its write, and by the job worker while it claims
     /// a job, so that no scan is claimed between the two.
@@ -589,8 +622,8 @@ impl Core {
         let OpenedStores { server, library } = opened;
         let stores = Stores::new(server);
         let started_at_ms = clock.now_ms();
-        #[cfg(feature = "portable-sync")]
         let mut services = services;
+        let registry = crate::providers::Registry::taking(&mut services.providers);
         #[cfg(feature = "portable-sync")]
         let synced = crate::devices::Devices::new(
             std::mem::take(&mut services.devices),
@@ -599,13 +632,13 @@ impl Core {
         );
         let search_warm = Arc::new(crate::search_warm::SearchWarmer::default());
         let reconciler = Arc::new(crate::reconciler::Reconciler::default());
-        let lookup_hints = Arc::new(crate::lookup_hints::LookupHints::default());
+        let provider_hints = Arc::new(crate::provider_hints::ProviderHints::default());
         let fanout = Arc::new(Fanout::telling(
             #[cfg(feature = "portable-sync")]
             synced.lines(),
             Arc::clone(&search_warm),
             Arc::clone(&reconciler),
-            Arc::clone(&lookup_hints),
+            Arc::clone(&provider_hints),
         ));
         let signer = stores
             .server
@@ -674,7 +707,8 @@ impl Core {
             fanout,
             search_warm,
             reconciler,
-            lookup_hints,
+            provider_hints,
+            registry,
             #[cfg(feature = "portable-sync")]
             synced,
             #[cfg(feature = "upnp")]
@@ -743,7 +777,6 @@ impl Core {
             pulls,
             staging,
             lookup: tokio::sync::Mutex::new(()),
-            lookups_off: tokio_watch::Sender::new(()),
             answering: Mutex::new(()),
             signs: Mutex::default(),
             rewrites: Mutex::default(),
@@ -755,7 +788,7 @@ impl Core {
             media_target: media_target::MediaTargets::default(),
         });
         #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
-        crate::admission::bind(&core)?;
+        crate::admission::load(&core)?;
         core.with_stores(|stores| core.follow_stored_awake(stores));
         Ok(core)
     }
@@ -784,16 +817,25 @@ impl Core {
         &self.covers
     }
 
-    /// What tells clients how far the lookups are.
-    pub(crate) fn lookup_hints(&self) -> &crate::lookup_hints::LookupHints {
-        &self.lookup_hints
+    /// What tells clients that the providers or how far the library is changed.
+    pub(crate) fn provider_hints(&self) -> &crate::provider_hints::ProviderHints {
+        &self.provider_hints
     }
 
-    /// Tells every subscribed session at once that a stage of the lookups or a
-    /// service does something else now.
-    pub(crate) fn lookups_changed(&self) {
-        self.lookup_hints.sent();
-        self.publish(&Event::Lookups);
+    /// The providers as they are set now.
+    pub(crate) fn providers(&self) -> Arc<crate::providers::Providers> {
+        self.registry.now()
+    }
+
+    /// This core, for what outlives a call and is not to keep it.
+    #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+    pub(crate) fn weak(&self) -> std::sync::Weak<Self> {
+        self.me.clone()
+    }
+
+    /// What sets them otherwise, and Last.fm.
+    pub(crate) fn registry(&self) -> &crate::providers::Registry {
+        &self.registry
     }
 
     /// The time by the clock of this run, in Unix milliseconds.
@@ -931,6 +973,7 @@ impl Core {
     /// Signals background server loops and media followers to wind down cleanly.
     pub(crate) fn begin_shutdown(&self) {
         self.shutdown.send_replace(true);
+        self.with_library(|_, library| library.stop_resolving());
         #[cfg(feature = "media-session")]
         self.unfollow();
     }
@@ -1320,6 +1363,13 @@ impl Core {
         lock(&self.own.player)
     }
 
+    /// Links this server to a hub that is not there.
+    #[cfg(test)]
+    pub(crate) fn link_for_test(&self) {
+        let uplink = Arc::new(crate::uplink::wait_tests::uplink());
+        lock(&self.topology).topology = Topology::Satellite(uplink);
+    }
+
     #[cfg(test)]
     pub(crate) fn poison_open_for_test(&self) {
         self.own
@@ -1370,7 +1420,7 @@ impl Core {
         if self.has_player() {
             capabilities.push(capability::PLAYBACK.to_owned());
         }
-        if self.services.providers.catalogue.is_some() {
+        if self.providers().catalogue.is_some() {
             capabilities.push(capability::CURATION_LOOKUP.to_owned());
         }
         if cfg!(feature = "lastfm") && matches!(role, ServerRole::Hub) {
@@ -1568,6 +1618,7 @@ impl Core {
         session.close();
         self.player_disconnected(session);
         self.fanout.remove(session.id());
+        self.set_focus(session.id(), None);
         self.media_tokens.revoke(session.id());
         lock(&self.sessions).open.remove(&session.id());
         if let Some(uplink) = self.uplink() {
@@ -1583,7 +1634,7 @@ impl Core {
     pub(crate) fn close_client_sessions(&self) {
         let mut sessions = lock(&self.sessions);
         sessions.closed = true;
-        self.services.providers.stop();
+        self.registry.stop();
         for session in sessions.open.values() {
             session.close();
         }
@@ -1898,6 +1949,7 @@ impl Core {
         match routed {
             Routed::Forward(uplink, method_id, params) => {
                 let shared = self.open_session_arc(session)?;
+                note_focus(&shared, method_id, params.as_ref())?;
                 let out = uplink
                     .forward_async(&shared, method_id.info().name, params)
                     .await?;
@@ -2185,6 +2237,7 @@ impl Core {
         match self.admit_call(session, method, params)? {
             Routed::Forward(uplink, method_id, params) => {
                 let shared = self.open_session_arc(session)?;
+                note_focus(&shared, method_id, params.as_ref())?;
                 let out = uplink.forward(&shared, method_id.info().name, params)?;
                 self.after_forward(method_id);
                 Ok(out)
@@ -2373,20 +2426,10 @@ impl Core {
                     self.corrections_discs(stores, &params)
                 })
             }
-            MethodId::LibrarySettingsCall => {
-                self.run_stored::<methods::LibrarySettingsCall>(external, params, |stores, _| {
-                    self.library_settings(stores)
-                })
-            }
             MethodId::LibraryEditMetadata => self.run_stored::<methods::LibraryEditMetadata>(
                 external,
                 params,
                 |stores, params| self.library_edit_metadata(stores, session, &params),
-            ),
-            MethodId::LibrarySetSettings => self.run_stored::<methods::LibrarySetSettings>(
-                external,
-                params,
-                |stores, params| self.library_set_settings(stores, session, &params),
             ),
             MethodId::CurationListCall => {
                 self.run_stored::<methods::CurationListCall>(external, params, |stores, _| {
@@ -2458,11 +2501,29 @@ impl Core {
                     self.artwork_undo(stores, session, &p)
                 })
             }
-            MethodId::LookupsStatusCall => {
-                self.run_stored::<methods::LookupsStatusCall>(external, params, |stores, _| {
-                    self.lookups_status(stores, show_paths)
+            MethodId::ProvidersListCall => {
+                self.run_stored::<methods::ProvidersListCall>(external, params, |stores, _| {
+                    self.providers_list(stores, show_paths)
                 })
             }
+            MethodId::ProvidersSetCall => {
+                self.run_stored::<methods::ProvidersSetCall>(external, params, |stores, p| {
+                    self.providers_set(stores, &p, show_paths)
+                })
+            }
+            MethodId::LibraryCoverage => {
+                self.run_stored::<methods::LibraryCoverage>(external, params, |stores, p| {
+                    self.library_coverage(stores, p.scope)
+                })
+            }
+            MethodId::LibraryCoverageSubjects => self
+                .run_stored::<methods::LibraryCoverageSubjects>(external, params, |stores, p| {
+                    self.coverage_subjects(stores, &p, show_paths)
+                }),
+            MethodId::Focus => run::<methods::Focus>(params, |p| {
+                self.focus(session, p.subject);
+                Ok(Acknowledged {})
+            }),
             MethodId::ArtistsList => {
                 self.run_stored::<methods::ArtistsList>(external, params, |stores, p| {
                     self.read_list(stores, |l| l.list_artists(&p))
@@ -2470,7 +2531,7 @@ impl Core {
             }
             MethodId::AlbumsList => {
                 self.run_stored::<methods::AlbumsList>(external, params, |stores, p| {
-                    let lookups = self.services.providers.online.is_some();
+                    let lookups = self.providers().online.is_some();
                     self.read_list(stores, |l| l.list_albums(&p, lookups))
                 })
             }
@@ -2486,7 +2547,7 @@ impl Core {
             }
             MethodId::AlbumsLocate => {
                 self.run_stored::<methods::AlbumsLocate>(external, params, |stores, p| {
-                    let lookups = self.services.providers.online.is_some();
+                    let lookups = self.providers().online.is_some();
                     self.read_list(stores, |l| l.locate_album(&p, lookups))
                 })
             }
@@ -3480,6 +3541,18 @@ enum Routed {
     Local(MethodId, Option<Id>, Option<Value>),
 }
 
+/// Keeps what a client says it has on screen, for a new connection to the hub.
+fn note_focus(
+    session: &Session,
+    method_id: MethodId,
+    params: Option<&Value>,
+) -> Result<(), RpcError> {
+    if method_id == MethodId::Focus {
+        session.note_focus(read_params::<methods::Focus>(params.cloned())?.subject);
+    }
+    Ok(())
+}
+
 async fn run_async<M: Method, Fut>(
     params: Option<Value>,
     handler: impl FnOnce(M::Params) -> Fut,
@@ -3598,6 +3671,40 @@ mod tests {
         );
         clock.set(at - 1);
         assert!(!active(), "both activity timestamps are ahead of the clock");
+    }
+
+    #[test]
+    fn heavy_reads_change_nothing_and_are_never_about_a_player() {
+        let heavy: Vec<_> = ritornel_contract::METHODS
+            .iter()
+            .filter(|row| is_heavy_read(row.name))
+            .collect();
+        assert_eq!(heavy.len(), 10);
+        for row in heavy {
+            assert_eq!(row.kind, MethodKind::Query, "{}", row.name);
+            assert_ne!(row.on_satellite, OnSatellite::Local, "{}", row.name);
+            assert!(
+                !row.player_routed && !is_slow_call(row.name),
+                "{}",
+                row.name
+            );
+        }
+    }
+
+    #[test]
+    fn library_changes_wait_for_reads_and_playback_does_not() {
+        for waits in ["library.setRating", "sources.add", "providers.set"] {
+            assert!(waits_for_reads(waits), "{waits}");
+        }
+        for goes in [
+            "playback.pause",
+            "queue.edit",
+            "playback.move",
+            "focus",
+            "no.such",
+        ] {
+            assert!(!waits_for_reads(goes), "{goes}");
+        }
     }
 
     #[test]

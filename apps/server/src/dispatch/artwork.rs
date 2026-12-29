@@ -70,7 +70,8 @@ impl Core {
             keys,
             pick_state,
         } = found.ok_or_else(|| missing(params.subject))?;
-        let name = |key: &str| self.services.providers.name_of(key).to_owned();
+        let providers = self.providers();
+        let name = |key: &str| providers.name_of(key).to_owned();
         let source = |of: TileSource| ArtworkTileSource {
             name: name(&of.key),
             key: of.key,
@@ -88,7 +89,6 @@ impl Core {
             image_id: of.picture.as_ref().map(|picture| picture.art.into()),
             width: of.picture.as_ref().and_then(|picture| picture.width),
             height: of.picture.as_ref().and_then(|picture| picture.height),
-            cassette_only: of.cassette_only,
             is_automatic: of.is_automatic,
             is_chosen: of.is_chosen,
         };

@@ -554,15 +554,13 @@ async fn a_master_is_sent_whole_or_in_ranges_to_a_link_session() {
         assert!(refused.to_string().contains("416"), "{refused}");
         // One that asks for none has the whole, as a satellite of an older
         // build asks.
-        let answer = ritornel_client::get_media_over(
-            tls(&hub).await,
-            hub.endpoint(),
-            &path,
-            Some(&credential),
-            sent.len(),
-        )
-        .await
-        .unwrap();
+        let mut connection = ritornel_client::Connection::over(tls(&hub).await, hub.endpoint())
+            .await
+            .unwrap();
+        let answer = connection
+            .get_media(&path, Some(&credential), sent.len())
+            .await
+            .unwrap();
         assert_eq!(answer.status, 200);
         assert!(answer.body == sent);
 

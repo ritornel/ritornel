@@ -457,7 +457,7 @@ fn a_kept_sidecar_revision_is_not_replaced_by_its_id_or_its_bytes() {
     assert_eq!(rig.dump(), kept);
 }
 
-const ASKED: crate::Asked<'static> = crate::Asked {
+const ASKED: crate::Asked = crate::Asked {
     catalog: "musicbrainz",
     kind: "disc",
     includes: "artist-credits+release-groups+recordings",

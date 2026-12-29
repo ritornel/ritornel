@@ -348,14 +348,17 @@ fn person(entry: &Entry, width: f32, portrait: Div) -> Div {
         .child(words)
 }
 
-/// A long track list can put the whole grid below the fold. Only ask
-/// once the circle reaches the scroll view's visible area.
-fn load_when_visible(id: ImageId, pixels: u32, cx: &Context<Album>) -> gpui::Canvas<()> {
+/// Start a few rows before the circle scrolls into view, in either direction.
+fn load_when_near(id: ImageId, pixels: u32, cx: &Context<Album>) -> gpui::Canvas<()> {
     let page = cx.weak_entity();
     canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
-            if !bounds.intersects(&window.content_mask().bounds) {
+            let mut view = window.content_mask().bounds;
+            let ahead = px(360.);
+            view.origin.y -= ahead;
+            view.size.height += ahead * 2.;
+            if !bounds.intersects(&view) {
                 return;
             }
             let _ = page.update(cx, |page, cx| {
@@ -371,35 +374,60 @@ fn load_when_visible(id: ImageId, pixels: u32, cx: &Context<Album>) -> gpui::Can
 }
 
 #[derive(Clone, Copy)]
-struct Grid {
+struct Grid<'a> {
     columns: usize,
     entry_width: f32,
     pixels: u32,
+    window: &'a gpui::Window,
+    still: bool,
 }
 
 impl Album {
-    fn portrait(&self, entry: &Entry, pixels: u32, cx: &Context<Self>) -> Div {
+    fn portrait(&self, entry: &Entry, grid: Grid<'_>, cx: &Context<Self>) -> Div {
         let mut circle = div()
             .relative()
             .size(px(PORTRAIT))
             .rounded_full()
-            .overflow_hidden()
             .flex_shrink_0();
         let name = entry.name.clone();
+        let initials = || {
+            div()
+                .size_full()
+                .rounded_full()
+                .bg(theme::surf())
+                .border_1()
+                .border_color(theme::line())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme::text::SUB_HEADING))
+                .font_weight(theme::text::WEIGHT_MEDIUM)
+                .text_color(theme::dim())
+                .child(entry.initials.clone())
+        };
         if let Some(id) = entry.image_id {
             let art = id.into();
-            let image = self.portraits.peek(art, pixels);
+            let image = self.portraits.peek(art, grid.pixels);
             if image.is_none() {
-                circle = circle.child(load_when_visible(id, pixels, cx));
+                circle = circle.child(load_when_near(id, grid.pixels, cx));
             }
             if let Some(image) = image.or_else(|| self.portraits.get_any(art)) {
+                let opacity = self
+                    .portraits
+                    .arrived(art, grid.pixels)
+                    .filter(|_| !grid.still)
+                    .map_or(1., super::picture_opacity);
+                if opacity < 1. {
+                    grid.window.request_animation_frame();
+                    circle = circle.child(initials());
+                }
                 return circle
                     .debug_selector(move || format!("portrait-{name}"))
-                    .child(theme::art_image(image, PORTRAIT, PORTRAIT / 2., 1.))
+                    .child(theme::art_image(image, PORTRAIT, PORTRAIT / 2., opacity))
                     .child(
                         div()
                             .absolute()
-                            .size_full()
+                            .inset_0()
                             .rounded_full()
                             .border_1()
                             .border_color(theme::on_media::art_edge()),
@@ -408,28 +436,15 @@ impl Album {
         }
         circle
             .debug_selector(move || format!("initials-{name}"))
-            .bg(theme::surf())
-            .border_1()
-            .border_color(theme::line())
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(theme::text::SUB_HEADING))
-            .font_weight(theme::text::WEIGHT_MEDIUM)
-            .text_color(theme::dim())
-            .child(entry.initials.clone())
+            .child(initials())
     }
 
     /// The people under one heading, in rows across the grid.
-    fn grid(&self, entries: &[Entry], grid: Grid, cx: &Context<Self>) -> Div {
+    fn grid(&self, entries: &[Entry], grid: Grid<'_>, cx: &Context<Self>) -> Div {
         let rows = entries.chunks(grid.columns).map(|row| {
-            let people = row.iter().map(|entry| {
-                person(
-                    entry,
-                    grid.entry_width,
-                    self.portrait(entry, grid.pixels, cx),
-                )
-            });
+            let people = row
+                .iter()
+                .map(|entry| person(entry, grid.entry_width, self.portrait(entry, grid, cx)));
             div().flex().items_start().gap(px(ACROSS)).children(people)
         });
         div().flex().flex_col().gap(px(DOWN)).children(rows)
@@ -490,11 +505,12 @@ impl Album {
     pub(super) fn arrange_credits(&mut self, cx: &mut gpui::App) {
         if let Some(page) = &self.page {
             self.credits.arrange(page);
-            let keep = self
-                .credits
-                .shown
+            let Some(shown) = self.credits.shown.as_ref().filter(|shown| !shown.stale) else {
+                return;
+            };
+            let keep = shown
+                .sections
                 .iter()
-                .flat_map(|shown| &shown.sections)
                 .flat_map(|section| &section.entries)
                 .filter_map(|entry| entry.image_id.map(Into::into))
                 .collect();
@@ -698,10 +714,10 @@ impl Album {
         &mut self,
         page: &AlbumPage,
         width: f32,
-        scale: f32,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let pixels = (PORTRAIT * scale).ceil() as u32;
+        let pixels = (PORTRAIT * window.scale_factor()).ceil() as u32;
         self.portraits.set_sizes(&[pixels]);
         let shown = self.credits.shown.as_ref();
         let shown = shown.filter(|shown| !shown.is_empty());
@@ -712,6 +728,15 @@ impl Album {
         if shown.is_none() && removed.is_none() && self.identification().is_none() && !awaiting {
             return None;
         }
+        let columns = columns(width);
+        let gaps = (columns - 1) as f32 * ACROSS;
+        let grid = Grid {
+            columns,
+            entry_width: ((width - gaps) / columns as f32).floor(),
+            pixels,
+            window,
+            still: crate::platform::reduce_motion(),
+        };
         Some(
             div()
                 .debug_selector(|| "credits".into())
@@ -721,7 +746,7 @@ impl Album {
                 .border_color(theme::line())
                 .child(theme::text::PANEL_TITLE.tracked(words::TITLE, theme::ink()))
                 .child(self.match_line(removed, cx))
-                .children(shown.map(|shown| self.credited(shown, width, pixels, cx))),
+                .children(shown.map(|shown| self.credited(shown, grid, cx))),
         )
     }
 
@@ -812,6 +837,9 @@ impl Album {
             };
             match row.and_then(|row| row.state.as_ref()) {
                 Some(MatchState::Review) => line.child(identify("Review")),
+                Some(MatchState::Unmatched) if row.is_some_and(|of| of.near.is_some()) => {
+                    line.child(identify("Compare"))
+                }
                 Some(MatchState::Unmatched) if may_change => line.child(identify("Identify album")),
                 _ => line,
             }
@@ -826,14 +854,7 @@ impl Album {
     }
 
     /// The headings, what is still to come, and where it is all from.
-    fn credited(&self, shown: &Shown, width: f32, pixels: u32, cx: &mut Context<Self>) -> Div {
-        let columns = columns(width);
-        let gaps = (columns - 1) as f32 * ACROSS;
-        let grid = Grid {
-            columns,
-            entry_width: ((width - gaps) / columns as f32).floor(),
-            pixels,
-        };
+    fn credited(&self, shown: &Shown, grid: Grid<'_>, cx: &mut Context<Self>) -> Div {
         let folded = shown.folded_later();
         let first = shown.sections.iter().filter(|section| !section.later);
         let first: Vec<Div> = first
@@ -894,7 +915,7 @@ impl Album {
             })
     }
 
-    fn first_heading(&self, section: &Section, grid: Grid, cx: &mut Context<Self>) -> Div {
+    fn first_heading(&self, section: &Section, grid: Grid<'_>, cx: &mut Context<Self>) -> Div {
         let name = section.heading;
         let is_open = self.credits.open.contains(&name);
         let (count, label) = fold(section.entries.len(), grid.columns, is_open);

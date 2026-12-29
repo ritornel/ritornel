@@ -148,6 +148,12 @@ pub(crate) fn safe_text(text: &str) -> String {
     out
 }
 
+/// The time now, as the server's instants give it.
+pub(crate) fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(0))
+}
+
 /// Escapes `text` with [`safe_text`], or returns `fallback` when `None`.
 pub(crate) fn safe_or(text: Option<&str>, fallback: &str) -> String {
     text.map_or_else(|| fallback.to_owned(), safe_text)

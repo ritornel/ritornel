@@ -15,6 +15,8 @@
 //!   one, shows, and where to look for it next (docs/internals/plugins.md, "Pictures").
 //! - [`needs`](mod@needs) says what is still to be asked of online services
 //!   (docs/internals/plugins.md, "What is still needed").
+//! - [`reconcile`] tells which names are one artist and which copies one album
+//!   (docs/internals/identity.md, "Reconciliation").
 //! - [`library`] is what those are given and what they return.
 //! - [`history`] derives plays from listens and judges them by the play
 //!   rule (docs/internals/history.md).
@@ -43,6 +45,9 @@ pub mod needs;
 pub mod normalize;
 pub mod payload;
 pub mod propose;
+pub mod reconcile;
+#[cfg(test)]
+mod reconcile_tests;
 pub mod reply;
 pub mod resolve;
 pub mod scrobble;
@@ -53,7 +58,7 @@ pub mod streams;
 mod tests;
 pub mod values;
 
-pub use catalog::{CATALOG_VERSION, resolve};
+pub use catalog::{CATALOG_VERSION, resolve, resolve_unless};
 pub use discs::{disc_in_title, disc_of_folder, file_numbers, marker as disc_marker};
 pub use extract::{Claim, EXTRACTOR_VERSION, Facts, Scope, Source, extract};
 pub use key::{

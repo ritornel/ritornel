@@ -43,21 +43,17 @@ fn captions_use_the_surest_edition_on_a_merged_tile() {
     assert_eq!(sources(&scan, COVER), "Cover Art Archive · Discogs");
     scan.width = Some(1200);
     scan.height = Some(1180);
-    scan.cassette_only = true;
     for source in &mut scan.sources {
         source.edition_unsure = true;
     }
-    assert_eq!(
-        details(&scan),
-        "1,200 × 1,180 · Cassette · Possibly another edition"
-    );
+    assert_eq!(details(&scan), "1,200 × 1,180 · Possibly another edition");
     scan.sources.extend(tile("c", "iTunes").sources);
-    assert_eq!(details(&scan), "1,200 × 1,180 · Cassette");
+    assert_eq!(details(&scan), "1,200 × 1,180");
     scan.kind = ArtworkTileKind::Own;
     scan.sources.clear();
     assert_eq!(sources(&scan, COVER), "Files");
     assert_eq!(sources(&scan, PORTRAIT), "Picture folder");
-    assert_eq!(details(&scan), "1,200 × 1,180 · Cassette");
+    assert_eq!(details(&scan), "1,200 × 1,180");
 }
 
 #[test]

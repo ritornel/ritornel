@@ -1088,7 +1088,12 @@ impl ScanRun {
                 }
             }
             Phase::Resolve => {
-                if self.dirty || library.needs_resolving()? {
+                let stale = !self.dirty && library.needs_resolving()?;
+                if stale && library.catalog_is_current()? {
+                    tracing::warn!("a scan found stale files that a start would have missed");
+                    library.resolver.unload();
+                }
+                if self.dirty || stale {
                     self.label = Some("resolving".to_owned());
                     let request = self.next_step();
                     match library.resolve_with(request, self.cancel.clone())? {
@@ -1855,6 +1860,7 @@ mod tests {
             is_mbid: |_| false,
             is_placeholder: |_| false,
             read: |_| vec![],
+            read_discogs: |_| None,
         };
         let library = Catalog::new(store, |_, _| Ok(0), |_, _| Ok(false), artists);
         library

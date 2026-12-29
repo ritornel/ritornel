@@ -5,7 +5,7 @@
 use ritornel_source::client::Lookup;
 use ritornel_source::{
     AlbumReleases, AlbumSource, BoxFuture, Description, DiscRelease, Error, ExternalId,
-    FoundRelease, Pressing, Priority, Reply,
+    FoundRelease, Pressing, Priority, Reply, SearchPage,
 };
 use serde::Deserialize;
 use url::form_urlencoded::byte_serialize;
@@ -26,6 +26,8 @@ const MOST_FOUND: usize = 100;
 /// little is required.
 #[derive(Deserialize)]
 struct Search {
+    count: Option<u32>,
+    offset: Option<u32>,
     releases: Vec<Found>,
 }
 
@@ -83,6 +85,8 @@ struct Album {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Edition {
+    #[serde(default, deserialize_with = "crate::release::text")]
+    barcode: Option<String>,
     id: String,
     title: String,
     #[serde(default)]
@@ -113,6 +117,7 @@ impl From<Edition> for Release {
         });
         Self {
             id: edition.id,
+            barcode: edition.barcode,
             title: edition.title,
             disambiguation: edition.disambiguation,
             artist_credit: edition.artist_credit,
@@ -131,10 +136,16 @@ impl From<Edition> for Release {
 
 /// Reads the reply to a search. A release without a release group is left out,
 /// as nothing could be asked about its album.
-pub fn read_search(reply: &Reply) -> Result<Vec<FoundRelease>, Error> {
+pub fn read_search(reply: &Reply) -> Result<SearchPage, Error> {
     let search: Search = parsed(reply)?;
+    let returned = u32::try_from(search.releases.len()).unwrap_or(u32::MAX);
     let read = search.releases.into_iter().filter_map(Found::read);
-    read.collect()
+    Ok(SearchPage {
+        hits: read.collect::<Result<_, _>>()?,
+        returned,
+        count: search.count,
+        offset: search.offset,
+    })
 }
 
 /// Reads the reply to a request for a release group's releases after the first
@@ -185,6 +196,7 @@ impl Found {
                     .chain(group.secondary_types)
                     .collect(),
                 track_count,
+                media: self.media.len(),
             }
         }))
     }
@@ -233,11 +245,15 @@ impl AlbumSource for MusicBrainz {
         &'a self,
         artist: &'a str,
         title: &'a str,
+        offset: u32,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<FoundRelease>, Error>> {
+    ) -> BoxFuture<'a, Result<SearchPage, Error>> {
         self.client.operation(async move {
-            let path = search_path(artist, title)
+            let mut path = search_path(artist, title)
                 .ok_or_else(|| Error::source("MusicBrainz is searched only for a name"))?;
+            if offset != 0 {
+                path.push_str(&format!("&offset={offset}"));
+            }
             read_with(self.client.join_search(priority), path, read_search).await
         })
     }
@@ -317,7 +333,7 @@ mod tests {
 
     #[test]
     fn search_tells_each_release_and_its_album() {
-        let [of] = &read_search(&reply(&found())).unwrap()[..] else {
+        let [of] = &read_search(&reply(&found())).unwrap().hits[..] else {
             panic!("not one release");
         };
         assert_eq!(of.edition, ExternalId::new(RELEASE, EDITION));
@@ -338,14 +354,19 @@ mod tests {
             release.as_object_mut().unwrap().remove(field).unwrap();
         }
         release["release-group"] = json!({"id": ALBUM, "secondary-types": ["Live"]});
-        let read = read_search(&reply(&bare)).unwrap();
+        let read = read_search(&reply(&bare)).unwrap().hits;
         assert_eq!((read[0].year, read[0].track_count), (None, None));
         assert_eq!((read[0].artists.len(), &read[0].album_title), (0, &None));
         assert_eq!(read[0].kinds, ["Live"]);
         // Without an album there is nothing to ask about.
         let release = bare["releases"][0].as_object_mut().unwrap();
         release.remove("release-group").unwrap();
-        assert_eq!(read_search(&reply(&bare)), Ok(Vec::new()));
+        let page = read_search(&reply(&bare)).unwrap();
+        assert_eq!(
+            (page.offset, page.count, page.returned),
+            (Some(0), Some(1), 1)
+        );
+        assert!(page.hits.is_empty());
     }
 
     /// As the documented reply has it: a credit has no name but the artist's own.
@@ -357,7 +378,7 @@ mod tests {
         }}]);
         let artists = |releases: &[&Value]| -> Vec<_> {
             let read = read_search(&reply(&json!({ "releases": releases }))).unwrap();
-            let artists = read.into_iter().flat_map(|of| of.artists);
+            let artists = read.hits.into_iter().flat_map(|of| of.artists);
             artists.map(|of| (of.name, of.own_name)).collect()
         };
         let own = ("The Moss Arcade".to_owned(), None);
@@ -402,6 +423,33 @@ mod tests {
                 ],
             }],
         })
+    }
+
+    #[test]
+    fn odd_barcode_and_null_joinphrase_leave_the_album_readable() {
+        let mut body = listed();
+        let release = &mut body["releases"][0];
+        release["barcode"] = json!(17);
+        release["artist-credit"][0]["joinphrase"] = Value::Null;
+        let page = read_album(&reply(&body), 0).unwrap().unwrap();
+        assert_eq!(page.releases[0].barcode, None);
+        assert_eq!(page.releases[0].composer_count, None);
+    }
+
+    #[test]
+    fn edition_keeps_track_artists_in_position() {
+        let mut body = listed();
+        let release = &mut body["releases"][0];
+        release["barcode"] = json!("0000000000017");
+        release["media"][0]["tracks"][0]["artist-credit"] = credit();
+        release["media"][1]["tracks"][0]["recording"]["artist-credit"] = credit();
+        let page = read_album(&reply(&body), 0).unwrap().unwrap();
+        let edition = &page.releases[0];
+        assert_eq!(edition.barcode.as_deref(), Some("0000000000017"));
+        assert_eq!(edition.media[0].format.as_deref(), Some("CD"));
+        assert!(edition.media[0].track_artists[0].is_empty());
+        assert_eq!(edition.media[0].track_artists[1][0].name, "Moss Arcade");
+        assert_eq!(edition.media[1].track_artists[0][0].name, "Moss Arcade");
     }
 
     #[test]
@@ -541,8 +589,8 @@ mod tests {
         fake.album(ALBUM, &listed());
         let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let ask = Priority::Interactive;
-        let found = musicbrainz.search_releases("Moss Arcade", "Tin", ask);
-        assert_eq!(found.await.unwrap().len(), 1);
+        let found = musicbrainz.search_releases("Moss Arcade", "Tin", 0, ask);
+        assert_eq!(found.await.unwrap().hits.len(), 1);
         let album = ExternalId::new(RELEASE_GROUP, ALBUM);
         let listed = musicbrainz.album_releases(&album, 0, ask).await.unwrap();
         assert_eq!(listed.unwrap().count, 31);
@@ -561,7 +609,10 @@ mod tests {
         let fake = FakeMusicBrainz::start();
         let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let ask = Priority::Interactive;
-        musicbrainz.search_releases("", " ", ask).await.unwrap_err();
+        musicbrainz
+            .search_releases("", " ", 0, ask)
+            .await
+            .unwrap_err();
         for (scheme, value) in [(RELEASE, ALBUM), (RELEASE_GROUP, "../x?y=1")] {
             let album = ExternalId::new(scheme, value);
             assert!(!musicbrainz.takes_album(&album));

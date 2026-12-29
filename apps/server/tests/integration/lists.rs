@@ -31,7 +31,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::support::{
-    Running, Scratch, Via, bounded, invent as run_invent, on_both_transports, terminate,
+    Running, Scratch, Via, bounded, invent as run_invent, looked_for_joins, on_both_transports,
+    terminate,
 };
 
 fn scratch() -> Scratch {
@@ -560,6 +561,7 @@ async fn a_filter_by_artist_gives_their_records(via: Via) {
 
 async fn write_notifies_library_subscribers_with_catalog_revision(via: Via) {
     let running = start(30).await;
+    looked_for_joins(&running.data_dir()).await;
     let mut client = running.greeted(via).await;
     client.subscribe(&[Topic::Library]).await.unwrap();
     let before = client
@@ -580,13 +582,14 @@ async fn write_notifies_library_subscribers_with_catalog_revision(via: Via) {
             | Event::Playback(_)
             | Event::Progress(_)
             | Event::Players
-            | Event::Lookups
+            | Event::Providers
             | Event::Devices(_)
             | Event::Queue(_)
             | Event::Unrecognized => {}
         }
     }
     assert_eq!(library.len(), 1);
+    looked_for_joins(&running.data_dir()).await;
     // Churning tags changes what is shown, and nothing else.
     assert_eq!(
         library[0].changed,
@@ -598,7 +601,8 @@ async fn write_notifies_library_subscribers_with_catalog_revision(via: Via) {
         .unwrap();
     assert!(after.catalog_revision > before.catalog_revision);
     assert_eq!(library[0].catalog_revision, after.catalog_revision);
-    assert_eq!(library[0].library_revision, after.library_revision);
+    // The one revision since is the note that nothing is to be joined for it.
+    assert_eq!(library[0].library_revision + 1, after.library_revision);
 
     let album_page = client
         .call::<AlbumsGet>(&AlbumGetParams {

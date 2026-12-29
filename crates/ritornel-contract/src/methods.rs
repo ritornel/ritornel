@@ -761,16 +761,6 @@ methods! {
     SourcesSetWatching: "sources.setWatching", Command, needs: [FoldersManage],
     WatchingParams => WatchingSet, on_satellite: Refused(Folders);
 
-    /// `library.settings`: the library's settings, each with what gave it.
-    /// A satellite answers with its hub's.
-    LibrarySettingsCall: "library.settings", Query, needs: [LibraryRead],
-    NoParams => LibrarySettings, on_satellite: Forward;
-
-    /// `library.setSettings`: changes the library's settings, and keeps
-    /// them with it. A satellite's call is its hub's to answer.
-    LibrarySetSettings: "library.setSettings", Command, needs: [LibraryWrite],
-    SetLibrarySettingsParams => LibrarySettingsSet, on_satellite: Forward;
-
     /// Sets or clears the library's own value for fields of a release's,
     /// recording's or track's metadata, which wins over its files' tags.
     LibraryEditMetadata: "library.editMetadata", Command, needs: [LibraryWrite],
@@ -889,8 +879,8 @@ methods! {
     /// `curation.lookup`: asks MusicBrainz about the discs of one album,
     /// a release or a folder, and keeps each reply. A disc with a reply is
     /// not asked about again unless `again` says to. It is refused as
-    /// `unavailable` with the reason `lookups_off` until
-    /// `library.setSettings` allows it, and as `unsupported` with the reason
+    /// `unavailable` with the reason `lookups_off` while `providers.list` has
+    /// MusicBrainz or all providers off, and as `unsupported` with the reason
     /// `not_built` on a server built without MusicBrainz.
     CurationLookup: "curation.lookup", Command, needs: [LibraryWrite],
     LookupParams => LookupDone, on_satellite: Forward, capability: CurationLookup;
@@ -909,8 +899,9 @@ methods! {
     CurationPreview: "curation.preview", Query, needs: [LibraryRead],
     PreviewParams => PreviewShown, on_satellite: Forward;
 
-    /// Answers curation proposals: confirms, declines, keeps releases apart,
-    /// or undoes earlier answers.
+    /// Answers curation proposals: confirms or declines. It also keeps two
+    /// releases or two artists apart, merges two, splits a joined multi-disc
+    /// release, and undoes earlier answers.
     CurationApply: "curation.apply", Command, needs: [LibraryWrite],
     CurationApplyParams => Answered, on_satellite: Forward;
 
@@ -983,10 +974,34 @@ methods! {
     ArtworkUndo: "artwork.undo", Command, needs: [LibraryWrite],
     ArtworkUndoParams => Receipt, on_satellite: Forward, since: 23;
 
-    /// `lookups.status`: how far the hub's online lookups are, which services
-    /// it asks, and what is in the way of any. It starts no lookup.
-    LookupsStatusCall: "lookups.status", Query, needs: [LibraryRead],
-    NoParams => LookupsStatus, on_satellite: Forward, since: 22;
+    /// `providers.list`: the services that the hub asks for what the library
+    /// lacks, how each is set, and what is in the way of any. It asks nobody.
+    ProvidersListCall: "providers.list", Query, needs: [LibraryRead],
+    NoParams => ProviderList, on_satellite: Forward;
+
+    /// `providers.set`: changes how providers are asked, from now on and after a
+    /// restart. What a flag, the environment or `config.toml` sets is refused as
+    /// `conflict` with the reason `set_elsewhere`. A credential is kept in a file
+    /// that only the server's owner can read, and is never given back.
+    ProvidersSetCall: "providers.set", Command, needs: [ServicesConnect],
+    SetProvidersParams => ProvidersSet, on_satellite: Forward;
+
+    /// `library.coverage`: for how much of the library the hub has what it looks
+    /// for. It asks nobody.
+    LibraryCoverage: "library.coverage", Query, needs: [LibraryRead],
+    CoverageParams => Coverage, on_satellite: Forward;
+
+    /// `library.coverageSubjects`: the releases or artists behind one count of
+    /// `library.coverage`, a page at a time. It asks nobody, and has nothing asked
+    /// sooner.
+    LibraryCoverageSubjects: "library.coverageSubjects", Query, needs: [LibraryRead],
+    CoverageSubjectsParams => CoverageSubjects, on_satellite: Forward;
+
+    /// `focus`: what this session has on screen, which is asked about before
+    /// anything that nobody waits for. It holds until the session says something
+    /// else or closes, and is stored nowhere.
+    Focus: "focus", Session, needs: [LibraryRead],
+    FocusParams => Acknowledged, on_satellite: Forward;
 
     /// `ops.db`: read-only summary of `server.db` and (on a hub)
     /// `library.db`—file/WAL sizes, migration checksums, tables grouped by

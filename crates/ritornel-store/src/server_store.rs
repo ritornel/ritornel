@@ -170,10 +170,10 @@ sql_row! {
 #[derive(Debug)]
 pub struct ServerStore {
     location: Location,
-    writer: Writer,
-    pauses: Pauses,
+    pub(crate) writer: Writer,
+    pub(crate) pauses: Pauses,
     reader: Reader,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
     migrated: Migrated,
     /// Active jobs asked to stop during this run, updated after
@@ -680,18 +680,8 @@ impl ServerStore {
         })
     }
 
-    /// With no provider, pause or resume all providers, including later connections.
-    pub fn pause_provider(&self, provider: Option<&str>, paused: bool) -> Result<(), Error> {
-        self.pauses.set(&self.writer, provider, paused)
-    }
-
     pub fn provider_pauses(&self) -> Pauses {
         self.pauses.clone()
-    }
-
-    /// A new ID, for what this server makes.
-    pub fn fresh_id(&self) -> Result<Id, Error> {
-        self.new_id()
     }
 
     /// Generates a new UUIDv7 using this store's clock and entropy source.

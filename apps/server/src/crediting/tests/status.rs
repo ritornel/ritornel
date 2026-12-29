@@ -1,39 +1,37 @@
-//! What `lookups.status` says of the credits while they are fetched.
+//! What `library.coverage` and `providers.list` say of the credits while they are fetched.
 
-use ritornel_contract::{LookupToken, Topic};
+use std::collections::BTreeSet;
+
+use ritornel_contract::{CredentialState, ProviderCapability, Topic};
 
 use super::*;
 
-fn status(rig: &Rig) -> Value {
-    rig.call("lookups.status", json!({}))
-}
-
 fn service(rig: &Rig, key: &str) -> Value {
-    let services = status(rig)["services"].as_array().unwrap().clone();
-    services.into_iter().find(|of| of["key"] == key).unwrap()
+    let list = rig.call("providers.list", json!({}));
+    let providers = list["providers"].as_array().unwrap().iter();
+    providers
+        .clone()
+        .find(|of| of["key"] == key)
+        .unwrap()
+        .clone()
 }
 
-/// How many albums each service is still to be asked about.
+/// How many releases each provider is still to be asked about.
 fn outstanding(rig: &Rig) -> [u64; 2] {
-    let services = status(rig)["credits"]["services"].clone();
-    [0, 1].map(|nth: usize| services[nth]["outstanding"].as_u64().unwrap())
+    let providers = rig.coverage()["providers"].clone();
+    [0, 1].map(|nth: usize| providers[nth]["outstanding"].as_u64().unwrap())
 }
 
-/// How many albums each service is how far with, as `fetched 1, waiting 2`.
+/// How many releases each provider is how far with, as `fetched 1, waiting 2`.
 fn states(rig: &Rig) -> [String; 2] {
-    let credits = status(rig)["credits"].clone();
+    let coverage = rig.coverage();
     [0, 1].map(|nth: usize| {
-        let states = credits["services"][nth]["states"].as_array().unwrap();
-        let counts = states.iter().map(|of| of["count"].as_u64().unwrap());
-        assert_eq!(counts.sum::<u64>(), credits["albums"], "{credits}");
-        let states = states.iter();
-        let states = states.map(|of| format!("{} {}", of["state"].as_str().unwrap(), of["count"]));
-        states.collect::<Vec<_>>().join(", ")
+        let provider = &coverage["providers"][nth];
+        let counts = provider["states"].as_array().unwrap().iter();
+        let counts = counts.map(|of| of["count"].as_u64().unwrap());
+        assert_eq!(counts.sum::<u64>(), coverage["total"], "{coverage}");
+        crate::testing::states(provider)
     })
-}
-
-fn activity(rig: &Rig) -> Value {
-    status(rig)["credits"]["activity"].clone()
 }
 
 /// The topics of the events that were sent since this was last asked.
@@ -54,7 +52,7 @@ async fn onboarding(albums: u32, with: With) -> Rig {
     rig.settled(albums as usize).await;
     rig.crash(with).await;
     rig.tamper("DELETE FROM credit_document; DELETE FROM credit_album");
-    rig.session.subscribe(&[Topic::Library, Topic::Lookups]);
+    rig.session.subscribe(&[Topic::Library, Topic::Providers]);
     rig
 }
 
@@ -62,26 +60,26 @@ async fn onboarding(albums: u32, with: With) -> Rig {
 async fn counts_move_with_each_album() {
     let mut rig = onboarding(2, With::NoToken).await;
     assert_eq!(outstanding(&rig), [2, 0]);
-    assert_eq!(states(&rig), ["waiting 2", "no_token 2"]);
+    assert_eq!(states(&rig), ["waiting 2", "no_credential 2"]);
     let second = rig.read().albums[1].to.value.clone();
     let asked = rig.asked().len();
     let held = rig.musicbrainz.hold(&second);
     rig.start();
     until("asked about the second", || rig.asked().len() == asked + 2).await;
     assert_eq!(outstanding(&rig), [1, 0]);
-    assert_eq!(states(&rig), ["fetched 1, waiting 1", "no_token 2"]);
-    assert_eq!(activity(&rig), json!({"state": "running"}));
+    assert_eq!(states(&rig), ["fetched 1, waiting 1", "no_credential 2"]);
+    let active = service(&rig, "musicbrainz")["active"].clone();
+    assert_eq!(active[0]["priority"], "background");
     // The library's own event waits half a minute.
     until("told", || {
         let told = told(&rig);
         assert!(!told.contains(&"library".to_owned()));
-        told.contains(&"lookups".to_owned())
+        told.contains(&"providers".to_owned())
     })
     .await;
     drop(held);
     rig.settled(2).await;
     assert_eq!(outstanding(&rig), [0, 0]);
-    until("idle", || activity(&rig) == json!({"state": "idle"})).await;
     rig.stop().await;
 }
 
@@ -123,7 +121,6 @@ async fn album_without_a_release_is_outstanding_for_neither() {
     rig.settled(1).await;
     assert_eq!(outstanding(&rig), [0, 0]);
     assert_eq!(states(&rig), ["absent 1", "blocked 1"]);
-    until("idle", || activity(&rig) == json!({"state": "idle"})).await;
     rig.stop().await;
 }
 
@@ -140,25 +137,25 @@ async fn fetched_album_may_be_outstanding() {
 }
 
 #[tokio::test]
-async fn every_service_is_named_whether_it_is_asked_or_not() {
+async fn every_provider_is_named_whether_it_is_asked_or_not() {
     let mut rig = onboarding(1, With::NoLookups).await;
-    for (with, told, state) in [
-        (With::NoLookups, ["lookups_off 1", "lookups_off 1"], "off"),
-        (With::NoMusicBrainz, ["lookups_off 1", "blocked 1"], "idle"),
-        (With::NoDiscogs, ["waiting 1", "lookups_off 1"], "idle"),
-        (With::NoToken, ["waiting 1", "no_token 1"], "idle"),
+    for (with, told, of_both) in [
+        (With::NoLookups, ["off 1", "off 1"], "off 1"),
+        (With::NoMusicBrainz, ["off 1", "blocked 1"], "blocked 1"),
+        (With::NoDiscogs, ["waiting 1", "off 1"], "waiting 1"),
+        (With::NoToken, ["waiting 1", "no_credential 1"], "waiting 1"),
     ] {
         rig.crash(with).await;
         assert_eq!(states(&rig), told);
+        assert_eq!(crate::testing::states(&rig.coverage()), of_both);
         let expected = u64::from(told[0] == "waiting 1");
         assert_eq!(outstanding(&rig), [expected, 0], "{told:?}");
-        assert_eq!(activity(&rig), json!({ "state": state }));
-        let status = status(&rig);
-        assert_eq!(status["enabled"]["value"], with != With::NoLookups);
-        assert_eq!(service(&rig, "musicbrainz").get("token"), None);
+        let list = rig.call("providers.list", json!({}));
+        assert_eq!(list["enabled"]["value"], with != With::NoLookups);
+        assert_eq!(service(&rig, "musicbrainz").get("credential"), None);
         // It is said whether the switches use it or not.
-        let token = if with == With::NoToken { "none" } else { "set" };
-        assert_eq!(service(&rig, "discogs")["token"], token);
+        let state = if with == With::NoToken { "none" } else { "set" };
+        assert_eq!(service(&rig, "discogs")["credential"]["state"], state);
     }
 }
 
@@ -190,19 +187,40 @@ async fn stage_is_off_when_nobody_is_left_to_ask() {
         };
         let asked = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let source = services_over(asked, policy(""));
-        let providers = Providers::lookups(
+        let providers = Providers::of(
             &run,
             run.lookups.enabled,
             Some(source),
             &run.artwork.policies().unwrap(),
         );
-        assert_eq!(
-            providers.credits.unwrap().is_off(),
-            is_off,
-            "{:?}",
-            run.lookups
-        );
+        let why = providers.why_nobody(&ProviderCapability::Credits, &BTreeSet::new());
+        assert_eq!(why.is_some(), is_off, "{:?}", run.lookups);
     }
+}
+
+/// An album that is still to be matched says of each provider what one that is matched
+/// says: why it is not asked, before that it waits.
+#[tokio::test]
+async fn album_without_a_match_says_what_is_in_the_way() {
+    let rig = Rig::new(1, With::NoToken);
+    assert_eq!(states(&rig), ["waiting 1", "no_credential 1"]);
+    assert_eq!(outstanding(&rig), [1, 0]);
+    crate::testing::pause(&rig.core, Some("musicbrainz"), true);
+    assert_eq!(states(&rig), ["paused 1", "no_credential 1"]);
+    assert_eq!(outstanding(&rig), [1, 0]);
+
+    let rig = Rig::new(1, With::Token);
+    assert_eq!(states(&rig), ["waiting 1", "waiting 1"]);
+    lock(&rig.core.reconciler().availability)
+        .denied
+        .insert("discogs");
+    assert_eq!(states(&rig), ["waiting 1", "credential_refused 1"]);
+    assert_eq!(outstanding(&rig), [1, 0]);
+
+    let rig = Rig::new(1, With::NoDiscogs);
+    assert_eq!(states(&rig), ["waiting 1", "off 1"]);
+    let rig = Rig::new(1, With::NoLookups);
+    assert_eq!(states(&rig), ["off 1", "off 1"]);
 }
 
 #[tokio::test]
@@ -211,8 +229,8 @@ async fn unusable_token_is_not_a_missing_one() {
         token_is_unusable,
         ..DiscogsRun::default()
     };
-    assert_eq!(run(true).token_state(), LookupToken::Unusable);
-    assert_eq!(run(false).token_state(), LookupToken::None);
+    assert_eq!(run(true).credential_state(), CredentialState::Unusable);
+    assert_eq!(run(false).credential_state(), CredentialState::None);
 }
 
 /// The call changes nothing that the reconciler goes by, with something to ask.
@@ -223,13 +241,16 @@ async fn call_wakes_and_asks_nobody() {
     let all = || {
         let wakes = rig.core.reconciler().woken().borrow().clone();
         let known = lock(&crediting.known).answers.is_some();
-        let looked_at = lock(&crediting.looked_at).clone();
+        let in_view = lock(&crediting.in_view).clone();
         let asked = (rig.asked().len(), rig.asked_discogs().len());
-        (wakes, known, looked_at, asked)
+        (wakes, known, in_view, asked)
     };
     let before = all();
     for _ in 0..3 {
         assert_eq!(outstanding(&rig), [2, 2]);
+        let of = json!({"measure": "credits", "state": "waiting"});
+        let subjects = rig.call("library.coverageSubjects", of)["subjects"].clone();
+        assert_eq!(subjects.as_array().unwrap().len(), 2);
     }
     assert_eq!(all(), before);
     assert_eq!(told(&rig), [""; 0]);
@@ -252,7 +273,6 @@ async fn time_to_tell_is_not_told_as_a_wait() {
     let plan = rig.plan();
     assert!(plan.looks_at.is_some());
     assert_eq!(plan.asks_at, None);
-    until("idle", || activity(&rig) == json!({"state": "idle"})).await;
     rig.stop().await;
 }
 
@@ -262,9 +282,8 @@ async fn failed_album_waits_an_hour() {
     rig.discogs.refuse(edition(1, 3), 400, &[]);
     rig.start();
     rig.settled(1).await;
-    until("waiting", || activity(&rig)["state"] == "waiting").await;
     let now = ritornel_engine::Clock::now_ms(&SystemClock);
-    let wait = activity(&rig)["nextAtMs"].as_i64().unwrap() - now;
+    let wait = rig.coverage()["earliestRetryAtMs"].as_i64().unwrap() - now;
     assert!((3_400_000..=3_600_000).contains(&wait), "{wait}");
     assert_eq!(states(&rig), ["fetched 1", "failed 1"]);
     assert_eq!(outstanding(&rig), [0, 1]);
@@ -273,7 +292,7 @@ async fn failed_album_waits_an_hour() {
 
 /// The rest that it had before is over, and is not told once more.
 #[tokio::test]
-async fn refused_token_is_told_at_once() {
+async fn refused_token_is_told() {
     let mut rig = onboarding(1, With::Token).await;
     rig.discogs.refuse(edition(1, 1), 401, &[]);
     let rested = Instant::now();
@@ -284,20 +303,17 @@ async fn refused_token_is_told_at_once() {
     let core = Arc::clone(&rig.core);
     let running = tokio::spawn(async move { fetch_all(&core).await });
     until("asked", || rig.asked_discogs().len() == 1).await;
-    assert_eq!(service(&rig, "discogs")["token"], "set");
-    told(&rig);
+    assert_eq!(service(&rig, "discogs")["credential"]["state"], "set");
+    rig.core.provider_hints().take_owed();
     drop(held);
     running.await.unwrap();
-    let mut told_of = told(&rig);
-    told_of.retain(|topic| topic == "lookups");
-    assert_eq!(told_of, ["lookups"]);
-    assert_eq!(rig.core.lookup_hints().rests(), 0);
-    assert_eq!(service(&rig, "discogs")["token"], "refused");
-    assert_eq!(states(&rig), ["fetched 1", "token_refused 1"]);
+    assert!(rig.core.provider_hints().take_owed());
+    assert_eq!(rig.core.provider_hints().rests(), 0);
+    assert_eq!(service(&rig, "discogs")["credential"]["state"], "refused");
+    assert_eq!(states(&rig), ["fetched 1", "credential_refused 1"]);
     assert_eq!(outstanding(&rig), [0, 1]);
     rig.start();
     rig.settled(1).await;
-    until("idle", || activity(&rig) == json!({"state": "idle"})).await;
     rig.stop().await;
 }
 
@@ -309,7 +325,11 @@ async fn rest_is_told_as_it_starts_and_ends() {
     for n in 1..=5 {
         rig.musicbrainz.refuse(&release_id(n), 400);
     }
-    let resting = |rig: &Rig| service(rig, "musicbrainz").get("resting").cloned();
+    let resting = |rig: &Rig| {
+        let waits = service(rig, "musicbrainz")["waits"].clone();
+        let wait = waits.get(0).cloned();
+        wait.inspect(|wait| assert_eq!(wait["cause"], "hub"))
+    };
     let asked = rig.asked().len();
     let last = rig.read().albums[4].to.value.clone();
     let held = rig.musicbrainz.hold(&last);
@@ -317,12 +337,10 @@ async fn rest_is_told_as_it_starts_and_ends() {
     let running = tokio::spawn(async move { fetch_all(&core).await });
     until("asked about the last", || rig.asked().len() == asked + 5).await;
     assert_eq!(resting(&rig), None);
-    told(&rig);
+    rig.core.provider_hints().take_owed();
     drop(held);
     running.await.unwrap();
-    let mut told_of = told(&rig);
-    told_of.retain(|topic| topic == "lookups");
-    assert_eq!(told_of, ["lookups"]);
+    assert!(rig.core.provider_hints().take_owed());
 
     let worker = Worker::start(
         Arc::clone(&rig.core),
@@ -331,22 +349,22 @@ async fn rest_is_told_as_it_starts_and_ends() {
     );
     let tasks = vec![
         tokio::spawn(crate::reconciler::run(Arc::clone(&rig.core), policy(""))),
-        tokio::spawn(crate::lookup_hints::run(Arc::clone(&rig.core))),
+        tokio::spawn(crate::provider_hints::run(Arc::clone(&rig.core))),
     ];
     rig.running = Some((worker.unwrap(), tasks));
     let now = ritornel_engine::Clock::now_ms(&SystemClock);
     let rest = resting(&rig).unwrap()["endsAtMs"].as_i64().unwrap() - now;
     assert!((3_400_000..=3_600_000).contains(&rest), "{rest}");
-    until("waiting", || activity(&rig)["state"] == "waiting").await;
+    rig.settled(5).await;
 
     rig.tamper("DELETE FROM release_identification");
     rig.wake();
-    until("idle", || activity(&rig) == json!({"state": "idle"})).await;
     rig.pass_time(Duration::from_secs(60)).await;
     told(&rig);
     assert!(resting(&rig).is_some());
     rig.pass_time(HOUR).await;
-    assert_eq!(told(&rig), ["lookups"]);
+    until("told the rest ended", || rig.session.unsent() > 0).await;
+    assert_eq!(told(&rig), ["providers"]);
     assert_eq!(resting(&rig), None);
     rig.stop().await;
 }
@@ -356,18 +374,18 @@ async fn rest_is_told_as_it_starts_and_ends() {
 #[tokio::test]
 async fn album_that_is_put_off_is_not_told() {
     let rig = onboarding(1, With::NoToken).await;
-    let services = rig.core.services.providers.credits.clone().unwrap();
+    let services = rig.core.providers().credits.clone().unwrap();
     let source = Arc::clone(&services.sources[0]);
     let album = rig.read().albums.remove(0);
     let is_told = async || {
-        rig.core.lookup_hints().sent();
+        rig.core.provider_hints().take_owed();
         let mut fetching = Fetching {
             wakes: rig.core.reconciler().woken(),
             core: &rig.core,
             services: services.clone(),
         };
         fetching.fetch(&*source, &album).await.unwrap();
-        rig.core.lookup_hints().is_owed()
+        rig.core.provider_hints().take_owed()
     };
     let rest = |until| {
         let key = key_of(&*source);

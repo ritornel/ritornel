@@ -392,7 +392,9 @@ pub(crate) fn gated_hub(
             kind: ClientKind::Desktop,
             version: "0.2.0".to_owned(),
             contract_version: CONTRACT_VERSION,
-            min_contract_version: MIN_CONTRACT_VERSION,
+            // As low as any hub the tests make up: what an app does where a
+            // hub lacks a call has to hold whatever the floor is now.
+            min_contract_version: 18,
         }));
         assert!(hello.is_ok(), "test hello failed: {hello:?}");
     }
@@ -448,7 +450,7 @@ pub(crate) fn descriptor_with_contract(
             role,
             revision: 1,
             contract_version: server_version,
-            min_contract_version: MIN_CONTRACT_VERSION,
+            min_contract_version: MIN_CONTRACT_VERSION.min(server_version),
             capabilities: Vec::new(),
             limits: Limits {
                 max_message_bytes: 1_048_576,
@@ -463,7 +465,7 @@ pub(crate) fn descriptor_with_contract(
         token_role: None,
         hub_permissions: (role == ServerRole::Satellite).then(|| vec![Permission::LibraryRead]),
         hub_contract_version: hub_version,
-        hub_min_contract_version: hub_version.map(|_| MIN_CONTRACT_VERSION),
+        hub_min_contract_version: hub_version.map(|of| MIN_CONTRACT_VERSION.min(of)),
         hub_capabilities: (role == ServerRole::Satellite).then(Vec::new),
     }
 }
@@ -4121,9 +4123,8 @@ fn finder_maps_canonical_ids_and_widens_empty_year_to_all_time(cx: &mut gpui::Te
 
     events.lock().unwrap().clear();
     let chosen_artist_sub = chosen_artist.subject.clone();
-    page.update(cx, |p, cx| {
-        p.choose_what(HistoryWhat::Subject(Arc::new(chosen_artist)), true, cx);
-    });
+    // Enter picks the first of the two.
+    page.update_in(cx, |p, window, cx| p.finder_enter(window, cx));
     wait_for(cx, "lifetime span stored before empty year settles", |cx| {
         page.read_with(cx, |p, _| p.find_subject_span(&chosen_artist_sub).is_some())
     });

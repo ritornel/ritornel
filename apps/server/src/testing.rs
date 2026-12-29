@@ -56,6 +56,40 @@ pub(crate) fn create_library(core: &Core) -> Arc<LibraryStore> {
         .unwrap()
 }
 
+/// What `library.coverage` says of one measure.
+#[cfg(feature = "musicbrainz")]
+pub(crate) fn measure(coverage: &serde_json::Value, name: &str) -> serde_json::Value {
+    let mut measures = coverage["measures"].as_array().unwrap().iter();
+    let measure = measures.find(|of| of["measure"] == name).unwrap().clone();
+    let counts = measure["states"].as_array().unwrap().iter();
+    let counted: u64 = counts.map(|of| of["count"].as_u64().unwrap()).sum();
+    assert_eq!(measure["total"], counted, "{measure}");
+    measure
+}
+
+/// How many are in each state of a measure or of a provider, as `fetched 1, waiting 2`.
+#[cfg(feature = "musicbrainz")]
+pub(crate) fn states(of: &serde_json::Value) -> String {
+    let states = of["states"].as_array().unwrap().iter();
+    let states = states.map(|of| format!("{} {}", of["state"].as_str().unwrap(), of["count"]));
+    states.collect::<Vec<_>>().join(", ")
+}
+
+/// Pauses a provider or with none all of them, or lets them go on.
+#[cfg(feature = "musicbrainz")]
+pub(crate) fn pause(core: &Core, provider: Option<&str>, on: bool) {
+    let command = ritornel_engine::Command {
+        id: ritornel_engine::new_id(core.clock_ms(), &OsEntropy).unwrap(),
+        fingerprint: ritornel_engine::Fingerprint::of("test", &[]),
+    };
+    let pauses = vec![(provider.map(str::to_owned), on)];
+    let set = |stores: &crate::dispatch::Stores| {
+        let server = stores.server();
+        server.set_providers(command, "test", Default::default(), pauses)
+    };
+    core.with_stores(set).unwrap().unwrap();
+}
+
 /// Gives the core a player on the null output, which opens nothing
 /// until a track is played.
 pub(crate) fn with_player(core: &Core) {
@@ -143,6 +177,36 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Refuses the next `update`, such as `UPDATE OF state ON job`, once, as a full disk would,
+/// and counts how often it is tried.
+pub(crate) fn refuse_once(
+    connection: &rusqlite::Connection,
+    update: &str,
+) -> rusqlite::Result<Arc<std::sync::atomic::AtomicU32>> {
+    let tries = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let count = Arc::clone(&tries);
+    let flags = rusqlite::functions::FunctionFlags::SQLITE_UTF8;
+    connection.create_scalar_function("is_first_try", 0, flags, move |_| {
+        Ok(count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+    })?;
+    connection.execute_batch(&format!(
+        "CREATE TEMP TRIGGER refuse_once BEFORE {update} WHEN is_first_try()
+         BEGIN SELECT RAISE(ABORT, 'refused once'); END"
+    ))?;
+    Ok(tries)
+}
+
+/// Refuses the next end of a job once.
+pub(crate) fn refuse_job_end(core: &Core) -> Arc<std::sync::atomic::AtomicU32> {
+    core.with_stores(|stores| {
+        stores.server().transact(|transaction, _, _| {
+            Ok(refuse_once(transaction, "UPDATE OF finished_at_ms ON job")?)
+        })
+    })
+    .unwrap()
+    .unwrap()
 }
 
 /// An environment that holds exactly `variables`.

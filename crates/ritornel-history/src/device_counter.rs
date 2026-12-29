@@ -11,6 +11,7 @@ use std::num::NonZeroU16;
 use ritornel_domain::history::PlayRule;
 use ritornel_store::{InvalidationSet, SelectSpec, WriteScope};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 use crate::library_store::Write;
 use crate::{Error, Id, WriteRequest};
@@ -56,7 +57,7 @@ pub struct DeviceCounterRead<'a> {
 }
 
 /// What taking in a counter read brought into the library.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCounterIngested {
     /// Undated play observations created from play-count deltas.
     pub plays: u64,
@@ -423,6 +424,7 @@ struct ChangedEntry<'a> {
     live: LiveObject,
 }
 
+#[derive(Default)]
 struct Observed<'a> {
     endpoint: Option<i64>,
     live_ids: Vec<i64>,
@@ -568,16 +570,9 @@ impl ToIngest {
         }
         let live_ids: Vec<i64> = live_entries.iter().map(|(_, _, _, live)| live.id).collect();
         let endpoint = match target.endpoint {
-            Some(endpoint) => Some(endpoint),
-            None if live_entries.is_empty() => None,
-            None => Some(ensure_counter_endpoint(write, target.row, &target.name)?),
-        };
-        let Some(endpoint) = endpoint else {
-            return Ok(Observed {
-                endpoint: None,
-                live_ids,
-                changed: Vec::new(),
-            });
+            Some(endpoint) => endpoint,
+            None if live_entries.is_empty() => return Ok(Observed::default()),
+            None => ensure_counter_endpoint(write, target.row, &target.name)?,
         };
         let mut changed = Vec::new();
         let mut covered = BTreeMap::<i64, BTreeSet<i64>>::new();
@@ -1014,21 +1009,9 @@ impl crate::History<'_> {
             }
             .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
             .search_when_marked(),
-            move |write| {
-                let done = to_ingest.store(write)?;
-                Ok(serde_json::to_string(&(
-                    done.plays,
-                    done.loves,
-                    done.implausible_deltas,
-                ))?)
-            },
+            move |write| Ok(serde_json::to_string(&to_ingest.store(write)?)?),
         )?;
-        let (plays, loves, implausible_deltas) = serde_json::from_str(&written.result_json)?;
-        Ok(DeviceCounterIngested {
-            plays,
-            loves,
-            implausible_deltas,
-        })
+        Ok(serde_json::from_str(&written.result_json)?)
     }
 
     /// Returns the most recent `(play_count, rating)` recorded for the live

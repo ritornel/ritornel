@@ -186,6 +186,7 @@ impl MatchRow {
             reason: None,
             matched: None,
             tied: Vec::new(),
+            near: None,
             decided_at_ms: unsigned(last.max().unwrap_or_default()),
             choice_decision_id: None,
             dormant_choices,
@@ -200,8 +201,26 @@ impl MatchRow {
         } else if let Some((found, at_ms)) = &self.found {
             row.step.clone_from(&found.step);
             row.reason.clone_from(&found.reason);
-            row.matched = found.matched.as_ref().map(|of| matched(of.summary()));
-            row.tied = found.tied.iter().cloned().map(matched).collect();
+            row.matched = found.matched.as_ref().map(|of| {
+                let mut summary = of.summary();
+                if found.outcome == DecisionOutcome::Attached {
+                    summary.country = None;
+                    summary.formats.clear();
+                }
+                matched(summary)
+            });
+            row.tied = found
+                .tied
+                .iter()
+                .map(|of| matched(of.summary.clone()))
+                .collect();
+            row.near = found
+                .near
+                .as_ref()
+                .map(|of| ritornel_contract::RejectedRelease {
+                    candidate: matched(of.candidate.summary.clone()),
+                    delta: of.delta.clone(),
+                });
             row.decided_at_ms = unsigned(*at_ms);
         }
         Ok(row)
@@ -495,5 +514,9 @@ pub(crate) fn is_refused(found: &StoredDecision, on: &ByHand) -> bool {
         let mut ids = of.edition.iter().chain(&of.album);
         ids.any(|id| refused.contains(id))
     };
-    !refused.is_empty() && found.named().any(is_refused)
+    !refused.is_empty()
+        && found
+            .named()
+            .chain(found.near.iter().map(|n| n.candidate.summary.clone()))
+            .any(is_refused)
 }

@@ -368,35 +368,5 @@ fn query_param<'a>(request: &'a Request, wanted: &str) -> Option<&'a str> {
 /// Decodes `%XX` escapes in a query name or value for exposure scanning.
 /// Invalid `%` sequences are preserved literally.
 fn percent_decode(input: &str) -> Cow<'_, str> {
-    if !input.contains('%') {
-        return Cow::Borrowed(input);
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == b'%'
-            && let (Some(&hi), Some(&lo)) = (bytes.get(index + 1), bytes.get(index + 2))
-            && let (Some(hi), Some(lo)) = (hex_nibble(hi), hex_nibble(lo))
-        {
-            out.push((hi << 4) | lo);
-            index += 3;
-            continue;
-        }
-        out.push(byte);
-        index += 1;
-    }
-    match String::from_utf8(out) {
-        Ok(decoded) => Cow::Owned(decoded),
-        Err(err) => Cow::Owned(String::from_utf8_lossy(err.as_bytes()).into_owned()),
-    }
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    percent_encoding::percent_decode_str(input).decode_utf8_lossy()
 }

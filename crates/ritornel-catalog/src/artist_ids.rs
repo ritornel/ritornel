@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ritornel_domain::identify::{Identifier, is_placeholder_artist};
+pub use ritornel_domain::library::CreditedArtist;
 use ritornel_domain::normalize::normalize;
 use rusqlite::Connection;
 
@@ -24,19 +25,8 @@ pub struct ArtistReader {
     pub is_placeholder: fn(&str) -> bool,
     /// One entry per release artist, including those with no usable ID.
     pub read: fn(&str) -> Vec<CreditedArtist>,
-}
-
-/// An artist of a release as the source credits them.
-#[derive(Debug)]
-pub struct CreditedArtist {
-    /// The credited name.
-    pub name: String,
-    /// The artist's own name, where different.
-    pub own_name: Option<String>,
-    /// Whether the source or the ID marks this as a placeholder.
-    pub placeholder: bool,
-    /// Their MusicBrainz ID, if usable.
-    pub mbid: Option<String>,
+    /// The verified Discogs artist number stored inside an artist-links document.
+    pub read_discogs: fn(&str) -> Option<u64>,
 }
 
 fn identifier(value: String) -> Identifier {

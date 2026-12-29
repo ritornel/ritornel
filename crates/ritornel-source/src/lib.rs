@@ -50,14 +50,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-pub use albums::{AlbumReleases, AlbumSource, FoundRelease};
+pub use albums::{AlbumReleases, AlbumSource, FoundRelease, SearchPage};
 pub use credits::{
     Contributor, Credit, CreditDescription, CreditSource, Details, Edition, EditionSource,
     Evidence, ExternalId, Label, Picture, Pressing, Qualifier, ReleaseCredits, Role, Scope, Track,
     TrackKind, class, is_mbid,
 };
 pub use discs::{CloseReleases, DiscRelease, DiscSource, Medium, Toc};
-pub use pictures::{Download, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureSource};
+pub use pictures::{
+    Download, EmptyOffers, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureOffers,
+    PictureSource,
+};
 pub use subjects::{SubjectKind, SubjectLinks, SubjectSource, is_placeholder, is_wikidata_id};
 
 /// A boxed `Send` future returned by async plugin trait methods.

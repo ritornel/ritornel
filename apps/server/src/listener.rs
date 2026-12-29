@@ -563,14 +563,7 @@ async fn ticket(
         return (StatusCode::FORBIDDEN, "a page may not ask for a ticket\n").into_response();
     }
     match tickets.issue(auth.caller()) {
-        Ok(issued) => {
-            let mut response = json(&issued);
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-store"),
-            );
-            response
-        }
+        Ok(issued) => ([(header::CACHE_CONTROL, "no-store")], json(&issued)).into_response(),
         Err(failed) => {
             error!(error = %failed, "a ticket could not be made");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -741,14 +734,7 @@ async fn join(State(core): State<Arc<Core>>, transport: Transport, request: Requ
     // It writes both databases.
     let granted = tokio::task::spawn_blocking(move || core.grant_link(&asked)).await;
     match granted {
-        Ok(Ok(granted)) => {
-            let mut response = json(&granted);
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-store"),
-            );
-            response
-        }
+        Ok(Ok(granted)) => ([(header::CACHE_CONTROL, "no-store")], json(&granted)).into_response(),
         Ok(Err((status, why))) => (
             StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             why,

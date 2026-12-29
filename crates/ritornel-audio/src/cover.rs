@@ -40,7 +40,7 @@ pub fn decode(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
 }
 
 /// Scales `decoded` to fit `max_side` on its longer side without upscaling.
-pub fn scale_image<'a>(
+fn scale_image<'a>(
     decoded: Cow<'a, image::DynamicImage>,
     max_side: u32,
 ) -> Cow<'a, image::DynamicImage> {
