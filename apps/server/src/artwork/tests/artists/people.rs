@@ -377,6 +377,29 @@ async fn failure_is_waited_for() {
     rig.stop().await;
 }
 
+/// Their names have nothing in common, and MusicBrainz links the one to the other.
+#[tokio::test]
+async fn verified_link_makes_one_entry_of_two() {
+    let fakes = Fakes::start();
+    let printed = [("Drums", "72", "Tom Reed")];
+    fakes.credits(1, &[("performer", WREN, "Wren Calloway")], &printed);
+    fakes.knows(WREN, json!("Person"), None, Some(72));
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::started(1, fakes);
+    rig.settled().await;
+    // Nothing has asked about them yet.
+    let names = |credits: &Value| -> Vec<String> {
+        let credited = credited(credits).into_iter();
+        credited.map(|(name, _)| name.to_owned()).collect()
+    };
+    assert_eq!(names(&rig.credits(1)), ["Tom Reed", "Wren Calloway"]);
+    let credits = rig.read_through(1).await;
+    assert_eq!(credited(&credits), [("Wren Calloway", true)]);
+    let roles = &credits["sections"][0]["entries"][0]["roles"];
+    assert_eq!(roles[0]["text"], "Drums", "{roles}");
+    rig.stop().await;
+}
+
 #[tokio::test]
 async fn kind_of_subject_decides() {
     // What MusicBrainz says that they are, whether the picture has a face, and whether

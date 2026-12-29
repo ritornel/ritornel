@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::{Basis, Identifier, Role};
+use super::super::{Basis, Identifier, Role, STUDIO};
 use super::EntryRole;
 use super::company::is_company_role;
 use super::words::{Kind, Mark, Marks, Rank, Terms, Words};
@@ -25,6 +25,8 @@ pub(super) struct Behind<'a> {
     pub(super) class: &'a str,
     /// The tracks that they are credited on.
     pub(super) tracks: &'a Tracks,
+    /// Those that the editions have them on.
+    pub(super) printed: &'a Tracks,
     /// What credited them.
     pub(super) basis: Basis,
     /// What each edition says that credited them, if editions did.
@@ -43,12 +45,13 @@ impl Behind<'_> {
     }
 
     /// The releases that these labels are from. The evidence of recordings counts
-    /// where it credited them, or named what the editions left open.
+    /// where it alone credited them, named a role, or has them on more tracks.
     pub(super) fn releases(&self, labels: &[Label]) -> impl Iterator<Item = Identifier> {
         let named = labels
             .iter()
             .any(|of| of.role.basis.contains(&Basis::Recordings));
-        let is_recorded = self.basis == Basis::Recordings || named;
+        let is_wider = self.tracks != self.printed;
+        let is_recorded = self.basis == Basis::Recordings || named || is_wider;
         let recordings = self.recordings.iter().filter(move |_| is_recorded);
         let saying = self.editions.iter().chain(recordings);
         let saying = saying.filter(|said| !said.roles.is_empty());
@@ -101,12 +104,14 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
             standing.insert((task.clone(), marks), tracks);
         }
     }
-    limit(&mut standing, behind.tracks);
+    limit(&mut standing, behind.printed);
     let recorded = behind.recordings.as_ref();
     let recorded = recorded.map(|said| sheet(said, behind.class, words));
     let by_recordings = behind.basis == Basis::Recordings;
     let mut found = Standing::new();
-    if !standing.keys().any(|(task, _)| names(task)) {
+    // Work on one edition is for the editions to name, where they do.
+    let is_studio = STUDIO.contains(&behind.class);
+    if is_studio || !standing.keys().any(|(task, _)| names(task)) {
         for (task, said) in recorded.iter().flatten() {
             if by_recordings || names(task) {
                 for (marks, tracks, _) in said {

@@ -9,7 +9,7 @@ use ritornel_contract::{
     AlbumCredits, AlbumGetParams, AlbumRef, CreditPage, CreditProvider, Event,
     IdentificationOutcome, LibraryChange, LibraryEvent, RpcError, TrackId,
 };
-use ritornel_engine::artist_links::may_have_portrait;
+use ritornel_engine::artist_links::{may_have_portrait, verified_in};
 use ritornel_engine::artwork::PersonId;
 use ritornel_engine::credit_page::{
     Counted, CreditEvidence, MatchEvidence, Page, PersonPortraits, Words, fill, links_in, people_on,
@@ -96,7 +96,9 @@ impl Core {
             let titles: Vec<&str> = titles
                 .map(|(_, title)| title.as_deref().unwrap_or_default())
                 .collect();
-            let page = counted.page(&titles, words());
+            let artists: Vec<&str> = counted.artists().into_iter().collect();
+            let verified = verified_in(&at.artist_links(&artists)?);
+            let page = counted.page(&titles, &verified, words());
             // Every page counts until it is known which entries fit.
             let portraits = at.portraits(&people_on(&page), may_have_portrait)?;
             let read = Read {

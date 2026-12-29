@@ -156,7 +156,7 @@ An entry of `albums.credits` has a portrait where one is known. It is found, cro
 
 **By which ID.** The MusicBrainz ID where there is one, and else the Discogs ID of the credit (`PersonId`). It is the subject's key, with its scheme. Such a key names no row of the library, so albums share the portrait, and an artist of the library with the same MusicBrainz ID has rows of their own.
 
-**A pair by name is not followed.** The page may join an entry from MusicBrainz with one from Discogs because they have one name. That holds for the one album and proves nothing (["People" in `docs/internals/album-credits.md`](album-credits.md#people)), while a portrait is kept for every album. So Discogs is then asked by the ID that MusicBrainz links to, and not by the one on the page.
+**A pair by name is not followed.** The page may join an entry from MusicBrainz with one from Discogs because they have one name. That holds for the one album and proves nothing (["People" in `docs/internals/album-credits.md`](album-credits.md#people)), while a portrait is kept for every album. So Discogs is then asked by the ID that MusicBrainz links to, and not by the one on the page. What MusicBrainz says of somebody here, their link and whether they are a group, is also what the page goes by the next time that it is read.
 
 **The order** is Wikimedia Commons, Discogs and TheAudioDB (["Which picture of an artist comes first" in `docs/internals/plugins.md`](plugins.md#which-picture-of-an-artist-comes-first)).
 
