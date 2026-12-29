@@ -882,17 +882,15 @@ impl SearchCacheSlot {
     /// in the shared cache (`false` when a concurrent reader pinned a WAL
     /// snapshot behind a newer search-invalidating commit).
     pub fn stamp_for_snapshot(&self, meta: SearchSnapshotMeta) -> (SearchIndexStamp, bool) {
+        let external = SearchIndexStamp::External {
+            library_uuid: meta.library_uuid,
+            hub_epoch: meta.hub_epoch,
+            rev: meta.rev,
+            history_input_revision: meta.history_input_revision,
+            projected_catalog_revision: meta.projected_catalog_revision,
+        };
         let Ok(tracker) = self.tracker.lock() else {
-            return (
-                SearchIndexStamp::External {
-                    library_uuid: meta.library_uuid,
-                    hub_epoch: meta.hub_epoch,
-                    rev: meta.rev,
-                    history_input_revision: meta.history_input_revision,
-                    projected_catalog_revision: meta.projected_catalog_revision,
-                },
-                false,
-            );
+            return (external, false);
         };
         if tracker.attached
             && meta.rev >= tracker.search_dirty_rev
@@ -911,16 +909,7 @@ impl SearchCacheSlot {
             );
         }
         let cacheable = !tracker.attached || meta.rev >= tracker.search_dirty_rev;
-        (
-            SearchIndexStamp::External {
-                library_uuid: meta.library_uuid,
-                hub_epoch: meta.hub_epoch,
-                rev: meta.rev,
-                history_input_revision: meta.history_input_revision,
-                projected_catalog_revision: meta.projected_catalog_revision,
-            },
-            cacheable,
-        )
+        (external, cacheable)
     }
 
     /// Records that `listener` ran `history.search` at `at`, restarting or
@@ -1064,19 +1053,6 @@ impl SearchCacheSlot {
         Ok(guard
             .get(&listener)
             .and_then(|(_, val)| Arc::clone(val).downcast::<T>().ok()))
-    }
-
-    /// Drops every cached search index and advances the invalidation epoch
-    /// without blocking on an in-flight build.
-    pub fn clear(&self) {
-        if let Ok(mut tracker) = self.tracker.lock()
-            && tracker.attached
-        {
-            tracker.search_epoch = tracker.search_epoch.wrapping_add(1);
-        }
-        if let Ok(mut guard) = self.entries.write() {
-            guard.clear();
-        }
     }
 }
 
@@ -1613,7 +1589,7 @@ impl LibraryStore {
             }
 
             let (output, mut delta) = {
-                let guard = CatalogAuthorizerGuard::install_catalog(tx.conn)?;
+                let guard = AuthorizerGuard::install(tx.conn, catalog_projection_authorizer)?;
                 let projection = CatalogProjection {
                     connection: guard.connection,
                     rev,
@@ -2116,14 +2092,6 @@ fn changes_catalog(ctx: &AuthContext<'_>) -> bool {
             }
             _ => false,
         }
-}
-
-type CatalogAuthorizerGuard<'a> = AuthorizerGuard<'a>;
-
-impl<'a> CatalogAuthorizerGuard<'a> {
-    fn install_catalog(connection: &'a mut Connection) -> Result<Self, Error> {
-        Self::install(connection, catalog_projection_authorizer)
-    }
 }
 
 fn is_catalog_projection_table(name: &str) -> bool {
