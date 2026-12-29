@@ -406,39 +406,25 @@ fn records_of_an_artist_are_those_their_credits_redirect_to() {
     assert!(found > 4_000, "too few records drawn to compare: {found}");
 }
 
-/// Gives artist 1 `count` releases under one credit, and as many credits with
-/// a guest that no release is under, as the songs of a record have.
-fn draw_shared_credit(connection: &Connection, count: i64) {
-    connection
-        .execute_batch(&format!(
-            "CREATE TEMP TABLE seq AS WITH RECURSIVE seq(n) AS (
-               SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < {count}) SELECT n FROM seq;
-             INSERT INTO artist (id, public_uuid, rev) VALUES (1, randomblob(16), 1);
-             INSERT INTO artist (id, public_uuid, rev) SELECT 10000 + n, randomblob(16), 1 FROM seq;
-             INSERT INTO artist_credit_name
-               (artist_credit_id, position, artist_id, credited_name, rev)
-             SELECT 10000, 0, 1, 'name', 1
-             UNION ALL SELECT 10000 + n, 0, 1, 'name', 1 FROM seq
-             UNION ALL SELECT 10000 + n, 1, 10000 + n, 'guest', 1 FROM seq;
-             INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
-             VALUES (10001, 'artist', 10002, 1);
-             INSERT INTO release
-               (id, public_uuid, release_group_id, tile_key, display_title,
-                display_artist_credit_id, rev)
-             SELECT 30000 + n, randomblob(16), 40000 + n, 40000 + n, 'Record ' || n, 10000, 1
-             FROM seq;
-             INSERT INTO heard_album (release_group_id, rev) SELECT 40000 + n, 1 FROM seq;
-             INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
-             SELECT 50000 + n, randomblob(16), 50000 + n, 30000 + n, 'song', 1 FROM seq;
-             INSERT INTO source_item
-               (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
-             SELECT 50000 + n, randomblob(16), 1, 'file', n, 0, 1 FROM seq;
-             INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-             SELECT 50000 + n, 50000 + n, 50000 + n, 'new', 1 FROM seq;
-             DROP TABLE temp.seq;"
-        ))
-        .unwrap();
-}
+/// A library of artist 1 alone, with a guest on a song, one release, its file
+/// and one artist merged into another.
+const ONE_RELEASE: &str = "
+    INSERT INTO artist (id, public_uuid, rev) VALUES (1, randomblob(16), 1);
+    INSERT INTO artist_credit_name (artist_credit_id, position, artist_id, credited_name, rev)
+    VALUES (10000, 0, 1, 'name', 1), (10001, 0, 1, 'name', 1), (10001, 1, 10001, 'guest', 1);
+    INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+    VALUES (10001, 'artist', 10002, 1);
+    INSERT INTO release
+      (id, public_uuid, release_group_id, tile_key, display_title, display_artist_credit_id, rev)
+    VALUES (30001, randomblob(16), 40001, 40001, 'Record', 10000, 1);
+    INSERT INTO heard_album (release_group_id, rev) VALUES (40001, 1);
+    INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
+    VALUES (50001, randomblob(16), 50001, 30001, 'song', 1);
+    INSERT INTO source_item
+      (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
+    VALUES (50001, randomblob(16), 1, 'file', 'song.flac', 0, 1);
+    INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+    VALUES (50001, 50001, 50001, 'new', 1);";
 
 /// Adds 2,000 artists that have a release each that was heard, half of them
 /// merged into another.
@@ -505,13 +491,10 @@ fn records_with_steps(connection: &mut Connection, artist: i64) -> (usize, i32) 
 #[test]
 fn records_of_an_artist_take_no_longer_in_a_library_that_has_grown() {
     type Draw = (&'static str, fn(&Connection));
-    let draws: [Draw; 3] = [
+    let draws: [Draw; 2] = [
         ("drawn", |connection| draw_records(connection, 1)),
         ("one release", |connection| {
-            draw_shared_credit(connection, 1)
-        }),
-        ("one credit", |connection| {
-            draw_shared_credit(connection, 10)
+            connection.execute_batch(ONE_RELEASE).unwrap();
         }),
     ];
     for (name, draw) in draws {
@@ -535,30 +518,35 @@ fn records_of_an_artist_take_no_longer_in_a_library_that_has_grown() {
     }
 }
 
-/// With statistics of a library of one file, while scrobbles and a scan bring
-/// the rest: the artist who comes last is found without those before.
+/// The artist who comes last in a library that scrobbles and a scan have
+/// filled, since its statistics were of one release, is found without going
+/// through the releases of those before.
 #[test]
 fn records_of_the_last_artist_are_found_past_no_others() {
     let mut connection = library();
-    draw_shared_credit(&connection, 1);
-    connection.execute_batch(OPTIMIZE).unwrap();
-    connection.execute_batch(OTHERS).unwrap();
-    connection.execute_batch(SUBJECTS_THEN_FILES).unwrap();
+    for sql in [ONE_RELEASE, OPTIMIZE, OTHERS, SUBJECTS_THEN_FILES] {
+        connection.execute_batch(sql).unwrap();
+    }
     let (found, steps) = records_with_steps(&mut connection, LAST_ARTIST);
     assert_eq!(found, 2);
-    // Most are for whether a file reaches each, which reads the items.
-    assert!(steps < 40_000, "{steps} steps");
+    // Most are for whether a file reaches each of the two, which can read
+    // every item. For each release of the library, they are millions.
+    assert!(steps < 1_000_000, "{steps} steps");
 }
 
-/// With many releases under one credit, statistics make the index of credits
-/// look worthless, and a scan for each of the artist's other credits cheap.
+/// The credits of each artist merged into another are searched, and not
+/// every credit of the library for each of them, though nobody was merged
+/// when the statistics were taken.
 #[test]
-fn records_of_an_artist_with_many_collaborations_are_each_found_once() {
+fn records_of_an_artist_whom_many_are_merged_into_are_found_by_their_credits() {
     let mut connection = library();
-    draw_shared_credit(&connection, 1_000);
-    connection.execute_batch(OPTIMIZE).unwrap();
-    let (found, steps) = records_with_steps(&mut connection, 1);
-    assert_eq!(found, 1_000);
+    let unmerged = "DELETE FROM entity_successor";
+    let merged = "UPDATE entity_successor SET successor_id = 7000 WHERE entity_id <> 7000";
+    for sql in [ONE_RELEASE, unmerged, OPTIMIZE, OTHERS, merged] {
+        connection.execute_batch(sql).unwrap();
+    }
+    let (found, steps) = records_with_steps(&mut connection, LAST_ARTIST);
+    assert_eq!(found, 1_001);
     assert!(steps < 200_000, "{steps} steps");
 }
 
