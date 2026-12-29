@@ -11,7 +11,7 @@ use ritornel_domain::Policy;
 
 use super::evidence::{EvidenceCache, build_evidence_cache, evidence_key};
 use super::plan::Plan;
-use super::resident::ResidentCatalog;
+use super::resident::{Check, ResidentCatalog};
 use super::{CATALOG_PROJECT_METHOD, ProjectionWait, Resolved, unsigned, versions, watermarks};
 use crate::artist_ids::ArtistReader;
 use crate::{Error, WriteRequest, Written};
@@ -247,7 +247,7 @@ impl ResolverHandle {
         work: impl FnOnce(&ResidentCatalog) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let mut guard = self.shared.resident()?;
-        work(sync_resident(&self.shared, &mut guard)?)
+        work(sync_resident(&self.shared, &mut guard, &|| self.check())?)
     }
 
     /// Pairs a SQLite snapshot with a synced resident catalog, retrying up to
@@ -270,7 +270,7 @@ impl ResolverHandle {
                 } => (rev, cat_rev, proj_rev, snap),
             };
             let mut guard = self.shared.resident()?;
-            let state = sync_resident(&self.shared, &mut guard)?;
+            let state = sync_resident(&self.shared, &mut guard, &|| self.check())?;
             if state.shown.catalog_revision == cat_rev
                 && state.shown.projected_catalog_revision == proj_rev
                 && revs_catalog_consistent(&self.shared.store, rev, state.hydrated_rev)
@@ -474,6 +474,7 @@ impl Drop for ResolverHandle {
 fn sync_resident<'a>(
     shared: &ResolverShared,
     guard: &'a mut Option<ResidentCatalog>,
+    check: Check<'_>,
 ) -> Result<&'a mut ResidentCatalog, Error> {
     let lets_go_at = Instant::now() + RESIDENT_KEPT;
     if shared.ctrl()?.lets_go_at.replace(lets_go_at).is_none() {
@@ -482,8 +483,8 @@ fn sync_resident<'a>(
     }
     match guard {
         None => {
-            shared.check()?;
-            Ok(guard.insert(ResidentCatalog::hydrate(&shared.store, shared.artists)?))
+            let read = ResidentCatalog::hydrate(&shared.store, shared.artists, check)?;
+            Ok(guard.insert(read))
         }
         Some(state) => {
             let (_, _, rehydrated) = state.sync_durable(&shared.store)?;
@@ -690,12 +691,16 @@ fn run_projection_cycle(
     policy: &Policy,
     job: CycleJob,
 ) -> Result<Option<(Written, Resolved)>, Error> {
+    // A job has its own word for a stop, and may be cancelled too.
+    let cancel = job.cancel.clone();
+    let check = || match &cancel {
+        Some(cancel) => cancel.check(),
+        None => shared.check(),
+    };
     let mut tries = 0usize;
     loop {
-        if let Some(cancel) = &job.cancel {
-            cancel.check()?;
-        }
-        let state = sync_resident(shared, resident)?;
+        check()?;
+        let state = sync_resident(shared, resident, &check)?;
         let (target_cat_rev, db_proj_rev) = (
             state.shown.catalog_revision,
             state.shown.projected_catalog_revision,
@@ -736,11 +741,6 @@ fn run_projection_cycle(
             return Ok(None);
         }
 
-        // A job has its own word for a stop, and may be cancelled too.
-        let check = || match &job.cancel {
-            Some(cancel) => cancel.check(),
-            None => shared.check(),
-        };
         let resolution = ritornel_domain::resolve_unless(&state.library, policy, &check)?;
         let plan = Plan::build(
             resolution,
@@ -818,7 +818,7 @@ mod tests {
     fn poison_resident(resolver: &ResolverHandle) {
         let shared = &resolver.shared;
         let mut guard = shared.resident().unwrap();
-        let state = sync_resident(shared, &mut guard).unwrap();
+        let state = sync_resident(shared, &mut guard, &|| Ok(())).unwrap();
         state
             .raw_curation
             .push((1, "dirty".to_owned(), String::new()));
