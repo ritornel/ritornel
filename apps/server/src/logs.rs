@@ -491,12 +491,18 @@ fn tail_with_caps(
         let size = file_len.min(scan_remaining);
         let cut = file_len - size;
         let mut bytes = vec![0; usize::try_from(size).unwrap_or(0)];
-        if file.seek(SeekFrom::Start(cut)).is_err() || file.read_exact(&mut bytes).is_err() {
-            // What could not be read takes nothing from the files before it.
+        if file.seek(SeekFrom::Start(cut)).is_err() {
             truncated = true;
             continue;
         }
-        scan_remaining -= size;
+        let mut file = file.take(size);
+        let read = file.read_exact(&mut bytes);
+        // What could not be read takes nothing from the files before it.
+        scan_remaining -= size - file.limit();
+        if read.is_err() {
+            truncated = true;
+            continue;
+        }
 
         let mut lines = bytes.split(|&b| b == b'\n');
         if cut > 0 {
