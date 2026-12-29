@@ -34,19 +34,21 @@ fn params(query: &str) -> HistorySearchParams {
 
 #[test]
 fn interrupted_read_is_a_shutdown_only_when_cancelled() {
-    let interrupt = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT);
-    let interrupted = || Error::from(rusqlite::Error::SqliteFailure(interrupt, None));
-    let cancelled = AtomicBool::new(false);
-    let kept = map_interrupted(interrupted(), &cancelled);
-    assert!(matches!(kept, Error::Sqlite(_)), "{kept:?}");
-    cancelled.store(true, Ordering::Release);
-    let stopped = map_interrupted(interrupted(), &cancelled);
+    let failed = |code| {
+        let error = rusqlite::ffi::Error::new(code);
+        Error::from(rusqlite::Error::SqliteFailure(error, None))
+    };
+    let mapped = |code, cancelled| map_interrupted(failed(code), &AtomicBool::new(cancelled));
+    let interrupt = rusqlite::ffi::SQLITE_INTERRUPT;
+    let stopped = mapped(interrupt, true);
     assert!(
         matches!(stopped, Error::JobStopped(JobStop::Shutdown)),
         "{stopped:?}"
     );
-    let other = map_interrupted(Error::NotFound("a listener"), &cancelled);
-    assert!(matches!(other, Error::NotFound(_)), "{other:?}");
+    for (code, cancelled) in [(interrupt, false), (rusqlite::ffi::SQLITE_BUSY, true)] {
+        let kept = mapped(code, cancelled);
+        assert!(matches!(kept, Error::Sqlite(_)), "{kept:?}");
+    }
 }
 
 #[test]
