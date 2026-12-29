@@ -1133,7 +1133,7 @@ impl Plan {
                 release_group_id,
                 method: decision.method.as_str(),
                 needs_review: decision.needs_review,
-                across_albums: decision.evidence.across_albums.is_some(),
+                across_albums: decision.evidence.across_albums,
             });
             done.assignments += 1;
         }
