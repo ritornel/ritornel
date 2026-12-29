@@ -401,9 +401,7 @@ pub async fn post(
     credential: Option<&Credential>,
     body: &impl serde::Serialize,
 ) -> Result<Answer, Error> {
-    let body = serde_json::to_vec(body)
-        .map_err(|error| Error::Protocol(format!("a body for POST {path}: {error}")))?;
-    post_bytes_over(connect(endpoint).await?, endpoint, path, credential, body).await
+    post_over(connect(endpoint).await?, endpoint, path, credential, body).await
 }
 
 /// As [`post`], over a connection that is already made to `endpoint`.
@@ -416,16 +414,6 @@ pub async fn post_over(
 ) -> Result<Answer, Error> {
     let body = serde_json::to_vec(body)
         .map_err(|error| Error::Protocol(format!("a body for POST {path}: {error}")))?;
-    post_bytes_over(stream, endpoint, path, credential, body).await
-}
-
-async fn post_bytes_over(
-    stream: impl Stream,
-    endpoint: SocketAddr,
-    path: &str,
-    credential: Option<&Credential>,
-    body: Vec<u8>,
-) -> Result<Answer, Error> {
     send(stream, endpoint, Method::POST, path, credential, Some(body)).await
 }
 

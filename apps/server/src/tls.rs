@@ -108,7 +108,7 @@ pub(crate) fn acceptor(signer: Arc<Signer>) -> Result<TlsAcceptor, rustls::Error
 /// it presents must be that one, as a raw public key alone, and its
 /// handshake must be signed by it with Ed25519.
 #[derive(Debug)]
-pub(crate) struct Pinned([u8; 32]);
+struct Pinned([u8; 32]);
 
 impl ServerCertVerifier for Pinned {
     fn verify_server_cert(

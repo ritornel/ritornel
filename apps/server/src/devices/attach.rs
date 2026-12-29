@@ -262,9 +262,9 @@ fn is_player_on(
             .identities
             .iter()
             .any(|one| one.mtp.is_none() && one.volume == volume.identity),
-        Attachment::Mtp(endpoint) => target.identities.iter().any(|one| {
-            let known = one.mtp.as_ref().map(|mtp| mtp.serial.trim());
-            known.is_some() && known == endpoint.serial.as_deref()
+        Attachment::Mtp(endpoint) => endpoint.serial.as_deref().is_some_and(|serial| {
+            let mut known = target.identities.iter().filter_map(|one| one.mtp.as_ref());
+            known.any(|mtp| mtp.serial.trim() == serial)
         }),
     }
 }

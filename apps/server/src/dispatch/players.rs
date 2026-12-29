@@ -729,7 +729,7 @@ impl Core {
         let mut peers = lock(&self.players.peers);
         if let Some(p) = peers.get_mut(&peer) {
             p.last_seen_at_ms = Some(now);
-            if p.newest_session == session.id() && p.audio_problem != cleaned {
+            if p.newest_session == session.id() {
                 p.audio_problem = cleaned;
             }
         }

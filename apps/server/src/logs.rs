@@ -490,14 +490,13 @@ fn tail_with_caps(
         };
         let size = file_len.min(scan_remaining);
         let cut = file_len - size;
-        scan_remaining -= size;
-        let mut bytes = Vec::new();
-        if file.seek(SeekFrom::Start(cut)).is_err()
-            || file.take(size).read_to_end(&mut bytes).is_err()
-        {
+        let mut bytes = vec![0; usize::try_from(size).unwrap_or(0)];
+        if file.seek(SeekFrom::Start(cut)).is_err() || file.read_exact(&mut bytes).is_err() {
+            // What could not be read takes nothing from the files before it.
             truncated = true;
             continue;
         }
+        scan_remaining -= size;
 
         let mut lines = bytes.split(|&b| b == b'\n');
         if cut > 0 {
@@ -1131,6 +1130,37 @@ pub(crate) mod tests {
             tail_with_caps(dir, 100, None, None, MAX_TAIL_SCAN_BYTES, 250);
         assert!(truncated);
         assert!(resp_capped.len() < 5);
+    }
+
+    #[test]
+    fn tail_of_one_long_file_is_whole_lines_and_truncated() {
+        let scratch = Scratch::new();
+        let messages: Vec<String> = (0..9).map(|i| format!("café ♫ première {i}")).collect();
+        let mut content = String::new();
+        for (i, message) in (0_i64..).zip(&messages) {
+            let ts = utc(T0 + i * 1_000);
+            content.push_str(&format!(
+                "{{\"ts\":\"{ts}\",\"level\":\"info\",\"message\":\"{message}\"}}\n"
+            ));
+        }
+        fs::write(scratch.path().join("server.2026-11-15.jsonl"), &content).unwrap();
+        let line = content.len() / messages.len();
+        // The cap falls on every byte of a line, the middle of a character included.
+        for cap in 2 * line..3 * line {
+            let (entries, truncated) = tail_with_caps(
+                scratch.path(),
+                100,
+                None,
+                None,
+                cap as u64,
+                MAX_RESPONSE_BYTES,
+            );
+            assert!(truncated, "{cap}");
+            let found: Vec<&str> = entries.iter().map(|entry| entry.message.as_str()).collect();
+            // With the cap at a line's start, that line cannot be told from a cut one.
+            let whole = if cap == 2 * line { 1 } else { 2 };
+            assert_eq!(found, messages[messages.len() - whole..], "{cap}");
+        }
     }
 
     #[cfg(unix)]

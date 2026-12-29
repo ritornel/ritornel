@@ -441,6 +441,7 @@ mod tests {
         ]);
         assert_eq!((code, err.as_str()), (0, ""));
         let retried: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(retried["action"], "retry");
         assert_eq!(retried["affected"], 1);
         assert_eq!(retried["observationIds"], serde_json::json!([rejected]));
         let store = ServerStore::open(&db_path, clock.clone(), Arc::new(OsEntropy)).unwrap();
@@ -452,6 +453,7 @@ mod tests {
         let (code, out, err) = cli(&["outbox", "discard", &rejected, "--data-dir", dir, "--json"]);
         assert_eq!((code, err.as_str()), (0, ""));
         let discarded: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(discarded["action"], "discard");
         assert_eq!(discarded["affected"], 1);
 
         let (code, out, _) = cli(&["outbox", "list", "--data-dir", dir, "--json"]);
@@ -466,6 +468,10 @@ mod tests {
         assert_eq!((code, err.as_str()), (0, ""));
         let retried: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(retried["observationIds"], serde_json::json!([transient]));
+        let (code, out, _) = cli(&["outbox", "retry", &bare, "--data-dir", dir]);
+        assert_eq!((code, out.as_str()), (0, "queued for retry 1 listen\n"));
+        let (code, out, _) = cli(&["outbox", "discard", &bare, "--data-dir", dir]);
+        assert_eq!((code, out.as_str()), (0, "discarded 1 listen\n"));
 
         // Bad selection combinations exit with usage code.
         let (code, _, _) = cli(&["outbox", "discard", "--data-dir", dir]);
