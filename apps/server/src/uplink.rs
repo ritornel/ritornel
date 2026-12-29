@@ -685,8 +685,9 @@ impl Uplink {
             {
                 return Err(problem.clone());
             }
-            // Forgotten once the hub is lost: the network may be another, so
-            // each address gets its whole turn again.
+            // Forgotten once the hub is lost, as the network may be another,
+            // until the hub answers again: by a new dial, or on a connection
+            // that lived on, which shows it is still there.
             route_of(&reach)
         };
         // Each route is resolved again at each dial, so a hub found by its
@@ -1828,7 +1829,13 @@ pub(crate) mod wait_tests {
             permissions: Vec::new(),
             image_sizes: Vec::new(),
         };
-        uplink.seed_media_route_for_test(&last.to_string(), last, info);
+        uplink.seed_media_route_for_test(&last.to_string(), last, info.clone());
+        // Once the hub is lost, there is no such address. Then presence, which
+        // lived on, has its answer: the hub is still there.
+        uplink.lost("another connection failed");
+        assert_eq!(uplink.route(), None);
+        assert!(uplink.answered(None, Some(info)));
+        assert_eq!(uplink.route(), Some(last));
         let dialled = async {
             let _silent = home.accept().await.unwrap();
             tokio::time::advance(Duration::from_millis(100)).await;
@@ -1842,9 +1849,6 @@ pub(crate) mod wait_tests {
         let held = holding.await.unwrap();
         let let_go = std::sync::mpsc::RecvTimeoutError::Disconnected;
         assert_eq!(held, Err(let_go), "not dialled until the clock moved on");
-        // Once the hub is lost, there is no such address.
-        uplink.lost("the presence ping was not answered");
-        assert_eq!(uplink.route(), None);
     }
 
     #[tokio::test]
