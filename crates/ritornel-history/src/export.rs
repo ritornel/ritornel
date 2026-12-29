@@ -597,7 +597,6 @@ fn device_log(
                 periods,
             )
         });
-        let file: Option<String> = row.get(7)?;
         Ok(json!({
             "logName": line.log_name,
             "generation": line.generation,
@@ -616,14 +615,11 @@ fn device_log(
                 "hostZone": host_zone,
                 "agreed": agreed,
             },
-            "file": match file {
-                None => Value::Null,
-                Some(path) => json!({
-                    "path": path,
-                    "writtenAtMs": row.get::<_, Option<i64>>(8)?,
-                    "endedAtMs": row.get::<_, Option<i64>>(9)?,
-                    "trackId": id::<kind::Track>(row.get(10)?),
-                }),
+            "file": {
+                "path": row.get::<_, Option<String>>(7)?,
+                "writtenAtMs": row.get::<_, Option<i64>>(8)?,
+                "endedAtMs": row.get::<_, Option<i64>>(9)?,
+                "trackId": id::<kind::Track>(row.get(10)?),
             },
         }))
     })?)
@@ -651,7 +647,6 @@ fn device_counter(connection: &Connection, observation: i64, text: &str) -> Resu
         counter.device_counter_snapshot_id,
     );
     Ok(statement.query_row(at, |row| {
-        let file: Option<String> = row.get(4)?;
         Ok(json!({
             "objectKey": counter.object_key,
             "playOrdinal": counter.play_ordinal,
@@ -661,14 +656,11 @@ fn device_counter(connection: &Connection, observation: i64, text: &str) -> Resu
             "notAfterAtMs": counter.not_after_at_ms,
             "readAtMs": row.get::<_, i64>(2)?,
             "hostServerId": id::<kind::Server>(row.get(3)?),
-            "file": match file {
-                None => Value::Null,
-                Some(object_key) => json!({
-                    "objectKey": object_key,
-                    "writtenAtMs": row.get::<_, Option<i64>>(5)?,
-                    "endedAtMs": row.get::<_, Option<i64>>(6)?,
-                    "trackId": id::<kind::Track>(row.get(7)?),
-                }),
+            "file": {
+                "objectKey": row.get::<_, Option<String>>(4)?,
+                "writtenAtMs": row.get::<_, Option<i64>>(5)?,
+                "endedAtMs": row.get::<_, Option<i64>>(6)?,
+                "trackId": id::<kind::Track>(row.get(7)?),
             },
         }))
     })?)
@@ -678,7 +670,7 @@ fn adjustment(connection: &Connection, observation: i64) -> Result<Value, Error>
     let mut statement = connection.prepare_cached(
         "SELECT c.verb, l.public_uuid, e.public_uuid, c.target_from_at_ms, c.target_to_at_ms,
                 c.clock_offset_ms, c.note, c.actor_session_uuid,
-                c.verb = 'set_recording', rec.public_uuid, now.public_uuid, ta.public_uuid,
+                rec.public_uuid, now.public_uuid, ta.public_uuid,
                 si.public_uuid,
                 CASE WHEN coalesce(sr_ta.successor_id, ta_now.recording_id) = now.id
                      THEN ta_now.public_uuid ELSE NULL END
@@ -696,37 +688,27 @@ fn adjustment(connection: &Connection, observation: i64) -> Result<Value, Error>
          WHERE c.observation_id = ?1",
     )?;
     let mut value = statement.query_row([observation], |row| {
-        let (endpoint, from, to): (Option<Vec<u8>>, Option<i64>, Option<i64>) =
-            (row.get(2)?, row.get(3)?, row.get(4)?);
-        let has_recording: bool = row.get(8)?;
-        let mut object = json!({
+        Ok(json!({
             "verb": row.get::<_, String>(0)?,
             "setListenerId": id::<kind::Listener>(row.get(1)?),
-            "window": endpoint.map(|endpoint| json!({
-                "endpointId": id::<kind::Endpoint>(Some(endpoint)),
-                "fromAtMs": from,
-                "toAtMs": to,
-            })),
+            "window": {
+                "endpointId": id::<kind::Endpoint>(row.get(2)?),
+                "fromAtMs": row.get::<_, Option<i64>>(3)?,
+                "toAtMs": row.get::<_, Option<i64>>(4)?,
+            },
             "clockOffsetMs": row.get::<_, Option<i64>>(5)?,
             "note": row.get::<_, Option<String>>(6)?,
             "actorSessionId": id::<kind::Session>(row.get(7)?),
-        });
-        if has_recording {
-            put(
-                &mut object,
-                "setRecording",
-                json!({
+            "setRecording": {
+                "recordingId": id::<kind::Recording>(row.get(8)?),
+                "trackId": id::<kind::Track>(row.get(10)?),
+                "sourceItemId": id::<kind::SourceItem>(row.get(11)?),
+                "now": {
                     "recordingId": id::<kind::Recording>(row.get(9)?),
-                    "trackId": id::<kind::Track>(row.get(11)?),
-                    "sourceItemId": id::<kind::SourceItem>(row.get(12)?),
-                    "now": {
-                        "recordingId": id::<kind::Recording>(row.get(10)?),
-                        "trackId": id::<kind::Track>(row.get(13)?),
-                    },
-                }),
-            );
-        }
-        Ok(object)
+                    "trackId": id::<kind::Track>(row.get(12)?),
+                },
+            },
+        }))
     })?;
     let mut targets = connection.prepare_cached(
         "SELECT e.public_uuid, o.external_key FROM history_adjustment_target t
@@ -775,7 +757,6 @@ fn ratings(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut rows = statement.query([])?;
     let mut written = 0;
     while let Some(row) = rows.next()? {
-        let recording: Option<Vec<u8>> = row.get(5)?;
         let item: Option<Vec<u8>> = row.get(8)?;
         let value = json!({
             "listenerId": id::<kind::Listener>(row.get(0)?),
@@ -783,13 +764,11 @@ fn ratings(connection: &Connection, path: &Path) -> Result<u64, Error> {
             "value": row.get::<_, Option<i64>>(2)?,
             "cleared": row.get::<_, bool>(3)?,
             "ratedAtMs": row.get::<_, i64>(4)?,
-            "recording": recording.is_some().then(|| -> rusqlite::Result<Value> {
-                Ok(json!({
-                    "recordingId": id::<kind::Recording>(recording.clone()),
-                    "title": row.get::<_, Option<String>>(6)?,
-                    "artist": row.get::<_, Option<String>>(7)?,
-                }))
-            }).transpose()?,
+            "recording": {
+                "recordingId": id::<kind::Recording>(row.get(5)?),
+                "title": row.get::<_, Option<String>>(6)?,
+                "artist": row.get::<_, Option<String>>(7)?,
+            },
             "item": item.is_some().then(|| -> rusqlite::Result<Value> {
                 Ok(item_of(item.clone(), row.get(9)?, row.get(10)?, row.get(11)?))
             }).transpose()?,

@@ -53,6 +53,13 @@ struct Release {
     barcode: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     media: Vec<Option<String>>,
+    /// The titles of those media, and how many of the tracks are on each. A document
+    /// from before they were kept has neither, and is not asked for again for them:
+    /// what reads them does without.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    media_titles: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    media_tracks: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pictures: Vec<Picture>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -343,6 +350,14 @@ impl From<&ReleaseCredits> for Release {
             links: of.links.iter().map(Into::into).collect(),
             barcode: details.barcode.clone(),
             media: details.media.clone(),
+            media_titles: details.media_titles.clone(),
+            // Of one medium there is nothing to tell apart.
+            media_tracks: of
+                .disc_tracks
+                .iter()
+                .copied()
+                .filter(|_| of.disc_tracks.len() > 1)
+                .collect(),
             pictures: details.pictures.iter().map(Into::into).collect(),
             labels: details.labels.iter().map(Into::into).collect(),
             genres: details.genres.clone(),
@@ -364,12 +379,13 @@ impl From<Release> for ReleaseCredits {
             album_artists: of.album_artists.into_iter().map(Into::into).collect(),
             pressing: source::Pressing::new(of.formats, of.country, of.year),
             tracks: of.tracks.into_iter().map(Into::into).collect(),
-            disc_tracks: Vec::new(),
+            disc_tracks: of.media_tracks,
             credits: of.credits.into_iter().map(Into::into).collect(),
             links: of.links.into_iter().map(Into::into).collect(),
             details: source::Details {
                 barcode: of.barcode,
                 media: of.media,
+                media_titles: of.media_titles,
                 pictures: of.pictures.into_iter().map(Into::into).collect(),
                 labels: of.labels.into_iter().map(Into::into).collect(),
                 genres: of.genres,
@@ -462,6 +478,7 @@ mod tests {
             details: Details {
                 barcode: Some("0600000000017".to_owned()),
                 media: vec![Some("CD".to_owned()), None],
+                media_titles: Vec::new(),
                 pictures: vec![picture("front", true), picture("back", false)],
                 labels: vec![label("Fern Depot", "FD 12"), label("Low Tide", "")],
                 genres: vec!["Rock".to_owned()],
@@ -520,6 +537,27 @@ mod tests {
         };
         assert_eq!(read(&before), Some(without.clone()));
         assert_eq!(write(&without).unwrap(), before);
+    }
+
+    #[test]
+    fn media_are_stored_where_there_are_several() {
+        let set = ReleaseCredits {
+            disc_tracks: vec![3, 1],
+            details: Details {
+                media_titles: vec![None, Some("Bonus Disc".to_owned())],
+                ..whole().details
+            },
+            ..whole()
+        };
+        let stored = write(&set).unwrap();
+        let media = r#""media_titles":[null,"Bonus Disc"],"media_tracks":[3,1],"#;
+        assert!(stored.contains(media), "{stored}");
+        assert_eq!(read(&stored), Some(set));
+        let one = ReleaseCredits {
+            disc_tracks: vec![4],
+            ..whole()
+        };
+        assert_eq!(write(&one).unwrap(), STORED);
     }
 
     /// What nothing reads is not stored.

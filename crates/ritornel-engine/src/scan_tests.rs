@@ -94,7 +94,7 @@ impl Rig {
     }
 
     /// Adds a root named `name` in a folder of that name.
-    fn add_root(&mut self, name: &str) -> Source {
+    pub(crate) fn add_root(&mut self, name: &str) -> Source {
         let path = self.scratch.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
         self.server.add_root(name, path.to_str().unwrap()).unwrap();
@@ -2734,20 +2734,17 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
     rig.scan();
     assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
     let gains = |rig: &Rig, path: &'static str| {
-        let (item, revision): ([u8; 16], i64) = rig
-            .library
+        rig.library
             .read(move |db| {
-                Ok(db.query_row(
-                    "SELECT si.public_uuid, sr.revision_number FROM source_item si
+                let (item, revision) = db.query_row(
+                    "SELECT si.id, sr.revision_number FROM source_item si
                      JOIN source_item_revision sr ON sr.id = si.current_revision_id
                      WHERE si.provider_key = ?1",
                     [path],
                     |row| Ok((row.get(0)?, row.get(1)?)),
-                )?)
+                )?;
+                ritornel_catalog::replay_gain::of_revision(db, item, revision)
             })
-            .unwrap();
-        rig.library
-            .replay_gain(Id::from_bytes(item), revision)
             .unwrap()
             .unwrap()
     };
@@ -2764,6 +2761,48 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
     rig.scan();
     assert!(gains(&rig, "tagged.flac").track.gain_db.is_some());
     assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
+}
+
+/// However a file comes to be the current one, the write that makes it so
+/// reads its gain, and nothing later would.
+#[test]
+fn file_made_current_any_way_has_its_gain_read() {
+    let mut rig = Rig::new();
+    let read = |rig: &Rig, how: &str| {
+        let live = "SELECT count(*) FROM source_item WHERE retired_at_ms IS NULL";
+        assert_eq!(rig.one(live), "2", "{how}");
+        assert_eq!(rig.library.replay_gain_unread().unwrap(), 0, "{how}");
+    };
+    // One file stays: a folder with none is taken to be offline.
+    rig.put("stays.flac", "b.no-artist.flac");
+    rig.put("first.flac", "rg.flac");
+    let source = rig.main.clone();
+    let cut_off = rig.try_scan(
+        &source,
+        ScanSettings {
+            fail_after_step: Some(1),
+            ..ScanSettings::default()
+        },
+    );
+    assert!(matches!(cut_off, Err(Error::FailPoint)), "{cut_off:?}");
+    read(&rig, "recorded by a scan cut off before it resolved");
+    rig.resume(ScanSettings::default()).unwrap();
+
+    let (first, moved) = (rig.root().join("first.flac"), rig.root().join("moved.flac"));
+    std::fs::rename(&first, &moved).unwrap();
+    assert_eq!(rig.scan().moved, 1);
+    read(&rig, "moved");
+
+    let away = rig.scratch.path().join("away.flac");
+    std::fs::rename(&moved, &away).unwrap();
+    assert_eq!(rig.scan().missing, 1);
+    std::fs::rename(&away, &moved).unwrap();
+    assert_eq!(rig.scan().returned, 1);
+    read(&rig, "brought back");
+
+    rig.put("moved.flac", "b.flac");
+    assert_eq!(rig.scan().retired, 1);
+    read(&rig, "replaced by another recording");
 }
 
 #[cfg(feature = "transcode")]

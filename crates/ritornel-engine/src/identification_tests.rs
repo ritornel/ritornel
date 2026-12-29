@@ -31,6 +31,7 @@ mod credits;
 mod layouts;
 mod list_size;
 mod one_release;
+mod reconciliation;
 mod refused_covers;
 mod search;
 mod state;
@@ -1931,7 +1932,10 @@ async fn retag_does_not_leave_a_match_that_the_files_do_not_name_alone() {
     let release = read.releases[0].0;
     read.decisions.get_mut(&release).unwrap().evidence = before;
     let found = check(read, &attaching(""), Some(READER)).unwrap();
-    assert_eq!((found.demoted, found.withdrawn), (vec![release], vec![]));
+    assert_eq!(
+        (found.demoted, found.withdrawn),
+        ([(release, None)].into(), vec![])
+    );
     // Files that name another release were looked up by another.
     named_by(&mut rig, &[OTHER; 3], "Tin Wether");
     assert_eq!(fate(&rig, ""), WITHDRAWN);
@@ -2116,9 +2120,15 @@ async fn policy_counts_for_a_release_whose_files_are_all_away() {
         assert_eq!(found.pending.len(), 1);
         (found.demoted, found.withdrawn)
     };
-    assert_eq!(found(""), (vec![], vec![]));
-    assert_eq!(found("disc_id.on = false"), (vec![], vec![release]));
-    assert_eq!(found("disc_id.outcome = \"ask\""), (vec![release], vec![]));
+    assert_eq!(found(""), (BTreeMap::new(), vec![]));
+    assert_eq!(
+        found("disc_id.on = false"),
+        (BTreeMap::new(), vec![release])
+    );
+    assert_eq!(
+        found("disc_id.outcome = \"ask\""),
+        ([(release, None)].into(), vec![])
+    );
 }
 
 #[tokio::test]
@@ -2137,7 +2147,7 @@ async fn late_write_changes_nothing() {
     assert!(!rig.library.store_decisions(mark, all).unwrap());
     let withdrawn = rig
         .library
-        .settle_decisions(mark, Vec::new(), vec![release]);
+        .settle_decisions(mark, BTreeMap::new(), vec![release]);
     assert!(!withdrawn.unwrap());
     // Not even a revision.
     assert_eq!(rig.library.meta().unwrap().revision, revision);
@@ -2162,7 +2172,9 @@ async fn decision_about_a_release_that_is_no_more_is_withdrawn() {
     let old = Id::from_bytes([0x99; 16]);
     let now = checked(&rig, &attaching(""), READER);
     assert_eq!((now.withdrawn, now.pending.len()), (vec![old], 1));
-    let settled = rig.library.settle_decisions(mark, Vec::new(), vec![old]);
+    let settled = rig
+        .library
+        .settle_decisions(mark, BTreeMap::new(), vec![old]);
     assert!(settled.unwrap());
     assert!(!rig.library.any_decision().unwrap());
 }
@@ -2363,7 +2375,10 @@ fn rebuilt_catalog_keeps_every_decision() {
     assert_eq!(read.decisions, before);
     let decided = *before.keys().next().unwrap();
     let found = check(read, &policy, Some(READER)).unwrap();
-    assert_eq!((found.demoted, found.withdrawn), (Vec::new(), Vec::new()));
+    assert_eq!(
+        (found.demoted, found.withdrawn),
+        (BTreeMap::new(), Vec::new())
+    );
     // Only the other release is to be identified.
     assert_eq!(found.pending.len(), 1);
     assert_ne!(found.pending[0].0, decided);

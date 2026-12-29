@@ -224,7 +224,6 @@ fn render_status(status: &LinkStatus) -> String {
             ("Routes", routes.join(", ")),
         ];
         facts.extend(reach(hub));
-        facts.push(("Awake", render_awake(status)));
         text += &server::facts(&facts);
     } else {
         text += &server::facts(&[("Role", status.role.as_str().to_owned())]);
@@ -251,9 +250,7 @@ fn render_status(status: &LinkStatus) -> String {
             text += &server::facts(&[("Satellite", line)]);
         }
     }
-    if status.hub.is_none() {
-        text += &server::facts(&[("Awake", render_awake(status))]);
-    }
+    text += &server::facts(&[("Awake", render_awake(status))]);
     text
 }
 

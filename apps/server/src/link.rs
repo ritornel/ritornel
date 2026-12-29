@@ -777,7 +777,7 @@ mod tests {
                 ritornel_contract::CONTRACT_VERSION,
                 ritornel_engine::LISTEN_RECORD_VERSION
             ),
-            (26, 1),
+            (27, 1),
             "the listen record changed: raise CONTRACT_VERSION too"
         );
     }

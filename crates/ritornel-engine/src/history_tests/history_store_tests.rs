@@ -376,6 +376,35 @@ fn an_old_derived_zone_is_rebuilt_from_the_original_observation() {
 }
 
 #[test]
+fn plays_of_two_rules_need_a_rebuild() {
+    let rule = |version| PlayRule {
+        version,
+        ..PlayRule::CURRENT
+    };
+    let now = PlayRule::CURRENT;
+    let (older, newer) = (rule(now.version - 1), rule(now.version + 1));
+    // A start looks at the first and the last play, and a scan at every one.
+    for (rules, start_sees) in [
+        ([older, now, now], true),
+        ([now, now, older], true),
+        ([newer, now, now], true),
+        ([now, now, newer], true),
+        ([now, older, now], false),
+    ] {
+        let at = library();
+        for (n, rule) in (1_u8..).zip(rules) {
+            let start = T0 + i64::from(n) * 5 * MINUTE;
+            at.send(&at.listen(n, 0, start, 180_000), rule);
+        }
+        let history = at.library.history();
+        assert_eq!(history.history_needs_rebuild().unwrap(), start_sees);
+        assert!(history.any_play_needs_rebuild().unwrap());
+        at.rebuild(PlayRule::CURRENT, false);
+        assert!(!history.any_play_needs_rebuild().unwrap());
+    }
+}
+
+#[test]
 fn rebuild_that_mends_a_rating_tells_ratings() {
     use ritornel_contract::LibraryChange::{Ratings, Stats};
 
@@ -3342,6 +3371,26 @@ fn a_recording_correction_by_date_range_or_to_unbound_survives_rebuild() {
             None,
         )
         .unwrap();
+    let out = crate::testing::Scratch::new();
+    at.library.history().export_record(out.path(), T0).unwrap();
+    let jsonl = std::fs::read_to_string(out.path().join("observations.jsonl")).unwrap();
+    let correction = jsonl
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["kind"] == "adjustment")
+        .unwrap();
+    assert_eq!(
+        correction["adjustment"]["setRecording"]["sourceItemId"],
+        ritornel_contract::SourceItemId::from(subject_a).to_string()
+    );
+    assert_eq!(
+        correction["adjustment"]["window"],
+        serde_json::json!({
+            "endpointId": ritornel_contract::EndpointId::from(endpoint).to_string(),
+            "fromAtMs": 1_500_001_500_000_i64,
+            "toAtMs": 1_500_002_800_000_i64,
+        })
+    );
 
     // Unbind the newest play (at t=3000s) explicitly.
     let keys = import_keys_oldest_first(&at, endpoint);

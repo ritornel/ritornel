@@ -67,6 +67,23 @@ pub(crate) fn release_type(kind: RecordType) -> &'static str {
     }
 }
 
+/// What a release says that was put together of this many discs.
+pub(crate) fn joined_from(discs: usize) -> String {
+    format!("Joined from {}", plural(discs as u64, "disc"))
+}
+
+/// The heading of a disc, with the title it has of its own. One that only says which disc
+/// it is adds nothing.
+pub(crate) fn disc_heading(disc: i64, title: Option<&str>) -> String {
+    let number = format!("Disc {disc}");
+    match title {
+        Some(title) if !title.trim().eq_ignore_ascii_case(&number) => {
+            format!("{number} · {title}")
+        }
+        _ => number,
+    }
+}
+
 /// The facts under an album's name, after its type link: its
 /// tracks and its length.
 pub(crate) fn album_facts(page: &AlbumPage) -> String {
@@ -665,6 +682,15 @@ pub(crate) mod credits {
 mod tests {
     use super::artist::*;
     use super::*;
+
+    #[test]
+    fn disc_is_headed_by_its_number_and_a_title_of_its_own() {
+        assert_eq!(disc_heading(2, None), "Disc 2");
+        assert_eq!(disc_heading(2, Some("Night Side")), "Disc 2 · Night Side");
+        assert_eq!(disc_heading(1, Some("disc 1")), "Disc 1");
+        assert_eq!(disc_heading(1, Some("Disc 2")), "Disc 1 · Disc 2");
+        assert_eq!(joined_from(2), "Joined from 2 discs");
+    }
 
     #[test]
     fn counts_and_times_read_as_a_person_says_them() {

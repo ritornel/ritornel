@@ -3,7 +3,8 @@
 //! queries like any other; these are the reads that are one entity each.
 
 use ritornel_contract::{
-    AlbumPage, AlbumRef, AlbumVersion, ArtistPage, ArtworkSource, CoverSource, Id,
+    AlbumDisc, AlbumPage, AlbumRef, AlbumVersion, ArtistAlias, ArtistPage, ArtworkSource,
+    CoverSource, Id,
 };
 use ritornel_domain::artwork::ArtworkRole;
 use ritornel_store::fetched_cover_first;
@@ -12,10 +13,8 @@ use rusqlite::{Connection, OptionalExtension};
 use super::{discography, for_each_in, rows};
 use crate::Error;
 use crate::artwork_store::OWN;
-
-fn revisions(connection: &Connection) -> Result<(u64, u64), Error> {
-    ritornel_store::list_catalog_revisions(connection)
-}
+use crate::curation_store::files_of;
+use crate::reconciliation::set_in_force;
 
 /// The page of the artist with this public ID, followed to the one they were
 /// merged into, without its colour.
@@ -29,16 +28,50 @@ pub(super) fn artist(connection: &Connection, artist: Id) -> Result<Option<Artis
     let header = fetched(connection, ArtworkRole::Header, key)?;
     let (header_image_id, header_source) = header.unzip();
     let (_, portrait_source) = fetched(connection, ArtworkRole::Portrait, key)?.unzip();
-    let (library_revision, catalog_revision) = revisions(connection)?;
+    let (library_revision, catalog_revision) = ritornel_store::list_catalog_revisions(connection)?;
     Ok(Some(ArtistPage {
         artist: row,
         dominant_color: None,
         header_image_id: header_image_id.map(Into::into),
         portrait_source,
         header_source,
+        also_tagged_as: aliases(connection, key)?,
         library_revision,
         catalog_revision,
     }))
+}
+
+/// The other names that lead to an artist, each once, in the order of the alphabet.
+fn aliases(connection: &Connection, artist: i64) -> Result<Vec<ArtistAlias>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT min(a.id), a.public_uuid, a.display_name AS name
+         FROM entity_successor s JOIN artist a ON a.id = s.entity_id
+         JOIN artist now ON now.id = s.successor_id
+         WHERE s.successor_id = ?1 AND s.kind = 'artist'
+           AND a.display_name IS NOT NULL AND a.display_name IS NOT now.display_name
+         GROUP BY a.display_name ORDER BY a.display_name",
+    )?;
+    let found = statement.query_map([artist], |row| {
+        Ok(ArtistAlias {
+            artist_id: Id::from_bytes(row.get("public_uuid")?).into(),
+            name: row.get("name")?,
+        })
+    })?;
+    Ok(found.collect::<Result<_, _>>()?)
+}
+
+/// The discs of a joined multi-disc release, while a disc set is why it is one.
+fn discs(connection: &Connection, release: i64) -> Result<Vec<AlbumDisc>, Error> {
+    let files = files_of(connection, release)?.into_iter().collect();
+    let set = set_in_force(connection, &files)?;
+    let discs = set.into_iter().flat_map(|set| set.discs);
+    Ok(discs
+        .filter(|disc| disc.items.iter().any(|item| files.contains(item)))
+        .map(|disc| AlbumDisc {
+            disc: disc.disc,
+            title: disc.title,
+        })
+        .collect())
 }
 
 /// The downloaded picture that shows for an artist in this role, and where it comes
@@ -270,7 +303,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
             release_id: id.into(),
             title,
             year,
-            track_count: counts.get(&key).map_or(0, |(count, _)| *count),
+            track_count: counts.get(&key).copied().unwrap_or(0),
             quality: qualities.get(&key).cloned(),
             shown,
         })
@@ -278,7 +311,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
 
     let record_type = discography::record_type(group.primary.as_deref());
     let marks = discography::marks(group.marks.as_deref());
-    let (library_revision, catalog_revision) = revisions(connection)?;
+    let (library_revision, catalog_revision) = ritornel_store::list_catalog_revisions(connection)?;
     Ok(Some(AlbumPage {
         tile,
         release_id: release_id.into(),
@@ -286,6 +319,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
         record_type,
         shelf: discography::shelf(record_type, &marks, true),
         tracks,
+        discs: discs(connection, release_key)?,
         versions,
         dominant_color: None,
         cover_source: cover_source(connection, release_key)?,

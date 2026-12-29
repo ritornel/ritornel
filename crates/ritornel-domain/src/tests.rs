@@ -15,8 +15,8 @@ use crate::key::{
     RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey, TrackKey,
 };
 use crate::library::{
-    AcrossAlbums, ArtistKeyKind, Current, Decision, ExistingArtistKey, ExistingCredit,
-    ExistingRelease, Item, Kind, Library, MetadataEdit, Method, Ref, Resolution, WithheldCause,
+    ArtistKeyKind, Current, Decision, ExistingArtistKey, ExistingCredit, ExistingRelease, Item,
+    Kind, Library, MetadataEdit, Method, Ref, Resolution, WithheldCause,
 };
 use crate::normalize::NORMALIZER_VERSION;
 use crate::resolve::{Policy, Replacement, judge_replacements, markers_of};
@@ -39,26 +39,26 @@ pub(crate) fn file(path: &'static str, audio: i64) -> File {
 }
 
 impl File {
-    fn song(mut self, title: &str, artist: &str, seconds: i64) -> Self {
+    pub(crate) fn song(mut self, title: &str, artist: &str, seconds: i64) -> Self {
         self.facts.title = Some(title.to_owned());
         self.facts.artist = vec![artist.to_owned()];
         self.facts.duration_ms = Some(seconds * 1000);
         self
     }
 
-    fn on(mut self, album: &str, disc: Option<i64>, track: i64) -> Self {
+    pub(crate) fn on(mut self, album: &str, disc: Option<i64>, track: i64) -> Self {
         self.facts.album = Some(album.to_owned());
         self.facts.disc = disc;
         self.facts.track = Some(track);
         self
     }
 
-    fn by(mut self, album_artist: &str) -> Self {
+    pub(crate) fn by(mut self, album_artist: &str) -> Self {
         self.facts.album_artist = vec![album_artist.to_owned()];
         self
     }
 
-    fn with(mut self, change: impl FnOnce(&mut Facts)) -> Self {
+    pub(crate) fn with(mut self, change: impl FnOnce(&mut Facts)) -> Self {
         change(&mut self.facts);
         self
     }
@@ -109,7 +109,13 @@ impl World {
         id
     }
 
-    fn edit(&mut self, kind: Kind, entity: impl Into<EntityKey>, field: &str, value: &str) {
+    pub(crate) fn edit(
+        &mut self,
+        kind: Kind,
+        entity: impl Into<EntityKey>,
+        field: &str,
+        value: &str,
+    ) {
         self.next_decision += 1;
         let entity = entity.into();
         self.library
@@ -334,13 +340,7 @@ impl World {
                     method: out.decision.as_ref().unwrap().method,
                     by_user: false,
                     needs_review: out.decision.as_ref().unwrap().needs_review,
-                    across_albums: out
-                        .decision
-                        .as_ref()
-                        .unwrap()
-                        .evidence
-                        .across_albums
-                        .is_some(),
+                    across_albums: out.decision.as_ref().unwrap().evidence.across_albums,
                 });
             } else if let Some(current) = &mut item.current
                 && let Some(rel) = current.release
@@ -1644,16 +1644,6 @@ fn names_that_the_same_audio_showed_to_be_one_widen_the_candidates() {
     let later = world.add(file("C/1.flac", 2).song("Salt Road", "Ne$ta", 200));
     let by_alias = world.add(file("D/1.flac", 3).song("Salt Road", "Nesta", 200));
     let resolution = world.settle();
-    assert_eq!(
-        decision(&resolution, same_audio).aliases,
-        [crate::library::LearnedAlias {
-            kind: Kind::Artist,
-            name_a: "nesta".to_owned(),
-            name_b: "neta".to_owned(),
-            spelling_a: "Nesta".to_owned(),
-            spelling_b: "Ne$ta".to_owned(),
-        }]
-    );
     let decided = decision(&resolution, by_alias);
     assert_eq!(decided.method, Method::TagsDuration);
     assert_eq!(decided.penalties.unwrap().artist, 0.0);
@@ -2047,7 +2037,7 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
     // Group 1: 1 release (L1), carries an owner edit.
     world.add(
         file("A/1.flac", 1)
-            .song("Paper Kites", "Moss Arcade", 200)
+            .song("Salt Road", "Moss Arcade", 260)
             .on("Tin Weather", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| facts.release_mbid = Some("rel-1".to_owned())),
@@ -2065,7 +2055,7 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
     );
     world.add(
         file("C/1.flac", 3)
-            .song("Low Field", "Moss Arcade", 200)
+            .song("Salt Road", "Moss Arcade", 230)
             .on("Other Title Deluxe", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| {
@@ -2102,7 +2092,7 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
     let mut world2 = World::default();
     world2.add(
         file("A/1.flac", 1)
-            .song("Paper Kites", "Moss Arcade", 200)
+            .song("Salt Road", "Moss Arcade", 260)
             .on("Tin Weather", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| facts.release_mbid = Some("rel-a".to_owned())),
@@ -2236,7 +2226,7 @@ fn two_owner_edited_releases_and_two_same_group_releases_with_shared_mbid_stay_i
     );
     world2.add(
         file("B1/1.flac", 2)
-            .song("Two", "Moss Arcade", 200)
+            .song("One", "Moss Arcade", 230)
             .on("Beta First", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| {
@@ -2246,7 +2236,7 @@ fn two_owner_edited_releases_and_two_same_group_releases_with_shared_mbid_stay_i
     );
     world2.add(
         file("B2/1.flac", 3)
-            .song("Three", "Moss Arcade", 200)
+            .song("One", "Moss Arcade", 260)
             .on("Gamma Second", Some(1), 1)
             .by("Moss Arcade")
             .with(|facts| {
@@ -2309,7 +2299,7 @@ fn preferred_release_breaks_ties_on_group_split_without_overriding_majority() {
     {
         world.add(
             file(dir, idx as i64 + 1)
-                .song(&format!("Song {idx}"), "Moss Arcade", 200)
+                .song("Salt Road", "Moss Arcade", 200 + 30 * idx as i64)
                 .on(&format!("Album {idx}"), Some(1), 1)
                 .by("Moss Arcade")
                 .with(move |facts| {
@@ -2954,19 +2944,14 @@ fn under_policy_2_tags_bind_across_albums_when_the_lengths_all_but_agree() {
         assert_eq!(decided.method, Method::TagsDuration, "{apart}");
         assert!(!decided.needs_review);
         assert_eq!(world.recording(album), world.recording(compilation));
-        assert_eq!(
-            decided.evidence.across_albums,
-            Some(AcrossAlbums {
-                length_difference_ms: apart
-            })
-        );
+        assert!(decided.evidence.across_albums);
         assert_eq!(decided.evidence.withheld, None);
     }
     // Beyond it, held back for review as before.
     let (_, _, _, decided) = after_first(on_album(), at(21), Policy::v2());
     assert_eq!((decided.method, decided.needs_review), (Method::New, true));
     assert!(decided.evidence.withheld.is_some());
-    assert_eq!(decided.evidence.across_albums, None);
+    assert!(!decided.evidence.across_albums);
     // 0 makes no exception, even for an equal length.
     let none = Policy {
         across_albums_within_ms: 0,
@@ -2978,14 +2963,14 @@ fn under_policy_2_tags_bind_across_albums_when_the_lengths_all_but_agree() {
     // across albums without one: neither marks its evidence.
     let (_, _, _, decided) = after_first(on_album(), at(0), Policy::v1());
     assert_eq!(decided.method, Method::TagsDuration);
-    assert_eq!(decided.evidence.across_albums, None);
+    assert!(!decided.evidence.across_albums);
     let copy = file("Backup/Field Notes/03.flac", 3)
         .song("Coal Light", "Ada Wren", 216)
         .on("Field Notes", None, 3)
         .by("Ada Wren");
     let (_, _, _, decided) = after_first(on_album(), copy, Policy::v2());
     assert_eq!(decided.method, Method::TagsDuration);
-    assert_eq!(decided.evidence.across_albums, None);
+    assert!(!decided.evidence.across_albums);
 }
 
 #[test]
@@ -3003,12 +2988,7 @@ fn a_binding_policy_1_made_across_albums_at_an_equal_length_is_marked_by_policy_
     );
     world.policy = Policy::v2();
     let resolution = world.settle();
-    assert!(
-        decision(&resolution, equal)
-            .evidence
-            .across_albums
-            .is_some()
-    );
+    assert!(decision(&resolution, equal).evidence.across_albums);
     assert_eq!(world.recording(album), world.recording(equal));
     world.assert_settled();
 }
@@ -4563,7 +4543,9 @@ fn edited_winner_returns_to_its_native_members_on_undo_even_after_birth_churn() 
     assert_eq!(world.release(live_a), Some(rel_a));
     assert_eq!(world.release(side_b[0]), Some(rel_a));
     assert!(joined.successors.iter().any(|s| {
-        s.kind == Kind::Release && s.entity == rel_b.into() && s.successor == Ref::Row(rel_a.into())
+        s.kind == Kind::Release
+            && s.entity == Ref::Row(rel_b.into())
+            && s.successor == Ref::Row(rel_a.into())
     }));
 
     // Undo: `live_a` reverts to `rel-a`. Even though `side_b` has 3 live tracks
@@ -4584,7 +4566,7 @@ fn edited_winner_returns_to_its_native_members_on_undo_even_after_birth_churn() 
         !undone
             .successors
             .iter()
-            .any(|s| s.kind == Kind::Release && s.entity == rel_b.into())
+            .any(|s| s.kind == Kind::Release && s.entity == Ref::Row(rel_b.into()))
     );
     world.assert_settled();
 }
@@ -4609,15 +4591,19 @@ fn derived_successors_flatten_merge_chains_and_latest_edit_wins_across_predecess
     let res = world.settle();
     // Both `ra` and `rb` have 1-hop successors directly to `rc`.
     assert!(res.successors.iter().any(|s| {
-        s.kind == Kind::Recording && s.entity == ra.into() && s.successor == Ref::Row(rc.into())
+        s.kind == Kind::Recording
+            && s.entity == Ref::Row(ra.into())
+            && s.successor == Ref::Row(rc.into())
     }));
     assert!(res.successors.iter().any(|s| {
-        s.kind == Kind::Recording && s.entity == rb.into() && s.successor == Ref::Row(rc.into())
+        s.kind == Kind::Recording
+            && s.entity == Ref::Row(rb.into())
+            && s.successor == Ref::Row(rc.into())
     }));
     assert!(
         !res.successors
             .iter()
-            .any(|s| s.kind == Kind::Recording && s.entity == rc.into())
+            .any(|s| s.kind == Kind::Recording && s.entity == Ref::Row(rc.into()))
     );
     // Chronological latest edit wins on the surviving entity `rc`.
     let rc_out = res
@@ -4652,7 +4638,7 @@ fn track_appearance_reidentifies_from_member_memory_after_temporary_move() {
     assert_ne!(temp_app, original_app);
     assert!(moved.successors.iter().any(|s| {
         s.kind == Kind::TrackAppearance
-            && s.entity == original_app.into()
+            && s.entity == Ref::Row(original_app.into())
             && matches!(s.successor, Ref::New(_))
     }));
 
@@ -4668,7 +4654,7 @@ fn track_appearance_reidentifies_from_member_memory_after_temporary_move() {
         !back
             .successors
             .iter()
-            .any(|s| s.kind == Kind::TrackAppearance && s.entity == original_app.into())
+            .any(|s| s.kind == Kind::TrackAppearance && s.entity == Ref::Row(original_app.into()))
     );
     world.assert_settled();
 }
@@ -5309,7 +5295,7 @@ mod adopted_album_artist {
 }
 
 /// The artists' redirects, in row order.
-fn redirects(resolution: &Resolution) -> Vec<(ArtistIdKey, Ref<ArtistIdKey>)> {
+pub(crate) fn redirects(resolution: &Resolution) -> Vec<(ArtistIdKey, Ref<ArtistIdKey>)> {
     let row = |key: EntityKey| ArtistIdKey::from_raw(key.raw());
     resolution
         .successors
@@ -5320,7 +5306,7 @@ fn redirects(resolution: &Resolution) -> Vec<(ArtistIdKey, Ref<ArtistIdKey>)> {
                 Ref::Row(key) => Ref::Row(row(key)),
                 Ref::New(at) => Ref::New(at),
             };
-            (row(successor.entity), to)
+            (row(successor.entity.row().unwrap()), to)
         })
         .collect()
 }

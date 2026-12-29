@@ -25,7 +25,7 @@ use ritornel_engine::needs::{
     self, ChoiceFacts, CreditFacts, DocumentFacts, LibraryFacts, MatchFacts, Need, Operation,
     ProviderFacts, SubjectId,
 };
-use ritornel_engine::{Error, LibraryStore};
+use ritornel_engine::{Error, LibraryStore, reconciliation};
 use ritornel_source::{
     CreditSource, Edition, Error as SourceError, Evidence, ExternalId, Priority, ReleaseCredits,
 };
@@ -345,9 +345,16 @@ fn note<T: Ord>(core: &Core, known: &Mutex<BTreeSet<T>>, found: impl IntoIterato
     }
 }
 
+/// The albums that credits are wanted of, by the policy that the releases are matched by.
+fn credited(core: &Core, library: &LibraryStore) -> Result<Credited, Error> {
+    let providers = core.providers();
+    let policy = providers.credits.as_ref().map(|services| &services.policy);
+    library.credited(|of| policy.is_some_and(|by| reconciliation::would_attach(by, of)))
+}
+
 /// The albums, and what is known of what is stored about them.
 pub(crate) fn read(core: &Core, library: &LibraryStore) -> Result<(Credited, Stored), Error> {
-    let mut read = library.credited()?;
+    let mut read = credited(core, library)?;
     let asked = std::mem::take(&mut read.documents);
     Ok((read, known(core, asked)))
 }
@@ -608,7 +615,7 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
             there.asked.insert(of, asked);
         }
     }
-    let glance = Glance::new(core, &there, &read.albums);
+    let glance = Glance::new(core, &there, read.albums.iter().chain(&read.parts));
     let is_in_view = |album: &Matched| in_view.contains(&album.to);
     let mut asked_first = BTreeSet::new();
     let now = glance.now;
@@ -618,7 +625,9 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
             continue;
         };
         let mut ready = Vec::new();
-        for album in &read.albums {
+        // Of what others are a disc of only its own service is asked.
+        let parts = read.parts.iter().filter(|_| !gives_editions(&**source));
+        for album in read.albums.iter().chain(parts) {
             let Some(need) = glance.need(album, key) else {
                 continue;
             };
@@ -1063,7 +1072,10 @@ impl Fetching<'_> {
             // A match has changed. It waits until it is known whether this one
             // has.
             let to = album.to.clone();
-            let is_matched = move |_: &Core, library: &LibraryStore| library.is_matched_to(&to);
+            let policy = Arc::clone(&self.services.policy);
+            let is_matched = move |_: &Core, library: &LibraryStore| {
+                library.is_matched_to(&to, |of| reconciliation::would_attach(&policy, of))
+            };
             if !self.library(is_matched).await? {
                 return Err(Cut::Later(None));
             }

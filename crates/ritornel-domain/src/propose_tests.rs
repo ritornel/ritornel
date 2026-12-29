@@ -4,7 +4,16 @@ use super::*;
 use crate::Facts;
 use crate::key::{AudioAssetKey, LookupReplyKey, SourceItemKey};
 use crate::library::Item;
-use crate::values::{AlbumShape, preview};
+use crate::values::{AlbumShape, Preview, apply, preview_between};
+
+/// What the albums of these values' files are now, and with them in place.
+fn preview(library: &Library, values: &[Value]) -> Preview {
+    let mut changed = library.clone();
+    apply(&mut changed, values);
+    let touched = values.iter().map(|value| value.item).collect();
+    let about = (&touched, &BTreeSet::new());
+    preview_between(library, &changed, about, &crate::Policy::current())
+}
 
 const GROUP: &str = "00000000-0000-4000-8000-0000000000b1";
 
@@ -220,7 +229,7 @@ fn the_preview_of_the_group_is_one_album_of_two_discs() {
         .iter()
         .flat_map(|proposal| proposal.candidates[0].values.clone())
         .collect();
-    let shown = preview(&library, &values, &[], &crate::Policy::current());
+    let shown = preview(&library, &values);
     let shape = |title: &str, discs, songs| AlbumShape {
         title: Some(title.to_owned()),
         artist: Some("Moss Arcade".to_owned()),
@@ -248,12 +257,7 @@ fn the_preview_of_the_group_is_one_album_of_two_discs() {
     assert_eq!((shown.recordings_joined, shown.recordings_parted), (0, 0));
     // The bonus disc's proposal alone joins it too: its files take the
     // first disc's title and the second disc's number.
-    let alone = preview(
-        &library,
-        &proposals[1].candidates[0].values,
-        &[],
-        &crate::Policy::current(),
-    );
+    let alone = preview(&library, &proposals[1].candidates[0].values);
     assert_eq!(alone.after.len(), 1);
     assert_eq!((alone.after[0].discs, alone.after[0].tracks), (2, 5));
 }
@@ -764,7 +768,7 @@ fn the_preview_counts_the_songs_two_editions_would_hold_as_one() {
             origin: Origin::Catalog,
         })
         .collect();
-    let shown = preview(&library, &values, &[], &crate::Policy::current());
+    let shown = preview(&library, &values);
     assert_eq!((shown.recordings_joined, shown.recordings_parted), (3, 0));
     // And the other way round: the values gone, they are parted again.
     let mut joined = library.clone();
@@ -779,7 +783,7 @@ fn the_preview_counts_the_songs_two_editions_would_hold_as_one() {
             origin: Origin::Catalog,
         })
         .collect();
-    let parted = preview(&joined, &undone, &[], &crate::Policy::current());
+    let parted = preview(&joined, &undone);
     assert_eq!((parted.recordings_joined, parted.recordings_parted), (0, 3));
 }
 
@@ -861,7 +865,7 @@ fn answering_the_second_disc_alone_keeps_the_release_the_disc_rules_joined() {
     ));
     assert_eq!(proposals.len(), 1, "only the second disc is proposed for");
     let values = &proposals[0].candidates[0].values;
-    let shown = preview(&library, values, &[], &crate::Policy::current());
+    let shown = preview(&library, values);
     let shape = |albums: &[AlbumShape]| -> Vec<(u32, u32, u32)> {
         albums
             .iter()
@@ -914,7 +918,7 @@ fn the_two_discs_are_proposed_as_the_one_release_that_holds_both() {
         .iter()
         .flat_map(|proposal| proposal.candidates[0].values.clone())
         .collect();
-    let shown = preview(&library, &values, &[], &crate::Policy::current());
+    let shown = preview(&library, &values);
     assert_eq!(shown.after.len(), 1);
     assert_eq!(
         (
