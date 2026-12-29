@@ -7,7 +7,7 @@ use image::DynamicImage;
 pub const CROP_RULE_VERSION: u32 = 2;
 /// The least score that says a picture has a face.
 pub(crate) const FACE_THRESHOLD: f32 = 0.6;
-/// When a portrait has a confident detection, weaker ones cannot cancel its zoom.
+/// A face of comparable size needs this score to rule out weaker detections.
 const FRAMING_THRESHOLD: f32 = 0.8;
 /// Keep enough pixels for the portrait even when the face is distant.
 const MIN_PORTRAIT_SIDE: u32 = 224;
@@ -96,11 +96,14 @@ pub fn portrait_crop(
     let (across, down) = (f64::from(width), f64::from(height));
     let size = |face: &Face| (f64::from(face.width) * across).max(f64::from(face.height) * down);
     let faces = faces.iter().filter(|face| face.counts());
-    let confident =
-        framing != Framing::Group && faces.clone().any(|face| face.score >= FRAMING_THRESHOLD);
-    let faces = faces.filter(|face| !confident || face.score >= FRAMING_THRESHOLD);
     let largest = faces.clone().map(size).fold(0.0, f64::max);
-    let faces = faces.filter(|face| framing != Framing::Person || size(face) >= LIKE * largest);
+    let comparable = |face: &Face| size(face) >= LIKE * largest;
+    let confident = framing != Framing::Group
+        && faces
+            .clone()
+            .any(|face| face.score >= FRAMING_THRESHOLD && comparable(face));
+    let faces = faces.filter(|face| !confident || face.score >= FRAMING_THRESHOLD);
+    let faces = faces.filter(|face| framing != Framing::Person || comparable(face));
     let mut detected = faces.clone();
     if framing != Framing::Group
         && let Some(face) = detected.next()
@@ -290,9 +293,24 @@ mod tests {
             };
             let zoom = Some(rect(175, 281, 250, 250));
             assert_eq!(cut(0.8, 0.65), zoom);
+            let faces = [solo(0.8), face(0.6, 0.1, 0.08, 0.65)];
+            assert_eq!(portrait_crop(1000, 1000, &faces, framing), zoom);
             assert_eq!(cut(0.95, 0.799), zoom);
             assert_eq!(cut(0.95, 0.8), Some(rect(0, 0, 1000, 1000)));
             assert_eq!(cut(0.79, 0.6), Some(rect(0, 0, 1000, 1000)));
+        }
+    }
+
+    #[test]
+    fn confident_bystander_cannot_displace_a_larger_face() {
+        let subject = face(0.15, 0.35, 0.25, 0.75);
+        let bystander = face(0.85, 0.4, 0.05, 0.82);
+        let alone = portrait_crop(1200, 1000, &[subject], Framing::Person).unwrap();
+        assert_eq!(alone.width, 625);
+        for faces in [[subject, bystander], [bystander, subject]] {
+            let cut = |kind| portrait_crop(1200, 1000, &faces, kind).unwrap();
+            assert_eq!(cut(Framing::Person), alone);
+            assert_eq!(cut(Framing::Unknown), rect(130, 0, 1000, 1000));
         }
     }
 
