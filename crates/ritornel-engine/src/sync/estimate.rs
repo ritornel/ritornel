@@ -124,8 +124,6 @@ impl Speed {
 
 #[cfg(test)]
 mod tests {
-    use ritornel_device::mounted::on_disk as takes;
-
     use super::*;
     use crate::transcode::{Dsp, Vbr};
 
@@ -201,9 +199,5 @@ mod tests {
             encode_rate: 0.0,
         };
         assert!(stopped.estimate_ms(1, 1, 1) > 0);
-        assert_eq!(takes(1, 16_384), 16_384);
-        assert_eq!(takes(16_385, 16_384), 32_768);
-        assert_eq!(takes(0, 16_384), 0);
-        assert_eq!(takes(5, 0), 5);
     }
 }

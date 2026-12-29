@@ -116,7 +116,22 @@ pub trait Catalog: Send + Sync {
 
 impl Catalog for LibraryStore {
     fn track(&self, appearance: Id) -> Result<Option<TrackDisplay>, Error> {
-        self.read(|connection| track(connection, appearance))
+        self.read(|connection| {
+            let mut found = connection
+                .query_row(
+                    &format!(
+                        "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
+                         WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
+                                        LEFT JOIN entity_successor s ON s.entity_id = x.id
+                                        WHERE x.public_uuid = ?1)"
+                    ),
+                    [appearance.as_bytes()],
+                    display,
+                )
+                .optional()?;
+            with_said(connection, found.iter_mut())?;
+            Ok(found)
+        })
     }
 
     fn tracks(&self, appearances: &[Id]) -> Result<Vec<Option<TrackDisplay>>, Error> {
@@ -437,24 +452,6 @@ fn with_said<'a>(
     Ok(())
 }
 
-/// What an appearance shows, followed through its redirect.
-fn track(connection: &Connection, appearance: Id) -> Result<Option<TrackDisplay>, Error> {
-    let mut found = connection
-        .query_row(
-            &format!(
-                "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
-                 WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
-                                LEFT JOIN entity_successor s ON s.entity_id = x.id
-                                WHERE x.public_uuid = ?1)"
-            ),
-            [appearance.as_bytes()],
-            display,
-        )
-        .optional()?;
-    with_said(connection, found.iter_mut())?;
-    Ok(found)
-}
-
 /// Where a track stands on its album as a person reads one: by disc and
 /// track, with what has no number after what has one.
 fn album_place(track: &TrackDisplay) -> (bool, Option<i64>, bool, Option<i64>) {
@@ -690,12 +687,12 @@ pub fn folder_tracks(
         with_said(connection, rows.iter_mut().map(|(track, _)| track))?;
         // Each release is placed where its first file is, and each track
         // where its own is: the rows come by path.
-        let mut first_path: std::collections::HashMap<Option<Id>, String> =
+        let mut first_path: std::collections::HashMap<Id, String> =
             std::collections::HashMap::new();
         for (track, path) in &rows {
-            first_path
-                .entry(track.release)
-                .or_insert_with(|| path.clone());
+            if let Some(release) = track.release {
+                first_path.entry(release).or_insert_with(|| path.clone());
+            }
         }
         let mut seen = std::collections::HashSet::new();
         let mut tracks: Vec<(TrackDisplay, String)> = rows
@@ -704,13 +701,10 @@ pub fn folder_tracks(
             .collect();
         // No two releases, nor a release and a file of none, share a place, as
         // no two of these files share a path. So each release's tracks stay
-        // together, in disc and track order.
+        // together, in disc and track order, and those alike in it by path.
         tracks.sort_by_cached_key(|(track, path)| {
-            let place = first_path
-                .get(&track.release)
-                .filter(|_| track.release.is_some());
-            let place = place.unwrap_or(path).clone();
-            (place, album_place(track), path.clone())
+            let first = track.release.and_then(|release| first_path.get(&release));
+            (first.unwrap_or(path).clone(), album_place(track))
         });
         Ok(tracks.into_iter().map(|(track, _)| track).collect())
     })

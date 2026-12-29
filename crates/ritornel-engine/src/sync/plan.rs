@@ -803,16 +803,16 @@ impl<'a> Making<'a> {
     /// The objects Ritornel did not write, or no longer manages.
     fn unmanaged(&self) -> Vec<&'a Object> {
         // Two spellings of a path that compose to one text are one file.
-        let text = |key: &ObjectKey| -> String { key.to_storage().nfc().collect() };
-        let managed: HashSet<String> = self
+        let named = |key: &ObjectKey| (key.kind(), key.to_storage().nfc().collect::<String>());
+        let managed: HashSet<_> = self
             .standing
             .iter()
             .filter(|(_, standing)| !matches!(standing, Standing::Dropped))
-            .map(|(baseline, _)| text(&baseline.object_key))
+            .map(|(baseline, _)| named(&baseline.object_key))
             .collect();
         let objects = self.inputs.seen.objects.iter();
         objects
-            .filter(|object| !managed.contains(&text(&object.key)))
+            .filter(|object| !managed.contains(&named(&object.key)))
             .collect()
     }
 

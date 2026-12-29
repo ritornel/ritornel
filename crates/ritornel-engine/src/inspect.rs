@@ -583,8 +583,7 @@ fn load_inspected_source_item(
              WHERE si.id = ?1",
             [si_id],
             |row| {
-                let srv_pid: Option<Vec<u8>> = row.get(4)?;
-                let server_id = srv_pid.as_deref().and_then(id_from_blob);
+                let server_id: Option<Id> = opt_id(row, 4)?;
                 let root_name: Option<String> = row.get(6)?;
                 let rel_path: String = row.get(7)?;
                 let abs_path = local_roots
@@ -896,6 +895,53 @@ mod tests {
                 Err(InspectTableError::Forbidden(_))
             ));
             assert!(page(true, Some(column)).is_ok(), "{column}");
+        }
+    }
+
+    #[test]
+    fn every_kind_leads_to_its_source_items() {
+        let at = crate::invent::testing::library(1);
+        let library = &at.store;
+        let (server, _) = at.servers.ensure_identity("desk").unwrap();
+        let ids: [[u8; 16]; 5] = library
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT si.public_uuid, aa.public_uuid, ta.public_uuid, r.public_uuid,
+                            rel.public_uuid
+                     FROM placement p
+                     JOIN source_item si ON si.id = p.source_item_id
+                     JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                     JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+                     JOIN track ta ON ta.id = p.track_id
+                     JOIN recording r ON r.id = p.recording_id
+                     JOIN release rel ON rel.id = ta.release_id
+                     ORDER BY si.id LIMIT 1",
+                    [],
+                    |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+                )?)
+            })
+            .unwrap();
+        let item = Id::from_bytes(ids[0]);
+        let kinds = [
+            (OpsEntityKind::SourceItem, false),
+            (OpsEntityKind::AudioAsset, false),
+            (OpsEntityKind::Track, true),
+            (OpsEntityKind::Recording, true),
+            (OpsEntityKind::Release, true),
+        ];
+        for ((kind, titled), id) in kinds.into_iter().zip(ids) {
+            let inspect = |id| library.inspect_entity(kind, id, server.server_id, None);
+            let found = inspect(Id::from_bytes(id)).unwrap().unwrap();
+            assert_eq!(found.canonical, None, "{kind:?}");
+            assert_eq!(found.title.is_some(), titled, "{kind:?}");
+            let items: Vec<Id> = found
+                .source_items
+                .iter()
+                .map(|one| one.source_item_id.into())
+                .collect();
+            assert!(items.contains(&item), "{kind:?}");
+            assert_eq!(items.len() > 1, kind == OpsEntityKind::Release, "{kind:?}");
+            assert!(inspect(Id::from_bytes([0xee; 16])).unwrap().is_none());
         }
     }
 
