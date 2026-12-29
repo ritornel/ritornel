@@ -162,6 +162,11 @@ fn choose(rig: &Rig, number: u8, title: &str, edition: &str) {
     super::by_hand::choose(&rig.library, number, release, edition).unwrap();
 }
 
+/// The revision that a join leaves alone when it changes nothing.
+fn catalog(rig: &Rig) -> String {
+    rig.one("SELECT catalog_revision FROM library_meta")
+}
+
 /// How many disc sets were ever stored.
 fn sets_stored(rig: &Rig) -> String {
     rig.one("SELECT count(*) FROM curation_decision WHERE kind = 'disc_set'")
@@ -181,14 +186,23 @@ fn library_with_no_matches_is_left_as_it_is() {
             cover_sides: (16, 16),
         };
         crate::invent::seed(&rig.library, &rig.server, &plan, |_, _| {}).unwrap();
-        let revision = rig.revision();
+        let before = catalog(&rig);
         assert!(
             !reconcile(&rig.library, &attaching("")).unwrap(),
             "{albums}"
         );
-        assert_eq!(rig.revision(), revision);
-        assert_eq!(rig.library.unreconciled().unwrap(), None);
+        assert_eq!(catalog(&rig), before);
+        assert_eq!(rig.library.unreconciled(&attaching("")).unwrap(), None);
     }
+}
+
+/// A new library stays at the revision that it was made at.
+#[test]
+fn look_is_not_noted_without_files() {
+    let rig = Rig::new();
+    let revision = rig.revision();
+    assert!(!reconcile(&rig.library, &attaching("")).unwrap());
+    assert_eq!(rig.revision(), revision);
 }
 
 mod disc_sets {
@@ -200,7 +214,10 @@ mod disc_sets {
 
     /// Two folders of one release, each matched to it by its own disc.
     async fn folders(paths: [&str; 2], bonus: &str) -> Rig {
-        let mut rig = Rig::new();
+        folders_of(Rig::new(), paths, bonus).await
+    }
+
+    async fn folders_of(mut rig: Rig, paths: [&str; 2], bonus: &str) -> Rig {
         rip(&mut rig, paths[0], "Tin Weather", &FIRST, 10);
         rip(&mut rig, paths[1], bonus, &SECOND, 20);
         rig.scan();
@@ -271,6 +288,177 @@ mod disc_sets {
         assert_eq!(titles(&rig), ["Tin Weather"]);
         assert_eq!(releases(&rig).len(), 1);
         assert!(before.contains(&releases(&rig)[0]));
+    }
+
+    /// A start goes by the catalog's marks, which say nothing of the matches. What was
+    /// left of these is found by the first look after it, and a set that was stored and
+    /// not shown by the start itself.
+    #[tokio::test]
+    async fn reconciliation_cut_off_anywhere_is_finished() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(rig.library.catalog_is_current().unwrap());
+        assert!(rig.library.unreconciled(&attaching("")).unwrap().is_some());
+
+        rig.library.fail_next_catalog_projections(1);
+        assert!(reconcile(&rig.library, &attaching("")).unwrap());
+        assert_eq!((sets_stored(&rig), titles(&rig).len()), ("1".to_owned(), 2));
+        assert!(!rig.library.catalog_is_current().unwrap());
+        assert!(rig.library.catch_up_catalog_unbounded().unwrap().projected);
+        assert!(rig.library.catalog_is_current().unwrap());
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    #[tokio::test]
+    async fn start_looks_at_nothing_that_was_looked_at() {
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        rig.restart();
+        let revision = rig.revision();
+        assert_eq!(rig.library.unreconciled(&attaching("")).unwrap(), None);
+        assert!(!join(&rig));
+        assert_eq!(rig.revision(), revision);
+    }
+
+    #[tokio::test]
+    async fn start_finds_matches_stored_before_the_stop() {
+        let mut rig = Rig::on_disk();
+        rip(&mut rig, MAIN, "Tin Weather", &FIRST, 10);
+        rip(&mut rig, BONUS, "Night Side", &SECOND, 20);
+        rig.scan();
+        assert!(!join(&rig));
+        match_both(&rig, "Night Side").await;
+        rig.restart();
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    /// A set is stored first and shown then, and a kill may come in between.
+    #[tokio::test]
+    async fn start_looks_again_where_a_look_was_cut_off() {
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
+        rig.library.fail_next_catalog_projections(1);
+        assert!(reconcile(&rig.library, &attaching("")).unwrap());
+        assert_eq!(titles(&rig).len(), 2);
+        rig.restart();
+        let policy = attaching("");
+        assert!(rig.library.unreconciled(&policy).unwrap().is_some());
+        assert!(!join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    /// It projects the catalog by its own rules and this one does so again, which moves no
+    /// revision of the catalog.
+    #[tokio::test]
+    async fn start_looks_again_after_another_version_ran() {
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        let before = catalog(&rig);
+        let of_other = "UPDATE library_setting
+             SET value_json = json_set(value_json, '$.catalog', 10), rev = ?1
+             WHERE key = 'identity.versions'";
+        let scoped = request().scoped(
+            ritornel_store::WriteScope::Arbitrary,
+            ritornel_store::InvalidationSet::NONE,
+        );
+        let written = rig.library.write(scoped, move |write| {
+            let changed = write.connection().execute(of_other, [write.rev()])?;
+            Ok(changed.to_string())
+        });
+        assert_eq!(written.unwrap().result_json, "1");
+        rig.restart();
+        assert!(rig.library.catch_up_catalog_unbounded().unwrap().projected);
+        assert_eq!(catalog(&rig), before);
+        let policy = attaching("");
+        assert!(rig.library.unreconciled(&policy).unwrap().is_some());
+        assert!(!join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    #[tokio::test]
+    async fn stop_leaves_a_look_to_the_next_start() {
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
+        let (policy, revision) = (attaching(""), rig.revision());
+        rig.library.stop_resolving();
+        assert!(matches!(
+            reconcile(&rig.library, &policy),
+            Err(crate::Error::WriterStopped)
+        ));
+        assert_eq!(rig.revision(), revision);
+        rig.restart();
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    /// The catalog is read into memory for it once the server stops, and it is made all the
+    /// same. The next start shows it.
+    #[tokio::test]
+    async fn correction_is_made_during_a_stop() {
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
+        let both = releases(&rig);
+        rig.restart();
+        rig.library.stop_resolving();
+        let shown = rig.library.preview_merge(Kind::Release, &both).unwrap();
+        assert_eq!((shown.now.len(), shown.after.len()), (2, 1));
+        let merged = rig
+            .library
+            .merge(request(), Kind::Release, both, answered)
+            .unwrap();
+        assert!(!merged.projected);
+        rig.restart();
+        assert!(rig.library.catch_up_catalog_unbounded().unwrap().projected);
+        assert_eq!(titles(&rig).len(), 1);
+    }
+
+    /// The next start projects the catalog, and looks at what is shown then.
+    #[tokio::test]
+    async fn look_is_not_noted_while_the_catalog_is_behind() {
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        rig.library.fail_next_catalog_projections(10);
+        let release = releases(&rig)[0];
+        let edited = rig.library.set_metadata_edit(
+            request(),
+            Kind::Release,
+            release,
+            "album",
+            "Tin Weather, Again",
+        );
+        assert!(!edited.unwrap().projected);
+        let kept = "SELECT rev FROM library_setting WHERE key = 'identity.reconciled'";
+        let before = rig.one(kept);
+        assert!(!reconcile(&rig.library, &attaching("")).unwrap());
+        assert_eq!(rig.one(kept), before);
+        rig.restart();
+        let policy = attaching("");
+        assert!(rig.library.unreconciled(&policy).unwrap().is_some());
+        assert!(!join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather, Again"]);
+    }
+
+    #[tokio::test]
+    async fn other_rules_have_a_start_look_again() {
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        let other = attaching("disc_id.outcome = \"ask\"");
+        assert!(rig.library.unreconciled(&other).unwrap().is_some());
+        let program = "SELECT json_extract(value_json, '$.program') FROM library_setting
+             WHERE key = 'identity.reconciled'";
+        assert_eq!(rig.one(program), env!("CARGO_PKG_VERSION"));
+        // What an earlier or a later release of the program looked at.
+        let of_other = "UPDATE library_setting
+             SET value_json = json_set(value_json, '$.program', '0.0.1')
+             WHERE key = 'identity.reconciled'";
+        let written = rig.library.write(
+            request().scoped(
+                ritornel_store::WriteScope::NonCatalog,
+                ritornel_store::InvalidationSet::NONE,
+            ),
+            move |write| Ok(write.connection().execute(of_other, [])?.to_string()),
+        );
+        assert_eq!(written.unwrap().result_json, "1");
+        rig.restart();
+        let policy = attaching("");
+        assert!(rig.library.unreconciled(&policy).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -702,10 +890,10 @@ mod disc_sets {
     fn set_with_no_effect_is_not_stored() {
         let (rig, answers) = proposed();
         confirm(&rig, answers[..1].to_vec());
-        let revision = rig.revision();
+        let revision = catalog(&rig);
         assert!(!join(&rig));
         assert_eq!(
-            (sets_stored(&rig), rig.revision()),
+            (sets_stored(&rig), catalog(&rig)),
             ("0".to_owned(), revision)
         );
 
@@ -713,10 +901,10 @@ mod disc_sets {
         let apart = albums(&rig).into_values();
         let apart = apart.map(|page| page.release_id.into()).collect();
         rig.library.keep_apart(request(), apart, answered).unwrap();
-        let revision = rig.revision();
+        let revision = catalog(&rig);
         assert!(!join(&rig));
         assert_eq!(
-            (sets_stored(&rig), rig.revision()),
+            (sets_stored(&rig), catalog(&rig)),
             ("0".to_owned(), revision)
         );
     }
@@ -803,16 +991,16 @@ mod disc_sets {
             )
             .unwrap();
         let policy = attaching("");
-        let looked_at = rig.library.unreconciled().unwrap().unwrap();
+        let looked_at = rig.library.unreconciled(&policy).unwrap().unwrap();
         let found = found_sets(&rig.library, &policy).unwrap();
         assert!(found.is_empty());
         describe(&rig, "set", moss_arcade(), &BOTH, true);
         assert!(!rig.library.reconcile(found, looked_at).unwrap());
-        assert!(rig.library.unreconciled().unwrap().is_some());
+        assert!(rig.library.unreconciled(&policy).unwrap().is_some());
         // The second look of `join` finds nothing, and there is no third.
         assert!(join(&rig));
         assert_eq!(titles(&rig), ["Tin Weather"]);
-        assert_eq!(rig.library.unreconciled().unwrap(), None);
+        assert_eq!(rig.library.unreconciled(&policy).unwrap(), None);
     }
 
     /// The decision about the release of this title, changed so and stored again.

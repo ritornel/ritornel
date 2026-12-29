@@ -21,7 +21,6 @@ use url::Url;
 
 pub use self::gate::{Active, Control, Gate};
 use self::gate::{Place, Turn, Zone};
-pub use self::picture::PictureFile;
 use crate::{Description, Download, Error, LISTENER_WAITS, Priority, Reply};
 
 /// The User-Agent every request carries: the program, its version and where
@@ -1187,13 +1186,7 @@ mod tests {
         // Whatever it is called.
         fake.reply("there".to_owned(), 200, &[], &file);
         let there = download(&client, &format!("{}front", fake.base_url())).await;
-        let expected = PictureFile {
-            bytes: file,
-            media_type: "image/jpeg",
-            width: 3,
-            height: 2,
-        };
-        assert_eq!(there.unwrap().unwrap().decode(), Ok(expected));
+        assert_eq!(there.unwrap().unwrap().decode(), Ok(file));
         let seen = fake.seen();
         assert_eq!(seen.len(), 2);
         for seen in seen {
@@ -1297,11 +1290,11 @@ mod tests {
             busy_is_403: true,
             ..HABITS
         });
-        fake.reply("front".to_owned(), 200, &[], picture(ImageFormat::Png));
+        let file = picture(ImageFormat::Png);
+        fake.reply("front".to_owned(), 200, &[], &file);
         fake.refuse_once("front".to_owned(), 403, &[]);
         let there = download(&client, &format!("{}front", fake.base_url())).await;
-        let there = there.unwrap().unwrap().decode().unwrap();
-        assert_eq!(there.media_type, "image/png");
+        assert_eq!(there.unwrap().unwrap().decode(), Ok(file));
         assert_eq!(fake.seen().len(), 2);
     }
 

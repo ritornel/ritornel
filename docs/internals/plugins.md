@@ -62,7 +62,7 @@ One loop in the server (`apps/server/src/reconciler.rs`) has all of it asked. It
 - **A lane for each service in each stage.** One lane does one thing after another. A service that is slow or left alone keeps no other waiting, and [the shared client](#the-shared-client) decides between the lanes that ask it.
 - **A need is checked twice.** Before anything is sent, the lane looks whether it still stands, as another answer may have met it. Before what came is stored, it is checked that the subject still has the same input, in the transaction that writes it or under the lock that the next check takes.
 - **Reads are shared.** While a release is on its way, whoever else wants it waits for the same request (`SharedReads`), unless theirs is more urgent. Each makes its own use of the reply. The request ends once nobody waits for it any more, whoever was first. A listener who waits has one of their own, which goes first and is given up after 20 seconds.
-- **What failed is tried again in an hour** (`RETRY_AFTER`), after all that did not fail. The failure is kept by the whole `Need` in `provider_attempt`, so a restart asks no sooner, and a subject whose input has changed is asked about at once. The server reads the failures as it opens, before anything is asked. An answer removes the failure, also one that there is nothing. The first of several failures alike is logged as a warning, without what it was about.
+- **What failed is tried again in an hour** (`RETRY_AFTER`), after all that did not fail. The failure is kept by the whole `Need` in `provider_attempt`, so a restart asks no sooner, and a subject whose input has changed is asked about at once. For MusicBrainz the stored key also includes a hash of the [configured origin](identification.md#the-musicbrainz-server). The server reads the failures as it opens, before anything is asked. An answer removes the failure, also one that there is nothing. The first of several failures alike is logged as a warning, without what it was about.
 - **A service that gives no usable answer to five requests in a row is left alone for an hour,** whoever asked (`Availability`). Every usable answer starts the count again. A pause, a refused credential and a rest that the service asks for stop it as well. All but the refusal survive a restart. What a cooldown stops has not failed, and is asked for when that ends.
 - **No album is identified and no picture is looked for while a scan runs,** as the scan has yet to say what there is. Credits go on, as they go by matches that stand.
 
@@ -167,7 +167,7 @@ The server stores each reply as it is read (["What is stored" in `docs/internals
 - **Version notes:** the group's secondary types, such as `Live`.
 - **Disambiguation:** the release's own, where it has one.
 
-`MusicBrainz::subject_links` asks about an artist by their MusicBrainz ID, within the same limits. It says what they are (`SubjectKind`: a person, a group, something else, or not stated) and gives their Wikidata item and their number at Discogs, by which those services can be asked for pictures. A link that has ended is passed over, and the first of a kind is taken.
+`SubjectSource::links` asks MusicBrainz about an artist by their MusicBrainz ID, within the same limits. It says what they are (`SubjectKind`: a person, a group, something else, or not stated) and gives their Wikidata item and their number at Discogs, by which those services can be asked for pictures. A link that has ended is passed over, and the first of a kind is taken.
 
 #### Discogs
 
@@ -179,7 +179,7 @@ Every request goes through one gate, 1.1 seconds apart, which stays within the 6
 - **The editions of a master** are read across pages of 100. The first page says how many pages and editions there are. A later page that says otherwise, an edition listed twice, a page of another size, or a total that does not add up is a failure, and so is a list of more than 100 pages. A list in which one edition took the place of another between two requests is not noticed when the total stays the same and none is listed twice.
 - **Lines:** the track list includes headings and the names of works with parts, marked `TrackKind::Heading`. Discogs says what each line is (`type_`): a `track`, a `heading`, or an `index`, which names a work and whose parts are lines of their own.
 - **Scope:** a credit with tracks is on the lines they name: a track (`A1`, `2-3`), a side (`A`, which is every line at an `A` followed by a digit or a hyphen, such as `A1` or `A-I`), a line (`#3`), a range (`A1 to A4`) or a list of these, with commas or the word `and` between them. A hyphen makes a range only between the positions of two lines, since `1-3` may be a track. A range that ends at a position of several lines cannot be read. A track names its parts (`14` is `14a` and `14b`). A track's own credits are on its line. A credit without tracks is on the whole album.
-- **Roles:** the text is split at commas outside brackets, and what the brackets say qualifies the role, so `Guitar [Lead]` is `Guitar` qualified by `Lead`. `KINDS` and `PATTERNS` in `roles.rs` give each role its class, by the rules that [Ritornel's atlas publishes](https://github.com/ritornel/atlas/blob/main/docs/HUB-SPEC.md) (section 13.5), and a test runs its cases, copied to `fixtures/discogs/roles.json`. A role that no pattern matches is a `player`, as instruments have too many names to list. So the patterns name what is no music: a tuner is `business`, a proofreader and the editor of a book are `pressing`, and a cinematographer is `other`.
+- **Roles:** the text is split at commas outside brackets, and what the brackets say qualifies the role, so `Guitar [Lead]` is `Guitar` qualified by `Lead`. `KINDS` and `PATTERNS` in `roles.rs` give each role its class, by the rules that [Ritornel's atlas publishes](https://github.com/ritornel/atlas/blob/main/docs/HUB-SPEC.md) (section 13.5) but for [a few differences](album-credits.md#where-this-differs-from-the-published-rules), and a test runs its cases, copied to `fixtures/discogs/roles.json`. A role that no pattern matches is a `player`, as instruments have too many names to list. So the patterns name what is no music: a tuner is `business`, a proofreader and the editor of a book are `pressing`, and a cinematographer is `other`. The role `Other` says nothing itself. Where one of its brackets is what somebody did, as in `Other [Management]`, that is stored as the role, and the other brackets still qualify it. So is that of a producer who coordinated, so `Producer [Production Coordination]` is `Production Coordination` in `business`. An `Other` with any other detail stays `other`.
 - **Names** are as printed on the release, without the number Discogs tells artists of one name apart by. An artist with no page there has no ID.
 - **Album artists** are the release's own. The reply has no album title, version note or disambiguation.
 
@@ -226,7 +226,7 @@ Requests are 3.2 seconds apart, as Apple takes about 20 a minute. It refuses wit
 
 The pictures are those of the release's stored credits (`ReleaseCredits::details`), so no request is made. The offer is the picture that Discogs marks as the main one, or the first where it marks none. Discogs does not say which picture is of the front. The release to read is the one that MusicBrainz links to and that credits found to be the same album (`Choice::linked`, see ["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). An album that is linked to a master alone has no such release.
 
-An artist's pictures are asked for by their Discogs ID, which is the only key that `takes` accepts. The credit links to the artist that the reply names, which is another than was asked for where Discogs merged the two, and to the one asked for where the reply names none.
+An artist's pictures are asked for by their Discogs ID, which is the only key that `takes` accepts. `offers` distinguishes an HTTP 404 (`EmptyOffers::NotFound`) from an existing artist with no images (`EmptyOffers::NoPictures`) as negative lookup outcomes without treating 404 as a transient failure. The credit links to the artist that the reply names, which is another than was asked for where Discogs merged the two, and to the one asked for where the reply names none.
 
 #### Fanart.tv
 
@@ -238,9 +238,10 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 
 #### Wikimedia Commons
 
-`Wikimedia` asks Wikidata for the pictures of an item (`P18`) and Commons about each file, five at most. The two clients share one quota bucket with half a second between requests. Neither takes a key.
+`Wikimedia` asks Wikidata for the pictures of an item (`P18`) and, when `offers` receives a known `SubjectKind::Person` or `SubjectKind::Group`, checks `P31` (`instance of`) before asking Commons about each file, five at most. The two clients share one quota bucket with half a second between requests. Neither takes a key.
 
-- **Which files:** those of the preferred rank, or else those of the normal one, and never a deprecated one. A value that cannot be a file's name is passed over before the ranks are compared.
+- **Entity-type guard:** Direct Wikidata `P31` (`instance of`) claims — preferring `preferred`-rank statements over `normal`-rank ones and ignoring `deprecated` statements — classify an item as `SubjectKind::Person` (`Q5` human without a group/organization class), `SubjectKind::Group` (canonical musical group, ensemble, band, orchestra, choir, or organization classes without `Q5`), or `SubjectKind::Unknown` when absent or ambiguous. When the subject's known `SubjectKind` explicitly conflicts with the Wikidata item's kind, `offers` rejects the item with `EmptyOffers::KindMismatch` without querying Commons so the lookup falls through to the next source. Ambiguous or unknown items are not rejected.
+- **Which files:** those of the preferred rank, or else those of the normal one, and never a deprecated one. A value that cannot be a file's name is passed over before the ranks are compared. `no-such-entity` returns `EmptyOffers::NotFound`.
 - **Only JPEG and PNG files** are offered, as nothing else decodes. The address is that of a copy 1,280 pixels wide, or of the file itself where it is no wider.
 - **A header** is a file at least 1,280 pixels wide and at least 1.3 times as wide as it is high.
 - **The credit** is read from the HTML that Commons gives (`credit.rs`), without comments, tags and elements that a page would not show.
@@ -279,7 +280,7 @@ Portraits, headers and the portraits of people that an album credits have a poli
 | Rule | Asked by | Portrait | Header | Somebody credited |
 |---|---|---|---|---|
 | `fanarttv.artist` | The artist's MusicBrainz ID | First, with the next | First | Never |
-| `theaudiodb.artist` | The same | First, with the one before | Second | Last |
+| `theaudiodb.artist` | The same | First, with the one before | Second | Never |
 | `wikimedia.wikidata` | The Wikidata item that MusicBrainz links to | Second | Third | First |
 | `discogs.linked_artist` | The Discogs artist that MusicBrainz links to, or that a credit names whom only Discogs knows | Last | Never, as it has none | Second |
 
@@ -294,7 +295,7 @@ Portraits, headers and the portraits of people that an album credits have a poli
 - **Without a credential.** No picture request carries one, wherever it goes. Nor does any other request that is redirected to one of these hosts.
 - **At the source's pace.** It takes its turns from the same gate as the source's other requests, rests when they do, and is sent again as they are. Discogs has one gate for credits and pictures.
 - **Of 20 MiB at most.** One whose `Content-Length` is larger is refused before any of it is read, and one without that header as soon as more has come.
-- **What came is not taken for a picture.** A `Download` does not give its bytes. `Download::decode` does, once they have decoded as a JPEG or a PNG of no more than 8,192 pixels a side and 64 MiB in memory, which is what the library's own covers may have. Its width and height are those of the picture as it is shown, turned as its EXIF says. Decoding takes a while, so it is left to the caller, who can do it off the async workers.
+- **What came is not taken for a picture.** A `Download` does not give its bytes. `Download::decode` does, once they have decoded as a JPEG or a PNG of no more than 8,192 pixels a side and 64 MiB in memory, which is what the library's own covers may have. Decoding takes a while, so it is left to the caller, who can do it off the async workers.
 
 #### Switches
 

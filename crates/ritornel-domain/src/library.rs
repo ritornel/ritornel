@@ -10,8 +10,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use serde::Serialize;
-
 use crate::extract::Facts;
 use crate::key::{
     ArtistIdKey, AudioAssetKey, CreditKey, DecisionKey, EntityKey, ImageKey, RecordingKey,
@@ -294,8 +292,7 @@ pub struct ExistingCredit {
 }
 
 /// What an entity, alias, successor, or edit is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     /// A recording, and for an alias a title.
     Recording,
@@ -423,7 +420,7 @@ pub struct Library {
 }
 
 /// The penalties behind a tags-and-duration distance, each from 0 to 1.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Penalties {
     /// The titles differ in a bracketed note.
     pub title: f64,
@@ -438,22 +435,19 @@ pub struct Penalties {
 }
 
 /// One candidate the resolver weighed, by the item whose evidence it is.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     /// The source item whose claims were compared.
     pub item: SourceItemKey,
     /// The distance.
     pub distance: f64,
     /// What made the distance up, for the review listing.
-    #[serde(skip)]
     pub penalties: Option<Penalties>,
 }
 
 /// What a resolver decision rested on.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Evidence {
-    /// The claims used, by field or namespace and value.
-    pub claims: Vec<(String, String)>,
     /// The candidates, nearest first.
     pub candidates: Vec<Candidate>,
     /// What stopped an identifier from binding.
@@ -461,24 +455,14 @@ pub struct Evidence {
     /// Set on a binding by tags to a recording on another album, which
     /// only the exception for an all but equal length allows: so that every
     /// such binding can be found again if the exception proves wrong.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub across_albums: Option<AcrossAlbums>,
+    pub across_albums: bool,
     /// A match the policy held back from binding. Its recording may refer to an entity
     /// created in this resolution.
-    #[serde(skip)]
     pub withheld: Option<Withheld>,
 }
 
-/// A binding by tags across two albums, made because the lengths agree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct AcrossAlbums {
-    /// How far apart the two lengths were, in milliseconds.
-    pub length_difference_ms: i64,
-}
-
 /// Why a match that was near enough to bind was held back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WithheldCause {
     /// It was a match on tags and duration alone, to a recording on another
     /// album, and the policy binds by tags only within one album.
@@ -502,23 +486,6 @@ pub struct Withheld {
     pub recording: Option<Ref<RecordingKey>>,
 }
 
-/// A pair of differing names a binding showed to be the same thing, carrying
-/// both the normalised keys (`name_a < name_b`) and the raw spellings they
-/// came from so a future normaliser version can recompute the keys.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LearnedAlias {
-    /// Whether the pair is of titles ([`Kind::Recording`]) or artists ([`Kind::Artist`]).
-    pub kind: Kind,
-    /// Normalised key (lesser of the pair).
-    pub name_a: String,
-    /// Normalised key (greater of the pair).
-    pub name_b: String,
-    /// Raw spelling that produced `name_a`.
-    pub spelling_a: String,
-    /// Raw spelling that produced `name_b`.
-    pub spelling_b: String,
-}
-
 /// One decision, with the full score shape. See "Recording resolution" in
 /// docs/internals/identity.md.
 #[derive(Debug, Clone, PartialEq)]
@@ -535,9 +502,6 @@ pub struct Decision {
     pub evidence: Evidence,
     /// Whether the owner should look at it.
     pub needs_review: bool,
-    /// Pairs of differing normalised names this binding showed to be the
-    /// same thing, with the raw spellings they came from.
-    pub aliases: Vec<LearnedAlias>,
 }
 
 /// What the resolver decided for one item.

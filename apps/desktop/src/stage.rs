@@ -158,14 +158,12 @@ impl<P: Place> History<P> {
     }
 }
 
-/// When a page kept whole reads the library again. On screen it reads each
-/// change as it comes; behind another, kept for Back, it notes the change
-/// and reads once when it is shown again, so that a long way back does not
-/// read every page in it on every play.
+/// Changes while hidden or waiting for a read share one follow-up.
+/// A whole-page change takes precedence over plays alone.
 #[derive(Debug, Default)]
 pub(crate) struct Freshness {
     behind: bool,
-    /// What changed while behind: `Some(true)` for plays alone.
+    /// What changed while waiting: `Some(true)` for plays alone.
     missed: Option<bool>,
 }
 
@@ -175,14 +173,26 @@ impl Freshness {
         if !self.behind {
             return Some(plays_only);
         }
-        self.missed = Some(self.missed.map_or(plays_only, |was| was && plays_only));
+        self.defer(plays_only);
         None
+    }
+
+    pub(crate) fn defer(&mut self, plays_only: bool) {
+        self.missed = Some(self.missed.unwrap_or(true) && plays_only);
+    }
+
+    pub(crate) fn pending(&mut self) -> Option<bool> {
+        if self.behind {
+            None
+        } else {
+            self.missed.take()
+        }
     }
 
     /// The page shown again, or put behind another: what to read now.
     pub(crate) fn shown(&mut self, shown: bool) -> Option<bool> {
         self.behind = !shown;
-        if shown { self.missed.take() } else { None }
+        self.pending()
     }
 
     /// Whether the page is currently shown.

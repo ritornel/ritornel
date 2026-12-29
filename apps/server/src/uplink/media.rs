@@ -10,10 +10,11 @@ use ritornel_client::{Answer, Connection, Error, Ranged};
 
 use super::Uplink;
 
-/// The most connections kept open between requests: as many as a page asks
-/// covers on at once. The hub closes one that asks nothing for its
-/// `header_wait`.
-const MAX_IDLE: usize = 6;
+/// The most connections kept open between requests: as many as the desktop
+/// asks covers on at once (`MAX_ART_IN_FLIGHT` in its `net.rs`), so that a
+/// burst of them finds those of the last. The hub closes one that asks nothing
+/// for its `header_wait`.
+const MAX_IDLE: usize = 12;
 
 /// The connections open and waiting for another request, all to one address
 /// of the hub and with one token of the link's: it is emptied as either
@@ -226,6 +227,26 @@ mod tests {
         }
         uplink.lost_for_test("away");
         assert_eq!(uplink.served_size(2048), 1536);
+    }
+
+    /// The desktop asks for twelve covers at once.
+    #[tokio::test]
+    async fn burst_of_covers_leaves_its_connections_for_the_next() {
+        let pool = Pool::default();
+        let place = Place {
+            route: SocketAddr::from(([127, 0, 0, 1], 1)),
+            emptied: 0,
+        };
+        for _ in 0..13 {
+            pool.keep(lent(place).await);
+        }
+        for _ in 0..12 {
+            assert!(pool.take(place).is_some());
+        }
+        assert!(
+            pool.take(place).is_none(),
+            "more are kept than are asked on"
+        );
     }
 
     #[tokio::test]

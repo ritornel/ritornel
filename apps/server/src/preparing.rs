@@ -477,7 +477,7 @@ mod tests {
 
     #[cfg(feature = "invent")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn real_slow_start_reports_catalog_history_and_gain_progress() {
+    async fn real_slow_start_reports_catalog_and_history_progress() {
         use std::sync::atomic::AtomicBool;
 
         use ritornel_engine::invent::{self, Plan, PlaysPlan};
@@ -529,8 +529,8 @@ mod tests {
         };
         invent::invent_plays(&library, &plays_plan, |_, _| {}).unwrap();
 
-        // Mark catalog, history, and ReplayGain as needing a startup rebuild
-        // just as an older derived version would leave them.
+        // Mark catalog and history as needing a startup rebuild, just as an
+        // older derived version would leave them.
         library.close().unwrap();
         server_store.close().unwrap();
         let conn = rusqlite::Connection::open(&library_db).unwrap();
@@ -542,8 +542,7 @@ mod tests {
              DELETE FROM release;
              DELETE FROM release_group;
              UPDATE library_meta SET projected_catalog_revision = 0, history_rebuild_pending = 1
-               WHERE id = 1;
-             UPDATE source_item_facts SET gain_read = 0;",
+               WHERE id = 1;",
         )
         .unwrap();
         drop(conn);
@@ -616,15 +615,6 @@ mod tests {
             Some(true)
         );
 
-        let mut gain_ticks = Vec::new();
-        let gain_read = direct
-            .read_replay_gain_with_progress(|| {}, |done, total| gain_ticks.push((done, total)))
-            .unwrap();
-        assert_eq!(gain_read, seeded.tracks as u64);
-        assert_eq!(
-            gain_ticks.last().copied(),
-            Some((seeded.tracks as u64, seeded.tracks as u64))
-        );
         direct.close().unwrap();
 
         // Now run a real server start on the original scratch directory and

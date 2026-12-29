@@ -515,7 +515,11 @@ async fn pictures_of_an_artist_are_offered_with_the_main_one_first() {
     let discogs = discogs(&fake);
     let key = artist_key("72");
     assert!(PictureSource::takes(&discogs, &key));
-    let offers = discogs.offers(&key, Interactive).await.unwrap();
+    let offers = discogs
+        .offers(&key, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap()
+        .into_offers();
     let offer = |name: &str, size| PictureOffer {
         kind: PictureKind::ArtistPortrait,
         found_by: key.clone(),
@@ -547,7 +551,12 @@ async fn credit_links_to_the_artist_that_the_reply_names() {
     for (id, page) in [(json!(80), "80"), (json!(null), "72")] {
         let artist = json!({"id": id, "images": [image("primary", "face", 500)]});
         fake.artist(72, 200, &artist.to_string());
-        let offer = discogs.offers(&key, Interactive).await.unwrap().remove(0);
+        let offer = discogs
+            .offers(&key, SubjectKind::Unknown, Interactive)
+            .await
+            .unwrap()
+            .into_offers()
+            .remove(0);
         assert_eq!(offer.found_by, key);
         let link = offer.credit.unwrap().link.unwrap();
         assert_eq!(link, format!("https://www.discogs.com/artist/{page}"));
@@ -560,10 +569,18 @@ async fn artist_without_pictures_is_an_answer() {
     fake.artist(72, 200, r#"{"id":72,"name":"Wren Calloway"}"#);
     fake.artist(73, 404, r#"{"message":"Artist not found."}"#);
     let discogs = discogs(&fake);
-    for id in ["72", "73"] {
-        let offers = discogs.offers(&artist_key(id), Interactive).await;
-        assert_eq!(offers, Ok(Vec::new()), "{id}");
-    }
+    let no_images = discogs
+        .offers(&artist_key("72"), SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap();
+    assert_eq!(no_images, PictureOffers::empty(EmptyOffers::NoPictures));
+    assert_eq!(no_images.into_offers(), Vec::new());
+    let not_found = discogs
+        .offers(&artist_key("73"), SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap();
+    assert_eq!(not_found, PictureOffers::empty(EmptyOffers::NotFound));
+    assert_eq!(not_found.into_offers(), Vec::new());
 }
 
 #[tokio::test]
@@ -572,12 +589,16 @@ async fn artist_that_cannot_be_had_is_a_failure() {
     let discogs = discogs(&fake);
     for status in [401, 403] {
         fake.artist(72, status, r#"{"message":"SENTINEL"}"#);
-        let denied = discogs.offers(&artist_key("72"), Interactive).await;
+        let denied = discogs
+            .offers(&artist_key("72"), SubjectKind::Unknown, Interactive)
+            .await;
         assert!(denied.unwrap_err().is_denied(), "{status}");
     }
     for body in ["SENTINEL", "{}", r#"{"id":"SENTINEL"}"#] {
         fake.artist(72, 200, body);
-        let failed = discogs.offers(&artist_key("72"), Interactive).await;
+        let failed = discogs
+            .offers(&artist_key("72"), SubjectKind::Unknown, Interactive)
+            .await;
         let failed = failed.unwrap_err();
         assert!(failed.is_unreadable(), "{failed}");
         assert!(!failed.to_string().contains("SENTINEL"), "{failed}");
@@ -598,7 +619,13 @@ async fn nothing_is_sent_for_pictures_of_what_is_no_artist() {
     });
     for key in refused {
         assert!(!PictureSource::takes(&discogs, &key), "{key:?}");
-        assert!(discogs.offers(&key, Interactive).await.is_err(), "{key:?}");
+        assert!(
+            discogs
+                .offers(&key, SubjectKind::Unknown, Interactive)
+                .await
+                .is_err(),
+            "{key:?}"
+        );
     }
     assert_eq!(fake.seen(), []);
 }

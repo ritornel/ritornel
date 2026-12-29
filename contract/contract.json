@@ -3449,7 +3449,7 @@
                 },
                 {
                   "const": "replay_gain_unread",
-                  "description": "The library's ReplayGain tags are still being read; needs nothing from the user (`level: \"none\"`).",
+                  "description": "Some of the library's ReplayGain tags have not been read (`level: \"none\"`).",
                   "type": "string"
                 },
                 {
@@ -6566,7 +6566,7 @@
                 },
                 {
                   "const": "replay_gain_unread",
-                  "description": "The library's volume levels are still being read.",
+                  "description": "Some of the library's volume levels have not been read.",
                   "type": "string"
                 },
                 {
@@ -11040,7 +11040,7 @@
                 },
                 {
                   "const": "artwork",
-                  "description": "Which downloaded cover shows for some album changed, wherever a call gives an `imageId`, and nothing else did. A picture that was missing may be there now. No device is synced by it. Since contract 23.",
+                  "description": "Which downloaded album cover, artist portrait, or artist header shows changed, wherever a call gives an `imageId`, and nothing else did (credited-person portraits use `credits`). A picture that was missing may be there now. No device is synced by it. Since contract 23.",
                   "type": "string"
                 },
                 {
@@ -18119,7 +18119,7 @@
                 },
                 {
                   "const": "replay_gain_unread",
-                  "description": "Volume levels are still being scanned for tracks in the plan.",
+                  "description": "Some of the library's volume levels have not been read.",
                   "type": "string"
                 },
                 {

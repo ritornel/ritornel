@@ -1560,14 +1560,6 @@ fn finish_page(
     keys: &[PlayKey],
     meta: PageMeta,
 ) -> Result<HistoryPlaysPage, Error> {
-    if keys.is_empty() {
-        return Ok(HistoryPlaysPage {
-            plays: Vec::new(),
-            older: None,
-            newer: None,
-            library_revision: meta.library_revision,
-        });
-    }
     let page_ids: Vec<i64> = keys.iter().map(|k| k.id).collect();
     let hydrated = hydrate_plays(connection, &page_ids)?;
     let mut rows = Vec::with_capacity(hydrated.len());
@@ -1588,11 +1580,9 @@ fn finish_page(
         let cur_row = SessionRow {
             key,
             sp: cur_sp,
-            local_date: rows.get(idx).and_then(|r| r.local_date),
-            utc_offset_minutes: rows
-                .get(idx)
-                .and_then(|r| r.offset_minutes)
-                .and_then(|m| i32::try_from(m).ok()),
+            // A page names the play its session starts with, not the date.
+            local_date: None,
+            utc_offset_minutes: None,
         };
         if meta.per_row_prev || idx == 0 {
             let info = walk_session_start(
@@ -1628,7 +1618,6 @@ fn finish_page(
                     dist,
                 }
             };
-            session_cache.insert(key.id, origin);
             session_info.push((is_start, origin));
         }
     }
@@ -1826,9 +1815,6 @@ fn match_subject_on_plays(
     resolved: &ResolvedSubject,
     play_ids: &[i64],
 ) -> Result<HashSet<i64>, Error> {
-    if play_ids.is_empty() || matches!(resolved, ResolvedSubject::Empty) {
-        return Ok(HashSet::new());
-    }
     let json = serde_json::to_string(play_ids)?;
     let mut matched = HashSet::new();
     match resolved {
@@ -2108,9 +2094,6 @@ fn build_session_windows(
     matched_indices: &[usize],
     anchor_idx: Option<usize>,
 ) -> Vec<(usize, usize)> {
-    if len == 0 || matched_indices.is_empty() {
-        return Vec::new();
-    }
     let radius = SESSION_MATCH_CONTEXT as usize;
     let cap = MAX_SESSION_PLAYS as usize;
     let mut merged: Vec<(usize, usize)> = Vec::new();
@@ -2237,9 +2220,6 @@ fn build_windowed_session(
     }
     let anchor_idx = anchor_play_id.and_then(|aid| expanded.plays.iter().position(|k| k.id == aid));
     let windows = build_session_windows(expanded.plays.len(), &matched_indices, anchor_idx);
-    if windows.is_empty() {
-        return None;
-    }
     let len = expanded.plays.len();
     let mut selected: Vec<(usize, Option<u64>)> = Vec::new();
     let mut prev_hi: Option<usize> = None;
@@ -2281,15 +2261,11 @@ fn build_unscoped_session(
         return None;
     }
     let cap = MAX_SESSION_PLAYS as usize;
-    let (lo, hi) = if !expanded.walk_hit_before {
-        (0, len.min(cap))
-    } else if let Some(anchor_idx) =
-        anchor_play_id.and_then(|aid| expanded.plays.iter().position(|k| k.id == aid))
-    {
-        (anchor_idx, (anchor_idx + cap).min(len))
-    } else {
-        (0, len.min(cap))
-    };
+    let lo = anchor_play_id
+        .filter(|_| expanded.walk_hit_before)
+        .and_then(|aid| expanded.plays.iter().position(|k| k.id == aid))
+        .unwrap_or(0);
+    let hi = (lo + cap).min(len);
     let selected = (lo..hi).map(|idx| (idx, None)).collect();
     let omitted_before = (!expanded.walk_hit_before).then_some(lo as u64);
     let omitted_after = (!expanded.walk_hit_after).then_some((len - hi) as u64);
@@ -2399,15 +2375,6 @@ fn finish_sessions_page(
             count += 1;
         }
         session_lengths.push(count);
-    }
-
-    if keys.is_empty() {
-        return Ok(HistorySessionsResult {
-            sessions: Vec::new(),
-            older,
-            newer,
-            library_revision: ctx.library_revision,
-        });
     }
 
     let page_ids: Vec<i64> = keys.iter().map(|k| k.id).collect();
@@ -3044,23 +3011,19 @@ fn empty_landing_cursors(
     queued_dur_cache: &mut HashMap<TrackId, Option<i64>>,
 ) -> Result<(Option<PlayCursor>, Option<PlayCursor>), Error> {
     let mut older_last: Option<PlayKey> = None;
-    let older = if from.is_some() || to.is_some() {
-        let fallback_ms = match (from, to) {
-            (Some(f), _) => utc_day_start_ms(f) - ZONE_MARGIN_MS,
-            (None, Some(t)) => utc_day_start_ms(t) + DAY_MS,
-            (None, None) => unreachable!(),
-        };
-        match source.nearest_before(ctx, from, to)? {
-            Some(a) => {
-                let exp = expand_session(ctx.connection, ctx.listener, a, queued_dur_cache)?;
-                let last = exp.last_key().unwrap_or(a);
-                older_last = Some(last);
-                Some(cursor_just_after(last, fallback_ms))
-            }
-            None => None,
+    let fallback_ms = match (from, to) {
+        (Some(f), _) => utc_day_start_ms(f) - ZONE_MARGIN_MS,
+        (None, Some(t)) => utc_day_start_ms(t) + DAY_MS,
+        (None, None) => return Ok((None, None)),
+    };
+    let older = match source.nearest_before(ctx, from, to)? {
+        Some(a) => {
+            let exp = expand_session(ctx.connection, ctx.listener, a, queued_dur_cache)?;
+            let last = exp.last_key().unwrap_or(a);
+            older_last = Some(last);
+            Some(cursor_just_after(last, fallback_ms))
         }
-    } else {
-        None
+        None => None,
     };
 
     let newer = match source.nearest_after(ctx, from, to)? {
@@ -3094,8 +3057,9 @@ fn empty_landing_cursors(
     Ok((older, newer))
 }
 
+/// The days and hours a `history.plays` or `history.sessions` request asks for.
 #[derive(Clone, Copy)]
-struct ValidatedSessionsRequest {
+struct ValidatedRange {
     from: Option<i64>,
     to: Option<i64>,
     when: Option<WhenFilter>,
@@ -3103,9 +3067,7 @@ struct ValidatedSessionsRequest {
 
 /// Pure request-only validation for `history.sessions`, run before any
 /// listener, snapshot, or library read.
-fn validate_sessions_request(
-    params: &HistorySessionsParams,
-) -> Result<ValidatedSessionsRequest, Error> {
+fn validate_sessions_request(params: &HistorySessionsParams) -> Result<ValidatedRange, Error> {
     let scope = params.scope.as_ref();
     if params
         .limit
@@ -3137,7 +3099,7 @@ fn validate_sessions_request(
     if let Some(subject) = scope.and_then(|s| s.subject.as_ref()) {
         validate_subject_shape(subject)?;
     }
-    Ok(ValidatedSessionsRequest { from, to, when })
+    Ok(ValidatedRange { from, to, when })
 }
 
 /// Pure request-only validation for `history.sessions`.
@@ -3150,7 +3112,7 @@ fn read_sessions(
     listener: Id,
     params: &HistorySessionsParams,
     session_limit: usize,
-    validated: ValidatedSessionsRequest,
+    validated: ValidatedRange,
     today: Today,
 ) -> Result<HistorySessionsResult, Error> {
     let _whole = HistorySnapshotToken::take(connection)?;
@@ -3158,7 +3120,7 @@ fn read_sessions(
     let listener = crate::history_pages::listener_key(connection, listener)?;
 
     let scope = params.scope.as_ref();
-    let ValidatedSessionsRequest { from, to, when } = validated;
+    let ValidatedRange { from, to, when } = validated;
     let to_cursor = |c: ritornel_contract::PlayCursor| PlayCursor {
         at_ms: c.played_at_ms,
         play_id: c.play_id.into(),
@@ -3190,17 +3152,6 @@ fn read_sessions(
         };
         let all_subject =
             load_subject_plays_with_meta(connection, listener, subject, unconstrained)?;
-        if all_subject.is_empty() {
-            if params.around_play_id.is_some() {
-                return Err(Error::NotFound("no such play for this subject"));
-            }
-            return Ok(HistorySessionsResult {
-                sessions: Vec::new(),
-                older: None,
-                newer: None,
-                library_revision,
-            });
-        }
         all_subject_ids = all_subject.iter().map(|sp| sp.key.id).collect();
         when_meta = all_subject
             .iter()
@@ -3365,16 +3316,11 @@ fn read_sessions(
     finish_sessions_page(ctx, chosen, source.all_subject_ids(), older, newer)
 }
 
-#[derive(Clone, Copy)]
-struct ValidatedSessionRequest {
-    anchor_play_id: Option<ritornel_contract::PlayId>,
-}
-
 /// Pure request-only validation for `history.session`, run before any
 /// listener, snapshot, or library read.
 fn validate_session_request(
     params: &HistorySessionParams,
-) -> Result<ValidatedSessionRequest, Error> {
+) -> Result<Option<ritornel_contract::PlayId>, Error> {
     if params
         .limit
         .is_some_and(|limit| !(1..=MAX_PLAYS).contains(&limit))
@@ -3413,7 +3359,7 @@ fn validate_session_request(
     if let Some(subject) = params.subject.as_ref() {
         validate_subject_shape(subject)?;
     }
-    Ok(ValidatedSessionRequest { anchor_play_id })
+    Ok(anchor_play_id)
 }
 
 /// Pure request-only validation for `history.session`.
@@ -3426,13 +3372,12 @@ fn read_session(
     listener: Id,
     params: &HistorySessionParams,
     limit: usize,
-    validated: ValidatedSessionRequest,
+    anchor_play_id: Option<ritornel_contract::PlayId>,
     today: Today,
 ) -> Result<HistorySessionResult, Error> {
     let _whole = HistorySnapshotToken::take(connection)?;
     let library_revision = revision(connection)?;
     let listener = crate::history_pages::listener_key(connection, listener)?;
-    let anchor_play_id = validated.anchor_play_id;
 
     let resolved_subject = params
         .subject
@@ -3606,14 +3551,9 @@ fn read_session(
             .as_ref()
             .map(|res| match_subject_on_plays(connection, res, &page_ids))
             .transpose()?;
-        let first_row = collected
-            .first()
-            .copied()
-            .ok_or(Error::NotFound("no such play"))?;
-        let last_row = collected
-            .last()
-            .copied()
-            .ok_or(Error::NotFound("no such play"))?;
+        let (Some(&first_row), Some(&last_row)) = (collected.first(), collected.last()) else {
+            return Err(Error::NotFound("no such play"));
+        };
         let (first_is_start, first_origin) = if !is_after && !stopped_at_until {
             if !dir_walk_hit {
                 (
@@ -3936,16 +3876,9 @@ fn read_session(
     })
 }
 
-#[derive(Clone, Copy)]
-struct ValidatedPlaysRequest {
-    from: Option<i64>,
-    to: Option<i64>,
-    when: Option<WhenFilter>,
-}
-
 /// Pure request-only validation for `history.plays`, run before any listener,
 /// snapshot, or library read.
-fn validate_plays_request(params: &HistoryPlaysParams) -> Result<ValidatedPlaysRequest, Error> {
+fn validate_plays_request(params: &HistoryPlaysParams) -> Result<ValidatedRange, Error> {
     let scope = params.scope.as_ref();
     if params
         .limit
@@ -3972,7 +3905,7 @@ fn validate_plays_request(params: &HistoryPlaysParams) -> Result<ValidatedPlaysR
     if let Some(subject) = scope.and_then(|s| s.subject.as_ref()) {
         validate_subject_shape(subject)?;
     }
-    Ok(ValidatedPlaysRequest { from, to, when })
+    Ok(ValidatedRange { from, to, when })
 }
 
 /// Pure request-only validation for `history.plays`.
@@ -3985,7 +3918,7 @@ fn read_plays(
     listener: Id,
     params: &HistoryPlaysParams,
     limit: usize,
-    validated: ValidatedPlaysRequest,
+    validated: ValidatedRange,
     today: Today,
 ) -> Result<HistoryPlaysPage, Error> {
     let _whole = HistorySnapshotToken::take(connection)?;
@@ -3993,7 +3926,7 @@ fn read_plays(
     let listener = crate::history_pages::listener_key(connection, listener)?;
 
     let scope = params.scope.as_ref();
-    let ValidatedPlaysRequest { from, to, when } = validated;
+    let ValidatedRange { from, to, when } = validated;
     let dated_only = from.is_some() || to.is_some() || when.is_some();
     let (min_ms, max_ms) = instants_around(from, to, when, today);
     let bounds = FilterBounds {

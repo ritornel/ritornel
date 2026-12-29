@@ -245,6 +245,17 @@ const RECORDS: &[Record] = &[
 /// Songs on no record: the artist, and how many.
 const LOOSE: &[(usize, usize)] = &[(3, 3), (2, 2)];
 
+/// A title that no song of the record has yet. The resolver could not tell which of two
+/// songs of one name another version has, and would group them otherwise than here.
+fn song_title(rng: &mut Rng, recordings: &[(String, i64, Option<usize>)]) -> String {
+    loop {
+        let name = title(rng);
+        if recordings.iter().all(|(had, ..)| *had != name) {
+            return name;
+        }
+    }
+}
+
 /// The records here, as [`Rows::album`] takes them.
 fn albums(rng: &mut Rng, now_ms: i64) -> Vec<Album> {
     let mut albums = Vec::new();
@@ -256,7 +267,7 @@ fn albums(rng: &mut Rng, now_ms: i64) -> Vec<Album> {
             let name = if number == 0 && record.kind == SINGLE {
                 record.title.to_owned()
             } else {
-                title(rng)
+                song_title(rng, &recordings)
             };
             let duration = i64::try_from(rng.between(95_000, 420_000)).unwrap_or(200_000);
             recordings.push((name, duration, None));
@@ -283,7 +294,7 @@ fn albums(rng: &mut Rng, now_ms: i64) -> Vec<Album> {
         for (edition, edition_year, more) in record.versions {
             for _ in 0..*more {
                 let duration = i64::try_from(rng.between(120_000, 360_000)).unwrap_or(200_000);
-                recordings.push((title(rng), duration, None));
+                recordings.push((song_title(rng, &recordings), duration, None));
             }
             versions.push(super::Version {
                 title: format!("{} ({edition})", record.title),

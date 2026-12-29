@@ -966,6 +966,7 @@ impl Cache {
 }
 
 struct CachedImage {
+    arrived: Instant,
     image: Arc<RenderImage>,
     bytes: usize,
     used: u64,
@@ -1120,6 +1121,10 @@ impl ImageCache {
             .map(|entry| Arc::clone(&entry.image))
     }
 
+    pub(crate) fn arrived(&self, art: Id, px: u32) -> Option<Instant> {
+        self.entries.get(&(art, px)).map(|entry| entry.arrived)
+    }
+
     /// Returns the largest cached variant of `art` at any pixel size.
     pub(crate) fn get_any(&self, art: Id) -> Option<Arc<RenderImage>> {
         self.entries
@@ -1186,7 +1191,7 @@ impl ImageCache {
                     out.evicted.push(image);
                     return out;
                 }
-                self.insert(art, px, image, bytes, &mut out.evicted);
+                self.insert(art, px, image, bytes, now, &mut out.evicted);
                 out.notify = true;
             }
             Err(NoArt::Missing) if !self.immediate_retry => {
@@ -1220,6 +1225,7 @@ impl ImageCache {
         px: u32,
         image: Arc<RenderImage>,
         bytes: usize,
+        mut arrived: Instant,
         evicted: &mut Vec<Arc<RenderImage>>,
     ) {
         if !self.sizes.is_empty() {
@@ -1230,6 +1236,10 @@ impl ImageCache {
                 .filter(|&(id, size)| id == art && size != px && !self.sizes.contains(&size))
                 .collect();
             for key in stale {
+                // A sharper copy replaces the fallback without another fade.
+                if let Some(entry) = self.entries.get(&key) {
+                    arrived = arrived.min(entry.arrived);
+                }
                 self.remove_entry(key, evicted);
             }
         }
@@ -1237,6 +1247,7 @@ impl ImageCache {
             self.clock = self.clock.wrapping_add(1);
         }
         let entry = CachedImage {
+            arrived,
             image,
             bytes,
             used: self.clock,

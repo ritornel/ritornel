@@ -1,6 +1,6 @@
 use super::words::{Mark, Marks};
 use super::*;
-use crate::credits::{Credit, Person, Qualifier, Role, Track, merge};
+use crate::credits::{Credit, Person, Qualifier, Role, Track, Verified, merge};
 use crate::identify::Identifier;
 
 /// The album's four tracks.
@@ -82,7 +82,7 @@ fn editions(credits: &[&[Said]]) -> Vec<Release> {
 
 fn page_of(editions: &[Release], recordings: Option<&Release>) -> Page {
     let words = Words::read(&FILES).unwrap();
-    let credits = merge(&TITLES, editions, recordings);
+    let credits = merge(&TITLES, editions, recordings, &[]);
     arrange(&credits, &TITLES, editions, recordings, &words)
 }
 
@@ -268,12 +268,15 @@ fn entry_is_from_the_releases_that_say_so() {
         let releases = entry.releases.iter().map(|of| of.value.clone());
         releases.collect::<Vec<_>>()
     };
-    // Two editions credit her, and one says nothing of her. What the recordings
-    // say too is not what put her here.
-    assert_eq!(
-        from(&[&[ida()], &[ida(), una()], &[una()]], &[ida()]),
-        ["1", "2"]
-    );
+    // Two editions credit her, and one says nothing of her.
+    let printed: [&[Said]; 3] = [&[ida()], &[ida(), una()], &[una()]];
+    assert_eq!(from(&printed, &[]), ["1", "2"]);
+    // The recordings say the same, or have her on more tracks.
+    assert_eq!(from(&printed, &[ida()]), ["1", "2", "9"]);
+    let first = [("player", "Ida#1", "Cello", on(&[0]))];
+    let present = [("player", "Ida#1", "performer", WHOLE)];
+    assert_eq!(from(&[&first], &present), ["1", "9"]);
+    assert_eq!(from(&[&[ida()]], &present), ["1"]);
     // They name what the editions leave open.
     assert_eq!(from(&[&[vague()]], &[ida()]), ["1", "9"]);
     // They alone credit her.
@@ -322,12 +325,42 @@ fn assistants_are_those_who_did_nothing_else_in_a_class() {
         ),
         (
             &[("recording", "Engineer [Second]")],
+            &[Heading::Assistants],
+        ),
+        (&[("recording", "Second Engineer")], &[Heading::Assistants]),
+        (
+            &[
+                ("recording", "Second Engineer"),
+                ("recording", "Recorded By"),
+            ],
             &[Heading::ProductionAndSound],
         ),
+        (
+            &[("recording", "Second Engineer"), ("mixing", "Mixed By")],
+            &[Heading::ProductionAndSound, Heading::Assistants],
+        ),
+        (
+            &[("producer", "Assistant Producer")],
+            &[Heading::Assistants],
+        ),
+        (
+            &[("producer", "Producer [Assistant]")],
+            &[Heading::Assistants],
+        ),
+        (
+            &[("producer", "Assistant Producer"), ("producer", "Producer")],
+            &[Heading::ProductionAndSound],
+        ),
+        (&[("recording", "Studio Assistant")], &[Heading::Assistants]),
+        (
+            &[("producer", "Production Assistant")],
+            &[Heading::Assistants],
+        ),
+        (&[("producer", "Asst. Producer")], &[Heading::Assistants]),
         // Only work on the sound has assistants of its own.
         (&[("artwork", "Design [Assistant]")], &[Heading::Artwork]),
         (
-            &[("business", "Producer [Assistant]")],
+            &[("business", "Management [Assistant]")],
             &[Heading::Business],
         ),
         // Nor does a word do what only a mark does.
@@ -433,7 +466,7 @@ fn role_has_its_own_tracks_and_basis() {
 #[test]
 fn production_goes_by_rank_then_tracks_then_name() {
     let page = page(&[
-        ("recording", "A#1", "Engineer [Second]", WHOLE),
+        ("recording", "A#1", "Engineer [Additional]", WHOLE),
         ("recording", "B#2", "Edited By", WHOLE),
         ("mastering", "C#3", "Mastered By", WHOLE),
         ("recording", "D#4", "Recorded By", WHOLE),
@@ -607,10 +640,38 @@ fn text_roles_are_worded_by_their_file() {
         ("recording", "Edited By", "Editor", Other),
         ("mixing", "Engineer", "Mixing engineer", Mixing),
         ("mixing", "Mixing", "Mixing", Mixing),
-        ("mixing", "Remix", "Remix", Other),
+        ("mixing", "Remix", "Remixer", Other),
+        ("mixing", "Remixed By", "Remixer", Other),
+        ("player", "Synth", "Synthesizer", Other),
+        ("player", "Bass", "Bass", Other),
+        ("player", "Voice", "Voice", Other),
+        ("player", "Band", "Performer", Other),
+        (
+            "producer",
+            "Production Assistant",
+            "Production assistant",
+            Helping,
+        ),
+        ("producer", "Asst. Producer", "Assistant producer", Helping),
+        // A mark that the role has in it is said once.
+        ("recording", "STUDIO ASSISTANT", "Studio assistant", Helping),
+        ("recording", "Studio Assistant", "Studio assistant", Helping),
+        (
+            "recording",
+            "Studio Assistant [Additional]",
+            "Additional studio assistant",
+            Helping,
+        ),
+        ("writer", "Additional Music By", "Additional music", Helping),
+        (
+            "producer",
+            "Assistant Producer",
+            "Assistant producer",
+            Helping,
+        ),
         ("mastering", "Mastered By", "Mastering engineer", Mastering),
         (
-            "business",
+            "producer",
             "Producer [Assistant]",
             "Assistant producer",
             Helping,
@@ -700,6 +761,19 @@ fn typed_roles_are_worded_by_their_file() {
         ("mixing", "mix-DJ", "DJ mixer", Other),
         ("mastering", "mastering", "Mastering", Mastering),
         ("pressing", "liner notes", "Liner notes", Other),
+        ("business", "artists and repertoire", "A&R", Other),
+        (
+            "business",
+            "instrument technician",
+            "Instrument technician",
+            Other,
+        ),
+        (
+            "artwork",
+            "design/illustration",
+            "Design and illustration",
+            Other,
+        ),
     ] {
         let expected = (expected.to_owned(), rank);
         assert_eq!(worded(TAPE, class, said), expected, "{class}: {said}");
@@ -756,20 +830,236 @@ fn roles_stand_by_half_of_the_editions() {
     }
 }
 
+/// Editions that agree on help and not on the word for it make nobody a producer.
 #[test]
-fn recordings_name_what_editions_do_not() {
+fn help_that_editions_word_differently_stays_help() {
+    let shown = |class, roles: [&str; 3]| {
+        let printed = roles.map(|of| [(class, "Ida#1", of, WHOLE)]);
+        let printed: Vec<&[Said]> = printed.iter().map(|of| of.as_slice()).collect();
+        let page = page_of(&editions(&printed), None);
+        let role = &only(&page).roles[0];
+        (names(&page)[0].0, role.text.clone(), role.implied)
+    };
+    let help = ["Assistant Producer", "Producer [Assistant]"];
+    let of = |word: &str| (Heading::Assistants, word.to_owned(), true);
+    let [one, two] = help;
+    assert_eq!(
+        shown("producer", [one, two, "Production Assistant"]),
+        of("Assistant producer")
+    );
+    assert_eq!(
+        shown(
+            "recording",
+            [
+                "Second Engineer",
+                "Engineer [Assistant]",
+                "Studio Assistant"
+            ]
+        ),
+        of("Assistant engineer")
+    );
+    // One that has them do more is enough, as before.
+    let more = (Heading::ProductionAndSound, "Producer".to_owned(), true);
+    assert_eq!(shown("producer", [one, two, "Produced By"]), more);
+    // An assistant in another class has no heading of their own.
+    let artwork = ["Design [Assistant]", "Layout [Assistant]", "Cover [Asst]"];
+    let expected = (Heading::Artwork, "Artwork".to_owned(), true);
+    assert_eq!(shown("artwork", artwork), expected);
+}
+
+#[test]
+fn loose_word_gives_way_to_the_exact_one() {
+    for (printed, recorded, expected) in [
+        (&["Bass", "Bass Guitar"][..], &[][..], &["Bass guitar"][..]),
+        (&["Voice", "Vocals"], &[], &["Vocals"]),
+        (&["Synth", "Synthesizer"], &[], &["Synthesizer"]),
+        // One in each source.
+        (&["Bass"], &["instrument [bass guitar]"], &["Bass guitar"]),
+        (&["Voice"], &["vocal"], &["Vocals"]),
+        (&["Synth"], &["instrument [synthesizer]"], &["Synthesizer"]),
+        // Alone it stays, and so do others that are not the same.
+        (&["Bass"], &[], &["Bass"]),
+        (&["Voice"], &[], &["Voice"]),
+        (&["Bass", "Double Bass"], &[], &["Bass", "Double bass"]),
+        (
+            &["Bass Guitar", "Double Bass"],
+            &[],
+            &["Bass guitar", "Double bass"],
+        ),
+        (
+            &["Lead Vocals", "Backing Vocals"],
+            &[],
+            &["Lead vocals", "Backing vocals"],
+        ),
+        (
+            &["Voice", "Backing Vocals"],
+            &[],
+            &["Voice", "Backing vocals"],
+        ),
+    ] {
+        assert_eq!(roles(&[&plays(printed)], &plays(recorded)), expected);
+    }
+    let remix = ["Remix", "Remixed By"].map(|of| ("mixing", "Ida#1", of, WHOLE));
+    assert_eq!(roles(&[&remix], &[]), ["Remixer"]);
+}
+
+#[test]
+fn exact_word_has_the_tracks_of_the_loose_one() {
+    let ida = |role, scope| ("player", "Ida#1", role, scope);
+    let page = page(&[
+        ida("Bass", on(&[0, 1])),
+        ida("Bass Guitar", on(&[3])),
+        ida("Lute", on(&[2])),
+    ]);
+    let found = only(&page).roles.iter();
+    let found: Vec<_> = found.map(|of| (&*of.text, of.tracks.clone())).collect();
+    let expected = [("Bass guitar", at(&[0, 1, 3])), ("Lute", at(&[2]))];
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn recordings_add_what_editions_do_not_name() {
     let recorded = plays(&["instrument [viola]", "performer [guest]"]);
     assert_eq!(roles(&[&plays(&["Performer"])], &recorded), ["Viola"]);
     // How somebody was billed stays beside it.
     let billed = plays(&["Featuring"]);
     assert_eq!(roles(&[&billed], &recorded), ["Featured", "Viola"]);
-    assert_eq!(roles(&[&plays(&["Cello"])], &recorded), ["Cello"]);
-    // On tracks that they are not credited on it is of no use.
+    // And so does what they play there.
+    assert_eq!(roles(&[&plays(&["Cello"])], &recorded), ["Cello", "Viola"]);
+    // On other tracks, too.
     let first = [("player", "Ida#1", "Performer", on(&[0]))];
     let last = [("player", "Ida#1", "instrument [viola]", on(&[3]))];
-    assert_eq!(roles(&[&first], &last), ["Performer"]);
+    assert_eq!(roles(&[&first], &last), ["Viola"]);
     // Where recordings credited them, all that they say counts.
     assert_eq!(roles(&[], &recorded), ["Guest performer", "Viola"]);
+    // Work on one edition is theirs only where no edition says more.
+    let artwork = |role| [("artwork", "Ida#1", role, WHOLE)];
+    let recorded = artwork("illustration");
+    assert_eq!(roles(&[&artwork("Design")], &recorded), ["Design"]);
+}
+
+/// Each role is on its own tracks: the few that an edition gives one narrow no
+/// other, and nor does a wider one widen it.
+#[test]
+fn role_on_few_tracks_stays_beside_those_on_all() {
+    let ida = |role, scope| ("player", "Ida#1", role, scope);
+    let few = [ida("Zither", on(&[1, 3]))];
+    let recorded = [
+        ida("vocal [lead vocals]", WHOLE),
+        ida("instrument [guitar]", on(&[0, 1, 2])),
+        ida("instrument [zither]", on(&[1])),
+    ];
+    let tape = release(TAPE, "9", &TITLES, &recorded);
+    let shown = |printed: &[&[Said]]| {
+        let page = page_of(&editions(printed), Some(&tape));
+        let ida = only(&page);
+        assert_eq!(ida.tracks, at(&[0, 1, 2, 3]));
+        let roles = ida.roles.iter();
+        let roles = roles.map(|of| (of.text.clone(), of.tracks.iter().copied().collect()));
+        roles.collect::<Vec<(String, Vec<usize>)>>()
+    };
+    let expected = [
+        ("Lead vocals".to_owned(), vec![0, 1, 2, 3]),
+        ("Guitar".to_owned(), vec![0, 1, 2]),
+        ("Zither".to_owned(), vec![1, 3]),
+    ];
+    assert_eq!(shown(&[&few]), expected);
+    // One of three editions has it on the whole album, which is outvoted.
+    let whole = [ida("Zither", WHOLE)];
+    assert_eq!(shown(&[&few, &few, &whole]), expected);
+}
+
+/// The names under Performers for an album by the act with the number 5.
+fn performers(printed: &[Said], recorded: &[Said], is_group: bool) -> Vec<String> {
+    let mut editions = editions(&[printed]);
+    let act = release(PRINT, "0", &[], &[("player", "Moss Arcade#5", "", WHOLE)]);
+    let act = act.credits[0].person.clone();
+    let known = Verified {
+        id: act.id.clone().unwrap(),
+        links: Vec::new(),
+        is_group,
+    };
+    editions[0].acts.push(act);
+    let tape = release(TAPE, "9", &TITLES, recorded);
+    let credits = merge(&TITLES, &editions, Some(&tape), &[known]);
+    let words = Words::read(&FILES).unwrap();
+    let page = arrange(&credits, &TITLES, &editions, Some(&tape), &words);
+    let performers = page
+        .first
+        .iter()
+        .find(|of| of.heading == Heading::Performers);
+    let entries = performers.into_iter().flat_map(|of| &of.entries);
+    entries.map(|of| of.name.clone()).collect()
+}
+
+#[test]
+fn band_is_no_performer_beside_those_who_perform() {
+    let band = |role| ("player", "Moss Arcade#5", role, WHOLE);
+    let ida = ("player", "Ida#1", "instrument [viola]", WHOLE);
+    for (role, recorded) in [
+        ("Performer", ida.clone()),
+        ("Musician", ida.clone()),
+        ("Band", ida.clone()),
+        ("Performer", ("player", "Ida#1", "performer", WHOLE)),
+    ] {
+        assert_eq!(performers(&[band(role)], &[recorded], true), ["Ida"]);
+    }
+    // Whichever of the two credits it.
+    let tape = [band("performer"), ida.clone()];
+    assert_eq!(performers(&[], &tape, true), ["Ida"]);
+    // It stays with a role of its own, and where nobody else is somebody.
+    let both = ["Ida", "Moss Arcade"];
+    assert_eq!(
+        performers(&[band("Choir")], std::slice::from_ref(&ida), true),
+        both
+    );
+    for nobody in [
+        ("player", "[unknown]#9", "Lute", WHOLE),
+        ("player", "Low Tide Discs#2", "Pressed By", WHOLE),
+    ] {
+        let found = performers(&[band("Performer"), nobody], &[], true);
+        assert!(found.contains(&"Moss Arcade".to_owned()), "{found:?}");
+    }
+    assert_eq!(performers(&[band("Performer")], &[], true), ["Moss Arcade"]);
+    // It stays where most of what it is on is nobody's, as beside a guest.
+    let on_some = |tracks: &[usize]| ("player", "Ida#1", "Lute", on(tracks));
+    assert_eq!(
+        performers(&[band("Performer"), on_some(&[2])], &[], true).len(),
+        2
+    );
+    assert_eq!(
+        performers(&[band("Performer"), on_some(&[])], &[], true).len(),
+        2
+    );
+    // Half of it is enough, by any number of people.
+    assert_eq!(
+        performers(&[band("Performer"), on_some(&[0, 3])], &[], true),
+        ["Ida"]
+    );
+    let two = [
+        band("Performer"),
+        on_some(&[0]),
+        ("player", "Una#2", "Lute", on(&[3])),
+    ];
+    assert_eq!(performers(&two, &[], true), ["Ida", "Una"]);
+    // Of its own tracks, as on an album that two bands share.
+    let its = |tracks: &[usize]| ("player", "Moss Arcade#5", "Performer", on(tracks));
+    assert_eq!(
+        performers(&[its(&[2, 3]), on_some(&[0, 1])], &[], true).len(),
+        2
+    );
+    assert_eq!(
+        performers(&[its(&[2, 3]), on_some(&[0, 2])], &[], true),
+        ["Ida"]
+    );
+    // And of the album where those are not known.
+    assert_eq!(performers(&[its(&[]), on_some(&[1])], &[], true).len(), 2);
+    assert_eq!(
+        performers(&[its(&[]), on_some(&[1, 2])], &[], true),
+        ["Ida"]
+    );
+    // One person is no band.
+    assert_eq!(performers(&[band("Performer")], &[ida], false), both);
 }
 
 #[test]
@@ -985,7 +1275,7 @@ fn edition_and_person_order_do_not_change_the_page() {
                 (number.unwrap() * (turn + 3) % 11, place)
             });
         }
-        let mut credits = merge(&TITLES, &editions, Some(&recorded));
+        let mut credits = merge(&TITLES, &editions, Some(&recorded), &[]);
         for people in credits.values_mut() {
             people.reverse();
             for of in people {
@@ -1091,7 +1381,7 @@ fn roles_do_not_take_each_others_marks() {
         engineer("Engineer [Assistant]"),
         engineer("Engineer [Second]"),
     ]);
-    assert_eq!(names(&page), [(Heading::ProductionAndSound, vec!["Lars"])]);
+    assert_eq!(names(&page), [(Heading::Assistants, vec!["Lars"])]);
     assert_eq!(
         texts(only(&page)),
         ["Assistant engineer", "Second engineer"]
@@ -1109,9 +1399,9 @@ fn role_is_on_the_tracks_of_every_credit_within_those_of_its_person() {
             &album[..],
             &[0, 1, 2, 3][..],
         ),
-        // One names a track, or cannot say which, and so she is on no other.
-        (&album, &[liz("Cello", on(&[0]))], &[0]),
-        (&album, &[liz("Cello", on(&[]))], &[]),
+        // One of two is enough for it, and one that cannot say has no say.
+        (&album, &[liz("Cello", on(&[0]))], &[0, 1, 2, 3]),
+        (&album, &[liz("Cello", on(&[]))], &[0, 1, 2, 3]),
     ] {
         let page = page_of(&editions(&[one, other]), None);
         let entry = only(&page);
@@ -1131,7 +1421,7 @@ fn album_without_tracks_has_an_empty_page() {
             &[("player", "Ida#1", "Cello", scope)],
         )];
         let words = Words::read(&FILES).unwrap();
-        let credits = merge(&[], &printed, None);
+        let credits = merge(&[], &printed, None, &[]);
         let page = arrange(&credits, &[], &printed, None, &words);
         assert_eq!((page.tracks, page.first, page.later), (0, vec![], vec![]));
     }
@@ -1141,7 +1431,7 @@ fn album_without_tracks_has_an_empty_page() {
 fn whole_album_of_one_track_is_that_track() {
     let printed = [release(PRINT, "1", &TITLES[..1], &plays(&["Cello"]))];
     let words = Words::read(&FILES).unwrap();
-    let credits = merge(&TITLES[..1], &printed, None);
+    let credits = merge(&TITLES[..1], &printed, None, &[]);
     let page = arrange(&credits, &TITLES[..1], &printed, None, &words);
     assert_eq!(only(&page).tracks, at(&[0]));
     assert_eq!(only(&page).roles[0].tracks, at(&[0]));
@@ -1273,7 +1563,8 @@ fn release_can_be_an_edition_and_evidence_of_recordings() {
     let recorded = release(PRINT, "1", &TITLES, &recorded);
     let page = page_of(&editions(&[&printed]), Some(&recorded));
     let ida = &page.first[0].entries[1];
-    assert_eq!((ida.name.as_str(), texts(ida)), ("Ida", vec!["Cello"]));
+    let roles = vec!["Cello", "Lute"];
+    assert_eq!((ida.name.as_str(), texts(ida)), ("Ida", roles));
 }
 
 /// Whether each of those that these editions credit may have a portrait, by name.

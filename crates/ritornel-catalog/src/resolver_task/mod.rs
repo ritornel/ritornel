@@ -24,8 +24,8 @@ use ritornel_domain::Policy;
 use ritornel_domain::library::Library;
 use ritornel_domain::{CATALOG_VERSION, EXTRACTOR_VERSION, NORMALIZER_VERSION, RESOLVER_VERSION};
 pub(crate) use ritornel_store::ops::unsigned;
+use rusqlite::Connection;
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::scan_store::VERSIONS_SETTING;
@@ -166,7 +166,36 @@ fn versions(resolver: i64) -> String {
     )
 }
 
+/// Whether nothing waits for a projection and the library's last one was by
+/// this build's versions. `None` where it records no versions and nothing
+/// else says that it was not.
+fn projected_as_now(connection: &Connection) -> Result<Option<bool>, Error> {
+    Ok(connection.query_row(
+        "SELECT projected_catalog_revision >= catalog_revision
+                AND derived_schema_version = ?1 AND normalizer_version = ?2
+                AND (SELECT value_json = ?3 FROM library_setting WHERE key = ?4)
+         FROM library_meta WHERE id = 1",
+        (
+            ritornel_store::DERIVED_SCHEMA_VERSION,
+            NORMALIZER_VERSION,
+            versions(RESOLVER_VERSION),
+            VERSIONS_SETTING,
+        ),
+        |r| r.get(0),
+    )?)
+}
+
 impl Catalog {
+    /// Whether nothing derived from files can be stale, told without looking
+    /// at any file. A write that gives a file another revision advances
+    /// `catalog_revision`, and the projection that catches up with it
+    /// extracts again whatever has no facts or another extractor's, in the
+    /// transaction that records its versions. Where none are recorded, the
+    /// files must be looked at.
+    pub fn catalog_is_current(&self) -> Result<bool, Error> {
+        Ok(self.read(projected_as_now)? == Some(true))
+    }
+
     test_helper! {
         fn load(&self) -> Result<(Library, Shown), Error> {
             self.read_snapshot(load_in)
@@ -176,29 +205,7 @@ impl Catalog {
     test_helper! {
         fn needs_resolving(&self) -> Result<bool, Error> {
             self.read_snapshot(|conn| {
-                let wm = watermarks(conn)?;
-                if wm.projected_catalog_rev < wm.catalog_rev {
-                    return Ok(true);
-                }
-                let stored: Text = conn
-                    .query_row(
-                        "SELECT value_json FROM library_setting WHERE key = ?1",
-                        [VERSIONS_SETTING],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if stored.is_some_and(|v| v != versions(RESOLVER_VERSION)) {
-                    return Ok(true);
-                }
-                let (derived_ver, norm_ver): (i64, i64) = conn.query_row(
-                    "SELECT derived_schema_version, normalizer_version
-                     FROM library_meta WHERE id = 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                if derived_ver != ritornel_store::DERIVED_SCHEMA_VERSION
-                    || norm_ver != NORMALIZER_VERSION
-                {
+                if projected_as_now(conn)? == Some(false) {
                     return Ok(true);
                 }
                 Ok(conn.query_row(
@@ -207,7 +214,7 @@ impl Catalog {
                        JOIN source_item_revision sr ON sr.id = si.current_revision_id
                        LEFT JOIN source_item_facts f ON f.revision_id = sr.id
                        WHERE si.item_kind = 'file'
-                         AND (f.revision_id IS NULL OR f.extractor_version <> ?1)
+                         AND (f.revision_id IS NULL OR f.extractor_version <> ?1 OR NOT f.gain_read)
                      ) OR EXISTS (
                        SELECT 1 FROM source_item si
                        JOIN source_item_revision sr ON sr.id = si.current_revision_id
@@ -233,6 +240,12 @@ impl Catalog {
     ) -> Result<Option<(Written, Resolved)>, Error> {
         self.resolver
             .run_explicit(request, cancel, ExplicitMode::Resolve)
+    }
+
+    /// Has a look for joins, or a projection that nobody asked for, end soon, and none begin.
+    /// The next start does what is left. Corrections, previews and jobs go on.
+    pub fn stop_resolving(&self) {
+        self.resolver.stop_resolving();
     }
 
     pub fn rebuild_display(&self, request: WriteRequest) -> Result<(Written, Resolved), Error> {

@@ -36,7 +36,7 @@ use rusqlite::{Connection, ToSql};
 use crate::history_heard::{Linker, mend};
 use crate::history_store::{
     PLAY_COLUMNS, PlayRows, Rebuilt, around, derive_all, derive_every_play_conn, derived,
-    derived_where, insert_play, link_play, play_rows_of, rederive_around_sync,
+    derived_where, insert_play, link_play, play_rows_of, rederive_around,
 };
 use crate::library_store::{HistoryProjection, Written};
 use crate::{Error, InvalidationSet, WriteRequest};
@@ -317,7 +317,7 @@ fn finish(
             let around = around(connection, &since)?;
             let held = serde_json::to_string(&around)?;
             let was = derived_where(connection, HOLDING, &[&held])?;
-            let _ = rederive_around_sync(connection, rev, &around, rule, false)?;
+            let _ = rederive_around(connection, rev, &around, rule, false)?;
             let now = derived_where(connection, HOLDING, &[&held])?;
             note(&mut changed, changes_between(was, now));
         }

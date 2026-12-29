@@ -16,6 +16,7 @@ use ritornel_contract::{
     Nearest, Penalties as WirePenalties, PreviewShown, Review, ReviewCause, ReviewList,
 };
 use ritornel_domain::Policy;
+use ritornel_domain::catalog::release_keys;
 use ritornel_domain::key::{
     ArtistIdKey, DecisionKey, EntityKey, Key, KeyTag, RecordingKey, ReleaseGroupKey, ReleaseKey,
     SourceItemKey, TrackKey,
@@ -1288,7 +1289,7 @@ impl Catalog {
                 let album_keys = if with_edition {
                     let mut alone = sim_lib.clone();
                     values::apply(&mut alone, &albums_said);
-                    Some(values::release_keys(&alone))
+                    Some(release_keys(&alone))
                 } else {
                     None
                 };
@@ -2098,6 +2099,7 @@ impl Catalog {
     }
 }
 
+#[derive(Default)]
 struct DiagnosticRows {
     revision: u64,
     items: HashMap<SourceItemKey, (Id, String)>,
@@ -2108,13 +2110,26 @@ fn diag_unsigned(number: i64) -> Option<u64> {
     u64::try_from(number).ok()
 }
 
+/// Reads the whole library, which is slow, or no more than its revision when no
+/// binding in force is marked for review.
 fn read_diagnostic(connection: &Connection) -> Result<(Library, Shown, DiagnosticRows), Error> {
-    let (library, shown) = load_in(connection)?;
-    let revision = connection.query_row(
-        "SELECT rev FROM library_meta WHERE id = 1",
+    let (revision, is_any_marked): (i64, bool) = connection.query_row(
+        "SELECT rev, EXISTS (
+           SELECT 1 FROM placement a CROSS JOIN source_item si ON si.id = a.source_item_id
+           WHERE a.needs_review = 1 AND si.item_kind = 'file' AND si.retired_at_ms IS NULL)
+         FROM library_meta WHERE id = 1",
         [],
-        ritornel_store::sql_row::scalar,
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let revision = diag_unsigned(revision).unwrap_or(0);
+    if !is_any_marked {
+        let rows = DiagnosticRows {
+            revision,
+            ..Default::default()
+        };
+        return Ok((Library::default(), Shown::default(), rows));
+    }
+    let (library, shown) = load_in(connection)?;
     let items = rows(
         connection,
         "SELECT id, public_uuid, provider_key FROM source_item WHERE item_kind = 'file'",
@@ -2133,7 +2148,7 @@ fn read_diagnostic(connection: &Connection) -> Result<(Library, Shown, Diagnosti
     })?;
 
     let rows = DiagnosticRows {
-        revision: diag_unsigned(revision).unwrap_or(0),
+        revision,
         items: items.into_iter().collect(),
         recordings: recordings.into_iter().collect(),
     };

@@ -270,7 +270,7 @@ impl Chooser {
         let size = window.viewport_size();
         let offers = self.offers.as_ref();
         let tiles = offers.map_or(&[][..], |o| o.tiles.as_slice());
-        let manual = offers.is_some_and(chosen);
+        let manual = offers.is_some_and(|o| o.decision_id.is_some());
         let layout = Grid::new(size.width.into(), tiles.len(), self.subject);
         let pixels = self.net.as_ref().map_or(0, |net| {
             let pixels = net.bucket((layout.well.width * window.scale_factor()).ceil() as u32);

@@ -116,15 +116,50 @@ pub trait Catalog: Send + Sync {
 
 impl Catalog for LibraryStore {
     fn track(&self, appearance: Id) -> Result<Option<TrackDisplay>, Error> {
-        track_of(self, appearance)
+        self.read(|connection| {
+            let mut found = connection
+                .query_row(
+                    &format!(
+                        "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
+                         WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
+                                        LEFT JOIN entity_successor s ON s.entity_id = x.id
+                                        WHERE x.public_uuid = ?1)"
+                    ),
+                    [appearance.as_bytes()],
+                    display,
+                )
+                .optional()?;
+            with_said(connection, found.iter_mut())?;
+            Ok(found)
+        })
     }
 
     fn tracks(&self, appearances: &[Id]) -> Result<Vec<Option<TrackDisplay>>, Error> {
-        tracks_of(self, appearances)
+        self.read(|connection| {
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
+                 WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
+                                LEFT JOIN entity_successor s ON s.entity_id = x.id
+                                WHERE x.public_uuid = ?1)"
+            ))?;
+            let mut found = appearances
+                .iter()
+                .map(|appearance| {
+                    statement
+                        .query_row([appearance.as_bytes()], display)
+                        .optional()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            with_said(connection, found.iter_mut().flatten())?;
+            Ok(found)
+        })
     }
 
     fn copies(&self, appearance: Id, server: Id) -> Result<Vec<Copy>, Error> {
-        copies_of(self, appearance, server)
+        // Of the files bound to it, or to an appearance merged into it, those
+        // in one of that server's roots that the last scan found.
+        let ranked = ranked_copies(self, appearance, server)?;
+        Ok(ranked.into_iter().map(|(_, copy)| copy).collect())
     }
 
     fn first_listener(&self) -> Result<Option<Id>, Error> {
@@ -132,11 +167,26 @@ impl Catalog for LibraryStore {
     }
 
     fn unknown_appearance(&self, appearances: &[Id]) -> Result<Option<Id>, Error> {
-        unknown_appearance_of(self, appearances)
+        // A song no file reaches, through redirects, is not had.
+        self.read(|connection| {
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT 1 FROM track x
+                 LEFT JOIN entity_successor sx ON sx.entity_id = x.id
+                 JOIN track ta ON ta.id = coalesce(sx.successor_id, x.id)
+                 WHERE x.public_uuid = ?1 AND {REACHED_TA_SQL}"
+            ))?;
+            for appearance in appearances {
+                if !statement.exists([appearance.as_bytes()])? {
+                    return Ok(Some(*appearance));
+                }
+            }
+            Ok(None)
+        })
     }
 
     fn said_again(&self, track: &mut TrackDisplay) -> Result<(), Error> {
-        said_again_of(self, track)
+        track.art = track_art(self, track.appearance)?;
+        self.read(|connection| with_said(connection, std::iter::once(track)))
     }
 
     fn release_tracks(&self, release: Id) -> Result<Option<Vec<TrackDisplay>>, Error> {
@@ -402,44 +452,11 @@ fn with_said<'a>(
     Ok(())
 }
 
-/// What an appearance shows, followed through its redirect.
-fn track(connection: &Connection, appearance: Id) -> Result<Option<TrackDisplay>, Error> {
-    let mut found = connection
-        .query_row(
-            &format!(
-                "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
-                 WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
-                                LEFT JOIN entity_successor s ON s.entity_id = x.id
-                                WHERE x.public_uuid = ?1)"
-            ),
-            [appearance.as_bytes()],
-            display,
-        )
-        .optional()?;
-    with_said(connection, found.iter_mut())?;
-    Ok(found)
-}
-
-/// Sorts tracks the way a person reads an album: by disc and track, with
-/// what has no number after what has one, then by the order given.
-fn album_order(tracks: &mut [(TrackDisplay, String)]) {
-    tracks.sort_by(|(a, a_path), (b, b_path)| {
-        let key = |track: &TrackDisplay| {
-            (
-                track.disc.is_none(),
-                track.disc,
-                track.track.is_none(),
-                track.track,
-            )
-        };
-        key(a).cmp(&key(b)).then_with(|| a_path.cmp(b_path))
-    });
-}
-
-/// What an appearance shows, followed through its redirect. `None` when
-/// there is no such appearance.
-fn track_of(library: &LibraryStore, appearance: Id) -> Result<Option<TrackDisplay>, Error> {
-    library.read(|connection| track(connection, appearance))
+/// Where a track stands on its album as a person reads one: by disc and
+/// track, with what has no number after what has one.
+fn album_place(track: &TrackDisplay) -> (bool, Option<i64>, bool, Option<i64>) {
+    let (disc, number) = (track.disc, track.track);
+    (disc.is_none(), disc, number.is_none(), number)
 }
 
 /// The picture an appearance's release shows, by its art ID, followed
@@ -467,64 +484,32 @@ pub fn track_art(library: &LibraryStore, appearance: Id) -> Result<Option<Id>, E
     })
 }
 
-/// What each appearance shows, in the order given: `None` for one the
-/// library does not have.
-fn tracks_of(
-    library: &LibraryStore,
-    appearances: &[Id],
-) -> Result<Vec<Option<TrackDisplay>>, Error> {
-    library.read(|connection| {
-        let mut statement = connection.prepare_cached(&format!(
-            "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
-             WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
-                            LEFT JOIN entity_successor s ON s.entity_id = x.id
-                            WHERE x.public_uuid = ?1)"
-        ))?;
-        let mut found = appearances
-            .iter()
-            .map(|appearance| {
-                statement
-                    .query_row([appearance.as_bytes()], display)
-                    .optional()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        with_said(connection, found.iter_mut().flatten())?;
-        Ok(found)
-    })
-}
-
-/// Which of `appearances` the library does not have, if any: a song
-/// no file reaches, through redirects, is not had.
-fn unknown_appearance_of(library: &LibraryStore, appearances: &[Id]) -> Result<Option<Id>, Error> {
-    library.read(|connection| {
-        let mut statement = connection.prepare_cached(&format!(
-            "SELECT 1 FROM track x
-             LEFT JOIN entity_successor sx ON sx.entity_id = x.id
-             JOIN track ta ON ta.id = coalesce(sx.successor_id, x.id)
-             WHERE x.public_uuid = ?1 AND {REACHED_TA_SQL}"
-        ))?;
-        for appearance in appearances {
-            if !statement.exists([appearance.as_bytes()])? {
-                return Ok(Some(*appearance));
-            }
-        }
-        Ok(None)
-    })
-}
-
-/// Reads again what is said of a track, after a rating is set, and its cover.
-fn said_again_of(library: &LibraryStore, track: &mut TrackDisplay) -> Result<(), Error> {
-    track.art = track_art(library, track.appearance)?;
-    library.read(|connection| with_said(connection, std::iter::once(track)))
-}
-
-/// The copies of an appearance on the server `server`, best first:
-/// every file bound to it, or to an appearance merged into it, that is
-/// in one of that server's roots and was found by the last scan.
-fn copies_of(library: &LibraryStore, appearance: Id, server: Id) -> Result<Vec<Copy>, Error> {
-    let ranked = ranked_copies(library, appearance, server)?;
-    Ok(ranked.into_iter().map(|(_, copy)| copy).collect())
-}
+/// The copies of the track `?1` on the server `?2`: the files bound to it or
+/// to a track merged into it, each found by index. Following every binding's
+/// redirect instead would read the whole library.
+pub(crate) const COPIES_SQL: &str = "WITH wanted(id) AS (
+        SELECT coalesce(sx.successor_id, x.id) FROM track x
+        LEFT JOIN entity_successor sx ON sx.entity_id = x.id
+        WHERE x.public_uuid = ?1)
+    SELECT si.id, si.public_uuid, sr.revision_number, aa.id, aa.public_uuid, aa.lossless,
+           aa.sample_rate_hz, aa.bit_depth, aa.bitrate_kbps, aa.duration_ms,
+           si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
+           si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec
+    FROM placement a
+    JOIN source_item si ON si.id = a.source_item_id
+    JOIN source_item_revision sr ON sr.id = si.current_revision_id
+    JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+    JOIN source src ON src.id = si.source_id
+    JOIN source lr ON lr.id = src.root_id
+    JOIN server s ON s.id = lr.server_id
+    WHERE si.retired_at_ms IS NULL
+      AND si.item_kind = 'file'
+      AND lr.kind = 'master'
+      AND s.public_uuid = ?2
+      AND a.track_id IN (
+        SELECT id FROM wanted UNION ALL
+        SELECT o.entity_id FROM wanted w
+        JOIN entity_successor o ON o.successor_id = w.id)";
 
 /// The copies of an appearance on `server`, best first, each with the
 /// [`Candidate`] metrics it was ranked by.
@@ -534,29 +519,7 @@ pub fn ranked_copies(
     server: Id,
 ) -> Result<Vec<(Candidate, Copy)>, Error> {
     let found: Vec<(Candidate, Copy)> = library.read(|connection| {
-        let mut statement = connection.prepare(
-            "SELECT si.id, si.public_uuid, sr.revision_number, aa.id, aa.public_uuid, aa.lossless,
-                        aa.sample_rate_hz, aa.bit_depth, aa.bitrate_kbps, aa.duration_ms,
-                        si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
-                        si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec
-                 FROM placement a
-                 LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
-                 JOIN source_item si ON si.id = a.source_item_id
-                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
-                 JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-                 JOIN source src ON src.id = si.source_id
-                 JOIN source lr ON lr.id = src.root_id
-                 JOIN server s ON s.id = lr.server_id
-                 WHERE si.retired_at_ms IS NULL
-                   AND si.item_kind = 'file'
-                   AND lr.kind = 'master'
-                   AND s.public_uuid = ?2
-                   AND a.track_id IS NOT NULL
-                   AND coalesce(sta.successor_id, a.track_id) = (
-                     SELECT coalesce(sx.successor_id, x.id) FROM track x
-                     LEFT JOIN entity_successor sx ON sx.entity_id = x.id
-                     WHERE x.public_uuid = ?1)",
-        )?;
+        let mut statement = connection.prepare(COPIES_SQL)?;
         let rows = statement.query_map((appearance.as_bytes(), server.as_bytes()), |row| {
             let candidate = Candidate {
                 source_item: SourceItemKey::from_raw(row.get(0)?),
@@ -618,6 +581,20 @@ pub fn ranked_copies(
         .collect())
 }
 
+/// The tracks that a file reaches, as the album's page lists, of the release
+/// `?1` and those merged into it, each found by index.
+pub(crate) fn release_sql() -> String {
+    format!(
+        "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+           AND ta.release_id IN (
+             SELECT ?1 UNION ALL
+             SELECT entity_id FROM entity_successor WHERE successor_id = ?1)
+           AND {REACHED_TA_SQL}
+         ORDER BY ta.id"
+    )
+}
+
 /// The tracks of a release, in disc and track order. `None` when there
 /// is no such release.
 pub fn release_tracks(
@@ -637,24 +614,48 @@ pub fn release_tracks(
         let Some(canonical) = canonical else {
             return Ok(None);
         };
-        // Only the tracks a file reaches, as the album's page lists.
-        let mut statement = connection.prepare(&format!(
-            "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
-                 LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
-                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
-                   AND coalesce(srel.successor_id, ta.release_id) = ?1
-                   AND {REACHED_TA_SQL}"
-        ))?;
-        // Note: keep outer indentation clean
-        let mut tracks: Vec<(TrackDisplay, String)> = statement
+        let mut statement = connection.prepare(&release_sql())?;
+        let mut tracks: Vec<TrackDisplay> = statement
             .query_map([canonical], display)?
-            .map(|row| row.map(|track| (track, String::new())))
             .collect::<Result<_, _>>()?;
-        with_said(connection, tracks.iter_mut().map(|(track, _)| track))?;
-        album_order(&mut tracks);
-        Ok(Some(tracks.into_iter().map(|(track, _)| track).collect()))
+        with_said(connection, tracks.iter_mut())?;
+        tracks.sort_by_key(album_place);
+        Ok(Some(tracks))
     })
 }
+
+/// The files of the root `?1` of the server `?2` at the path `?3`, or from
+/// `?4` up to `?5`, by path. One range of the live-path index holds them all
+/// in that order, as only one source can match. `CROSS JOIN` has SQLite find
+/// that source first: with no statistics, or with some that `ANALYZE` wrote,
+/// it may choose to read every file instead.
+pub(crate) const FOLDER_SQL: &str = concat!(
+    "SELECT ta.public_uuid, r.public_uuid, rel.public_uuid, ta.display_title,
+                ac.display_text, rel.display_title, ta.display_disc_number,
+                ta.display_track_number, ta.display_duration_ms, pic.public_uuid, r.id,
+                si.provider_key
+         FROM server s
+         JOIN source lr ON lr.role = 'root' AND lr.server_id = s.id AND lr.name = ?1
+         JOIN source src ON src.root_id = lr.id
+         CROSS JOIN source_item si ON si.source_id = src.id
+                                  AND si.item_kind = 'file'
+                                  AND si.retired_at_ms IS NULL
+         JOIN placement a ON a.source_item_id = si.id
+         LEFT JOIN entity_successor sq ON sq.entity_id = a.track_id
+         JOIN track ta ON ta.id = coalesce(sq.successor_id, a.track_id)
+         LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+         JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
+         LEFT JOIN release rel ON rel.id = ta.release_id
+         LEFT JOIN artwork_display ad
+           ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
+         LEFT JOIN image pic ON pic.id = ",
+    shown_cover!("rel", "ad"),
+    " LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
+         WHERE s.public_uuid = ?2
+           AND si.provider_key >= ?3 AND si.provider_key < ?5
+           AND (si.provider_key = ?3 OR si.provider_key >= ?4)
+         ORDER BY si.provider_key"
+);
 
 /// The tracks of the files under `rel_prefix` in the root `root` of the
 /// server `server`, in the order they are played: album by album, each
@@ -677,46 +678,20 @@ pub fn folder_tracks(
         } else {
             (format!("{prefix}/"), format!("{prefix}0"))
         };
-        let mut statement = connection.prepare(concat!(
-            "SELECT ta.public_uuid, r.public_uuid, rel.public_uuid, ta.display_title,
-                        ac.display_text, rel.display_title, ta.display_disc_number,
-                        ta.display_track_number, ta.display_duration_ms, pic.public_uuid, r.id,
-                        si.provider_key
-                 FROM server s
-                 JOIN source lr ON lr.server_id = s.id AND lr.name = ?1
-                 JOIN source src ON src.root_id = lr.id
-                 JOIN source_item si ON si.source_id = src.id
-                                    AND si.item_kind = 'file'
-                                    AND si.retired_at_ms IS NULL
-                 JOIN placement a ON a.source_item_id = si.id
-                 LEFT JOIN entity_successor sq ON sq.entity_id = a.track_id
-                 JOIN track ta ON ta.id = coalesce(sq.successor_id, a.track_id)
-                 LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-                 JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
-                 LEFT JOIN release rel ON rel.id = ta.release_id
-                 LEFT JOIN artwork_display ad
-                   ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
-                 LEFT JOIN image pic ON pic.id = ",
-            shown_cover!("rel", "ad"),
-            " LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
-                 WHERE s.public_uuid = ?2
-                   AND (si.provider_key = ?3 OR (si.provider_key >= ?4 AND si.provider_key < ?5))"
-        ))?;
+        let mut statement = connection.prepare(FOLDER_SQL)?;
         let mut rows: Vec<(TrackDisplay, String)> = statement
             .query_map((&root, server.as_bytes(), &prefix, &from, &to), |row| {
                 Ok((display(row)?, row.get(11)?))
             })?
             .collect::<Result<_, _>>()?;
         with_said(connection, rows.iter_mut().map(|(track, _)| track))?;
-        // Each release is placed where its first file is.
-        let mut first_path: std::collections::HashMap<Option<Id>, String> =
+        // Each release is placed where its first file is, and each track
+        // where its own is: the rows come by path.
+        let mut first_path: std::collections::HashMap<Id, String> =
             std::collections::HashMap::new();
         for (track, path) in &rows {
-            let slot = first_path
-                .entry(track.release)
-                .or_insert_with(|| path.clone());
-            if path < slot {
-                slot.clone_from(path);
+            if let Some(release) = track.release {
+                first_path.entry(release).or_insert_with(|| path.clone());
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -724,33 +699,14 @@ pub fn folder_tracks(
             .into_iter()
             .filter(|(track, _)| seen.insert(track.appearance))
             .collect();
-        tracks.sort_by(|(a, a_path), (b, b_path)| {
-            let place = |track: &TrackDisplay, path: &String| match track.release {
-                Some(_) => first_path.get(&track.release).cloned().unwrap_or_default(),
-                None => path.clone(),
-            };
-            place(a, a_path).cmp(&place(b, b_path))
+        // No two releases, nor a release and a file of none, share a place, as
+        // no two of these files share a path. So each release's tracks stay
+        // together, in disc and track order, and those alike in it by path.
+        tracks.sort_by_cached_key(|(track, path)| {
+            let first = track.release.and_then(|release| first_path.get(&release));
+            (first.unwrap_or(path).clone(), album_place(track))
         });
-        // Within each release, disc and track order.
-        let mut ordered = Vec::with_capacity(tracks.len());
-        let mut at = 0;
-        while at < tracks.len() {
-            let release = tracks.get(at).and_then(|(track, _)| track.release);
-            let mut end = at + 1;
-            while release.is_some()
-                && tracks
-                    .get(end)
-                    .is_some_and(|(track, _)| track.release == release)
-            {
-                end += 1;
-            }
-            let mut group: Vec<(TrackDisplay, String)> =
-                tracks.get(at..end).map(<[_]>::to_vec).unwrap_or_default();
-            album_order(&mut group);
-            ordered.extend(group.into_iter().map(|(track, _)| track));
-            at = end;
-        }
-        Ok(ordered)
+        Ok(tracks.into_iter().map(|(track, _)| track).collect())
     })
 }
 

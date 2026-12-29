@@ -24,7 +24,7 @@ use ritornel_client::contract::{
 };
 use ritornel_server::Bounds;
 
-use super::support::{Running, Scratch, Via, invent, on_both_transports};
+use super::support::{Running, Scratch, Via, invent, looked_for_joins, on_both_transports};
 
 async fn start() -> Running {
     let scratch = Scratch::new("ritornel-server-pages-");
@@ -725,6 +725,7 @@ async fn what_the_library_does_not_have_is_not_found(via: Via) {
 /// window shows its title and artist alone.
 async fn a_song_nobody_has_played_has_no_facts(via: Via) {
     let running = start().await;
+    looked_for_joins(&running.data_dir()).await;
     let client = running.greeted(via).await;
     let ensemble = artist(&client, "Søren Dunmore Ensemble").await;
     // Read tracks directly rather than via `albums.get`: opening an album

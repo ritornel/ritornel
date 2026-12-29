@@ -447,8 +447,9 @@ pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static
             "A sync would lose the plays in it, so none can start. Move the log off the device and connect it again, or turn off Import plays under History.",
         ),
         Code::ReplayGainUnread => (
-            "The library’s volume levels are still being read.",
-            "They’re part of every file’s tags. What a sync would do is worked out once they’re read, which needs nothing from you.",
+            "Some of the library’s volume levels haven’t been read.",
+            "They’re part of every file’s tags, so nothing syncs until they are. \
+             The next scan reads them.",
         ),
         Code::SyncFailed => (
             "The last sync failed.",
@@ -1175,7 +1176,7 @@ pub(crate) fn refused(reason: ErrorReason) -> Option<&'static str> {
         ErrorReason::Signature => "The file changed since it was shown.",
         ErrorReason::RulesStale => "Its rules were changed elsewhere. They’ve been refreshed.",
         ErrorReason::ActionsExpired => "That run’s details are no longer kept.",
-        ErrorReason::ReplayGainUnread => "The library’s volume levels are still being read.",
+        ErrorReason::ReplayGainUnread => "Some of the library’s volume levels haven’t been read.",
         ErrorReason::HubUnreachable => crate::words::HUB_SILENT,
         ErrorReason::NoDevices => "This server syncs no devices.",
         ErrorReason::NotBuilt => "This server was built without device sync.",

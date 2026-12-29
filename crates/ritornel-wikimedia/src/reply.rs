@@ -1,7 +1,7 @@
 //! Reads the replies of Wikidata and of Wikimedia Commons. It uses no network and
 //! no clock.
 
-use ritornel_source::{Error, PictureCredit, Reply};
+use ritornel_source::{Error, PictureCredit, Reply, SubjectKind};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -53,28 +53,63 @@ struct DataValue {
     value: Value,
 }
 
-/// Reads the names of an item's pictures (P18): those that Wikidata prefers, or
-/// else those of the normal rank, and never one that it has as wrong. What can be
-/// the name of no file is passed over before that.
-pub(crate) fn read_file_names(reply: &Reply) -> Result<Vec<String>, Error> {
+/// Wikidata class Q-ID for a human being.
+const HUMAN_CLASS: &str = "Q5";
+
+/// Canonical Wikidata `P31` (instance of) classes for musical groups, ensembles,
+/// and organizations. Any of these without [`HUMAN_CLASS`] classifies an item as
+/// [`SubjectKind::Group`].
+const GROUP_CLASSES: &[&str] = &[
+    "Q215380",   // musical group
+    "Q2088357",  // musical ensemble
+    "Q5741069",  // rock band
+    "Q56816954", // heavy metal band
+    "Q9212979",  // musical duo
+    "Q281643",   // musical trio
+    "Q216337",   // boy band
+    "Q641066",   // girl group
+    "Q42998",    // orchestra
+    "Q239582",   // symphony orchestra
+    "Q131186",   // choir
+    "Q32178211", // music organization
+    "Q43229",    // organization
+    "Q18127",    // record label
+    "Q4830453",  // business
+    "Q783794",   // company
+];
+
+/// Reads the statements of `property` from a `wbgetclaims` reply. `None` when
+/// Wikidata answered `no-such-entity`.
+fn read_statements(reply: &Reply, property: &str) -> Result<Option<Vec<Statement>>, Error> {
     const NAME: &str = "Wikidata";
     let answer: Claims = parse(NAME, reply)?;
     if let Some(failure) = answer.error {
         return match failure.code.as_str() {
-            "no-such-entity" => Ok(Vec::new()),
+            "no-such-entity" => Ok(None),
             _ => Err(failed(NAME)),
         };
     }
-    let pictures = match answer.claims {
-        Some(Value::Object(mut claims)) => claims.remove("P18"),
+    let claims = match answer.claims {
+        Some(Value::Object(mut claims)) => claims.remove(property),
         Some(Value::Array(none)) if none.is_empty() => None,
         _ => return Err(unexpected(NAME, "no claims")),
     };
-    let Some(pictures) = pictures else {
-        return Ok(Vec::new());
+    let Some(claims) = claims else {
+        return Ok(Some(Vec::new()));
     };
-    let statements = Vec::<Statement>::deserialize(pictures)
+    let statements = Vec::<Statement>::deserialize(claims)
         .map_err(|_| unexpected(NAME, "a claim that is none"))?;
+    Ok(Some(statements))
+}
+
+/// Reads the names of an item's pictures (P18): those that Wikidata prefers, or
+/// else those of the normal rank, and never one that it has as wrong. What can be
+/// the name of no file is passed over before that. `None` when Wikidata answered
+/// `no-such-entity`.
+pub(crate) fn read_file_names(reply: &Reply) -> Result<Option<Vec<String>>, Error> {
+    let Some(statements) = read_statements(reply, "P18")? else {
+        return Ok(None);
+    };
     let of_rank = |rank: &str| -> Vec<String> {
         let statements = statements.iter().filter(|of| of.rank == rank);
         let names = statements.filter_map(|of| of.mainsnak.text());
@@ -83,15 +118,50 @@ pub(crate) fn read_file_names(reply: &Reply) -> Result<Vec<String>, Error> {
     };
     let preferred = of_rank("preferred");
     if preferred.is_empty() {
-        return Ok(of_rank("normal"));
+        return Ok(Some(of_rank("normal")));
     }
-    Ok(preferred)
+    Ok(Some(preferred))
+}
+
+/// Classifies an item from its `P31` (instance of) claims: [`SubjectKind::Person`]
+/// when human (`Q5`) without a group/organization class, [`SubjectKind::Group`]
+/// when a group/organization class without `Q5`, and [`SubjectKind::Unknown`] when
+/// absent or ambiguous.
+pub(crate) fn read_subject_kind(reply: &Reply) -> Result<SubjectKind, Error> {
+    let Some(statements) = read_statements(reply, "P31")? else {
+        return Ok(SubjectKind::Unknown);
+    };
+    let of_rank = |rank: &str| -> Vec<&str> {
+        statements
+            .iter()
+            .filter(|of| of.rank == rank)
+            .filter_map(|of| of.mainsnak.item_id())
+            .collect()
+    };
+    let preferred = of_rank("preferred");
+    let ids = if preferred.is_empty() {
+        of_rank("normal")
+    } else {
+        preferred
+    };
+    let has_human = ids.contains(&HUMAN_CLASS);
+    let has_group = ids.iter().any(|id| GROUP_CLASSES.contains(id));
+    Ok(match (has_human, has_group) {
+        (true, false) => SubjectKind::Person,
+        (false, true) => SubjectKind::Group,
+        _ => SubjectKind::Unknown,
+    })
 }
 
 impl Snak {
     fn text(&self) -> Option<&str> {
         let value = self.datavalue.as_ref().filter(|_| self.snaktype == "value");
         value?.value.as_str()
+    }
+
+    fn item_id(&self) -> Option<&str> {
+        let value = self.datavalue.as_ref().filter(|_| self.snaktype == "value");
+        value?.value.get("id")?.as_str()
     }
 }
 

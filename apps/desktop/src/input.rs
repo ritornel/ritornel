@@ -906,9 +906,6 @@ fn selection_rects(
             }
         }
     }
-    if clusters.is_empty() {
-        return Vec::new();
-    }
     let mut logical: Vec<usize> = clusters.iter().map(|(idx, _)| *idx).collect();
     logical.sort_unstable();
     logical.dedup();

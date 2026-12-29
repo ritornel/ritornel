@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use super::decode::OutputSpec;
-use super::output::{Callback, Shared};
-use super::{Ends, Running};
+use super::output::Shared;
+use super::{Ends, Running, queues};
 use crate::renderer::{OpenCancel, OpenGate, OpenScope, RenderError};
 
 /// How long dropping an output waits for its thread to close the stream.
@@ -122,8 +122,6 @@ fn record_error(error: cpal::Error, errors: &Shared, samples: &mut rtrb::Produce
     errors.stream_errors.fetch_add(1, Ordering::Release);
 }
 
-type Queues = (Ends, Callback);
-
 /// The device running, what it takes, and the control side's queues.
 type Started = (DeviceOutput, OutputSpec, Ends);
 
@@ -145,7 +143,6 @@ impl Drop for WakeOnDrop {
 /// piling up detached OS threads.
 pub(super) fn start(
     shared: &Arc<Shared>,
-    queues: fn(OutputSpec, &Arc<Shared>) -> Queues,
     cancel: &Arc<OpenCancel>,
     scope: &OpenScope<'_>,
 ) -> Result<Started, RenderError> {

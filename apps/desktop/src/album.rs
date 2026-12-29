@@ -148,8 +148,7 @@ pub(crate) struct Album {
     revision: u64,
     /// Whether it is behind another page, and what it missed there.
     freshness: crate::stage::Freshness,
-    /// A read of the whole page asked for and not yet in: a read of plays
-    /// alone that overtakes it reads the whole page.
+    /// Until the records at the foot arrive, a plays-only read is insufficient.
     whole_wanted: bool,
     reading: Option<Task<()>>,
     problem: Option<Problem>,
@@ -260,6 +259,7 @@ impl Album {
         });
         let credited = cx.subscribe(link, |page: &mut Self, _, _: &CreditsChanged, cx| {
             if !page.gone {
+                page.portraits.retry_missing();
                 page.read_credits(cx);
             }
         });
@@ -313,6 +313,7 @@ impl Album {
 
     fn reset_revision_line(&mut self, cx: &mut gpui::App) {
         self.reading = None;
+        self.freshness.clear_missed();
         self.credits.reconnected();
         self.drop_identify(cx);
         self.revision = 0;
@@ -411,6 +412,10 @@ impl Album {
     /// your history with it, keeping the row at the foot and the credits as
     /// they were.
     fn read(&mut self, plays_only: bool, cx: &mut Context<Self>) {
+        if self.reading.is_some() {
+            self.freshness.defer(plays_only);
+            return;
+        }
         if !plays_only {
             self.read_credits(cx);
         }
@@ -478,6 +483,7 @@ impl Album {
         self.reading = Some(cx.spawn(async move |this, cx| {
             let answer = read.await;
             this.update(cx, |page, cx| {
+                page.reading = None;
                 match answer {
                     Ok(Ok(read)) => {
                         // The records at the foot are what a whole read adds:
@@ -490,6 +496,11 @@ impl Album {
                     Ok(Err(error)) if crate::net::not_found(&error) => page.vanished(cx),
                     Ok(Err(error)) => page.unreadable(error.to_string()),
                     Err(error) => page.unreadable(error.to_string()),
+                }
+                if !page.gone
+                    && let Some(plays_only) = page.freshness.pending()
+                {
+                    page.read(plays_only, cx);
                 }
                 cx.notify();
             })
@@ -839,7 +850,7 @@ impl Album {
             images.push((Arc::clone(small), 1.));
         }
         if let Some((large, at)) = &self.large {
-            let shown = ease(*at, 200.);
+            let shown = picture_opacity(*at);
             animating |= shown < 1.;
             images.push((Arc::clone(large), shown));
         }
@@ -1222,9 +1233,10 @@ fn version_name(version: &AlbumVersion, title: &str, differ: bool) -> String {
     parts.join(", ")
 }
 
-/// How far through `ms` since `start`, eased out.
-fn ease(start: Instant, ms: f32) -> f32 {
-    let t = (start.elapsed().as_secs_f32() * 1000. / ms).clamp(0., 1.);
+/// The cover and credit portraits ease in over the picture already there.
+fn picture_opacity(start: Instant) -> f32 {
+    let ms = crate::moves::since(start, crate::moves::now());
+    let t = crate::moves::progress(ms, theme::motion::MEDIUM_MS);
     1. - (1. - t).powi(3)
 }
 
@@ -1440,7 +1452,7 @@ impl Render for Album {
             let set = self.set(page, cx);
             self.more_pictures(more_columns(content), window.scale_factor(), cx);
             let more = self.more(page, content, window, cx);
-            let credits = self.credits_section(page, content, window.scale_factor(), cx);
+            let credits = self.credits_section(page, content, window, cx);
             let follows = more.is_some() || credits.is_some();
             let mut part = div()
                 .debug_selector(|| "album-tracks".into())
