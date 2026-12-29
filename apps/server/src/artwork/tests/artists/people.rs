@@ -44,13 +44,36 @@ impl Fakes {
         self.discogs.release(first, &release.to_string());
     }
 
-    /// Has Discogs give these pictures for the artist with this number.
+    /// Has Wikimedia Commons answer `P31` (instance of) for `entity` with this class Q-ID.
+    fn wikidata_kind(&self, entity: &str, class_id: &str) {
+        let reply = json!({
+            "claims": {
+                "P31": [{
+                    "rank": "normal",
+                    "mainsnak": {
+                        "snaktype": "value",
+                        "datavalue": {"value": {"entity-type": "item", "id": class_id}},
+                    },
+                }],
+            },
+        });
+        self.wikimedia.reply(
+            format!("claims:P31:{entity}"),
+            200,
+            &JSON,
+            reply.to_string(),
+        );
+    }
+
+    /// Has Discogs give these pictures for the artist with this number, with the first
+    /// marked `primary` and the rest `secondary`.
     fn has_at_discogs(&self, id: u64, pictures: &[Vec<u8>]) {
         let images = pictures.iter().enumerate().map(|(at, picture)| {
             let file = format!("pictures/{id}-{at}.png");
             self.discogs.file(&file, 200, picture);
             let uri = format!("{}{file}", self.discogs.base_url());
-            json!({"type": "primary", "uri": uri, "width": 1500, "height": 900})
+            let kind = if at == 0 { "primary" } else { "secondary" };
+            json!({"type": kind, "uri": uri, "width": 1500, "height": 900})
         });
         let artist = json!({"id": id, "images": images.collect::<Vec<_>>()});
         self.discogs.artist(id, 200, &artist.to_string());
@@ -147,8 +170,8 @@ async fn only_people_of_an_album_in_focus_are_looked_for() {
     let asked = ["/artists/72", "/pictures/72-0.png"].map(str::to_owned);
     let (at_discogs, others) = rig.fakes.asked_about_people();
     assert_eq!(at_discogs, asked);
-    // The item, the file of it and the picture of one.
-    assert_eq!(others, [1, 3, 0]);
+    // The P18 claims, P31 kind check, file info, and picture download.
+    assert_eq!(others, [1, 4, 0]);
     let about = |id: &str| {
         let seen = rig.fakes.musicbrainz.seen();
         seen.iter().any(|seen| seen.path.contains(id))
@@ -203,9 +226,9 @@ async fn portraits_end_with_the_last_focus_on_their_album() {
     until("found his", || rig.shown() == 1).await;
     idle(&rig.core).await;
     assert!(about(BRAM));
-    // Her item came, and neither the file that it names nor that picture was asked for.
+    // Her P18 came, and neither P31 nor Commons was asked for her; Bram ran all 4.
     assert!(about(WREN));
-    assert_eq!(rig.fakes.wikimedia.seen().len(), 1 + 3);
+    assert_eq!(rig.fakes.wikimedia.seen().len(), 1 + 4);
     rig.core.close_session(&other);
     rig.stop().await;
 }
@@ -285,13 +308,11 @@ async fn role_decides_who_is_looked_for() {
 }
 
 /// Only Discogs knows them, so nothing says that they are anybody but a face.
+/// A creative role falls through from a faceless primary image to a secondary with a face.
 #[tokio::test]
 async fn portrait_from_discogs_alone_needs_a_face() {
     let fakes = Fakes::start();
-    let printed = [
-        ("Photography By", "72", "Ada Quill"),
-        ("Design", "73", "Tom Reed"),
-    ];
+    let printed = [("Drums", "72", "Ada Quill"), ("Design", "73", "Tom Reed")];
     fakes.credits(1, &[], &printed);
     fakes.has_at_discogs(72, &[square(900, RED), face()]);
     fakes.has_at_discogs(73, &[square(900, RED)]);
@@ -324,15 +345,14 @@ async fn portrait_from_discogs_alone_needs_a_face() {
 }
 
 #[tokio::test]
-async fn commons_comes_first_and_theaudiodb_last() {
+async fn commons_comes_first_and_theaudiodb_is_not_asked() {
     let commons = "https://commons.example/File:Wren.png";
     let discogs = "https://www.discogs.com/artist/72";
-    // Who has a picture, what is asked at Commons, Discogs and TheAudioDB, and the page
-    // that the portrait is credited to. TheAudioDB asks for no credit.
-    for (who, asked, page) in [
-        ("wikimedia", [3, 0, 0], Some(commons)),
-        ("discogs", [1, 2, 0], Some(discogs)),
-        ("theaudiodb", [1, 1, 2], None),
+    // Wikimedia comes first, Discogs second; TheAudioDB is disabled for credited people.
+    for (who, asked, page, shows) in [
+        ("wikimedia", [4, 0, 0], Some(commons), true),
+        ("discogs", [1, 2, 0], Some(discogs), true),
+        ("theaudiodb", [1, 1, 0], None, false),
     ] {
         let fakes = Fakes::start();
         fakes.knows(WREN, json!("Person"), Some("Q42"), Some(72));
@@ -344,17 +364,20 @@ async fn commons_comes_first_and_theaudiodb_last() {
         }
         let mut rig = produced_by(fakes).await;
         let credits = rig.read_through(1).await;
-        assert_eq!(credited(&credits), [("Wren Calloway", true)], "{who}");
+        assert_eq!(credited(&credits), [("Wren Calloway", shows)], "{who}");
         let named: Vec<_> = page.map(|_| who).into_iter().collect();
         assert_eq!(sources(&credits), named);
-        let source = &credits["portraitSources"][0];
-        assert_eq!(source["creditUrl"].as_str(), page);
-        assert_eq!(source["credit"].is_string(), page.is_some(), "{who}");
+        if let Some(page) = page {
+            let source = &credits["portraitSources"][0];
+            assert_eq!(source["creditUrl"].as_str(), Some(page));
+            assert!(source["credit"].is_string(), "{who}");
+        }
         let (at_discogs, [musicbrainz, wikimedia, theaudiodb]) = rig.fakes.asked_about_people();
         assert_eq!([wikimedia, at_discogs.len(), theaudiodb], asked, "{who}");
         assert_eq!(musicbrainz, 1);
-        // Fanart.tv is asked about artists of the library alone.
+        // Fanart.tv and TheAudioDB are asked about library artists alone.
         assert_eq!(rig.fakes.fanarttv.seen().len(), 0);
+        assert_eq!(rig.fakes.theaudiodb.seen().len(), 0);
         rig.stop().await;
     }
 }
@@ -374,6 +397,29 @@ async fn failure_is_waited_for() {
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
     until("shown", || rig.shown() == 1).await;
     assert_eq!(sources(&rig.credits(1)), ["wikimedia"]);
+    rig.stop().await;
+}
+
+/// Their names have nothing in common, and MusicBrainz links the one to the other.
+#[tokio::test]
+async fn verified_link_makes_one_entry_of_two() {
+    let fakes = Fakes::start();
+    let printed = [("Drums", "72", "Tom Reed")];
+    fakes.credits(1, &[("performer", WREN, "Wren Calloway")], &printed);
+    fakes.knows(WREN, json!("Person"), None, Some(72));
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::started(1, fakes);
+    rig.settled().await;
+    // Nothing has asked about them yet.
+    let names = |credits: &Value| -> Vec<String> {
+        let credited = credited(credits).into_iter();
+        credited.map(|(name, _)| name.to_owned()).collect()
+    };
+    assert_eq!(names(&rig.credits(1)), ["Tom Reed", "Wren Calloway"]);
+    let credits = rig.read_through(1).await;
+    assert_eq!(credited(&credits), [("Wren Calloway", true)]);
+    let roles = &credits["sections"][0]["entries"][0]["roles"];
+    assert_eq!(roles[0]["text"], "Drums", "{roles}");
     rig.stop().await;
 }
 
@@ -405,14 +451,17 @@ async fn kind_of_subject_decides() {
 #[tokio::test]
 async fn face_is_needed_with_musicbrainz_off() {
     let fakes = Fakes::start();
-    fakes.knows(WREN, json!("Person"), Some("Q42"), None);
-    fakes.has_audiodb(&square(300, RED));
-    let mut rig = produced_by(fakes).await;
+    fakes.credits(1, &[], &[("Drums", "72", "Wren Calloway")]);
+    fakes.has_at_discogs(72, &[square(300, RED)]);
+    let mut rig = Rig::started(1, fakes);
+    rig.settled().await;
     rig.reopen(WITHOUT_MUSICBRAINZ, "").await;
     rig.start();
     let credits = rig.read_through(1).await;
     assert_eq!(credited(&credits), [("Wren Calloway", false)]);
-    assert_eq!(rig.fakes.asked_about_people().1, [0, 0, 2]);
+    let (at_discogs, others) = rig.fakes.asked_about_people();
+    assert_eq!(at_discogs, ["/artists/72", "/pictures/72-0.png"]);
+    assert_eq!(others, [0, 0, 0]);
     rig.stop().await;
 }
 
@@ -421,15 +470,13 @@ async fn face_is_needed_with_musicbrainz_off() {
 #[tokio::test]
 async fn stored_kind_is_no_face_with_musicbrainz_off() {
     let fakes = Fakes::start();
-    fakes.knows(WREN, json!("Person"), None, None);
-    fakes
-        .theaudiodb
-        .reply("artist".to_owned(), 503, &JSON, "{}");
+    fakes.knows(WREN, json!("Person"), None, Some(72));
+    fakes.discogs.artist(72, 503, "{}");
     let mut rig = produced_by(fakes).await;
     let credits = rig.read_through(1).await;
     assert_eq!(credited(&credits), [("Wren Calloway", false)]);
     assert_eq!(rig.fakes.asked_about_people().1[0], 1);
-    rig.fakes.has_audiodb(&square(300, RED));
+    rig.fakes.has_at_discogs(72, &[square(300, RED)]);
     rig.reopen(WITHOUT_MUSICBRAINZ, "").await;
     rig.start();
     let credits = rig.read_through(1).await;
@@ -439,14 +486,12 @@ async fn stored_kind_is_no_face_with_musicbrainz_off() {
     rig.stop().await;
 }
 
-/// The first album, whose producer got a portrait while MusicBrainz was off.
+/// The first album, whose producer got a portrait while their MusicBrainz kind was unknown.
 async fn with_portrait_of_unknown_kind() -> Rig {
     let fakes = Fakes::start();
-    fakes.knows(WREN, json!("Character"), None, None);
-    fakes.has_audiodb(&face());
-    let mut rig = produced_by(fakes).await;
-    rig.reopen(WITHOUT_MUSICBRAINZ, "").await;
-    rig.start();
+    fakes.knows(WREN, json!(null), Some("Q42"), None);
+    fakes.has_commons((1500, 900), &face());
+    let rig = produced_by(fakes).await;
     let credits = rig.read_through(1).await;
     assert_eq!(credited(&credits), [("Wren Calloway", true)]);
     rig
@@ -456,9 +501,32 @@ async fn with_portrait_of_unknown_kind() -> Rig {
 #[tokio::test]
 async fn portrait_goes_once_an_artist_is_known_to_be_nobody() {
     let mut rig = with_portrait_of_unknown_kind().await;
-    rig.reopen(ON, "").await;
-    rig.start();
-    rig.settled().await;
+    rig.fakes.knows(WREN, json!("Character"), None, None);
+    // Clear the earlier unknown-kind links so adding the library artist triggers a fresh lookup.
+    rig.core
+        .with_library(|_, library| {
+            library.write(
+                ritornel_engine::WriteRequest {
+                    method: "test.clear_links",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_engine::WriteScope::NonCatalog,
+                    ritornel_engine::InvalidationSet::NONE,
+                ),
+                |write| {
+                    write.connection().execute(
+                        "DELETE FROM credit_document WHERE scheme = 'musicbrainz:artist'",
+                        [],
+                    )?;
+                    Ok(String::new())
+                },
+            )?;
+            Ok::<_, Error>(())
+        })
+        .unwrap()
+        .unwrap();
     assert_eq!(rig.shown(), 1);
     let music = rig.scratch.path().join("music");
     write_by(&music, "Low Tide", "Wren Calloway", Some(WREN));
@@ -533,7 +601,7 @@ async fn pair_by_name_is_not_followed_to_the_other_service() {
     let credits = rig.read_through(1).await;
     assert!(credited(&credits).iter().all(|(_, shows)| !shows));
     let (at_discogs, others) = rig.fakes.asked_about_people();
-    assert_eq!((at_discogs.len(), others), (0, [1, 0, 1]));
+    assert_eq!((at_discogs.len(), others), (0, [1, 0, 0]));
     rig.stop().await;
 }
 
@@ -608,9 +676,10 @@ async fn sources_are_named_once_and_in_order() {
     rig.stop().await;
 }
 
-/// It is told as a cover is, which wakes no device (`Sessions::changed`).
+/// It is told as `credits`, not `artwork`, so clients refresh only open album credits,
+/// no player is told again what plays, and no device is woken (`Fanout::changed`).
 #[tokio::test]
-async fn portrait_that_lands_is_told_of_as_artwork() {
+async fn portrait_that_lands_is_told_of_as_credits() {
     let fakes = Fakes::start();
     fakes.credits(1, &[], &[("Photography By", "72", "Ada Quill")]);
     fakes.has_at_discogs(72, &[face()]);
@@ -624,9 +693,87 @@ async fn portrait_that_lands_is_told_of_as_artwork() {
     // Whatever was to be told before.
     rig.pass_time(Duration::from_secs(60)).await;
     rig.told();
+    let shown = rig.core.artwork().shown.subscribe();
     rig.read_through(1).await;
-    assert_eq!(rig.told(), [LibraryChange::Artwork]);
+    assert_eq!(rig.told(), [LibraryChange::Credits]);
+    assert!(!shown.has_changed().unwrap());
     assert_eq!(mark(&rig), before);
+    rig.stop().await;
+}
+
+/// Hiding a credited person's portrait through `hide_person` when MusicBrainz
+/// classifies them as not a person emits `credits`.
+#[tokio::test]
+async fn hiding_person_portrait_emits_credits() {
+    use ritornel_engine::credit_sources::{Document, Said};
+
+    let mut rig = with_portrait_of_unknown_kind().await;
+    rig.told();
+    let wren: Id = WREN.parse().unwrap();
+    let document = Document {
+        of: Subject {
+            source: "musicbrainz".to_owned(),
+            id: Identifier {
+                scheme: "musicbrainz:artist".to_owned(),
+                value: WREN.to_owned(),
+            },
+        },
+        snapshot: None,
+        version: 1,
+        said: Said::Found(r#"{"format":1,"kind":"other"}"#.to_owned()),
+    };
+    rig.core
+        .with_library(|_, library| {
+            library
+                .store_artist_document(document, Some(PersonId::MusicBrainz(wren)))
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(rig.told(), [LibraryChange::Credits]);
+    rig.stop().await;
+}
+
+/// The cache loses a credited person's portrait while the album stays in focus.
+/// Requesting it reports 404, emits `credits` (not `artwork`), and wakes `Stage::Artwork`
+/// to re-download and show the portrait again without refocusing or restarting.
+#[tokio::test]
+async fn lost_portrait_while_focused_is_downloaded_again() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[], &[("Photography By", "72", "Ada Quill")]);
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::started(1, fakes);
+    rig.settled().await;
+    let credits = rig.read_through(1).await;
+    let first: ritornel_contract::ImageId =
+        serde_json::from_value(credits["sections"][0]["entries"][0]["imageId"].clone()).unwrap();
+    assert_eq!(rig.shown(), 1);
+    assert_eq!(rig.fakes.asked_about_people().0.len(), 2);
+    rig.pass_time(HOUR + Duration::from_secs(60)).await;
+    rig.told();
+    let shown = rig.core.artwork().shown.subscribe();
+    for entry in std::fs::read_dir(rig.scratch.path().join("data/cache/pictures")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert_eq!(
+        rig.core.cover(first.into(), 64).await,
+        Err(crate::NoCover::NotFound)
+    );
+    until("re-downloaded", || {
+        rig.fakes.asked_about_people().0.len() == 3 && rig.shown() == 1
+    })
+    .await;
+    rig.settled().await;
+    let after = rig.credits(1);
+    let second: ritornel_contract::ImageId =
+        serde_json::from_value(after["sections"][0]["entries"][0]["imageId"].clone()).unwrap();
+    assert_ne!(second, first);
+    let events = rig.told();
+    assert!(!events.is_empty());
+    assert!(
+        events.iter().all(|of| *of == LibraryChange::Credits),
+        "{events:?}"
+    );
+    assert!(!shown.has_changed().unwrap());
     rig.stop().await;
 }
 
@@ -684,7 +831,7 @@ async fn portraits_are_of_the_state_of_the_credits() {
                 .unwrap();
             library.hide_artwork(ArtworkOf::Person(ada), shown)?;
             let portraits = at.portraits(&BTreeSet::from([ada]), |_| true)?;
-            Ok((evidence.library_revision, portraits.len()))
+            Ok((evidence.library_revision, portraits.shown.len()))
         });
         assert_ne!(library.revisions().unwrap().0, before);
         (found.unwrap(), before)
@@ -734,9 +881,9 @@ async fn build_that_cannot_crop_asks_nobody() {
 #[tokio::test]
 async fn rule_that_is_off_is_not_gone_by() {
     let fakes = Fakes::start();
-    fakes.knows(WREN, json!("Person"), Some("Q42"), None);
+    fakes.knows(WREN, json!("Person"), Some("Q42"), Some(72));
     fakes.has_commons((1500, 900), &face());
-    fakes.has_audiodb(&face());
+    fakes.has_at_discogs(72, &[face()]);
     let mut rig = produced_by(fakes).await;
     rig.stop().await;
     let mut services = rig.fakes.services(ON, "");
@@ -747,8 +894,371 @@ async fn rule_that_is_off_is_not_gone_by() {
     rig.start();
     let credits = rig.read_through(1).await;
     assert_eq!(credited(&credits), [("Wren Calloway", true)]);
-    assert!(credits.get("portraitSources").is_none(), "{credits}");
-    assert!(!rig.fakes.theaudiodb.seen().is_empty());
+    assert_eq!(sources(&credits), ["discogs"]);
     assert_eq!(rig.fakes.wikimedia.seen().len(), 0);
+    rig.stop().await;
+}
+
+/// A person linked to a Wikidata band item rejects Wikimedia without asking Commons
+/// and falls through to Discogs; the same holds for a group linked to a human item.
+#[tokio::test]
+async fn wikidata_entity_kind_mismatch_falls_through_to_discogs() {
+    for (mb_kind, wd_class) in [(json!("Person"), "Q215380"), (json!("Group"), "Q5")] {
+        let fakes = Fakes::start();
+        fakes.knows(WREN, mb_kind.clone(), Some("Q42"), Some(72));
+        fakes.has_commons((1500, 900), &face());
+        fakes.wikidata_kind("Q42", wd_class);
+        fakes.has_at_discogs(72, &[face()]);
+        let mut rig = produced_by(fakes).await;
+        let credits = rig.read_through(1).await;
+        assert_eq!(credited(&credits), [("Wren Calloway", true)], "{mb_kind}");
+        assert_eq!(sources(&credits), ["discogs"], "{mb_kind}");
+        // Wikimedia ran only P18 + P31 and never fetched Commons imageinfo or bytes.
+        assert_eq!(rig.fakes.wikimedia.seen().len(), 2, "{mb_kind}");
+        rig.stop().await;
+    }
+}
+
+/// An untyped Discogs-only credit appearing solely under Business or Artwork stops
+/// when the primary image has no face, without downloading secondary candidates.
+/// Real managers and booking agents whose primary image has a face still succeed.
+#[tokio::test]
+async fn business_and_artwork_discogs_only_require_face_on_primary() {
+    let fakes = Fakes::start();
+    let printed = [
+        ("Management", "72", "Wren Calloway"),
+        ("Booking", "73", "Ada Quill"),
+        ("Management", "74", "Harbor Collective"),
+        ("Design", "75", "Northstar Craft"),
+        ("Management", "76", "agency.com"),
+        ("Booking", "77", "Harbor Talent LLC"),
+        ("Management", "78", "Bramble Management (2)"),
+        ("Booking", "79", "booking@example.co.uk"),
+    ];
+    fakes.credits(1, &[], &printed);
+    fakes.has_at_discogs(72, &[face()]);
+    fakes.has_at_discogs(73, &[face()]);
+    // Faceless primary followed by a faced secondary: must stop at primary.
+    fakes.has_at_discogs(74, &[square(900, RED), face()]);
+    fakes.has_at_discogs(75, &[square(900, RED), face()]);
+    for id in 76..=79 {
+        fakes.has_at_discogs(id, &[face()]);
+    }
+    let mut rig = Rig::started(1, fakes);
+    rig.settled().await;
+    let credits = rig.read_through(1).await;
+    let shown: BTreeMap<_, _> = credited(&credits).into_iter().collect();
+    assert_eq!(shown.get("Wren Calloway"), Some(&true));
+    assert_eq!(shown.get("Ada Quill"), Some(&true));
+    assert_eq!(shown.get("Harbor Collective"), Some(&false));
+    assert_eq!(shown.get("Northstar Craft"), Some(&false));
+    assert_eq!(shown.get("agency.com"), Some(&false));
+    assert_eq!(shown.get("Harbor Talent LLC"), Some(&false));
+    assert_eq!(shown.get("Bramble Management"), Some(&false));
+    assert_eq!(shown.get("booking@example.co.uk"), Some(&false));
+    let (asked, _) = rig.fakes.asked_about_people();
+    // Primary downloaded for 74 & 75, never secondary (`-1.png`); orgs 76..=79 never asked.
+    assert!(
+        asked.contains(&"/pictures/74-0.png".to_owned()),
+        "{asked:?}"
+    );
+    assert!(
+        !asked.contains(&"/pictures/74-1.png".to_owned()),
+        "{asked:?}"
+    );
+    assert!(
+        asked.contains(&"/pictures/75-0.png".to_owned()),
+        "{asked:?}"
+    );
+    assert!(
+        !asked.contains(&"/pictures/75-1.png".to_owned()),
+        "{asked:?}"
+    );
+    for id in 76..=79 {
+        assert!(
+            !asked
+                .iter()
+                .any(|path| path.contains(&format!("/artists/{id}"))),
+            "organization {id} was asked: {asked:?}"
+        );
+    }
+    rig.stop().await;
+}
+
+/// Credits reuse an existing library artist portrait matched by MBID or verified
+/// MusicBrainz -> Discogs link without issuing new person-portrait downloads.
+#[tokio::test]
+async fn library_artist_portrait_is_reused_in_album_credits() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[("producer", ARTIST, "Wren Calloway")], &[]);
+    fakes.credits(2, &[], &[("Drums", "72", "Wren Calloway")]);
+    fakes.is_a(json!("Person"), None, Some(72));
+    fakes.has_fanart(&[face()], &[]);
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::over(fakes, ON, "", |music| {
+        write_by(music, "Low Tide", "Wren Calloway", Some(ARTIST));
+        write_tagged(music, "Album 1", &release_id(1));
+        write_tagged(music, "Album 2", &release_id(2));
+    });
+    rig.start();
+    rig.settled().await;
+    let artists = rig.call("artists.list", json!({}));
+    let wren = artists["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "Wren Calloway")
+        .expect("library artist Wren Calloway");
+    let artist_art: ritornel_contract::ImageId =
+        serde_json::from_value(wren["imageId"].clone()).expect("library artist portrait");
+    let discogs_before = rig.fakes.asked_about_people().0.len();
+    for n in [1, 2] {
+        let credits = rig.read_through(n).await;
+        assert_eq!(credited(&credits), [("Wren Calloway", true)], "album {n}");
+        let entry = &credits["sections"][0]["entries"][0];
+        let shown: ritornel_contract::ImageId =
+            serde_json::from_value(entry["imageId"].clone()).unwrap();
+        assert_eq!(
+            shown, artist_art,
+            "album {n} reused library artist portrait"
+        );
+    }
+    assert_eq!(rig.fakes.asked_about_people().0.len(), discogs_before);
+    assert_eq!(rig.shown(), 0);
+    rig.stop().await;
+}
+
+/// Verified MusicBrainz -> Discogs links reuse the shown MusicBrainz portrait at read
+/// time so the Discogs image URL is fetched once instead of twice across the two keys.
+#[tokio::test]
+async fn shared_download_across_verified_mbid_and_discogs_fetches_once() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[("producer", WREN, "Wren Calloway")], &[]);
+    fakes.credits(2, &[], &[("Drums", "72", "Wren Calloway")]);
+    fakes.knows(WREN, json!("Person"), None, Some(72));
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::started(2, fakes);
+    rig.settled().await;
+    let first = rig.read_through(1).await;
+    assert_eq!(credited(&first), [("Wren Calloway", true)]);
+    let second = rig.read_through(2).await;
+    assert_eq!(credited(&second), [("Wren Calloway", true)]);
+    let (at_discogs, _) = rig.fakes.asked_about_people();
+    let downloads = at_discogs
+        .iter()
+        .filter(|path| path.starts_with("/pictures/72-0.png"))
+        .count();
+    assert_eq!(downloads, 1, "{at_discogs:?}");
+    rig.stop().await;
+}
+
+/// Bands whose names contain industry words (`Company`, `Agency`, `Society`) keep full
+/// portrait eligibility under Performers, both with and without a MusicBrainz ID.
+#[tokio::test]
+async fn bands_with_industry_words_in_performers_get_portraits() {
+    let fakes = Fakes::start();
+    let recorded = [("performer", WREN, "Hollow Company")];
+    let printed = [
+        ("Performer", "72", "The Agency"),
+        ("Performer", "73", "Iron Label Society"),
+    ];
+    fakes.credits(1, &recorded, &[]);
+    fakes.credits(2, &[], &printed);
+    fakes.knows(WREN, json!("Group"), Some("Q42"), None);
+    fakes.has_commons((1500, 900), &face());
+    fakes.has_at_discogs(72, &[face()]);
+    fakes.has_at_discogs(73, &[face()]);
+    let mut rig = Rig::started(2, fakes);
+    rig.settled().await;
+    let first = rig.read_through(1).await;
+    assert_eq!(credited(&first), [("Hollow Company", true)], "{first}");
+    let second = rig.read_through(2).await;
+    let shown: BTreeMap<_, _> = credited(&second).into_iter().collect();
+    assert_eq!(shown.get("The Agency"), Some(&true), "{second}");
+    assert_eq!(shown.get("Iron Label Society"), Some(&true), "{second}");
+    rig.stop().await;
+}
+
+/// An explicit library-artist hide (`override_own = 1` with no image) suppresses portraits
+/// in album credits — even if a `person_portrait` row is already cached — and triggers no
+/// follow-up lookup (with or without a cached `person_portrait`).
+#[tokio::test]
+async fn explicit_artist_hide_suppresses_credits_and_lookups() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[("producer", ARTIST, "Wren Calloway")], &[]);
+    fakes.credits(2, &[], &[("Drums", "72", "Wren Calloway")]);
+    fakes.is_a(json!("Person"), None, Some(72));
+    fakes.has_fanart(&[face()], &[]);
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::over(fakes, ON, "", |music| {
+        write_by(music, "Low Tide", "Wren Calloway", Some(ARTIST));
+        write_tagged(music, "Album 1", &release_id(1));
+        write_tagged(music, "Album 2", &release_id(2));
+    });
+    rig.start();
+    rig.settled().await;
+
+    // Listener explicitly hides Wren Calloway's library artist portrait (`choice = "none"`).
+    let artists = rig.call("artists.list", json!({}));
+    let wren_id = artists["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "Wren Calloway")
+        .expect("library artist Wren Calloway")["artistId"]
+        .clone();
+    let seen = rig.call(
+        "artwork.offers",
+        json!({"subject": {"type": "artist_portrait", "artistId": wren_id}}),
+    );
+    let command = CommandId::from(rig.core.new_id().unwrap());
+    rig.call(
+        "artwork.choose",
+        json!({
+            "commandId": command,
+            "target": seen["target"],
+            "seen": seen["seen"],
+            "choice": {"type": "none"},
+        }),
+    );
+    rig.settled().await;
+
+    // Neither MBID nor verified Discogs-only credit shows a portrait or triggers lookups.
+    let before = rig.fakes.asked_about_people();
+    for n in [1, 2] {
+        let credits = rig.read_through(n).await;
+        assert_eq!(credited(&credits), [("Wren Calloway", false)], "album {n}");
+    }
+    assert_eq!(rig.fakes.asked_about_people(), before);
+
+    // Even with a pre-existing cached `person_portrait` row, the explicit hide wins.
+    let cached_id = rig
+        .core
+        .with_library(|_, library| {
+            library.write(
+                ritornel_engine::WriteRequest {
+                    method: "test.cache_person",
+                    command: None,
+                    client: None,
+                }
+                .scoped(
+                    ritornel_engine::WriteScope::NonCatalog,
+                    ritornel_engine::InvalidationSet::NONE,
+                ),
+                |write| {
+                    write.connection().execute(
+                        "INSERT INTO artwork_display
+                           (subject_kind, subject_key, image_id, source, reference,
+                            edition_unsure, shown_at_ms, rev)
+                         SELECT 'person_portrait', ?1, id, 'discogs', 'cached', 0, ?2, ?3
+                         FROM image LIMIT 1",
+                        (
+                            format!("musicbrainz:artist:{ARTIST}"),
+                            write.now_ms(),
+                            write.rev(),
+                        ),
+                    )?;
+                    Ok(String::new())
+                },
+            )?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    cached_id.unwrap();
+    for n in [1, 2] {
+        let credits = rig.read_through(n).await;
+        assert_eq!(credited(&credits), [("Wren Calloway", false)], "cached {n}");
+    }
+    assert_eq!(rig.fakes.asked_about_people(), before);
+    rig.stop().await;
+}
+
+/// When MusicBrainz classifies an artist as `Other` and links them to a Discogs ID,
+/// opening an album with a Discogs-only credit for that ID suppresses the portrait and
+/// performs no Discogs portrait lookup.
+#[tokio::test]
+async fn verified_other_subject_suppresses_linked_discogs_credit_lookup() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[("producer", WREN, "Wren Calloway")], &[]);
+    fakes.credits(2, &[], &[("Drums", "72", "Wren Calloway")]);
+    fakes.knows(WREN, json!("Character"), None, Some(72));
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::started(2, fakes);
+    rig.settled().await;
+
+    // Album 1 learns from MusicBrainz that WREN is `Character` (Other) linked to Discogs 72.
+    let first = rig.read_through(1).await;
+    assert_eq!(credited(&first), [("Wren Calloway", false)]);
+    // Album 2 credits Discogs 72 directly: suppressed via the verified link, zero Discogs calls.
+    let second = rig.read_through(2).await;
+    assert_eq!(credited(&second), [("Wren Calloway", false)]);
+    let (at_discogs, _) = rig.fakes.asked_about_people();
+    assert_eq!(at_discogs, [""; 0]);
+    rig.stop().await;
+}
+
+/// Structured negative and rejection outcomes distinguish artist 404, missing asset 404,
+/// unreadable/corrupt bytes, and faceless candidates without turning 404 into retries.
+#[tokio::test]
+async fn rejected_candidates_drop_with_distinct_outcomes() {
+    let fakes = Fakes::start();
+    let printed = [
+        ("Drums", "72", "Ada Quill"),
+        ("Drums", "73", "Tom Reed"),
+        ("Drums", "74", "Bram Holt"),
+        ("Drums", "75", "Lark Reed"),
+    ];
+    fakes.credits(1, &[], &printed);
+    // 72: 404 on image asset.
+    let gone_url = format!("{}pictures/72-0.png", fakes.discogs.base_url());
+    fakes.discogs.file("pictures/72-0.png", 404, &[]);
+    fakes.discogs.artist(
+        72,
+        200,
+        &json!({
+            "id": 72,
+            "images": [{"type": "primary", "uri": gone_url, "width": 500, "height": 500}],
+        })
+        .to_string(),
+    );
+    // 73: non-image bytes (decode failure).
+    fakes.has_at_discogs(73, &[b"not-a-picture".to_vec()]);
+    // 74: valid image without a face.
+    fakes.has_at_discogs(74, &[square(600, RED)]);
+    // 75: artist 404 stored as negative `not_there`, not a retryable failure.
+    fakes
+        .discogs
+        .artist(75, 404, r#"{"message":"Artist not found."}"#);
+    let mut rig = Rig::started(1, fakes);
+    rig.settled().await;
+    let credits = rig.read_through(1).await;
+    assert_eq!(
+        credited(&credits),
+        [
+            ("Ada Quill", false),
+            ("Bram Holt", false),
+            ("Lark Reed", false),
+            ("Tom Reed", false),
+        ]
+    );
+    let statuses = "SELECT status FROM artwork_offer WHERE subject_kind = 'person_portrait'
+                    ORDER BY subject_key";
+    assert_eq!(rig.rows(statuses), ["dropped", "dropped", "dropped"]);
+    let not_found_outcome = "SELECT outcome FROM artwork_lookup
+                             WHERE subject_kind = 'person_portrait'
+                               AND subject_key = 'discogs:artist:75'";
+    assert_eq!(rig.rows(not_found_outcome), ["not_there"]);
+    let (asked, _) = rig.fakes.asked_about_people();
+    assert_eq!(
+        asked
+            .iter()
+            .filter(|path| path.as_str() == "/artists/75")
+            .count(),
+        1,
+        "{asked:?}"
+    );
+    // Re-reading does not retry the 404 artist or any dropped offer.
+    rig.read_through(1).await;
+    assert_eq!(rig.fakes.asked_about_people().0, asked);
     rig.stop().await;
 }

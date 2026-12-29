@@ -18,6 +18,17 @@ pub enum SubjectKind {
     Unknown,
 }
 
+impl SubjectKind {
+    /// Whether two known kinds contradict each other: one is a person and the
+    /// other is a group. Unknown or other kinds never contradict.
+    pub fn conflicts_with(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Person, Self::Group) | (Self::Group, Self::Person)
+        )
+    }
+}
+
 /// What an artist is, and their IDs at other services.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubjectLinks {
@@ -80,6 +91,24 @@ pub fn is_wikidata_id(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subject_kind_conflicts_only_between_person_and_group() {
+        assert!(SubjectKind::Person.conflicts_with(SubjectKind::Group));
+        assert!(SubjectKind::Group.conflicts_with(SubjectKind::Person));
+        for kind in [
+            SubjectKind::Person,
+            SubjectKind::Group,
+            SubjectKind::Other,
+            SubjectKind::Unknown,
+        ] {
+            assert!(!kind.conflicts_with(kind));
+            assert!(!kind.conflicts_with(SubjectKind::Unknown));
+            assert!(!SubjectKind::Unknown.conflicts_with(kind));
+            assert!(!kind.conflicts_with(SubjectKind::Other));
+            assert!(!SubjectKind::Other.conflicts_with(kind));
+        }
+    }
 
     #[test]
     fn wikidata_id_is_a_q_and_a_number() {

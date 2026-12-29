@@ -32,6 +32,7 @@ mod artists;
 mod changes;
 mod choices;
 mod looks;
+mod order;
 mod shapes;
 mod small_own;
 mod status;
@@ -93,13 +94,20 @@ impl Fakes {
                 let is_question = path.contains("artist-mb.php");
                 vec![if is_question { "artist" } else { path }.to_owned()]
             }),
-            wikimedia: Fake::start("/", |path| {
-                let key = match path {
-                    _ if path.contains("wbgetclaims") => "claims",
-                    _ if path.contains("action=query") => "file",
-                    _ => path,
-                };
-                vec![key.to_owned()]
+            wikimedia: Fake::start("/", |path| match path {
+                _ if path.contains("wbgetclaims") && path.contains("property=P31") => {
+                    let entity = path
+                        .split_once("entity=")
+                        .and_then(|(_, rest)| rest.split('&').next())
+                        .map(|id| format!("claims:P31:{id}"));
+                    entity
+                        .into_iter()
+                        .chain(["claims:P31".to_owned(), "claims".to_owned()])
+                        .collect()
+                }
+                _ if path.contains("wbgetclaims") => vec!["claims".to_owned()],
+                _ if path.contains("action=query") => vec!["file".to_owned()],
+                _ => vec![path.to_owned()],
             }),
             identification: "",
             suggested_covers: false,

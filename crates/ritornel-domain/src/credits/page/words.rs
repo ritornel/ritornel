@@ -146,6 +146,11 @@ impl Mark {
         }
     }
 
+    /// Whether whoever has it only assisted.
+    pub(super) fn assists(self) -> bool {
+        matches!(self, Self::Assistant | Self::Second)
+    }
+
     fn word(self) -> &'static str {
         match self {
             Self::Second => "second",
@@ -354,13 +359,15 @@ impl Vocabulary {
 
 impl Worded {
     /// The role with what is said of it, such as "Assistant engineer" or
-    /// "Engineer – assistant, additional".
+    /// "Engineer – assistant, additional". A "Studio assistant" says it already.
     pub(super) fn label(&self, marks: &Marks) -> String {
-        let mut said = marks.iter();
-        if let (Some(mark), None, Form::Phrase) = (said.next(), said.next(), self.form)
+        let words = self.phrase.split(' ');
+        let is_new = |mark: &&Mark| !words.clone().any(|of| of.eq_ignore_ascii_case(mark.word()));
+        let marks: Vec<&Mark> = marks.iter().filter(is_new).collect();
+        if let ([mark], Form::Phrase) = (&marks[..], self.form)
             && mark.goes_before(self.person)
         {
-            let joint = if *mark == Mark::Co { "-" } else { " " };
+            let joint = if **mark == Mark::Co { "-" } else { " " };
             return capitalised(&[mark.word(), joint, &self.phrase].concat());
         }
         let label = match self.form {

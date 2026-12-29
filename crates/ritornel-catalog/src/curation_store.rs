@@ -16,6 +16,7 @@ use ritornel_contract::{
     Nearest, Penalties as WirePenalties, PreviewShown, Review, ReviewCause, ReviewList,
 };
 use ritornel_domain::Policy;
+use ritornel_domain::catalog::release_keys;
 use ritornel_domain::key::{
     ArtistIdKey, DecisionKey, EntityKey, Key, KeyTag, RecordingKey, ReleaseGroupKey, ReleaseKey,
     SourceItemKey, TrackKey,
@@ -1288,7 +1289,7 @@ impl Catalog {
                 let album_keys = if with_edition {
                     let mut alone = sim_lib.clone();
                     values::apply(&mut alone, &albums_said);
-                    Some(values::release_keys(&alone))
+                    Some(release_keys(&alone))
                 } else {
                     None
                 };

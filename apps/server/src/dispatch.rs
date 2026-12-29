@@ -15,7 +15,7 @@ use std::time::Duration;
 use ritornel_contract::methods::{
     self, CurationLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport,
     HistoryRebuild, ImportsStage, LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime,
-    PlaybackMove, ServerBackup,
+    PlaybackMove, PlaybackPause, PlaybackSet, PlaybackStop, ServerBackup,
 };
 use ritornel_contract::{
     Acknowledged, CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason,
@@ -234,13 +234,27 @@ pub(crate) fn is_heavy_read(method: &str) -> bool {
     )
 }
 
-/// Whether a call waits for the heavy reads sent before it: every command but
-/// those for a player. So no read sent before a change is answered after it.
-pub(crate) fn waits_for_reads(method: &str) -> bool {
+/// Whether a call to a hub waits for the reads beside it that were sent before
+/// it: every command but those for a player. So no read sent before a change is
+/// answered after it.
+fn waits_for_reads(method: &str) -> bool {
     MethodId::from_name(method).is_some_and(|id| {
         let row = id.info();
         row.kind == MethodKind::Command && !row.needs.contains(&Permission::PlaybackControl)
     })
+}
+
+/// Whether a command to a satellite's own player only pauses or stops it, or sets
+/// its volume or muting. No other passes the reads before it: it may ask the hub,
+/// or have a song fetched, over a connection that has died with a read on it.
+fn needs_no_hub(request: &Request) -> bool {
+    let method = request.method.as_str();
+    let params = request.params.as_ref().and_then(Value::as_object);
+    let known = |name: &String| matches!(&**name, "commandId" | "playerId" | "volume" | "muted");
+    matches!(
+        method,
+        PlaybackPause::NAME | PlaybackSet::NAME | PlaybackStop::NAME
+    ) && params.is_some_and(|params| params.keys().all(known))
 }
 
 /// Cloned database handles released from `Core.stores` and `Core.topology`
@@ -973,6 +987,7 @@ impl Core {
     /// Signals background server loops and media followers to wind down cleanly.
     pub(crate) fn begin_shutdown(&self) {
         self.shutdown.send_replace(true);
+        self.with_library(|_, library| library.stop_resolving());
         #[cfg(feature = "media-session")]
         self.unfollow();
     }
@@ -1819,6 +1834,31 @@ impl Core {
                 Received::Handled
             }
         }
+    }
+
+    /// Whether a call is a read that runs beside its session's ordered calls. A
+    /// hub's are the heavy ones. On a satellite every read may wait for the hub,
+    /// so all of them are, but for those that are slow calls.
+    pub(crate) fn reads_beside(&self, method: &str) -> bool {
+        if self.uplink().is_none() {
+            return is_heavy_read(method);
+        }
+        MethodId::from_name(method).is_some_and(|id| {
+            // `focus` changes nothing but what the hub knows is on screen, and is
+            // forwarded, so it may wait for the hub as well.
+            id == MethodId::Focus || (id.info().kind == MethodKind::Query && !is_slow_call(method))
+        })
+    }
+
+    /// Whether a call waits for the reads beside it that were sent before it. On a
+    /// satellite every call does but the few of its own player that need no hub.
+    pub(crate) fn follows_reads(&self, request: &Request) -> bool {
+        if self.uplink().is_none() {
+            return waits_for_reads(&request.method);
+        }
+        let player = request.params.as_ref().and_then(|p| p.get("playerId"));
+        let own = serde_json::json!(ritornel_contract::PlayerId::from(self.server_id));
+        !needs_no_hub(request) || player.is_some_and(|id| !id.is_null() && *id != own)
     }
 
     /// Answers one decoded request on a blocking thread and returns its

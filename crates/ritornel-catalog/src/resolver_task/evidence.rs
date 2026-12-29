@@ -1317,14 +1317,14 @@ impl Catalog {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{load_evidence_snapshot, now_of, values_of};
     use crate::{ServerStore, WriteRequest};
 
-    fn test_store() -> (
+    pub(in super::super) fn test_store() -> (
         tempfile::TempDir,
         std::path::PathBuf,
         Arc<ritornel_store::LibraryStore>,
@@ -1355,7 +1355,7 @@ mod tests {
         (dir, db, Arc::new(store))
     }
 
-    fn seed_folder_with_audio(
+    pub(in super::super) fn seed_folder_with_audio(
         conn: &rusqlite::Connection,
         source_id: i64,
         folder: &str,

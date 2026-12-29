@@ -185,6 +185,17 @@ impl Providers {
         self.inventory.iter().find(|provider| provider.key == key)
     }
 
+    /// Quotas and failed attempts follow the configured origin. Keep private
+    /// addresses out of the keys stored in server.db.
+    pub(crate) fn origin_hash(&self, key: &str) -> Option<blake3::Hash> {
+        if key != "musicbrainz" {
+            return None;
+        }
+        let address = self.provider(key)?.url.value.as_deref()?;
+        let url = url::Url::parse(address).ok()?;
+        Some(blake3::hash(url.origin().ascii_serialization().as_bytes()))
+    }
+
     /// Whether this build has a provider of this key, switched on or not.
     pub(crate) fn has(&self, key: &str) -> bool {
         self.provider(key).is_some()

@@ -17,9 +17,3 @@ on = true
 source = "discogs"
 key = "linked_artist"
 on = true
-
-# By their MusicBrainz ID.
-[[rule]]
-source = "theaudiodb"
-key = "artist"
-on = true

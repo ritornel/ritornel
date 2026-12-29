@@ -12,8 +12,10 @@ use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions, 
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::artist_ids::ArtistReader;
 use crate::artwork_store::{
-    CoverMatch, PersonId, PersonPortraits, StoredLinks, hide_person, person_portraits,
+    ARTIST, CoverMatch, PersonId, PersonPortraits, StoredLinks, artist_links, hide_person,
+    person_portraits,
 };
 use crate::identification::{Releases, public_id};
 use crate::identification_store::{StoredDecision, decision_about};
@@ -339,6 +341,16 @@ fn choice(row: &Row<'_>) -> rusqlite::Result<Option<(String, (Choice, i64))>> {
 /// The columns that `asked` reads.
 const ASKED: &str = "asked_version, outcome, rev";
 
+/// SQL: whether the release `r` is on the wall without a cover, or with only a small one of
+/// its own, where no listener wants it so.
+pub(crate) const IS_ARTLESS: &str = concat!(
+    "(tile_key IS NOT NULL AND (display_image_id IS NULL OR ",
+    small_own_cover!("r"),
+    ") AND NOT EXISTS (
+        SELECT 1 FROM artwork_display d
+        WHERE d.subject_kind = 'album_cover' AND d.entity_id = r.id))"
+);
+
 /// What was asked, by its document.
 fn asked(row: &Row<'_>) -> rusqlite::Result<Asked> {
     let outcome: String = row.get("outcome")?;
@@ -354,6 +366,7 @@ fn asked(row: &Row<'_>) -> rusqlite::Result<Asked> {
 #[derive(Debug)]
 pub struct CreditsSnapshot<'a> {
     connection: &'a Connection,
+    artists: ArtistReader,
 }
 
 impl CreditsSnapshot<'_> {
@@ -407,6 +420,12 @@ impl CreditsSnapshot<'_> {
         }))
     }
 
+    /// What MusicBrainz said of these artists, each by their MusicBrainz ID. Those that
+    /// it was not asked about are left out.
+    pub fn artist_links(&self, mbids: &[&str]) -> Result<BTreeMap<String, StoredLinks>, Error> {
+        artist_links(self.connection, ARTIST, mbids)
+    }
+
     /// The portraits that show for these people. `may_have` says by what MusicBrainz
     /// said that somebody is whether they may have one.
     pub fn portraits(
@@ -414,7 +433,7 @@ impl CreditsSnapshot<'_> {
         people: &BTreeSet<PersonId>,
         may_have: impl Fn(&StoredLinks) -> bool,
     ) -> Result<PersonPortraits, Error> {
-        person_portraits(self.connection, people, may_have)
+        person_portraits(self.connection, self.artists, people, may_have)
     }
 }
 
@@ -453,16 +472,10 @@ impl Catalog {
             let sources: BTreeSet<&str> = documents.keys().map(|of| &*of.source).collect();
             let by_plays = rows(
                 connection,
-                concat!(
-                    "SELECT id, public_uuid, display_title,
-                        tile_key IS NOT NULL AND (display_image_id IS NULL OR ",
-                    small_own_cover!("r"),
-                    ") AND NOT EXISTS (
-                          SELECT 1 FROM artwork_display d
-                          WHERE d.subject_kind = 'album_cover' AND d.entity_id = r.id)
-                          AS is_artless
-                 FROM release r
-                 ORDER BY plays DESC, added_at_ms DESC, id DESC"
+                &format!(
+                    "SELECT id, public_uuid, display_title, {IS_ARTLESS} AS is_artless
+                     FROM release r
+                     ORDER BY plays DESC, added_at_ms DESC, id DESC"
                 ),
                 |row| {
                     let of = (Id::from_bytes(row.get(1)?), row.get(2)?);
@@ -507,7 +520,13 @@ impl Catalog {
         &self,
         work: impl FnOnce(&CreditsSnapshot<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        self.read_snapshot(|connection| work(&CreditsSnapshot { connection }))
+        let artists = self.artwork.artists;
+        self.read_snapshot(|connection| {
+            work(&CreditsSnapshot {
+                connection,
+                artists,
+            })
+        })
     }
 
     /// [`CreditsSnapshot::evidence`], of the library as it is now.

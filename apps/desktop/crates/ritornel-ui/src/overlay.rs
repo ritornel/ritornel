@@ -4,6 +4,7 @@
 //! exclusion for transient popovers, and opener focus save/restore.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
@@ -39,7 +40,6 @@ impl OverlayTier {
 pub enum AnchorPlacement {
     BelowStart,
     BelowEnd,
-    AboveStart,
     AboveEnd,
 }
 
@@ -52,7 +52,6 @@ impl AnchorPlacement {
                 Anchor::TopRight,
                 point(px(0.), px(gap)),
             ),
-            Self::AboveStart => (Anchor::TopLeft, Anchor::BottomLeft, point(px(0.), px(-gap))),
             Self::AboveEnd => (
                 Anchor::TopRight,
                 Anchor::BottomRight,
@@ -108,12 +107,12 @@ struct ActiveTransient {
 /// dismissal, and opener focus save/restore.
 #[derive(Default)]
 pub struct OverlayHost {
-    active: Vec<(WindowId, ActiveTransient)>,
+    active: HashMap<WindowId, ActiveTransient>,
 }
 
 impl std::fmt::Debug for OverlayHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ids: Vec<&'static str> = self.active.iter().map(|(_, a)| a.id).collect();
+        let ids: Vec<&'static str> = self.active.values().map(|a| a.id).collect();
         f.debug_struct("OverlayHost").field("active", &ids).finish()
     }
 }
@@ -133,13 +132,7 @@ impl OverlayHost {
         cx: &mut App,
     ) {
         let win_id = window.window_handle().window_id();
-        let prev = {
-            let host = cx.default_global::<Self>();
-            host.active
-                .iter()
-                .position(|(w, _)| *w == win_id)
-                .map(|idx| host.active.remove(idx).1)
-        };
+        let prev = cx.default_global::<Self>().active.remove(&win_id);
         let saved_focus = match prev {
             Some(prev) if prev.id == id => prev.saved_focus,
             Some(prev) => {
@@ -151,7 +144,7 @@ impl OverlayHost {
         if let Some(scope) = &focus_scope {
             window.focus(scope, cx);
         }
-        cx.default_global::<Self>().active.push((
+        cx.default_global::<Self>().active.insert(
             win_id,
             ActiveTransient {
                 id,
@@ -159,24 +152,18 @@ impl OverlayHost {
                 saved_focus,
                 on_close: Rc::new(on_close),
             },
-        ));
+        );
     }
 
     /// Unregisters `id` on `window`. When `restore_focus` is true and focus is
     /// still inside the overlay's scope (or unset), restores focus to the saved
     /// opener handle.
     pub fn close(id: &'static str, restore_focus: bool, window: &mut Window, cx: &mut App) {
+        if !Self::is_active(id, window, cx) {
+            return;
+        }
         let win_id = window.window_handle().window_id();
-        let removed = {
-            if !cx.has_global::<Self>() {
-                return;
-            }
-            let host = cx.global_mut::<Self>();
-            host.active
-                .iter()
-                .position(|(w, a)| *w == win_id && a.id == id)
-                .map(|idx| host.active.remove(idx).1)
-        };
+        let removed = cx.global_mut::<Self>().active.remove(&win_id);
         let Some(removed) = removed else {
             return;
         };
@@ -197,17 +184,7 @@ impl OverlayHost {
     /// page navigation, or opening a modal) without restoring focus to an old
     /// page's opener. Returns whether an overlay was dismissed.
     pub fn dismiss_in(window_id: WindowId, cx: &mut App) -> bool {
-        let removed = {
-            if !cx.has_global::<Self>() {
-                return false;
-            }
-            let host = cx.global_mut::<Self>();
-            host.active
-                .iter()
-                .position(|(w, _)| *w == window_id)
-                .map(|idx| host.active.remove(idx).1)
-        };
-        let Some(removed) = removed else {
+        let Some(removed) = cx.default_global::<Self>().active.remove(&window_id) else {
             return false;
         };
         (removed.on_close)(cx);
@@ -223,19 +200,16 @@ impl OverlayHost {
     pub fn is_active(id: &'static str, window: &Window, cx: &App) -> bool {
         let win_id = window.window_handle().window_id();
         cx.try_global::<Self>()
-            .is_some_and(|host| host.active.iter().any(|(w, a)| *w == win_id && a.id == id))
+            .and_then(|host| host.active.get(&win_id))
+            .is_some_and(|active| active.id == id)
     }
 
     /// Returns the focus scope of the active transient overlay in `window`,
     /// if it owns one (for trapping `Tab` navigation inside blocking popovers).
     pub fn focus_scope(window: &Window, cx: &App) -> Option<FocusHandle> {
         let win_id = window.window_handle().window_id();
-        cx.try_global::<Self>().and_then(|host| {
-            host.active
-                .iter()
-                .find(|(w, _)| *w == win_id)
-                .and_then(|(_, a)| a.focus_scope.clone())
-        })
+        let active = cx.try_global::<Self>()?.active.get(&win_id)?;
+        active.focus_scope.clone()
     }
 
     /// Returns whether `window`'s current keyboard focus lives inside an active
@@ -527,15 +501,27 @@ mod tests {
         // Mutual exclusion: opening a second transient overlay closes the first,
         // and dismiss closes the second.
         let second = Rc::new(Cell::new(false));
+        cx.update(|w, cx| w.focus(&opener, cx));
         view.update_in(cx, |v, w, cx| v.open_first(w, cx));
         assert!(view.read_with(cx, |v, _| v.open));
         cx.update(|w, cx| {
             let flag = Rc::clone(&second);
             second.set(true);
-            OverlayHost::open("second", None, move |_| flag.set(false), w, cx);
+            let scope = Some(cx.focus_handle());
+            OverlayHost::open("second", scope, move |_| flag.set(false), w, cx);
         });
         assert!(view.read_with(cx, |v, _| !v.open) && second.get());
-        assert!(cx.update(|w, cx| OverlayHost::dismiss(w, cx)));
+        // Closing the first, which is gone, leaves the second alone, and
+        // closing the second goes back to where the first was opened from.
+        cx.update(|w, cx| {
+            OverlayHost::close("first", true, w, cx);
+            assert!(OverlayHost::is_active("second", w, cx));
+            OverlayHost::close("second", true, w, cx);
+            assert!(opener.is_focused(w));
+            let flag = Rc::clone(&second);
+            OverlayHost::open("second", None, move |_| flag.set(false), w, cx);
+            assert!(OverlayHost::dismiss(w, cx));
+        });
         assert!(!second.get());
     }
 

@@ -768,7 +768,7 @@ impl Places {
                 player.out_of_reach = out;
                 // Back in reach: what it did meanwhile is read.
                 if !out {
-                    player.refresh(cx);
+                    player.read(cx);
                 }
                 cx.notify();
             }
@@ -995,18 +995,14 @@ impl Places {
                     }
                     Ok(Err(error)) => {
                         places.moving = None;
-                        places
-                            .player
-                            .update(cx, |player, cx| player.move_failed(cx));
+                        places.player.update(cx, |player, cx| player.move_ended(cx));
                         let (mark, words) = move_failed(Some(&error), &movement.name);
                         places.say_status(mark, words, cx);
                         places.read(cx);
                     }
                     Err(_) => {
                         places.moving = None;
-                        places
-                            .player
-                            .update(cx, |player, cx| player.move_failed(cx));
+                        places.player.update(cx, |player, cx| player.move_ended(cx));
                         let (mark, words) = move_failed(None, &movement.name);
                         places.say_status(mark, words, cx);
                     }

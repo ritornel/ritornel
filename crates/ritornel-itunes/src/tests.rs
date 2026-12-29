@@ -55,7 +55,11 @@ fn names(artist: &str, title: &str) -> PictureKey {
 async fn offered(path: &str, key: &PictureKey, results: &[Value]) -> Vec<String> {
     let fake = fake();
     fake.reply(path.to_owned(), 200, &SCRIPT, reply(results));
-    let offers = itunes(&fake).offers(key, Interactive).await.unwrap();
+    let offers = itunes(&fake)
+        .offers(key, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap()
+        .into_offers();
     assert_eq!(fake.seen().len(), 1);
     offers.into_iter().map(|offer| offer.reference).collect()
 }
@@ -66,7 +70,11 @@ async fn barcode_finds_a_cover() {
     let found = album(7001, "Moss Arcade", "Low Tide");
     fake.reply(LOOKUP.to_owned(), 200, &SCRIPT, reply(&[found]));
     let key = barcode("0 700000-000012");
-    let offers = itunes(&fake).offers(&key, Interactive).await.unwrap();
+    let offers = itunes(&fake)
+        .offers(&key, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap()
+        .into_offers();
     let offer = PictureOffer {
         kind: PictureKind::AlbumCover,
         found_by: key,
@@ -163,7 +171,13 @@ async fn nothing_is_sent_for_what_it_is_not_asked_by() {
     }
     for key in refused {
         assert!(!itunes.takes(&key), "{key:?}");
-        assert!(itunes.offers(&key, Interactive).await.is_err(), "{key:?}");
+        assert!(
+            itunes
+                .offers(&key, SubjectKind::Unknown, Interactive)
+                .await
+                .is_err(),
+            "{key:?}"
+        );
     }
     assert_eq!(fake.seen(), []);
 }
@@ -177,10 +191,16 @@ async fn no_name_is_sent_without_the_search() {
     let by_names = names("Moss Arcade", "Low Tide");
     assert!(!itunes.takes(&by_names));
     // As where they are switched off between the question and its request.
-    let refused = itunes.offers(&by_names, Interactive).await;
+    let refused = itunes
+        .offers(&by_names, SubjectKind::Unknown, Interactive)
+        .await;
     assert!(refused.unwrap_err().is_held());
     let by_barcode = barcode("700000000012");
-    let offers = itunes.offers(&by_barcode, Interactive).await.unwrap();
+    let offers = itunes
+        .offers(&by_barcode, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap()
+        .into_offers();
     assert_eq!(offers.len(), 1);
     assert_eq!(fake.seen().len(), 1);
     assert_eq!(fake.seen()[0].path, format!("/{LOOKUP}"));
@@ -190,7 +210,9 @@ async fn no_name_is_sent_without_the_search() {
 async fn names_are_written_into_the_address_whole() {
     let fake = fake();
     let key = names("Moss & Fern", "100% #1 / Ünder?");
-    let _ = itunes(&fake).offers(&key, Interactive).await;
+    let _ = itunes(&fake)
+        .offers(&key, SubjectKind::Unknown, Interactive)
+        .await;
     let term = "Moss+%26+Fern+100%25+%231+%2F+%C3%9Cnder%3F";
     let path = format!("/search?term={term}&limit=50&entity=album");
     assert_eq!(fake.seen()[0].path, path);
@@ -204,11 +226,18 @@ async fn refusal_of_403_asks_to_slow_down() {
     let found = album(7001, "Moss Arcade", "Low Tide");
     fake.reply(LOOKUP.to_owned(), 200, &SCRIPT, reply(&[found]));
     fake.refuse_once(LOOKUP.to_owned(), 403, &[]);
-    let offers = itunes.offers(&key, Interactive).await.unwrap();
+    let offers = itunes
+        .offers(&key, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap()
+        .into_offers();
     assert_eq!((offers.len(), fake.seen().len()), (1, 2));
 
     fake.reply(LOOKUP.to_owned(), 403, &[], "");
-    let busy = itunes.offers(&key, Interactive).await.unwrap_err();
+    let busy = itunes
+        .offers(&key, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap_err();
     assert_eq!(busy.to_string(), "iTunes is busy (403): ask again later");
     assert!(!busy.is_denied());
 }
@@ -221,14 +250,19 @@ async fn reply_that_is_not_as_expected_is_a_failure() {
     nameless.as_object_mut().unwrap().remove("artistName");
     for body in ["{}".to_owned(), "SENTINEL".to_owned(), reply(&[nameless])] {
         fake.reply(LOOKUP.to_owned(), 200, &SCRIPT, body);
-        let failed = itunes.offers(&barcode("700000000012"), Interactive).await;
+        let failed = itunes
+            .offers(&barcode("700000000012"), SubjectKind::Unknown, Interactive)
+            .await;
         let failed = failed.unwrap_err();
         assert!(failed.is_unreadable(), "{failed}");
         assert!(!failed.to_string().contains("SENTINEL"), "{failed}");
     }
     fake.reply(SEARCH.to_owned(), 404, &SCRIPT, "{}");
     let gone = names("Moss Arcade", "Low Tide");
-    let gone = itunes.offers(&gone, Interactive).await.unwrap_err();
+    let gone = itunes
+        .offers(&gone, SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap_err();
     assert_eq!(gone.to_string(), "iTunes failed (404)");
 }
 
@@ -239,7 +273,12 @@ async fn search_under_way_ends_once_names_are_not_to_be_sent() {
     let itunes = std::sync::Arc::new(itunes(&fake));
     let ask = |key: PictureKey| {
         let itunes = std::sync::Arc::clone(&itunes);
-        tokio::spawn(async move { itunes.offers(&key, Interactive).await })
+        tokio::spawn(async move {
+            itunes
+                .offers(&key, SubjectKind::Unknown, Interactive)
+                .await
+                .map(PictureOffers::into_offers)
+        })
     };
     fake.refuse_once(SEARCH.to_owned(), 503, &[("Retry-After", "15")]);
     let search = ask(names("Moss Arcade", "Low Tide"));
@@ -253,7 +292,12 @@ async fn search_under_way_ends_once_names_are_not_to_be_sent() {
     let itunes = std::sync::Arc::new(self::itunes(&fake));
     let ask = |key: PictureKey| {
         let itunes = std::sync::Arc::clone(&itunes);
-        tokio::spawn(async move { itunes.offers(&key, Interactive).await })
+        tokio::spawn(async move {
+            itunes
+                .offers(&key, SubjectKind::Unknown, Interactive)
+                .await
+                .map(PictureOffers::into_offers)
+        })
     };
     let found = album(7001, "Moss Arcade", "Low Tide");
     fake.reply(LOOKUP.to_owned(), 200, &SCRIPT, reply(&[found]));

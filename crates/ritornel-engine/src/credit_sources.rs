@@ -109,6 +109,7 @@ pub(crate) const ARTISTS: ArtistReader = ArtistReader {
             })
             .collect()
     },
+    read_discogs: crate::artist_links::discogs_id_in,
 };
 
 /// What is known of what is stored, for as many albums as are looked at.

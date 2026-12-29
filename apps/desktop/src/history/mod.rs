@@ -47,9 +47,9 @@ use self::feed::{
 pub(crate) use self::feed::{FeedAnchor, FeedAnchorKey};
 use self::finder::MusicFinder;
 pub(crate) use self::flow::{CalendarDate, Month};
-use self::flow::{CalendarStream, Feel, RiverPalette, Spring, year_active_dates};
+use self::flow::{CalendarStream, RiverPalette, Spring, year_active_dates};
 use self::hub::{Hub, RpcFailure};
-use self::river::{RiverCache, RiverHover, river, river_cache};
+use self::river::{RiverCache, RiverHover, river};
 use self::views::{
     DayBucketFacts, DayFeedLayout, MonthStripCtx, NARROW_CHIPS, PINNED_STRIP_HEIGHT, TERMS_TWO_ROWS,
 };
@@ -1572,7 +1572,7 @@ impl HistoryPage {
             open: Spring::settled(0.),
             hover: None,
             river_bounds: Rc::new(Cell::new(Bounds::default())),
-            river_cache: river_cache(),
+            river_cache: RiverCache::default(),
             pending_scroll: None,
             feed: DayFeed::default(),
             pending_feed_anchor: None,
@@ -2061,18 +2061,12 @@ impl HistoryPage {
         self.hover = None;
         self.widen_on_empty = false;
         self.finder.close_quiet(cx);
-        let dropped = self.hub_too_old()
-            && (visit.when != HistoryWhen::AllTime || visit.what != HistoryWhat::All);
-        self.what = if self.hub_too_old() {
-            HistoryWhat::All
+        (self.what, self.when) = if self.hub_too_old() {
+            (HistoryWhat::All, HistoryWhen::AllTime)
         } else {
-            visit.what.clone()
+            (visit.what.clone(), visit.when)
         };
-        self.when = if self.hub_too_old() {
-            HistoryWhen::AllTime
-        } else {
-            visit.when
-        };
+        let dropped = self.what != visit.what || self.when != visit.when;
         self.lens = visit.lens.clamp_for(self.when);
         self.expanded = visit.expanded;
         self.apply_cached_about();
@@ -2238,7 +2232,7 @@ impl HistoryPage {
                 None => FeedTarget::Date {
                     date,
                     nearest_if_empty: true,
-                    anchor_ms: date.noon_utc_ms(),
+                    anchor_ms: Some(date.noon_utc_ms()),
                 },
             };
             self.start_feed(target, anchor, mark, cx);
@@ -2357,13 +2351,7 @@ impl HistoryPage {
         cx.notify();
     }
 
-    pub(super) fn finder_ask(
-        &mut self,
-        text: String,
-        asked: u64,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn finder_ask(&mut self, text: String, asked: u64, cx: &mut Context<Self>) {
         self.finder.ask(self.hub(), text, asked, cx);
         cx.notify();
     }
@@ -4378,7 +4366,7 @@ impl HistoryPage {
                     let fallback = FeedTarget::Date {
                         date: fallback_date,
                         nearest_if_empty,
-                        anchor_ms: anchor_ms.or_else(|| fallback_date.noon_utc_ms()),
+                        anchor_ms: anchor_ms.or(Some(fallback_date.noon_utc_ms())),
                     };
                     self.feed.target = Some(fallback.clone());
                     self.load_feed_initial(fallback, cx);
@@ -5638,8 +5626,8 @@ impl Render for HistoryPage {
             }
         }
         animating |= frame.animating;
-        let (col_val, m_col) = self.column.step_to(Feel::SMOOTH, still, now);
-        let (open_val, m_open) = self.open.step_to(Feel::SMOOTH, still, now);
+        let (col_val, m_col) = self.column.step_to(still, now);
+        let (open_val, m_open) = self.open.step_to(still, now);
         animating |= m_col || m_open;
 
         let cal = self.calendar().cloned();

@@ -875,13 +875,7 @@ impl FeedSession {
                                 .map_or(earlier_match, |prev| prev.min(earlier_match)),
                         );
                     }
-                    if !fresh.is_empty() {
-                        let mut combined =
-                            Vec::with_capacity(fresh.len() + self.session.plays.len());
-                        combined.extend(fresh);
-                        combined.append(&mut self.session.plays);
-                        self.session.plays = combined;
-                    }
+                    self.session.plays.splice(0..0, fresh);
                     self.older_play_id = page.older_play_id;
                     self.session.omitted_before = if page.older_play_id.is_none() {
                         Some(0)
@@ -903,9 +897,7 @@ impl FeedSession {
                             self.session.started_at_ms.or(first.play.play.played_at_ms);
                     }
                 } else {
-                    if !fresh.is_empty() {
-                        self.session.plays.extend(fresh);
-                    }
+                    self.session.plays.extend(fresh);
                     self.newer_play_id = page.newer_play_id;
                     self.session.omitted_after = if page.newer_play_id.is_none() {
                         Some(0)
@@ -970,10 +962,7 @@ impl FeedSession {
             return ApplyOutcome::NoProgress;
         }
         self.clear_expand_error(target);
-        let added = fresh.len();
-        if added > 0 {
-            self.session.plays.splice(right_idx..right_idx, fresh);
-        }
+        self.session.plays.splice(right_idx..right_idx, fresh);
         self.remove_middle_gap(right);
         if !closed {
             let gap_right = match side {
@@ -2082,26 +2071,9 @@ impl DayFeed {
 
     /// Returns the index of the first item whose bottom extends past `y`.
     fn first_visible_index(&self, y: f32) -> usize {
-        if self.items.is_empty() {
-            return 0;
-        }
         // `offsets[i + 1]` is the bottom of `items[i]`.
-        let mut lo = 0usize;
-        let mut hi = self.items.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let bottom = self
-                .offsets
-                .get(mid + 1)
-                .copied()
-                .unwrap_or(self.total_height);
-            if bottom <= y {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo.min(self.items.len().saturating_sub(1))
+        let above = self.offsets.partition_point(|top| *top <= y);
+        above.min(self.items.len()).saturating_sub(1)
     }
 
     /// Range of `self.items` overlapping
@@ -2118,15 +2090,8 @@ impl DayFeed {
         let start_y = (scroll_top - overscan).max(0.);
         let end_y = scroll_top + viewport + overscan;
         let start = self.first_visible_index(start_y);
-        let mut end = start;
-        while end < self.items.len() {
-            let top = self.offsets.get(end).copied().unwrap_or(self.total_height);
-            if top > end_y {
-                break;
-            }
-            end += 1;
-        }
-        start..end
+        let end = self.offsets.partition_point(|top| *top <= end_y);
+        start..end.clamp(start, self.items.len())
     }
 
     /// Where `date` stands if it is the empty day the page landed on. The first
@@ -2236,23 +2201,17 @@ impl DayFeed {
 
     /// Best landing offset for `date`: prefers `DayHeading(date)`, or else a
     /// `MidnightDivider(date)` / first `PlayRow` on `date` (when an overnight
-    /// session is the only session touching `date`), or `EmptyDayNotice(date)`.
+    /// session is the only session touching `date`).
     pub(super) fn landing_offset_for_date(&self, date: CalendarDate) -> Option<f32> {
         if let Some(y) = self.offset_of(&FeedAnchorKey::Day(date)) {
             return Some(y);
         }
-        for (idx, item) in self.items.iter().enumerate() {
-            match *item {
-                FeedItem::MidnightDivider { date: d } if d == date => {
-                    return self.offsets.get(idx).copied();
-                }
-                FeedItem::PlayRow { date: Some(d), .. } if d == date => {
-                    return self.offsets.get(idx).copied();
-                }
-                _ => {}
-            }
-        }
-        None
+        let idx = self.items.iter().position(|item| match *item {
+            FeedItem::MidnightDivider { date: d } => d == date,
+            FeedItem::PlayRow { date: d, .. } => d == Some(date),
+            _ => false,
+        })?;
+        self.offsets.get(idx).copied()
     }
 
     /// Active calendar date and playhead fraction (`0.0..=1.0`) at the reading line.
@@ -2262,37 +2221,23 @@ impl DayFeed {
         }
         let line = scroll_top + READING_LINE_OFFSET;
         let idx = self.first_visible_index(line);
-        let mut date = self.items.get(idx).and_then(FeedItem::date);
-        if date.is_none() {
-            for back in (0..idx).rev() {
-                if let Some(d) = self.items.get(back).and_then(FeedItem::date) {
-                    date = Some(d);
-                    break;
-                }
-            }
-        }
-        if date.is_none() {
-            for fwd in idx..self.items.len() {
-                if let Some(d) = self.items.get(fwd).and_then(FeedItem::date) {
-                    date = Some(d);
-                    break;
-                }
-            }
-        }
-        let mut frac = None;
-        for scan in idx..self.items.len().min(idx + 8) {
-            if let Some(FeedItem::PlayRow {
-                date: play_date,
-                minute_fraction,
-                ..
-            }) = self.items.get(scan)
-                && *play_date == date
-                && minute_fraction.is_some()
-            {
-                frac = *minute_fraction;
-                break;
-            }
-        }
+        let date_at = |at: usize| self.items.get(at).and_then(FeedItem::date);
+        let date = date_at(idx)
+            .or_else(|| (0..idx).rev().find_map(date_at))
+            .or_else(|| (idx + 1..self.items.len()).find_map(date_at));
+        let frac = self
+            .items
+            .iter()
+            .skip(idx)
+            .take(8)
+            .find_map(|item| match item {
+                FeedItem::PlayRow {
+                    date: of,
+                    minute_fraction,
+                    ..
+                } if *of == date => *minute_fraction,
+                _ => None,
+            });
         (date, frac)
     }
 
@@ -2753,6 +2698,33 @@ mod tests {
             .unwrap();
         assert_eq!(feed.reading_state((y_dec31 - 40.).max(0.)).0, Some(dec31));
         assert_eq!(feed.reading_state((y_jan01 - 20.).max(0.)).0, Some(jan01));
+    }
+
+    #[test]
+    fn visible_range_holds_every_row_the_view_touches_and_no_other() {
+        let date = CalendarDate::parse_ymd("2024-05-01").unwrap();
+        let feed = DayFeed {
+            items: vec![FeedItem::MidnightDivider { date }; 4],
+            offsets: vec![0., 20., 50., 90., 100.],
+            total_height: 100.,
+            ..DayFeed::default()
+        };
+        for (top, viewport, overscan, rows) in [
+            (0., 10., 0., 0..1),
+            // A row begins where the one before it ends.
+            (19., 30., 0., 0..2),
+            (20., 29., 0., 1..2),
+            (20., 30., 0., 1..3),
+            (50., 100., 0., 2..4),
+            (50., 10., 30., 1..4),
+            (500., 10., 0., 3..4),
+        ] {
+            assert_eq!(
+                feed.visible_range(top, viewport, overscan),
+                rows,
+                "{top} {viewport} {overscan}"
+            );
+        }
     }
 
     #[test]

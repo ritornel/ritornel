@@ -40,8 +40,8 @@ use std::time::Duration;
 use ritornel_source::client::{Client, Habits, Lookup};
 use ritornel_source::{
     BoxFuture, CreditDescription, CreditSource, Description, Download, Edition, EditionSource,
-    Error, Evidence, ExternalId, Picture, PictureCredit, PictureKey, PictureKind, PictureOffer,
-    PictureSource, Priority, ReleaseCredits,
+    EmptyOffers, Error, Evidence, ExternalId, Picture, PictureCredit, PictureKey, PictureKind,
+    PictureOffer, PictureOffers, PictureSource, Priority, ReleaseCredits, SubjectKind,
 };
 
 pub use crate::reply::read_release;
@@ -164,7 +164,7 @@ impl Discogs {
         &self,
         key: &PictureKey,
         priority: Priority,
-    ) -> Result<Vec<PictureOffer>, Error> {
+    ) -> Result<PictureOffers, Error> {
         let PictureKey::Id(artist) = key else {
             return Err(Error::source(
                 "Discogs is asked for pictures only by an artist's ID",
@@ -177,14 +177,16 @@ impl Discogs {
             .get(&path, MAX_ARTIST_BYTES)
             .await?;
         if reply.status == 404 {
-            return Ok(Vec::new());
+            return Ok(PictureOffers::empty(EmptyOffers::NotFound));
         }
         let (number, pictures) = read_artist(&reply.body)?;
         let number = number.map(|number| ExternalId::new(ARTIST, number.to_string()));
         let shown_at = page(number.as_ref().unwrap_or(artist));
         let offers = pictures.iter();
-        let offers = offers.map(|picture| offer_of(artist, shown_at.clone(), picture));
-        Ok(offers.collect())
+        let offers: Vec<_> = offers
+            .map(|picture| offer_of(artist, shown_at.clone(), picture))
+            .collect();
+        Ok(PictureOffers::from_offers(offers))
     }
 
     async fn ask_editions(
@@ -385,8 +387,9 @@ impl PictureSource for Discogs {
     fn offers<'a>(
         &'a self,
         key: &'a PictureKey,
+        _expected: SubjectKind,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
+    ) -> BoxFuture<'a, Result<PictureOffers, Error>> {
         self.client.operation(self.ask_artist(key, priority))
     }
 

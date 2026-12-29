@@ -1699,14 +1699,7 @@ pub(super) fn time_placeholder_rows(when: HistoryWhen, calendar: Option<&Calenda
             .unwrap_or(12),
         HistoryWhen::Month(year, month) => calendar
             .map(|c| c.month_plays(year, month.index()))
-            .map(|plays| {
-                if plays == 0 {
-                    0
-                } else {
-                    (plays as usize).min(month.days_in(year)).min(8)
-                }
-            })
-            .unwrap_or(6),
+            .map_or(6, |plays| plays.min(8) as usize),
         HistoryWhen::Day(_) => 0,
     }
 }
@@ -2180,15 +2173,11 @@ fn render_neighbors_list(
             rows = rows.child(lined_row(row));
         }
     }
-    let neighbor_list = ListView {
-        unfiltered_total: None,
-        ..list
-    };
     list_section(
         title,
         slice.total,
         SectionList::Neighbor(dir),
-        neighbor_list,
+        list,
         rows,
         cx,
     )
@@ -2224,7 +2213,6 @@ fn render_years_section(
                 entry.plays,
                 palette,
                 col_w,
-                true,
             )
             .keyboard_button(format!("Open {year}"), theme::focus_ring())
             .on_click(cx.listener(move |page, _, _, cx| {
@@ -2287,7 +2275,6 @@ fn render_months_section(
                 m.plays,
                 palette,
                 col_w,
-                true,
             )
             .keyboard_button(format!("Open {label} {year}"), theme::focus_ring())
             .on_click(cx.listener(move |page, _, _, cx| {
@@ -2349,7 +2336,6 @@ fn day_row(
         entry.plays,
         palette,
         col_w,
-        true,
     );
     (row, label)
 }
@@ -3198,7 +3184,6 @@ fn time_row(
     plays: u64,
     palette: &RiverPalette,
     col_width: f32,
-    clickable: bool,
 ) -> Stateful<Div> {
     let row_h = WallStyle::List.row_height();
     let show_spark = col_width >= 380. && !bars.is_empty();
@@ -3213,12 +3198,10 @@ fn time_row(
         .flex()
         .items_center()
         .gap(px(12.))
-        .when(clickable, |row| {
-            row.cursor_pointer()
-                .rounded(px(8.))
-                .hover(theme::hovered)
-                .active(theme::pressed)
-        })
+        .cursor_pointer()
+        .rounded(px(8.))
+        .hover(theme::hovered)
+        .active(theme::pressed)
         .child(
             div()
                 .w(px(label_w))

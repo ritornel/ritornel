@@ -2432,6 +2432,19 @@ mod tests {
         .unwrap()
     }
 
+    /// How often the colour fill has written to the library. Others write to that of a
+    /// running server too, so its revision does not tell.
+    fn color_commits(db_path: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(db_path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM library_revision WHERE method = 'image.color'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     async fn wait_for_fill_condition(
         passes: &mut tokio::sync::watch::Receiver<u64>,
         mut ready: impl FnMut() -> bool,
@@ -2565,19 +2578,12 @@ mod tests {
             markers.sort();
             assert_eq!(markers, ["failed\n", "none\n"]);
 
-            // A second pass sees the cached markers and commits no new revisions.
-            let rev_before: i64 = rusqlite::Connection::open(&lib_db)
-                .unwrap()
-                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
-                .unwrap();
+            // A second pass sees the cached markers and commits nothing.
+            let commits = color_commits(&lib_db);
             let before = *passes.borrow_and_update();
             server.core().wake_color_fill();
             passes.wait_for(|&n| n > before).await.unwrap();
-            let rev_after: i64 = rusqlite::Connection::open(&lib_db)
-                .unwrap()
-                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(rev_after, rev_before);
+            assert_eq!(color_commits(&lib_db), commits);
 
             // Replace Album A's cover with a larger blue PNG so walk sees the
             // size change immediately, and rescan: new image row gets blue.
@@ -3316,17 +3322,20 @@ mod tests {
                 .unwrap()
                 .execute_batch("UPDATE image SET dominant_color = NULL;")
                 .unwrap();
-            let color_commits = || -> i64 {
-                rusqlite::Connection::open(&lib_db)
-                    .unwrap()
-                    .query_row(
-                        "SELECT count(*) FROM library_revision WHERE method = 'image.color'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap()
+            // The note of a look for joins takes a revision, too, which would have the wall
+            // start over. No colour has it look again.
+            let policy = ritornel_engine::identification::Policy::shipped().unwrap();
+            let looks = || {
+                let note = |_: &_, library: &ritornel_engine::LibraryStore| {
+                    library.unreconciled(&policy).unwrap()
+                };
+                hub.core().with_library(note).unwrap().is_some()
             };
-            let commits_before = color_commits();
+            while looks() {
+                // sleep: no event tells of the note. `watched` ends the wait.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let commits_before = color_commits(&lib_db);
             let rev_before: i64 = rusqlite::Connection::open(&lib_db)
                 .unwrap()
                 .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
@@ -3403,7 +3412,7 @@ mod tests {
 
             let filled = image_colors_in(&lib_db);
             assert_eq!(filled.len(), total_images);
-            let added_commits = color_commits() - commits_before;
+            let added_commits = color_commits(&lib_db) - commits_before;
             let max_expected_commits = 1 + i64::try_from(elapsed.as_secs() / 10).unwrap_or(0) + 1;
             assert!(
                 added_commits >= 1 && added_commits <= max_expected_commits,
@@ -3761,19 +3770,12 @@ mod tests {
             assert!(after[1..].iter().all(|(_, c)| c.is_some()));
 
             // Second pass sees the `failed` marker and skips without panicking
-            // or advancing `library_meta.rev`.
-            let rev_before: i64 = rusqlite::Connection::open(&lib_db)
-                .unwrap()
-                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
-                .unwrap();
+            // or committing anything.
+            let commits = color_commits(&lib_db);
             let before = *passes.borrow_and_update();
             server.core().wake_color_fill();
             passes.wait_for(|&n| n > before).await.unwrap();
-            let rev_after: i64 = rusqlite::Connection::open(&lib_db)
-                .unwrap()
-                .query_row("SELECT rev FROM library_meta", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(rev_after, rev_before);
+            assert_eq!(color_commits(&lib_db), commits);
 
             server.stop().await.unwrap();
         });
