@@ -168,22 +168,23 @@ pub fn arrange(
             }
             let labels = labels(&behind, words);
             let releases: Vec<Identifier> = behind.releases(&labels).collect();
-            let assists = !labels.is_empty() && labels.iter().all(|of| of.assists);
-            let is_company = if labels.is_empty() {
-                behind.is_company()
+            let (assists, is_company) = if labels.is_empty() {
+                (behind.assists(words), behind.is_company())
             } else {
-                labels.iter().all(|of| of.is_company)
+                let is_company = labels.iter().all(|of| of.is_company);
+                (labels.iter().all(|of| of.assists), is_company)
             };
-            let heading = if heading == SOUND && assists {
-                Heading::Assistants
+            let (heading, word) = if heading == SOUND && assists {
+                let word = format!("Assistant {}", word.to_ascii_lowercase());
+                (Heading::Assistants, word)
             } else {
-                heading
+                (heading, word.to_owned())
             };
             let labels = labels.into_iter().map(|of| (of.role, of.rank));
             let mut roles: Vec<(EntryRole, Rank)> = labels.collect();
             if roles.is_empty() {
                 let role = EntryRole {
-                    text: word.to_owned(),
+                    text: word,
                     tracks: tracks.clone(),
                     basis: BTreeSet::from([of.basis]),
                     implied: true,

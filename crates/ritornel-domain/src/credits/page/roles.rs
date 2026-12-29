@@ -2,12 +2,13 @@
 //! credits behind it.
 
 use std::cmp::Reverse;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::{Basis, Identifier, Role, STUDIO};
 use super::EntryRole;
 use super::company::is_company_role;
-use super::words::{Kind, Mark, Marks, Rank, Terms, Words};
+use super::words::{Kind, Marks, Rank, Terms, Words};
 
 /// The listener's tracks, by place from 0.
 pub(super) type Tracks = BTreeSet<usize>;
@@ -44,6 +45,19 @@ impl Behind<'_> {
         roles.peek().is_some() && roles.all(|(role, _)| is_company_role(&role.name))
     }
 
+    /// Whether whatever credited them has only an assistant's roles, also where no role
+    /// of theirs is printed because the editions word it differently.
+    pub(super) fn assists(&self, words: &Words) -> bool {
+        let said = self.editions.iter().chain(&self.recordings);
+        let mut marks = said.flat_map(|said| {
+            let words = words.of(&said.release.scheme);
+            let roles = said.roles.iter();
+            roles.map(|(role, _)| words.read(role, self.class).1)
+        });
+        let assists = |marks: Marks| marks.iter().any(|mark| mark.assists());
+        marks.next().is_some_and(assists) && marks.all(assists)
+    }
+
     /// The releases that these labels are from. The evidence of recordings counts
     /// where it alone credited them, named a role, or has them on more tracks.
     pub(super) fn releases(&self, labels: &[Label]) -> impl Iterator<Item = Identifier> {
@@ -63,7 +77,7 @@ impl Behind<'_> {
 pub(super) struct Label {
     pub(super) role: EntryRole,
     pub(super) rank: Rank,
-    /// Whether it is an assistant's work.
+    /// Whether it is an assistant's work, as a second engineer's is.
     pub(super) assists: bool,
     /// Whether only a company has this role.
     pub(super) is_company: bool,
@@ -81,6 +95,10 @@ type Sheet<'a> = BTreeMap<Task<'a>, Vec<(Marks, &'a Tracks, usize)>>;
 /// print them in. Each is compared with every other for that. No album has
 /// nearly as many, and an entry of the page lists fewer.
 const MOST_COMPARED: usize = 200;
+
+/// Words that may mean what more exact ones do, as they are printed. Of both the
+/// exact one is kept. Alone they stay, as a "Bass" may be a double bass.
+const LOOSE: [(&str, &str); 2] = [("Bass", "Bass guitar"), ("Voice", "Vocals")];
 
 /// Roles with what is said of each, and on which tracks.
 type Standing<'a> = BTreeMap<(Task<'a>, Marks), Tracks>;
@@ -130,26 +148,26 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
         let (task, marks) = variant;
         let worded = word(task);
         if worded.kind != Kind::Presence || !marks.is_empty() {
-            let (rank, assists) = (worded.rank(marks), marks.contains(&Mark::Assistant));
-            let is_company = task.1.first().is_some_and(|role| is_company_role(role));
-            let alike = printed
-                .entry(worded.label(marks))
-                .or_insert_with(|| Printed {
-                    variants: BTreeSet::new(),
-                    tracks: Tracks::new(),
-                    basis: BTreeSet::new(),
-                    rank,
-                    assists,
-                    is_company,
-                });
-            alike.variants.insert(variant);
-            alike.tracks.extend(tracks);
-            alike.basis.insert(basis);
-            // A role that its source's file does not list may read like one
-            // with a mark.
-            alike.rank = alike.rank.min(rank);
-            alike.assists &= assists;
-            alike.is_company &= is_company;
+            let of = Printed {
+                variants: BTreeSet::from([variant]),
+                tracks: tracks.clone(),
+                basis: BTreeSet::from([basis]),
+                rank: worded.rank(marks),
+                assists: marks.iter().any(|mark| mark.assists()),
+                is_company: task.1.first().is_some_and(|role| is_company_role(role)),
+            };
+            match printed.entry(worded.label(marks)) {
+                Entry::Vacant(entry) => _ = entry.insert(of),
+                Entry::Occupied(mut entry) => entry.get_mut().join(of),
+            }
+        }
+    }
+    for (loose, exact) in LOOSE {
+        if printed.contains_key(exact)
+            && let Some(of) = printed.remove(loose)
+            && let Some(known) = printed.get_mut(exact)
+        {
+            known.join(of);
         }
     }
 
@@ -320,6 +338,17 @@ struct Printed<'s, 'a> {
 }
 
 impl Printed<'_, '_> {
+    /// Adds another that is printed alike. A role that its source's file does not
+    /// list may read like one with a mark.
+    fn join(&mut self, other: Self) {
+        self.variants.extend(other.variants);
+        self.tracks.extend(other.tracks);
+        self.basis.extend(other.basis);
+        self.rank = self.rank.min(other.rank);
+        self.assists &= other.assists;
+        self.is_company &= other.is_company;
+    }
+
     /// Where an edition first gives any of these roles: with the same marks, or
     /// else with others.
     fn place(&self, sheet: &Sheet<'_>) -> Option<usize> {
