@@ -29,7 +29,7 @@ const KINDS: [(Kind, &str); 9] = [
         Kind::Other,
         "copyright|publish|attribution|sleeve notes|reissue|public relations|publicity|lighting\
          |camera|^model$|cgi|copyist|concept by|booklet editor|score editor|screenwriter\
-         |handwriting|set design|^misc$|^other$|^band$|costume|director of photography\
+         |handwriting|set design|^misc$|^other$|costume|director of photography\
          |choreograph|luthier|instrument builder|script by|post.?production|adapted by\
          |administrator|merchandis|^advisor$|abridged by|animation|cinematograph|collected by\
          |commissioned by|^assemblage$|^equipment$|footage|gaffer|^grip$|librarian|scenograph\
@@ -48,7 +48,7 @@ const KINDS: [(Kind, &str); 9] = [
     ),
     (
         Kind::Other,
-        "a&r|a & r|manage|liner|booking|legal|coordinat|marketing|executive|supervis|translat\
+        "a&r|a & r|manage|liner|booking|legal|co-?ordinat|marketing|executive|supervis|translat\
          |notes|film|video|direct|technician|tech\\b|research|compil|contract|arrang|orchestrat\
          |conductor|thanks|hair|stylist|wardrobe|make-?up|crew|author|creative|consult\
          |representation|promotion|project|personnel|text",
@@ -73,7 +73,10 @@ struct Patterns<T> {
     /// A detail that says what the role is better than the role does, as in
     /// `Producer [Executive]`.
     telling: T,
-    assisting: T,
+    /// The whole details of an `Other` that are a role. Any other may be a note
+    /// about anything.
+    phrase: T,
+    coordinating: T,
     mastering: T,
     mixing: T,
     arranging: T,
@@ -88,11 +91,18 @@ const PATTERNS: Patterns<&str> = Patterns {
                |sleeve notes|booklet editor|research|pressing|direct metal|\\bplated\\b\
                |curated by|proofread",
     telling: "executive|photo|publicity",
-    assisting: "assist|asst|coordinat",
+    phrase: "^((additional|album|artist|assistant|band|business|cover|general|label|live\
+             |personal|product|production|project|road|stage|tour) )*(management|managers?\
+             |managed by|bookings?|booking agen(t|cy)|legal|legal (advice|affairs|counsel)\
+             |(legal )?representation|a&r|a & r|marketing|co-?ordinat(ion|ors?|ed by)\
+             |promotions?|public relations|publicity|administrators?|merchandis(e|ing)\
+             |executive|executive producers?|photo(s|graph(s|y|ed|ers?)?)?( by)?\
+             |assistant engineer|studio assistant)$",
+    coordinating: "co-?ordinat",
     mastering: "master",
     mixing: "\\bmix|remix",
     arranging: "arrang|orchestrat|conduct",
-    business: "manage|booking|legal|a ?& ?r\\b|artists and repertoire|marketing|coordinat\
+    business: "manage|booking|legal|a ?& ?r\\b|artists and repertoire|marketing|co-?ordinat\
                |executive|product manager|publicity|public relations|promotion|representation\
                |administrat|crew|technician|\\btech\\b|merchandis|^advisor$|commissioned by\
                |^equipment$|librarian|^tuner$",
@@ -114,7 +124,8 @@ impl Compiled {
             patterns: Patterns {
                 pressing: Regex::new(PATTERNS.pressing)?,
                 telling: Regex::new(PATTERNS.telling)?,
-                assisting: Regex::new(PATTERNS.assisting)?,
+                phrase: Regex::new(PATTERNS.phrase)?,
+                coordinating: Regex::new(PATTERNS.coordinating)?,
                 mastering: Regex::new(PATTERNS.mastering)?,
                 mixing: Regex::new(PATTERNS.mixing)?,
                 arranging: Regex::new(PATTERNS.arranging)?,
@@ -146,6 +157,10 @@ impl Compiled {
         if of.pressing.is_match(telling_of_pressing) {
             return class::PRESSING;
         }
+        // Only `told_by` says more of it, as its detail may be any note.
+        if role == "other" {
+            return class::OTHER;
+        }
         let (role, kind) = if of.telling.is_match(&detail) {
             let kind = self.kind_of(&detail);
             (detail, kind)
@@ -153,7 +168,8 @@ impl Compiled {
             (role, kind)
         };
         match kind {
-            Kind::Producer if of.assisting.is_match(&both) => class::BUSINESS,
+            // Whoever coordinated a production did not produce it.
+            Kind::Producer if of.coordinating.is_match(&both) => class::BUSINESS,
             Kind::Producer => class::PRODUCER,
             Kind::Engineer if of.mastering.is_match(&both) => class::MASTERING,
             Kind::Engineer if of.mixing.is_match(&both) => class::MIXING,
@@ -168,6 +184,25 @@ impl Compiled {
             Kind::Writer => class::WRITER,
             Kind::Player => class::PLAYER,
         }
+    }
+
+    /// Which bracket says what somebody did, where the role itself does not, and
+    /// the class of that: `Other [Management]` is management.
+    fn told_by(&self, role: &str, said: &[Qualifier]) -> Option<(usize, &'static str)> {
+        let of = &self.patterns;
+        let role = matchable(role);
+        let is_producer = self.kind_of(&role) == Kind::Producer;
+        said.iter().enumerate().find_map(|(at, said)| {
+            let detail = matchable(&said.name);
+            let mut parts = detail.split(',').map(str::trim);
+            if is_producer && of.coordinating.is_match(&detail) {
+                Some((at, class::BUSINESS))
+            } else if role == "other" && parts.all(|part| of.phrase.is_match(part)) {
+                Some((at, self.class_of(&detail, "")))
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -208,12 +243,15 @@ pub(crate) fn read(text: &str) -> impl Iterator<Item = (Role, &'static str)> {
             return None;
         }
         let compiled = COMPILED.as_ref();
-        let class = compiled.map_or(class::OTHER, |of| of.class_of(name, detail));
-        let role = Role {
-            name: name.to_owned(),
-            qualifiers: qualifiers(detail),
-        };
-        Some((role, class))
+        let mut qualifiers = qualifiers(detail);
+        let mut class = compiled.map_or(class::OTHER, |of| of.class_of(name, detail));
+        let mut name = name.to_owned();
+        // What all of the brackets say of a pressing goes before any one of them.
+        let told = compiled.filter(|_| class != class::PRESSING);
+        if let Some((at, said)) = told.and_then(|of| of.told_by(&name, &qualifiers)) {
+            (name, class) = (qualifiers.remove(at).name, said);
+        }
+        Some((Role { name, qualifiers }, class))
     })
 }
 
@@ -241,10 +279,11 @@ fn pieces(text: &str) -> impl Iterator<Item = &str> {
 fn qualifiers(detail: &str) -> Vec<Qualifier> {
     detail
         .split('[')
-        .map(|said| said.trim().trim_end_matches(']').trim())
+        .map(|said| said.trim().trim_end_matches(']'))
+        .map(|said| said.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|said| !said.is_empty())
-        .map(|said| Qualifier {
-            name: said.to_owned(),
+        .map(|name| Qualifier {
+            name,
             credited_as: None,
             value: None,
         })
@@ -383,7 +422,9 @@ mod tests {
     fn detail_settles_some_classes() {
         for (role, expected) in [
             ("Producer [Executive]", "business"),
-            ("Producer [Assistant]", "business"),
+            ("Producer [Assistant]", "producer"),
+            ("Assistant Producer", "producer"),
+            ("Producer [Executive Assistant]", "business"),
             ("Engineer [Mix]", "mixing"),
             ("Engineer [Mastering]", "mastering"),
             ("Engineer [Transfer]", "pressing"),
@@ -394,5 +435,125 @@ mod tests {
         ] {
             assert_eq!(class(role), expected, "{role}");
         }
+    }
+
+    #[test]
+    fn band_is_a_player() {
+        for band in ["Band", "band", "Band [Live]"] {
+            assert_eq!(class(band), "player", "{band}");
+        }
+    }
+
+    #[test]
+    fn detail_of_an_other_is_the_role() {
+        for (text, role, class) in [
+            ("Other [Management]", "Management|", "business"),
+            ("Other [Tour Manager]", "Tour Manager|", "business"),
+            ("other [ Booking ]", "Booking|", "business"),
+            ("Other [Booking] [Abroad]", "Booking|Abroad", "business"),
+            ("Other [Abroad] [Booking]", "Booking|Abroad", "business"),
+            (
+                "Other [Management, Booking]",
+                "Management, Booking|",
+                "business",
+            ),
+            (
+                "Other [Tour  Co-ordinator]",
+                "Tour Co-ordinator|",
+                "business",
+            ),
+            (
+                "Other [Studio  Assistant] [Additional]",
+                "Studio Assistant|Additional",
+                "recording",
+            ),
+            ("Other [STUDIO ASSISTANT]", "STUDIO ASSISTANT|", "recording"),
+            ("Other [Legal]", "Legal|", "business"),
+            ("Other [A&R]", "A&R|", "business"),
+            ("Other [Studio Assistant]", "Studio Assistant|", "recording"),
+            ("Other [Photography]", "Photography|", "artwork"),
+            ("Other [Cover Photo By]", "Cover Photo By|", "artwork"),
+            ("Other [Publicity]", "Publicity|", "business"),
+            (
+                "Other [Executive Producer]",
+                "Executive Producer|",
+                "business",
+            ),
+            ("Other [Administrator]", "Administrator|", "business"),
+            (
+                "Other [Legal Representation]",
+                "Legal Representation|",
+                "business",
+            ),
+        ] {
+            assert_eq!(listed(text), [(role.to_owned(), class)], "{text}");
+        }
+    }
+
+    /// Whatever else is said there may be about anything, and is above all no
+    /// instrument.
+    #[test]
+    fn other_that_says_nothing_known_has_no_class() {
+        for text in [
+            "Other [Thanks]",
+            "Other [Special Thanks To Our Management]",
+            "Other [Management, Thanks]",
+            "Other [Thanks To The Photographers]",
+            "Other [Legalize It]",
+            "Other [No Publicity Please]",
+            "Other [In The Band Photo]",
+            "Other [Executive Decision]",
+            "Other [Managed To Lose The Tapes]",
+            "Other [Band Management Meets Booking]",
+            "Other [Guitar]",
+            "Other [Catering]",
+            "Other [Corkscrew]",
+            "Other [Illegal Fireworks]",
+            "Other [Flower Arrangements]",
+            "Other [Band]",
+            "Other []",
+            "Misc [Management]",
+        ] {
+            let role = listed(text);
+            assert_eq!(role[0].1, "other", "{text}");
+            assert!(!role[0].0.starts_with('|'), "{text}");
+        }
+    }
+
+    #[test]
+    fn coordinator_of_a_production_is_no_producer() {
+        for (text, role) in [
+            ("Producer [Coordinator]", "Coordinator|"),
+            (
+                "Producer [Production Coordination]",
+                "Production Coordination|",
+            ),
+            (
+                "Producer [Production Coordinator]",
+                "Production Coordinator|",
+            ),
+            (
+                "Producer [Production Co-ordinator]",
+                "Production Co-ordinator|",
+            ),
+            ("Production Coordinator", "Production Coordinator|"),
+            ("Production Co-ordinator", "Production Co-ordinator|"),
+            ("Co-ordinator", "Co-ordinator|"),
+        ] {
+            assert_eq!(listed(text), [(role.to_owned(), "business")], "{text}");
+        }
+        // Work on one pressing stays that, whichever bracket says so.
+        for text in [
+            "Producer [Reissue Coordinator]",
+            "Producer [Reissue] [Coordinator]",
+            "Producer [Coordinator] [Reissue]",
+            "Other [Management] [Reissue]",
+        ] {
+            assert_eq!(class(text), "pressing", "{text}");
+        }
+        assert_eq!(
+            listed("Producer [Vocals]"),
+            [("Producer|Vocals".to_owned(), "producer")]
+        );
     }
 }

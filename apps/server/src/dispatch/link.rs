@@ -669,7 +669,7 @@ impl Core {
         let (_, address, descriptor) = runtime
             .block_on(async {
                 let (candidates, mut tried) = link::candidates(&invite.routes).await;
-                let reached = link::first_answer(candidates, |address| {
+                let reached = link::first_answer(candidates, None, |address| {
                     link::reach(address, invite.hub.into(), &invite.key, &*self.entropy)
                 })
                 .await;

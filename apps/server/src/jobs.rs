@@ -463,9 +463,7 @@ pub(crate) struct AskedBy {
 }
 
 impl AskedBy {
-    /// The client that asked: `None` for a job the server started itself,
-    /// and for one queued before the kind was kept, whose session was the
-    /// local owner's whoever asked.
+    /// The client that asked: `None` for a job the server started itself.
     pub(crate) fn client(self) -> Option<Client> {
         self.session
             .zip(self.session_kind)

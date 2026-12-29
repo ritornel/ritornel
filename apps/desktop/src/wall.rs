@@ -75,6 +75,7 @@ const PAGE: usize = 100;
 /// Pages of rows kept in memory (20,000 rows).
 const KEEP_PAGES: usize = 200;
 const PAGES_IN_FLIGHT: usize = 4;
+const FAR_PAGES_IN_FLIGHT: usize = 2;
 /// How often to restart a refresh when its visible pages disagree.
 const PAGE_RETRIES: u8 = 2;
 /// After a read fails, nothing more is read for this long, doubled with each
@@ -2954,22 +2955,26 @@ impl Wall {
         if let Some(selected) = &self.selected {
             pages.push(selected.index / PAGE);
         }
-        // Then every other page, while there is nothing nearer to read:
-        // rows are small (8,600 are about 2 MB), and a tile whose row is
-        // read can show its colour the moment it is in view.
-        if self.kind != WallKind::Songs && self.pages.len() < KEEP_PAGES {
-            let all = self.total.div_ceil(PAGE).min(KEEP_PAGES);
-            pages.extend(
-                (0..all)
-                    .filter(|page| !self.pages.contains_key(page))
-                    .take(PAGES_IN_FLIGHT),
-            );
-        }
+        let here = pages.first().copied().unwrap_or(0);
         for page in pages {
             if self.pages_in_flight >= PAGES_IN_FLIGHT {
                 break;
             }
             if page * PAGE < self.total && !self.pages.contains_key(&page) {
+                self.fetch_page(page, cx);
+            }
+        }
+        // Then every other page, nearest first, while there is little nearer to
+        // read: a tile whose row is read can show its colour the moment it is
+        // in view. Two at a time keep a slow link busy, and are all that what
+        // is asked for next (an artist's page, a cover) waits behind.
+        for _ in self.pages_in_flight..FAR_PAGES_IN_FLIGHT {
+            if self.kind != WallKind::Songs
+                && self.pages.len() < KEEP_PAGES
+                && let Some(page) = (0..self.total.div_ceil(PAGE))
+                    .filter(|page| !self.pages.contains_key(page))
+                    .min_by_key(|page| page.abs_diff(here))
+            {
                 self.fetch_page(page, cx);
             }
         }
@@ -4501,12 +4506,19 @@ mod tests {
 
     type LocateGate = Arc<Mutex<Option<(String, tokio::sync::oneshot::Receiver<()>)>>>;
 
+    /// An answer on its way: the request's parameters, and the frame.
+    type Held = (Value, mpsc::Sender<String>, String);
+
     /// A server in memory with a list of `ROWS` artists or albums for the
     /// wall. It counts initial reads (`offset == 0`) and tail page reads
     /// (`offset > 0`), and while `failing` is set it answers tail pages
     /// with an error, as a satellite does whose hub has gone.
     #[derive(Clone, Default)]
     struct Fake {
+        /// While set, pages of rows are answered here and sent when let go.
+        held: Arc<Mutex<Option<Vec<Held>>>>,
+        /// Albums are titled `<index> of <library revision>`.
+        stamped: Arc<std::sync::atomic::AtomicBool>,
         images: Vec<Id>,
         opens: Arc<Mutex<HashMap<String, usize>>>,
         pages: Arc<Mutex<HashMap<String, usize>>>,
@@ -4613,6 +4625,14 @@ mod tests {
                         id: Some(request.id),
                         outcome,
                     });
+                    let params = request.params.unwrap_or_default();
+                    if request.method.ends_with(".list")
+                        && params.get("limit") == Some(&json!(PAGE))
+                        && let Some(held) = &mut *lock(&fake.held)
+                    {
+                        held.push((params, answers.clone(), frame.encode()));
+                        continue;
+                    }
                     if let Some(rx) = gate {
                         let answers = answers.clone();
                         let fake = fake.clone();
@@ -4743,6 +4763,9 @@ mod tests {
                             sections,
                         })
                     } else {
+                        // Read once: the rows and what they say they are of
+                        // must agree while a test moves the library.
+                        let library = self.library_revision.load(Ordering::SeqCst);
                         let total =
                             match params.pointer("/filter/where/kind").and_then(Value::as_str) {
                                 Some("ep") => 600,
@@ -4754,7 +4777,7 @@ mod tests {
                             .and_then(Value::as_str)
                         {
                             Some("review") => 7,
-                            Some("unmatched") => 10 + self.library_revision.load(Ordering::SeqCst),
+                            Some("unmatched") => 10 + library,
                             _ => total,
                         };
                         let mut items = albums(offset, limit.min(total.saturating_sub(offset)));
@@ -4762,6 +4785,12 @@ mod tests {
                             for (i, item) in items.iter_mut().enumerate() {
                                 let original = (offset + i as u64 + ROWS - 300) % ROWS;
                                 *item = albums(original, 1).remove(0);
+                            }
+                        }
+                        if self.stamped.load(Ordering::SeqCst) {
+                            let library = library.max(rev);
+                            for (index, item) in (offset..).zip(&mut items) {
+                                item.title = Some(format!("{index} of {library}"));
                             }
                         }
                         let year = self.album_year.load(Ordering::SeqCst);
@@ -4775,7 +4804,7 @@ mod tests {
                             total,
                             offset,
                             catalog_revision: rev,
-                            library_revision: self.library_revision.load(Ordering::SeqCst).max(rev),
+                            library_revision: library.max(rev),
                             sections,
                         })
                     }
@@ -4828,6 +4857,24 @@ mod tests {
             })
         }
 
+        /// The offsets of the pages held, as they came: two asked for at once
+        /// may come either way round.
+        fn held(&self) -> Vec<u64> {
+            let held = lock(&self.held);
+            let offset = |(params, ..): &Held| params.pointer("/offset").and_then(Value::as_u64);
+            held.iter().flatten().filter_map(offset).collect()
+        }
+
+        /// Sends the `at`th answer held, however long ago it was made.
+        fn let_go(&self, at: usize) {
+            let (_, answers, frame) = lock(&self.held)
+                .as_mut()
+                .map(|held| held.remove(at))
+                .unwrap_or_else(|| unreachable!("nothing is held"));
+            let _ = answers.blocking_send(frame);
+            self.unanswered.fetch_sub(1, Ordering::SeqCst);
+        }
+
         fn asked_opens(&self, method: &str) -> usize {
             self.opens
                 .lock()
@@ -4849,6 +4896,12 @@ mod tests {
 
     use gpui::{AppContext as _, VisualContext as _};
     use std::sync::atomic::Ordering;
+
+    fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// A wall in a window, reading through `net`, alongside its `Link` entity.
     fn wall_with_link(
@@ -4933,6 +4986,364 @@ mod tests {
             .values()
             .filter(|page| matches!(page, Page::Ready { .. }))
             .count()
+    }
+
+    /// Runs the window until `done`, with answers still on their way.
+    fn wait_for(
+        wall: &gpui::Entity<Wall>,
+        cx: &mut gpui::VisualTestContext,
+        what: &str,
+        mut done: impl FnMut(&mut Wall) -> bool,
+    ) {
+        let began = Instant::now();
+        loop {
+            cx.run_until_parked();
+            if wall.update(cx, |wall, _| done(wall)) {
+                return;
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "never {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A wall of rated albums, whose order may change with no word from the
+    /// catalog, read to the end at library revision 10.
+    fn live_wall(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<Wall>,
+        gpui::Entity<Link>,
+        Fake,
+        &mut gpui::VisualTestContext,
+    ) {
+        let fake = Fake::default();
+        fake.stamped.store(true, Ordering::SeqCst);
+        fake.library_revision.store(10, Ordering::SeqCst);
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        wall.update(cx, |wall, cx| {
+            wall.reset(WallKind::Albums, BY_TITLE, cx);
+            wall.rules = Rules::default().toggle(Rule::Stars(80), 0);
+            wall.open(cx);
+        });
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        // One read a second at most, on the test's clock and not on real time.
+        wall.update(cx, |wall, _| {
+            wall.last_replace = Some(Instant::now() + Duration::from_secs(3600));
+        });
+        (wall, link, fake, cx)
+    }
+
+    /// The library moves on, and the wall is told if `told`.
+    fn library_moves(
+        fake: &Fake,
+        link: &gpui::Entity<Link>,
+        told: bool,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
+        let library_revision = fake.library_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        if told {
+            link.update(cx, |_, cx| {
+                cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                    library_revision,
+                    catalog_revision: 1,
+                    changed: vec![LibraryChange::Ratings],
+                })));
+            });
+        }
+    }
+
+    fn drop_and_return(
+        wall: &gpui::Entity<Wall>,
+        link: &gpui::Entity<Link>,
+        fake: &Fake,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        link.update(cx, |link, cx| {
+            link.state = State::Away {
+                why: Why::Lost,
+                message: None,
+                data_dir: None,
+            };
+            cx.emit(LinkEvent::Away);
+        });
+        assert!(wall.read_with(cx, |wall, _| wall.is_stale()));
+        let again = Arc::new(Net::satellite(fake.client(), true));
+        link.update(cx, |link, cx| {
+            link.state = State::Connected(Arc::clone(&again));
+            cx.emit(LinkEvent::Connected(again));
+        });
+    }
+
+    /// Every row the wall can draw or open is of the list it shows, where it
+    /// is in that list.
+    fn assert_one_list(wall: &mut Wall) {
+        let library = wall.library_revision;
+        for index in 0..wall.total {
+            if let Some(row) = wall.row(index) {
+                assert_eq!(row.title.as_ref(), format!("{index} of {library}"));
+            }
+        }
+        assert!(wall.pages_in_flight <= PAGES_IN_FLIGHT);
+    }
+
+    /// Forgets all pages but the one of `index`, there, with every read held.
+    fn only_page_of(
+        index: usize,
+        wall: &gpui::Entity<Wall>,
+        fake: &Fake,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        *lock(&fake.held) = Some(Vec::new());
+        wall.update(cx, |wall, cx| {
+            wall.pages.retain(|page, _| *page == index / PAGE);
+            wall.jump(index);
+            cx.notify();
+        });
+    }
+
+    #[gpui::test]
+    fn far_pages_are_read_two_at_a_time_nearest_first(cx: &mut gpui::TestAppContext) {
+        let (wall, _link, fake, cx) = live_wall(cx);
+        only_page_of(520, &wall, &fake, cx);
+        for two in [400, 600, 300, 700, 200, 800, 100, 900, 0].windows(2) {
+            wait_for(&wall, cx, "asked for two pages", |_| fake.held().len() > 1);
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let mut held = fake.held();
+            let nearest = held.iter().position(|page| Some(page) == two.first());
+            held.sort_by_key(|page| page.abs_diff(500) * 2 + u64::from(*page > 500));
+            assert_eq!(held, two);
+            fake.let_go(nearest.unwrap_or(0));
+        }
+    }
+
+    #[gpui::test]
+    fn jump_is_read_while_a_far_page_is(cx: &mut gpui::TestAppContext) {
+        let (wall, _link, fake, cx) = live_wall(cx);
+        only_page_of(520, &wall, &fake, cx);
+        wait_for(&wall, cx, "asked for a page", |_| fake.held().len() == 2);
+        wall.update(cx, |wall, cx| {
+            wall.jump(950);
+            cx.notify();
+        });
+        wait_for(&wall, cx, "asked for the page on screen", |_| {
+            fake.held().len() == 3 && fake.held().last() == Some(&900)
+        });
+    }
+
+    #[gpui::test]
+    fn page_read_as_the_library_changes_is_not_shown(cx: &mut gpui::TestAppContext) {
+        let (wall, link, fake, cx) = live_wall(cx);
+        // The library moves before the wall hears of it, and a page is read.
+        library_moves(&fake, &link, false, cx);
+        only_page_of(520, &wall, &fake, cx);
+        wait_for(&wall, cx, "asked for a page", |_| !fake.held().is_empty());
+        let near = fake.held().first().copied().unwrap_or(0) as usize;
+        fake.let_go(0);
+        wait_for(&wall, cx, "heard of the change", |wall| {
+            wall.replacing.is_some()
+        });
+        wall.update(cx, |wall, _| {
+            assert!(wall.row(near).is_none(), "a row of another list");
+            assert_one_list(wall);
+        });
+    }
+
+    #[gpui::test]
+    fn late_answers_from_before_a_refresh_are_let_go(cx: &mut gpui::TestAppContext) {
+        let (wall, link, fake, cx) = live_wall(cx);
+        only_page_of(520, &wall, &fake, cx);
+        wait_for(&wall, cx, "asked for two pages", |_| fake.held().len() == 2);
+        library_moves(&fake, &link, true, cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        // The refresh is asked for after them, and answered before.
+        wait_for(&wall, cx, "asked again", |_| fake.held().len() == 3);
+        fake.let_go(2);
+        wait_for(&wall, cx, "refreshed", |wall| wall.library_revision == 11);
+        wait_for(&wall, cx, "asked for pages of the new list", |_| {
+            fake.held().len() == 4
+        });
+        // The late ones go first. Taken in at any time after, one would leave
+        // fewer reads counted than are on their way, for good.
+        fake.let_go(0);
+        fake.let_go(0);
+        for _ in 1..PAGES {
+            wait_for(&wall, cx, "counted what is on its way", |wall| {
+                wall.pages_in_flight > 0 && fake.held().len() == wall.pages_in_flight
+            });
+            wall.update(cx, |wall, _| assert_one_list(wall));
+            fake.let_go(0);
+        }
+        wait_for(&wall, cx, "read it all", |wall| read(wall) == PAGES);
+    }
+
+    #[gpui::test]
+    fn click_during_a_refresh_opens_what_is_drawn(cx: &mut gpui::TestAppContext) {
+        let (wall, link, fake, cx) = live_wall(cx);
+        let opened = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let heard = Rc::clone(&opened);
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&wall, move |_, event: &OpenAlbum, _| {
+                heard.borrow_mut().push(event.row.title.to_string());
+            })
+        });
+        // The page on screen is read at 11, in a wall still of 10.
+        library_moves(&fake, &link, false, cx);
+        only_page_of(520, &wall, &fake, cx);
+        wall.update(cx, |wall, cx| {
+            wall.pages.clear();
+            cx.notify();
+        });
+        wait_for(&wall, cx, "asked for the page on screen", |_| {
+            fake.held().contains(&500)
+        });
+        let at = fake.held().iter().position(|offset| *offset == 500);
+        fake.let_go(at.unwrap_or(0));
+        wait_for(&wall, cx, "began to refresh", |wall| {
+            wall.replacing.is_some()
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext| {
+            let art = wall.read_with(cx, |wall, _| wall.art_bounds(520));
+            cx.simulate_click(art.unwrap_or_default().center(), gpui::Modifiers::none());
+        };
+        click(cx);
+        assert!(opened.borrow().is_empty(), "{:?}", opened.borrow());
+
+        *lock(&fake.held) = None;
+        cx.executor().advance_clock(Duration::from_secs(2));
+        wait_for(&wall, cx, "refreshed", |wall| {
+            wall.library_revision == 11 && wall.row(520).is_some()
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        click(cx);
+        assert_eq!(*opened.borrow(), ["520 of 11"]);
+    }
+
+    #[gpui::test]
+    fn fling_reads_on_after_the_connection_drops(cx: &mut gpui::TestAppContext) {
+        let (wall, link, fake, cx) = live_wall(cx);
+        only_page_of(0, &wall, &fake, cx);
+        wall.update(cx, |wall, cx| {
+            let now = scroll_steady(wall, 0., 20_000., 772.);
+            wall.plan(772., 464, 2., now, cx);
+        });
+        let flung = wall.read_with(cx, |wall, _| wall.pages_in_flight);
+        assert!(flung > 1, "{flung}");
+        wait_for(&wall, cx, "asked", |_| fake.held().len() == flung);
+
+        library_moves(&fake, &link, false, cx);
+        drop_and_return(&wall, &link, &fake, cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        wait_for(&wall, cx, "asked again", |_| fake.held().len() > flung);
+        // What the old connection still had to say comes first.
+        for _ in 0..flung {
+            fake.let_go(0);
+        }
+        wall.update(cx, |wall, _| assert_one_list(wall));
+        while let Some(last) = fake.held().len().checked_sub(1) {
+            fake.let_go(last);
+        }
+        *lock(&fake.held) = None;
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        wall.update(cx, |wall, _| {
+            assert_eq!(wall.library_revision, 11);
+            assert_one_list(wall);
+        });
+    }
+
+    /// Scrolls, typed names, library changes, dropped connections and answers
+    /// let go in any order: no row is ever of another list than the wall's,
+    /// and in the end every page is read.
+    #[gpui::test]
+    fn rows_stay_of_one_list_whatever_the_order(cx: &mut gpui::TestAppContext) {
+        let (wall, link, fake, cx) = live_wall(cx);
+        only_page_of(520, &wall, &fake, cx);
+        let mut state = 0x9e37_79b9_u64;
+        let mut roll = |sides: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % sides
+        };
+        // Pages let go that were of the wall's list, and of another: enough of
+        // each, however the network's thread and this one take turns.
+        let (mut same, mut other) = (0, 0);
+        let began = Instant::now();
+        while same < 10 || other < 10 {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "never saw 10 of each: {same} and {other}"
+            );
+            let index = roll(ROWS) as usize;
+            match roll(100) {
+                0..8 => wall.update(cx, |wall, cx| {
+                    wall.jump(index);
+                    cx.notify();
+                }),
+                8..12 => wall.update(cx, |wall, cx| {
+                    let speed = if index.is_multiple_of(2) {
+                        47_000.
+                    } else {
+                        -4_000.
+                    };
+                    let now = scroll_steady(wall, wall.top, speed, 772.);
+                    wall.plan(772., 464, 2., now, cx);
+                }),
+                12..14 => {
+                    *lock(&fake.locate_index) = Some(index as u64);
+                    wall.update_in(cx, |wall, window, cx| {
+                        wall.typed = index.to_string();
+                        wall.ask(window, cx);
+                    });
+                }
+                14 => library_moves(&fake, &link, roll(2) == 0, cx),
+                15 => drop_and_return(&wall, &link, &fake, cx),
+                16..30 => cx.executor().advance_clock(Duration::from_secs(1)),
+                _ => {
+                    let held = fake.held().len() as u64;
+                    if held > 0 {
+                        let at = roll(held) as usize;
+                        let library = wall.read_with(cx, |wall, _| wall.library_revision);
+                        let of_wall = format!("of {library}\"");
+                        let page = lock(&fake.held)
+                            .as_ref()
+                            .and_then(|held| held.get(at).cloned());
+                        if let Some((params, _, frame)) = page
+                            && params.get("includeSections").is_none()
+                        {
+                            match frame.contains(&of_wall) {
+                                true => same += 1,
+                                false => other += 1,
+                            }
+                        }
+                        fake.let_go(at);
+                    }
+                }
+            }
+            // Time for an answer let go to come over the network's thread.
+            for _ in 0..20 {
+                cx.run_until_parked();
+                std::thread::yield_now();
+            }
+            wall.update(cx, |wall, _| assert_one_list(wall));
+        }
+        while !fake.held().is_empty() {
+            fake.let_go(0);
+        }
+        *lock(&fake.held) = None;
+        library_moves(&fake, &link, true, cx);
+        cx.executor().advance_clock(RETRY_MOST);
+        let library = fake.library_revision.load(Ordering::SeqCst);
+        wait_for(&wall, cx, "read it all", |wall| {
+            read(wall) == PAGES && wall.library_revision == library
+        });
+        wall.update(cx, |wall, _| assert_one_list(wall));
     }
 
     #[gpui::test]
@@ -5478,8 +5889,16 @@ mod tests {
         .expect("answer original request");
         until(&wall, &fake, cx, |wall| wall.covers.image(good).is_some());
 
-        // After eviction the same cover decodes from the compressed cache on resume.
+        // The loader may be late, and sees only the latest list. One without the cover,
+        // which this request comes from, has to reach it before the cover is let go:
+        // the wall itself lets go of none until frames after it last wanted it.
         draw(&wall, &fake, 1, cx);
+        wall.update(cx, |wall, cx| wall.resume(cx));
+        until(&wall, &fake, cx, |wall| {
+            missing(wall) && requests.load(Ordering::SeqCst) == 3
+        });
+
+        // After eviction the same cover decodes from the compressed cache on resume.
         wall.update(cx, |wall, cx| {
             wall.covers.drain(None, cx);
             wall.resume(cx);
@@ -5487,13 +5906,13 @@ mod tests {
         until(&wall, &fake, cx, |wall| {
             wall.covers.image(good).is_some()
                 && missing(wall)
-                && requests.load(Ordering::SeqCst) == 3
+                && requests.load(Ordering::SeqCst) == 4
         });
         assert!(held.try_recv().is_err());
 
         wall.update(cx, |wall, cx| wall.start(Arc::new(session()), cx));
         until(&wall, &fake, cx, |wall| {
-            missing(wall) && requests.load(Ordering::SeqCst) == 4
+            missing(wall) && requests.load(Ordering::SeqCst) == 5
         });
     }
 
@@ -6152,7 +6571,9 @@ mod tests {
             let top = w.top;
             w.reach(w.viewport).unwrap_or_else(|| unreachable!());
             assert_eq!(w.top, top);
-            w.replace(PAGE_RETRIES, cx);
+            // As a change heard does: `replace` alone leaves nothing to wait for.
+            w.schedule_replace(cx);
+            assert!(w.replacing.is_some());
         });
         until(&wall, &fake, cx, |w| w.replacing.is_none());
         let calls = fake

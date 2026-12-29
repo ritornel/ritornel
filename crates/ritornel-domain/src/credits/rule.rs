@@ -10,9 +10,14 @@ use super::{Basis, Key};
 const WRITER: &str = "writer";
 
 /// The classes of work on the music itself. Only these are filled from
-/// editions that do not match the album, and added to by evidence of recordings.
-/// Every other class, known here or not, is about one edition.
+/// editions that do not match the album, and added to by evidence of recordings,
+/// whatever the editions are. Every other class, known here or not, is about one
+/// edition.
 pub(super) const STUDIO: [&str; 5] = ["producer", WRITER, "player", "recording", "mixing"];
+
+/// The classes about one edition that others stand in for, in the same way, when
+/// there are editions and none of them matches the album.
+pub(super) const PACKAGE: [&str; 3] = ["mastering", "artwork", "business"];
 
 /// The listener's tracks that somebody is credited on, by place, or `None`
 /// for the whole album. No tracks is not the whole album.
@@ -103,7 +108,8 @@ pub(super) fn class_credits(
         narrow_bands(&mut voted, &recorded, album);
     }
     let mut people = decided(voted, Basis::Compatible);
-    if !STUDIO.contains(&class) {
+    let is_unmatched = !editions.is_empty() && !editions.iter().any(|of| of.compatible);
+    if !STUDIO.contains(&class) && !(is_unmatched && PACKAGE.contains(&class)) {
         return people;
     }
     // Writers of the recordings go before those of editions with other tracks.

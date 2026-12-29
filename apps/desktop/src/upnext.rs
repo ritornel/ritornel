@@ -53,6 +53,9 @@ pub(crate) const FLY_IN_MS: f32 = 260.;
 pub(crate) const FLY_OUT_MS: f32 = theme::motion::EXIT_MS;
 /// The card's corners.
 const RADIUS: f32 = theme::radius::SHEET;
+/// A row's height, and how many rows out of sight on either side are built.
+const ROW: f32 = 50.;
+const AROUND: usize = 2;
 /// How long a song just added shows in the accent (`arrived`).
 const ARRIVED_MS: f32 = 1400.;
 /// Covers kept beyond what the queue currently shows before pruning.
@@ -162,7 +165,27 @@ fn place_of(at: Target, entries: &[QueueEntry]) -> QueuePlace {
 #[derive(Default)]
 struct Drawn {
     now: Cell<Option<Bounds<Pixels>>>,
-    rows: RefCell<Vec<Bounds<Pixels>>>,
+    /// All the rows, built or not, and how far they were scrolled.
+    rows: Cell<(Bounds<Pixels>, Pixels)>,
+    /// The row last brought into view because the keys are in it.
+    focused: Cell<Option<usize>>,
+}
+
+impl Drawn {
+    /// Where the row at `index` is, built or not: put on whole pixels and
+    /// then scrolled, in that order, as it is when drawn.
+    fn row(&self, index: usize, window: &Window) -> Bounds<Pixels> {
+        let (mut row, scrolled) = self.rows.get();
+        row.size.height = window.pixel_snap(px(ROW));
+        let top = row.top() - scrolled + row.size.height * index as f32;
+        row.origin.y = window.pixel_snap(top) + scrolled;
+        row
+    }
+
+    /// The first of `count` rows that has `at` in it.
+    fn row_at(&self, at: Point<Pixels>, count: usize, window: &Window) -> Option<usize> {
+        (0..count).find(|index| self.row(*index, window).contains(&at))
+    }
 }
 
 pub(crate) struct UpNextCard {
@@ -345,7 +368,7 @@ impl UpNextCard {
     }
 
     /// Where the pointer, carrying something, would put it.
-    fn aim(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+    fn aim(&mut self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let entries = self
             .player
             .read(cx)
@@ -364,12 +387,10 @@ impl UpNextCard {
                 }
             })
         } else if self.scroll.bounds().contains(&at) {
-            let rows = drawn.rows.borrow();
-            let mut shown = rows.iter().take(entries).enumerate();
-            let over = shown.find(|(_, row)| row.contains(&at));
-            Some(over.map_or(Target::End, |(index, row)| Target::Row {
+            let over = drawn.row_at(at, entries, window);
+            Some(over.map_or(Target::End, |index| Target::Row {
                 index,
-                after: at.y > row.center().y,
+                after: at.y > drawn.row(index, window).center().y,
             }))
         } else {
             None
@@ -503,7 +524,6 @@ impl UpNextCard {
         };
         let menu_key = format!("entry:{id}");
         let menu = crate::menu::mark(&menu_key, window, cx);
-        let drawn = Rc::clone(&self.drawn);
         let recording = track.recording_id;
         let said = track.rating;
         let loved = track.loved;
@@ -548,6 +568,7 @@ impl UpNextCard {
         let show_stars = hovered && (can_rate || shown_stars > 0);
         div()
             .id(("entry", index))
+            .debug_selector(|| format!("entry-{index}"))
             .group(group.clone())
             .on_hover(cx.listener(move |card, over: &bool, _, cx| {
                 let now = if *over {
@@ -563,7 +584,7 @@ impl UpNextCard {
                 }
             }))
             .relative()
-            .h(px(50.))
+            .h(px(ROW))
             .mx(px(-8.))
             .pl(px(8.))
             .pr(px(4.))
@@ -602,22 +623,6 @@ impl UpNextCard {
                     );
                     crate::menu::popup(menu_key.clone(), entries, event.position, window, cx);
                 }),
-            )
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        let mut rows = drawn.rows.borrow_mut();
-                        if rows.len() <= index {
-                            rows.resize(index + 1, bounds);
-                        }
-                        if let Some(row) = rows.get_mut(index) {
-                            *row = bounds;
-                        }
-                    },
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .size_full(),
             )
             // A song just added comes up in the accent, and fades into place.
             .when(arrived > 0., |row| {
@@ -759,7 +764,7 @@ impl Render for UpNextCard {
         if carrying {
             // The list may have moved under a pointer that kept still.
             cx.on_next_frame(window, |card, window, cx| {
-                card.aim(window.mouse_position(), cx);
+                card.aim(window.mouse_position(), window, cx);
             });
         } else {
             self.target = None;
@@ -848,9 +853,54 @@ impl Render for UpNextCard {
                         "Next"
                     }),
             );
-            self.drawn.rows.borrow_mut().truncate(entries.len());
-            let mut list = div().flex().flex_col();
+            // Only the rows in sight, and what the keys can reach from where
+            // they are, are built; the rest is empty space as tall. A screen
+            // reader reads what is built, so for one every row is.
+            let tall = window.pixel_snap(px(ROW));
+            let room = window.viewport_size().height - px(TOP + BOTTOM);
+            let last_top = (tall * entries.len() as f32 - room).max(px(0.));
+            let top = (-self.scroll.offset().y).clamp(px(0.), last_top);
+            let near = ((top / tall) as usize).saturating_sub(AROUND)
+                ..((top + room) / tall).ceil() as usize + AROUND;
+            let ends = [0, entries.len() - 1];
+            let focused = self
+                .revealed
+                .borrow()
+                .as_ref()
+                .and(self.drawn.focused.get());
+            let every = window.is_a11y_active();
+            let built = |index: usize| {
+                every
+                    || near.contains(&index)
+                    || ends.contains(&index)
+                    || focused.is_some_and(|at| at.abs_diff(index) <= 1)
+            };
+            // A row that goes is not told that the pointer has left it.
+            self.hovered = self.hovered.filter(|at| built(*at));
+            self.star = self.star.filter(|(at, _)| built(*at));
+            let drawn = Rc::clone(&self.drawn);
+            let mut list = div().relative().flex().flex_col().child(
+                canvas(
+                    move |bounds, window, _| {
+                        let scrolled = window.pixel_snap(window.element_offset().y);
+                        drawn.rows.set((bounds, scrolled));
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .mx(px(-8.)),
+            );
+            let mut skipped = 0;
             for (index, entry) in entries.iter().enumerate() {
+                if !built(index) {
+                    skipped += 1;
+                    continue;
+                }
+                if skipped > 0 {
+                    list = list.child(div().h(tall * skipped as f32));
+                    skipped = 0;
+                }
                 let shown = if self.fresh.contains(&Id::from(entry.entry_id)) {
                     arrived
                 } else {
@@ -947,9 +997,11 @@ impl Render for UpNextCard {
                     .border(px(ring))
                     .border_color(ring_color),
             )
-            .on_drag_move(cx.listener(|card, event: &DragMoveEvent<Carried>, _, cx| {
-                card.aim(event.event.position, cx);
-            }))
+            .on_drag_move(
+                cx.listener(|card, event: &DragMoveEvent<Carried>, window, cx| {
+                    card.aim(event.event.position, window, cx);
+                }),
+            )
             .on_drop(cx.listener(|card, carried: &Carried, _, cx| card.dropped(carried, cx)))
             // What is behind the card, blurred, under its fill (`frost.rs`).
             .child(
@@ -996,7 +1048,11 @@ impl Render for UpNextCard {
                         body,
                         {
                             let scroll = self.scroll.clone();
+                            let drawn = Rc::clone(&self.drawn);
+                            let count = entries.len();
                             move |viewport, target, window, _| {
+                                let row = drawn.row_at(target.center(), count, window);
+                                drawn.focused.set(row);
                                 let delta = ritornel_ui::reveal_delta(viewport, target, 0., 8.);
                                 if delta != 0. {
                                     let offset = scroll.offset();
@@ -1126,7 +1182,7 @@ mod tests {
         QueueEntry {
             entry_id: (Id::from_bytes([id; 16])).into(),
             track: TrackSummary {
-                track_id: (Id::from_bytes([id + 100; 16])).into(),
+                track_id: (Id::from_bytes([id.wrapping_add(100); 16])).into(),
                 recording_id: None,
                 release_id: None,
                 title: None,
@@ -1158,7 +1214,10 @@ mod tests {
         assert_eq!(place_of(Target::End, &[]), QueuePlace::Next);
     }
 
-    /// The card over 40 songs, of which the first few are in sight.
+    /// The songs the card lists at most.
+    const SONGS: u8 = 150;
+
+    /// The card over them, of which the first few are in sight.
     fn long_card(
         cx: &mut gpui::TestAppContext,
     ) -> (
@@ -1174,17 +1233,17 @@ mod tests {
             player.state = serde_json::from_value(serde_json::json!({
                 "revision": 1, "status": "paused", "positionMs": 0, "durationMs": 120_000,
                 "volume": 1.0, "muted": false, "shuffle": false, "repeat": "off",
-                "queueRevision": 1, "queueLength": 41,
-                "entryId": ritornel_contract::QueueEntryId::from(Id::from_bytes([100; 16])),
-                "track": entry(100).track,
+                "queueRevision": 1, "queueLength": SONGS + 1,
+                "entryId": ritornel_contract::QueueEntryId::from(Id::from_bytes([200; 16])),
+                "track": entry(200).track,
                 "output": {"name": "null", "mode": "shared", "sampleRateHz": 44100, "channels": 2}
             }))
             .ok();
             player.up_next = Some(crate::player::UpNext {
                 revision: 4,
                 ratings_revision: 1,
-                total: 40,
-                entries: (1..=40).map(entry).collect(),
+                total: SONGS.into(),
+                entries: (1..=SONGS).map(entry).collect(),
             });
         });
         let shown = player.clone();
@@ -1194,23 +1253,75 @@ mod tests {
         (player, card, cx)
     }
 
-    fn scroll_to_end(card: &Entity<UpNextCard>, cx: &mut gpui::VisualTestContext) {
+    /// Draws what is shown next, and what drawing that asked for.
+    fn settle(cx: &mut gpui::VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+
+    /// Scrolls to `share` of the way down.
+    fn scroll_to(card: &Entity<UpNextCard>, share: f32, cx: &mut gpui::VisualTestContext) {
         card.update(cx, |card, cx| {
-            let end = -card.scroll.max_offset().y;
-            card.scroll.set_offset(gpui::point(px(0.), end));
+            let y = -card.scroll.max_offset().y * share;
+            card.scroll.set_offset(gpui::point(px(0.), y));
             cx.notify();
         });
         cx.run_until_parked();
     }
 
+    /// Where a row is, built or not.
+    fn place(card: &Entity<UpNextCard>, index: usize, cx: &gpui::VisualTestContext) -> Pixels {
+        let (rows, _) = card.read_with(cx, |card, _| card.drawn.rows.get());
+        rows.top() + rows.size.height * index as f32 / f32::from(SONGS)
+    }
+
     /// Where a row is drawn, which must be in sight.
     fn row(card: &Entity<UpNextCard>, index: usize, cx: &gpui::VisualTestContext) -> Point<Pixels> {
+        let y = place(card, index, cx) + px(ROW / 2.);
         card.read_with(cx, |card, _| {
-            let rows = card.drawn.rows.borrow();
-            let at = rows.get(index).map(Bounds::center).unwrap_or_default();
+            let at = gpui::point(card.scroll.bounds().center().x, y);
             assert!(card.scroll.bounds().contains(&at), "row {index} is hidden");
             at
         })
+    }
+
+    /// The rows built, and where each is.
+    fn built(cx: &mut gpui::VisualTestContext) -> Vec<(usize, Bounds<Pixels>)> {
+        (0..SONGS.into())
+            .filter_map(|index| {
+                let name: &'static str = Box::leak(format!("entry-{index}").into_boxed_str());
+                cx.debug_bounds(name).map(|bounds| (index, bounds))
+            })
+            .collect()
+    }
+
+    /// The row the keys are in.
+    fn focused(card: &Entity<UpNextCard>, cx: &gpui::VisualTestContext) -> Option<usize> {
+        card.read_with(cx, |card, _| {
+            let held = card.revealed.borrow();
+            held.as_ref().and(card.drawn.focused.get())
+        })
+    }
+
+    /// Presses Tab, or Shift-Tab, until the keys are in another row.
+    fn step(
+        card: &Entity<UpNextCard>,
+        back: bool,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Option<usize> {
+        let from = focused(card, cx);
+        for _ in 0..10 {
+            cx.update(|window, cx| match back {
+                true => window.focus_prev(cx),
+                false => window.focus_next(cx),
+            });
+            settle(cx);
+            if focused(card, cx) != from {
+                break;
+            }
+        }
+        focused(card, cx)
     }
 
     /// Picks up what is at `from` and carries it to `to`.
@@ -1233,13 +1344,13 @@ mod tests {
     #[gpui::test]
     fn scrolled_list_takes_a_drop_down_to_its_end(cx: &mut gpui::TestAppContext) {
         let (player, card, cx) = long_card(cx);
-        scroll_to_end(&card, cx);
-        let below_last = row(&card, 39, cx) + gpui::point(px(0.), px(8.));
-        carry_to(row(&card, 34, cx), below_last, cx);
+        scroll_to(&card, 1., cx);
+        let below_last = row(&card, 149, cx) + gpui::point(px(0.), px(8.));
+        carry_to(row(&card, 144, cx), below_last, cx);
         cx.simulate_mouse_up(below_last, MouseButton::Left, gpui::Modifiers::none());
         assert_eq!(
             order(&player, cx).last().map(|last| last.entry_id),
-            Some(entry(35).entry_id)
+            Some(entry(145).entry_id)
         );
     }
 
@@ -1248,20 +1359,229 @@ mod tests {
         let (player, card, cx) = long_card(cx);
         let at = row(&card, 4, cx);
         carry_to(row(&card, 1, cx), at, cx);
-        scroll_to_end(&card, cx);
-        cx.update(|window, cx| window.simulate_next_frame(cx));
-        cx.run_until_parked();
+        scroll_to(&card, 1., cx);
+        settle(cx);
         // The line shows where it goes before it is let go.
         let shown = card.read_with(cx, |card, _| card.target);
+        let under = built(cx).into_iter().find(|(_, row)| row.contains(&at));
+        let there = under.map(|(index, row)| Target::Row {
+            index,
+            after: at.y > row.center().y,
+        });
         assert!(
-            matches!(shown, Some(Target::Row { index: 31.., .. })),
-            "{shown:?}"
+            there.is_some() && shown == there,
+            "{shown:?}, not {there:?}"
         );
         cx.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::none());
         let moved = order(&player, cx)
             .iter()
             .position(|one| one.entry_id == entry(2).entry_id);
-        assert!(moved.is_some_and(|index| index > 30), "{moved:?}");
+        // It was above, so the rows down to where it goes have moved up one.
+        let landed = there.map(|to| match to {
+            Target::Row { index, after } => index - usize::from(!after),
+            Target::End => usize::from(SONGS) - 1,
+        });
+        assert_eq!(moved, landed);
+    }
+
+    #[gpui::test]
+    fn drop_goes_before_or_after_the_middle_of_a_row(cx: &mut gpui::TestAppContext) {
+        let (_, card, cx) = long_card(cx);
+        for scale in [1., 1.25, 1.5, 2.] {
+            cx.simulate_scale_factor_change(scale);
+            let pixel = px(1. / scale);
+            // Down pixel by pixel, for every fraction the list's top can have.
+            for down in (0..12).chain(4_000..4_008) {
+                card.update(cx, |card, cx| {
+                    let y = -pixel * down as f32;
+                    card.scroll.set_offset(gpui::point(px(0.), y));
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let sight = card.read_with(cx, |card, _| card.scroll.bounds());
+                let rows = built(cx);
+                for (_, row) in &rows {
+                    let middle = row.center().y;
+                    let edges = [row.top(), row.bottom() - pixel];
+                    let about = [middle - pixel, middle, middle + pixel];
+                    for y in edges.into_iter().chain(about) {
+                        let at = gpui::point(row.center().x, y);
+                        if !sight.contains(&at) {
+                            continue;
+                        }
+                        // By the rows as they are drawn.
+                        let under = rows.iter().find(|(_, row)| row.contains(&at));
+                        let there = under.map(|(index, row)| Target::Row {
+                            index: *index,
+                            after: y > row.center().y,
+                        });
+                        let target = cx.update(|window, cx| {
+                            card.update(cx, |card, cx| {
+                                card.aim(at, window, cx);
+                                card.target
+                            })
+                        });
+                        assert!(there.is_some(), "no row at {y}");
+                        assert_eq!(target, there, "scale {scale}, {down} down, at {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn rows_out_of_sight_leave_their_space(cx: &mut gpui::TestAppContext) {
+        let (_, card, cx) = long_card(cx);
+        for scale in [1., 1.25, 1.5, 2.] {
+            cx.simulate_scale_factor_change(scale);
+            let tall = cx.update(|window, _| window.pixel_snap(px(ROW)));
+            for share in [0., 0.37, 1.] {
+                scroll_to(&card, share, cx);
+                settle(cx);
+                let sight = card.read_with(cx, |card, _| card.scroll.bounds());
+                let shown = built(cx);
+                assert!(shown.len() < 30, "{} rows built", shown.len());
+                for index in 0..usize::from(SONGS) {
+                    let top = place(&card, index, cx);
+                    let drawn = shown.iter().find(|(at, _)| *at == index);
+                    let hidden = top + tall <= sight.top() || top >= sight.bottom();
+                    assert!(
+                        drawn.is_some() || hidden,
+                        "{scale}, {share}: no row {index}"
+                    );
+                    if let Some((_, row)) = drawn {
+                        let off = f32::from(row.top() - top).abs();
+                        assert!(off < 0.01, "{scale}, {share}: row {index} is {off} off");
+                        assert_eq!(row.size.height, tall);
+                    }
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn keys_reach_every_row_in_order(cx: &mut gpui::TestAppContext) {
+        let (_, card, cx) = long_card(cx);
+        let songs = usize::from(SONGS);
+        for index in 0..songs {
+            assert_eq!(step(&card, false, cx), Some(index));
+            row(&card, index, cx);
+        }
+        // Past the last row the keys leave the list, and come back to it.
+        assert_eq!(step(&card, false, cx), None);
+        for index in (0..songs).rev() {
+            assert_eq!(step(&card, true, cx), Some(index));
+            row(&card, index, cx);
+        }
+    }
+
+    #[gpui::test]
+    fn keys_go_on_from_a_row_scrolled_away(cx: &mut gpui::TestAppContext) {
+        let (_, card, cx) = long_card(cx);
+        for index in 0..=5 {
+            assert_eq!(step(&card, false, cx), Some(index));
+        }
+        for (back, next) in [(false, 6), (true, 5)] {
+            scroll_to(&card, 1., cx);
+            settle(cx);
+            assert_eq!(step(&card, back, cx), Some(next));
+            row(&card, next, cx);
+        }
+    }
+
+    #[gpui::test]
+    fn list_cut_short_shows_what_is_left_at_once(cx: &mut gpui::TestAppContext) {
+        let (player, card, cx) = long_card(cx);
+        scroll_to(&card, 1., cx);
+        player.update(cx, |player, cx| {
+            if let Some(up_next) = &mut player.up_next {
+                up_next.entries.truncate(6);
+                up_next.total = 6;
+            }
+            cx.notify();
+        });
+        // In the one frame that draws it: a second would hide a gap in the first.
+        cx.run_until_parked();
+        let shown: Vec<usize> = built(cx).into_iter().map(|(index, _)| index).collect();
+        assert_eq!(shown, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[gpui::test]
+    fn star_pointed_at_in_a_row_that_went_is_let_go(cx: &mut gpui::TestAppContext) {
+        let _runtime = crate::net::rt().enter();
+        let (player, card, cx) = long_card(cx);
+        let (send, _calls) = tokio::sync::mpsc::channel(8);
+        let (_answers, receive) = tokio::sync::mpsc::channel(8);
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let net = Arc::new(crate::net::Net::satellite(client, true));
+        let link = card.read_with(cx, |card, _| card.link.clone());
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(net)));
+        let songs = (1..=SONGS).map(|id| {
+            let mut song = entry(id);
+            song.track.recording_id = Some(Id::from_bytes([id; 16]).into());
+            song.track.rating = Some(40);
+            song
+        });
+        player.update(cx, |player, cx| {
+            player.up_next = Some(crate::player::UpNext {
+                revision: 5,
+                ratings_revision: 1,
+                total: SONGS.into(),
+                entries: songs.collect(),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(player.read_with(cx, |player, _| player.can_rate()));
+
+        // A row whose middle is where the space under the last one comes, and
+        // along it to its fourth star.
+        let none = gpui::Modifiers::none();
+        let sight = card.read_with(cx, |card, _| card.scroll.bounds());
+        let y = sight.bottom() - px(6.);
+        let below = built(cx).into_iter().map(|(_, row)| row.center().y - y);
+        let down = below
+            .filter(|down| *down >= px(0.))
+            .fold(px(ROW), Pixels::min);
+        let lined_up = |cx: &mut gpui::VisualTestContext| {
+            card.update(cx, |card, cx| {
+                card.scroll.set_offset(gpui::point(px(0.), -down));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        lined_up(cx);
+        let star = |cx: &gpui::VisualTestContext| card.read_with(cx, |card, _| card.star);
+        let mut at = gpui::point(sight.left() + px(20.), y);
+        while star(cx).is_none_or(|(_, star)| star != 4) && at.x < sight.right() {
+            at.x += px(2.);
+            cx.simulate_mouse_move(at, None, none);
+            cx.run_until_parked();
+        }
+        assert!(matches!(star(cx), Some((_, 4))), "{:?}", star(cx));
+        scroll_to(&card, 1., cx);
+        cx.simulate_mouse_move(gpui::point(px(5.), px(5.)), None, none);
+        lined_up(cx);
+        cx.simulate_mouse_move(gpui::point(sight.left() + px(80.), y), None, none);
+        cx.run_until_parked();
+        let (hovered, star) = card.read_with(cx, |card, _| (card.hovered, card.star));
+        assert!(hovered.is_some(), "the pointer is back on the row");
+        assert_eq!(star, None);
+    }
+
+    #[gpui::test]
+    fn row_scrolled_from_under_the_pointer_is_let_go(cx: &mut gpui::TestAppContext) {
+        let (_, card, cx) = long_card(cx);
+        let none = gpui::Modifiers::none();
+        // Where the space under the last row comes, so no other row takes over.
+        let sight = card.read_with(cx, |card, _| card.scroll.bounds());
+        let at = gpui::point(sight.center().x, sight.bottom() - px(6.));
+        cx.simulate_mouse_move(at, None, none);
+        assert!(card.read_with(cx, |card, _| card.hovered.is_some()));
+        scroll_to(&card, 1., cx);
+        cx.simulate_mouse_move(gpui::point(px(5.), px(5.)), None, none);
+        scroll_to(&card, 0., cx);
+        assert_eq!(card.read_with(cx, |card, _| card.hovered), None);
     }
 
     #[gpui::test]
