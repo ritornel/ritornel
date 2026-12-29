@@ -70,6 +70,8 @@ async fn album_in_focus_goes_before_one_without_a_cover() {
 async fn failed_album_without_a_cover_holds_up_no_other() {
     let mut rig = five();
     identifying::plan(&rig.core, &policy("")).unwrap();
+    // Nothing runs yet that `pass_time` could wait for.
+    tokio::time::pause();
     for n in [1, 4] {
         let release = rig.page(n).release_id;
         let left = |library: &LibraryStore| identifying::left(&rig.core, library).unwrap();
@@ -77,9 +79,10 @@ async fn failed_album_without_a_cover_holds_up_no_other() {
         let need = left.flatten().unwrap().remove(&release.into()).unwrap();
         let attempts = &rig.core.reconciler().attempts;
         attempts.failed(&rig.core, &need, "bad".to_owned()).await;
-        rig.pass_time(Duration::from_secs(60)).await;
+        tokio::time::advance(Duration::from_secs(60)).await;
     }
-    rig.pass_time(Duration::from_secs(3_601)).await;
+    tokio::time::advance(RETRY_AFTER).await;
+    tokio::time::resume();
     rig.identifies([5, 2, 3, 1, 4]).await;
 }
 
