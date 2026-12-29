@@ -290,21 +290,24 @@ pub(crate) fn only(found: Option<&Vec<i64>>) -> Option<i64> {
     }
 }
 
-/// An artist's records with files or that a play was heard from, as each
-/// version's title's key and the record.
+/// The records of an artist not merged into another, and of those merged into
+/// them, with files or that a play was heard from, as each version's title's
+/// key and the record.
 pub(crate) fn records_of(
     connection: &Connection,
     artist: i64,
 ) -> Result<Vec<(String, i64)>, Error> {
     let mut statement = connection.prepare_cached(&format!(
-        "SELECT DISTINCT r.release_group_id, r.display_title FROM release r
-         JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-         LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
-         WHERE coalesce(sca.successor_id, acn.artist_id) = ?1
-           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
-           AND r.display_title IS NOT NULL
-           AND ({REACHED_RELEASE_SQL} OR r.release_group_id IN (
-                  SELECT release_group_id FROM heard_album WHERE release_group_id IS NOT NULL))"
+        "SELECT DISTINCT r.release_group_id, r.display_title
+         FROM release r INDEXED BY release_display_artist_credit
+         WHERE r.display_artist_credit_id IN (
+             SELECT artist_credit_id FROM artist_credit_name INDEXED BY artist_credit_name_artist
+             WHERE artist_id IN (
+               SELECT ?1 UNION ALL SELECT entity_id
+               FROM entity_successor INDEXED BY entity_successor_successor WHERE successor_id = ?1))
+           AND r.id NOT IN (SELECT entity_id FROM entity_successor) AND r.display_title IS NOT NULL
+           AND ({REACHED_RELEASE_SQL}
+                OR r.release_group_id IN (SELECT release_group_id FROM heard_album))"
     ))?;
     let records = statement
         .query_map([artist], |row| {

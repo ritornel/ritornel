@@ -24,6 +24,7 @@ unicode-normalization = "=0.1.25"
 
 [dev-dependencies]
 workspace-hack.workspace = true
+rusqlite = { version = "=0.42.0", default-features = false, features = ["trace"] }
 tempfile = "3.27.0"
 
 [features]
