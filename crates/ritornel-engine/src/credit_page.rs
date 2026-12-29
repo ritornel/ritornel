@@ -192,18 +192,18 @@ impl Counted {
         let mut from = BTreeSet::new();
         for of in all {
             let said = &of.details;
-            let labels = &mut details.labels;
-            let mut gives = labels.is_empty() && !said.labels.is_empty();
-            if gives {
-                *labels = labels_of(&said.labels);
+            let mut gives = false;
+            if details.labels.is_empty() {
+                details.labels = labels_of(&said.labels);
+                gives = !details.labels.is_empty();
             }
             for (known, said) in [
                 (&mut details.genres, &said.genres),
                 (&mut details.styles, &said.styles),
             ] {
-                if known.is_empty() && !said.is_empty() {
+                if known.is_empty() {
                     *known = each_once(said);
-                    gives = true;
+                    gives |= !known.is_empty();
                 }
             }
             if gives {
@@ -217,7 +217,7 @@ impl Counted {
     /// For an album without editions the release that it is matched to stands alone.
     pub fn merged(&self, titles: &[&str], verified: &[Verified]) -> Merged {
         let recordings = self.release.as_ref().map(release);
-        let editions = self.printed();
+        let editions = self.printed(titles);
         Merged {
             credits: merge(titles, &editions, recordings.as_ref(), verified),
             editions,
@@ -227,8 +227,9 @@ impl Counted {
 
     /// The editions, as evidence of what was printed. Work on one pressing is from the
     /// release that the album is matched to and the edition that this links to, where
-    /// either names any. The others are other pressings, and only count without those.
-    fn printed(&self) -> Vec<Release> {
+    /// either names any, whatever their tracks. The others are other pressings, and only
+    /// count without those, where they have the tracks of the album.
+    fn printed(&self, titles: &[&str]) -> Vec<Release> {
         let is_pressing = |of: &ritornel_domain::credits::Credit| of.class == class::PRESSING;
         let mut editions: Vec<Release> = self.editions.iter().map(release).collect();
         let matched = self.release.as_ref().map(release).map(|mut of| {
@@ -238,9 +239,11 @@ impl Counted {
         });
         let matched = matched.filter(|of| !of.credits.is_empty());
         let linked = self.linked.and_then(|at| editions.get(at));
-        if matched.is_some() || linked.is_some_and(|of| of.credits.iter().any(is_pressing)) {
-            let others = editions.iter_mut().enumerate();
-            for (_, of) in others.filter(|(at, _)| Some(*at) != self.linked) {
+        let is_known =
+            matched.is_some() || linked.is_some_and(|of| of.credits.iter().any(is_pressing));
+        let others = editions.iter_mut().enumerate();
+        for (_, of) in others.filter(|(at, _)| Some(*at) != self.linked) {
+            if is_known || !is_compatible(titles, of) {
                 of.credits.retain(|of| !is_pressing(of));
             }
         }
@@ -270,16 +273,15 @@ impl Merged {
         may_have: impl Fn(&StoredLinks) -> bool,
     ) -> Result<(Signals, PersonPortraits), crate::Error> {
         let everybody = self.credits.values().flatten().filter(|of| !of.placeholder);
-        let everybody: BTreeSet<&Vec<Key>> = everybody.map(|of| &of.keys).collect();
-        let ids = everybody.iter().map(|keys| ids_in(keys).collect());
-        let known = at.signals(release, &ids.collect::<Vec<_>>())?;
-        let shown = everybody
-            .iter()
-            .filter_map(|keys| person_of(keys))
+        let everybody: BTreeMap<&Vec<Key>, Option<PersonId>> = everybody
+            .map(|of| (&of.keys, person_of(&of.keys)))
             .collect();
-        let portraits = at.portraits(&shown, may_have)?;
-        let signals = everybody.into_iter().zip(known).map(|(keys, known)| {
-            let has_portrait = person_of(keys).is_some_and(|of| portraits.shown.contains_key(&of));
+        let ids = everybody.keys().map(|keys| ids_in(keys).collect());
+        let known = at.signals(release, &ids.collect::<Vec<_>>())?;
+        let portraits = at.portraits(&everybody.values().flatten().copied().collect(), may_have)?;
+        let signals = everybody.into_iter().zip(known);
+        let signals = signals.map(|((keys, person), known)| {
+            let has_portrait = person.is_some_and(|of| portraits.shown.contains_key(&of));
             let known = PersonSignals {
                 has_portrait,
                 ..known
@@ -329,12 +331,12 @@ fn labels_of(said: &[ritornel_source::Label]) -> Vec<AlbumLabel> {
     labels
 }
 
-/// Each word once, in the order that they are said.
+/// Each word once as it is shown, in the order that they are said.
 fn each_once(said: &[String]) -> Vec<String> {
     let mut known = BTreeSet::new();
     let words = said.iter().map(|of| of.trim()).filter(|of| !of.is_empty());
-    let words = words.filter(|of| known.insert(*of));
     let words = words.map(|of| shortened(of.to_owned()));
+    let words = words.filter(|of| known.insert(of.clone()));
     words.take(MOST_DETAILS).collect()
 }
 
@@ -1028,6 +1030,23 @@ mod tests {
     }
 
     #[test]
+    fn details_are_each_once_as_they_are_shown() {
+        let long = |end: &str| format!("{}{end}", "G".repeat(200));
+        let mut blank = labelled("1", "Low Sun", &[(" ", "LT 1")], " ");
+        blank.details.styles = vec![String::new()];
+        let mut full = labelled("2", "Low Sun", &[("Low Tide", "LT 1")], "");
+        full.details.genres = vec![long("a"), long("b")];
+        let counted = Counted {
+            editions: vec![blank, full],
+            ..Counted::default()
+        };
+        let (details, from) = counted.details(&["Low Sun"]).unwrap();
+        assert_eq!((details.labels.len(), details.genres.len()), (1, 1));
+        let from: Vec<_> = from.into_iter().map(|of| of.value).collect();
+        assert_eq!(from, ["2"]);
+    }
+
+    #[test]
     fn work_on_a_pressing_is_that_of_the_own_edition() {
         let noted = |id: &str, name: &str| {
             let mut release = labelled(id, "Low Sun", &[], "");
@@ -1047,15 +1066,10 @@ mod tests {
             }];
             release
         };
-        let names = |counted: &Counted| -> Vec<String> {
-            let merged = counted.merged(&["Low Sun"], &[]);
+        let named = |counted: &Counted, titles: &[&str]| -> Vec<String> {
+            let merged = counted.merged(titles, &[]);
             let words = Words::default();
-            let page = merged.page(
-                &["Low Sun"],
-                &words,
-                &BandLineup::default(),
-                &Signals::new(),
-            );
+            let page = merged.page(titles, &words, &BandLineup::default(), &Signals::new());
             let sections = page.later.into_iter().inspect(|of| {
                 assert_eq!(of.heading, Heading::Pressing);
             });
@@ -1064,18 +1078,24 @@ mod tests {
                 .map(|of| of.name)
                 .collect()
         };
+        let names = |counted: &Counted| named(counted, &["Low Sun"]);
         let mut counted = Counted {
             editions: vec![noted("1", "Ada"), noted("2", "Bo")],
             ..Counted::default()
         };
+        // The files may have a track more than the editions.
+        let longer = |counted: &Counted| named(counted, &["Low Sun", "Relay"]);
         // Nothing says which of them it is, so they vote.
         assert_eq!(names(&counted), ["Ada", "Bo"]);
+        assert_eq!(longer(&counted), [""; 0]);
         counted.linked = Some(1);
+        assert_eq!(longer(&counted), ["Bo"]);
         assert_eq!(names(&counted), ["Bo"]);
         let mut matched = noted("9", "Cy");
         matched.edition.scheme = "musicbrainz:release".to_owned();
         counted.release = Some(matched);
         assert_eq!(names(&counted), ["Bo", "Cy"]);
+        assert_eq!(longer(&counted), ["Bo", "Cy"]);
         // One that names nobody leaves it to the others.
         counted.release.as_mut().unwrap().credits.clear();
         counted.editions[1].credits.clear();

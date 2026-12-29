@@ -370,7 +370,7 @@ impl Uplink {
         use ritornel_contract::methods::{LinkConfirm, Method};
         self.runtime.block_on(async {
             let client = Arc::new(
-                self.wait_async(None, self.connect(None, true))
+                self.wait_async(None, self.connect(None, CONTRACT_VERSION, true))
                     .await
                     .ok_or_else(|| self.stopping())?
                     .map_err(|_| self.unreachable())?,
@@ -603,55 +603,61 @@ impl Uplink {
         &self,
         client: &Client,
         presence: Option<PresenceHello>,
+        contract: u32,
     ) -> Result<HubInfo, String> {
         let name = self.name.borrow().clone();
-        let descriptor = client
-            .hello(&HelloParams {
-                presence,
-                name,
-                kind: ClientKind::Server,
-                version: env!("RITORNEL_VERSION_DISPLAY").to_owned(),
-                contract_version: CONTRACT_VERSION,
-                min_contract_version: MIN_CONTRACT_VERSION,
-            })
-            .await
-            .map_err(|error| match &error {
-                // The hub says which contract range it speaks, so the satellite
-                // can say which of the two to update.
-                ritornel_client::Error::Call(refused)
-                    if refused.kind() == ErrorCode::Unsupported =>
-                {
-                    let version = |key| {
-                        refused
-                            .data
-                            .details
-                            .get(key)
-                            .and_then(Value::as_u64)
-                            .and_then(|v| u32::try_from(v).ok())
-                    };
-                    let hub = version("contractVersion");
-                    hub.zip(version("minContractVersion").or(hub)).map_or_else(
-                        || error.to_string(),
-                        |(hub, hub_min)| {
-                            link::versions_incompatible(
-                                hub,
-                                hub_min,
-                                CONTRACT_VERSION,
-                                MIN_CONTRACT_VERSION,
-                            )
-                        },
-                    )
-                }
-                ritornel_client::Error::ContractVersion { server, server_min } => {
-                    link::versions_incompatible(
-                        *server,
-                        *server_min,
-                        CONTRACT_VERSION,
-                        MIN_CONTRACT_VERSION,
-                    )
-                }
-                _ => error.to_string(),
-            })?;
+        let mut hello = HelloParams {
+            presence,
+            name,
+            kind: ClientKind::Server,
+            version: env!("RITORNEL_VERSION_DISPLAY").to_owned(),
+            contract_version: contract,
+            min_contract_version: MIN_CONTRACT_VERSION,
+        };
+        let mut said = client.hello(&hello).await;
+        // The hub may take no client as old as this one, and still take this server.
+        if contract < CONTRACT_VERSION
+            && matches!(&said, Err(ritornel_client::Error::Call(refused))
+                if refused.kind() == ErrorCode::Unsupported)
+        {
+            hello.contract_version = CONTRACT_VERSION;
+            said = client.hello(&hello).await;
+        }
+        let descriptor = said.map_err(|error| match &error {
+            // The hub says which contract range it speaks, so the satellite
+            // can say which of the two to update.
+            ritornel_client::Error::Call(refused) if refused.kind() == ErrorCode::Unsupported => {
+                let version = |key| {
+                    refused
+                        .data
+                        .details
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                };
+                let hub = version("contractVersion");
+                hub.zip(version("minContractVersion").or(hub)).map_or_else(
+                    || error.to_string(),
+                    |(hub, hub_min)| {
+                        link::versions_incompatible(
+                            hub,
+                            hub_min,
+                            CONTRACT_VERSION,
+                            MIN_CONTRACT_VERSION,
+                        )
+                    },
+                )
+            }
+            ritornel_client::Error::ContractVersion { server, server_min } => {
+                link::versions_incompatible(
+                    *server,
+                    *server_min,
+                    CONTRACT_VERSION,
+                    MIN_CONTRACT_VERSION,
+                )
+            }
+            _ => error.to_string(),
+        })?;
         // The handshake proved the key; the hub's own word says it is still
         // the hub of this link.
         if descriptor.server.server_id != self.link.hub.into() {
@@ -670,12 +676,15 @@ impl Uplink {
     }
 
     /// Opens a connection to the hub on the first route that works, and
-    /// says hello. When `report_loss` is `false` (used by the media-target
+    /// says hello with `contract`: that of the client whose calls it is to
+    /// carry, so that the hub answers as that client can read, or this
+    /// server's own. When `report_loss` is `false` (used by the media-target
     /// follower), dial or handshake failures do not mark a healthy hub away or
     /// arm the shared reconnect backoff.
     async fn connect(
         &self,
         presence: Option<PresenceHello>,
+        contract: u32,
         report_loss: bool,
     ) -> Result<Client, String> {
         let known = {
@@ -700,7 +709,7 @@ impl Uplink {
         match link::first_answer(candidates, known, |address| async move {
             let client = self.open(address, !ordinary).await?;
             let info = if ordinary {
-                Some(self.hello(&client, None).await?)
+                Some(self.hello(&client, None, contract).await?)
             } else {
                 None
             };
@@ -713,7 +722,7 @@ impl Uplink {
                 let info = match (presence, ordinary_info) {
                     (Some(presence), _) => tokio::time::timeout(
                         link::CONNECT_WAIT,
-                        self.hello(&client, Some(presence)),
+                        self.hello(&client, Some(presence), contract),
                     )
                     .await
                     .map_err(|e| e.to_string())
@@ -926,7 +935,7 @@ impl Uplink {
             Some(client) => (client, subscribe),
             None => {
                 let mut client = self
-                    .wait_async(None, self.connect(None, true))
+                    .wait_async(None, self.connect(None, session.contract(), true))
                     .await
                     .ok_or_else(|| self.stopping())?
                     .map_err(|_| self.unreachable())?;
@@ -1005,7 +1014,7 @@ impl Uplink {
                     return Ok(client);
                 }
                 let client = Arc::new(
-                    self.wait_async(None, self.connect(None, true))
+                    self.wait_async(None, self.connect(None, CONTRACT_VERSION, true))
                         .await
                         .ok_or_else(|| self.stopping())?
                         .map_err(|_| self.unreachable())?,
@@ -1160,7 +1169,7 @@ impl Uplink {
         player: Id,
     ) -> Option<(Arc<Client>, ritornel_client::EventReceiver)> {
         let mut client = self
-            .wait_async(None, self.connect(None, false))
+            .wait_async(None, self.connect(None, CONTRACT_VERSION, false))
             .await?
             .ok()?;
         let events = client.take_events();
@@ -1585,7 +1594,7 @@ type PresenceRx = tokio::sync::mpsc::Receiver<ritornel_contract::Request>;
 
 async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
     presence_loop(core, uplink, PresenceBackoff::new(), |hello| async move {
-        let mut client = uplink.connect(Some(hello), true).await?;
+        let mut client = uplink.connect(Some(hello), CONTRACT_VERSION, true).await?;
         let requests = client.take_requests().ok_or_else(String::new)?;
         Ok((client, requests))
     })
@@ -1653,7 +1662,7 @@ async fn presence_loop<F, Fut>(
                                 if !uplink.answered(None, None) {
                                     match tokio::time::timeout(
                                         uplink.call_wait,
-                                        uplink.hello(&client, None),
+                                        uplink.hello(&client, None, CONTRACT_VERSION),
                                     )
                                     .await
                                     {
@@ -1682,7 +1691,8 @@ async fn presence_loop<F, Fut>(
                         tokio::select! {
                             _ = name.changed() => {
                                 // A hello on the live link updates the name without interrupting playback presence.
-                                match tokio::time::timeout(uplink.call_wait, uplink.hello(&client, None)).await {
+                                let hello = uplink.hello(&client, None, CONTRACT_VERSION);
+                                match tokio::time::timeout(uplink.call_wait, hello).await {
                                     Ok(Ok(info)) => {
                                         let _ = uplink.answered(None, Some(info));
                                     }
@@ -1735,6 +1745,8 @@ async fn presence_loop<F, Fut>(
 #[cfg(test)]
 pub(crate) mod wait_tests {
     use std::time::Duration;
+
+    use ritornel_contract::CONTRACT_VERSION;
 
     #[test]
     fn a_lookup_waits_as_long_as_it_can_take_and_any_other_call_the_usual_wait() {
@@ -1794,18 +1806,29 @@ pub(crate) mod wait_tests {
         let clock = Arc::new(SetClock::at(60_000));
         let mut uplink = uplink();
         uplink.clock = clock.clone();
-        let failure = uplink.connect(None, true).await.unwrap_err();
+        let failure = uplink
+            .connect(None, CONTRACT_VERSION, true)
+            .await
+            .unwrap_err();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         uplink
             .link
             .routes
             .push(listener.local_addr().unwrap().to_string());
         clock.set(61_999);
-        assert_eq!(uplink.connect(None, true).await.unwrap_err(), failure);
+        assert_eq!(
+            uplink
+                .connect(None, CONTRACT_VERSION, true)
+                .await
+                .unwrap_err(),
+            failure
+        );
         clock.set(59_999);
         tokio::select! {
             accepted = listener.accept() => { accepted.unwrap(); }
-            result = uplink.connect(None, true) => panic!("expected a redial, got {result:?}"),
+            result = uplink.connect(None, CONTRACT_VERSION, true) => {
+                panic!("expected a redial, got {result:?}")
+            }
         }
     }
 
@@ -1843,7 +1866,9 @@ pub(crate) mod wait_tests {
         };
         tokio::select! {
             _dialled = dialled => {}
-            result = uplink.connect(None, true) => panic!("never dialled: {result:?}"),
+            result = uplink.connect(None, CONTRACT_VERSION, true) => {
+                panic!("never dialled: {result:?}")
+            }
         }
         drop(done);
         let held = holding.await.unwrap();

@@ -524,6 +524,19 @@ async fn with_portrait_of_unknown_kind() -> Rig {
     rig
 }
 
+/// A server before this one stored the lines as a wiki has them.
+#[tokio::test]
+async fn stored_commons_credit_is_cleaned() {
+    let mut rig = with_portrait_of_unknown_kind().await;
+    rig.has_old_commons_credits();
+    let credits = rig.credits(1);
+    let entry = &credits["sections"][0]["entries"][0]["portraitSource"];
+    for source in [&credits["portraitSources"][0], entry] {
+        assert_eq!(source["credit"], CLEANED);
+    }
+    rig.stop().await;
+}
+
 /// The library gets an artist with the same ID, of whom MusicBrainz is asked.
 #[tokio::test]
 async fn portrait_goes_once_an_artist_is_known_to_be_nobody() {
@@ -753,7 +766,7 @@ async fn hiding_person_portrait_emits_credits() {
     rig.core
         .with_library(|_, library| {
             library
-                .store_artist_document(document, Some(PersonId::MusicBrainz(wren)))
+                .store_artist_document(document, Some(PersonId::MusicBrainz(wren)), |_, _| true)
                 .unwrap();
         })
         .unwrap();
@@ -1368,6 +1381,47 @@ async fn members_at_the_time_lead_the_page() {
     rig.stop().await;
 }
 
+/// The page may be open since before the lookup, and nothing else tells of it.
+#[tokio::test]
+async fn another_lineup_tells_of_the_credits() {
+    use ritornel_source::{MemberLink, SubjectLinks};
+
+    let mut rig = by_a_band().await;
+    let store = |wikidata: Option<&str>, members: &[&str]| {
+        let member = |mbid: &&str| MemberLink {
+            mbid: (*mbid).to_owned(),
+            begin_year: Some(1980),
+            end_year: None,
+            ended: false,
+            guest_or_touring: false,
+        };
+        let links = SubjectLinks {
+            kind: SubjectKind::Group,
+            wikidata: wikidata.map(str::to_owned),
+            discogs: None,
+            members: members.iter().map(member).collect(),
+        };
+        let band = Identifier {
+            scheme: "musicbrainz:artist".to_owned(),
+            value: ARTIST.to_owned(),
+        };
+        let store = |library: &LibraryStore| {
+            ritornel_engine::artist_links::store_links(library, "musicbrainz", band, Some(links))
+        };
+        let stored = rig.core.with_library(|_, library| store(library));
+        stored.unwrap().unwrap();
+        rig.told()
+    };
+    rig.told();
+    assert_eq!(store(None, &[WREN, BRAM]), [LibraryChange::Credits]);
+    assert_eq!(store(None, &[WREN, BRAM]), []);
+    assert_eq!(store(Some("Q42"), &[WREN, BRAM]), []);
+    let credits = rig.credits(1);
+    let names: Vec<_> = lead(&credits).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["Bram Ostler", "Wren Calloway"]);
+    rig.stop().await;
+}
+
 /// It would show an album without its band, as it does not know of `lead`.
 #[tokio::test]
 async fn client_of_an_earlier_contract_has_the_lead_under_the_headings() {
@@ -1408,6 +1462,31 @@ async fn solo_artist_leads_their_album() {
     let credits = rig.credits(1);
     assert_eq!(lead(&credits), [("Wren Calloway", false)]);
     assert_eq!(credited(&credits), [("Bram Ostler", false)]);
+    rig.stop().await;
+}
+
+/// The library has the band by two names, which only what the albums are matched to says.
+#[tokio::test]
+async fn other_albums_of_the_band_by_another_name_do_not_count() {
+    const COLE: &str = "0000000d-0000-4000-8000-000000000000";
+    let fakes = Fakes::start();
+    let act = release_id(801);
+    let both = [("performer", BRAM, "Bo"), ("performer", COLE, "Cy")];
+    fakes.credits_by((ARTIST, "Fern Depot"), 1, &both, &[]);
+    fakes.credits_by((ARTIST, "Moss Arcade"), 2, &[], &[]);
+    fakes.credits_by((&act, "Act"), 3, &[("performer", COLE, "Cy")], &[]);
+    fakes.has_members(ARTIST, &[(BRAM, None)]);
+    let mut rig = Rig::over(fakes, ON, "", |music| {
+        for (n, act) in [(1, "Fern Depot"), (2, "Moss Arcade"), (3, "Act")] {
+            let album = format!("Album {n}");
+            crate::identifying::tests::write_tagged_by(music, &album, &release_id(n), act);
+        }
+    });
+    rig.start();
+    rig.settled().await;
+    let credits = rig.credits(1);
+    let names: Vec<_> = credited(&credits).into_iter().map(|(of, _)| of).collect();
+    assert_eq!(names, ["Cy", "Bo"]);
     rig.stop().await;
 }
 

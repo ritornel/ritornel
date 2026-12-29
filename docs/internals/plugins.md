@@ -244,7 +244,7 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 - **Which files:** those of the preferred rank, or else those of the normal one, and never a deprecated one. A value that cannot be a file's name is passed over before the ranks are compared. `no-such-entity` returns `EmptyOffers::NotFound`.
 - **Only JPEG and PNG files** are offered, as nothing else decodes. The address is that of a copy 1,280 pixels wide, or of the file itself where it is no wider.
 - **A header** is a file at least 1,280 pixels wide and at least 1.3 times as wide as it is high.
-- **The credit** is read from the HTML that Commons gives (`credit.rs`), without comments, tags and elements that a page would not show. The author is then cleaned (`author_name`): the links of a wiki's signature go, such as `(talk | contribs)`, and so do namespaces such as `User:`, addresses, and signs left at either end. Where nothing is left, the line names the licence alone.
+- **The credit** is read from the HTML that Commons gives (`credit.rs`), without comments, tags and elements that a page would not show. The author is then cleaned (`author_name` in `crates/ritornel-source/src/commons.rs`, where the server has it for older stored lines): the links of a wiki's signature go, such as `(talk | contribs)`, and so do namespaces such as `User:`, addresses, and signs left at either end. Where nothing is left, the line names the licence alone.
 
 #### Which cover comes first
 

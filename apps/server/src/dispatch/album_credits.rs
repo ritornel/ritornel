@@ -19,6 +19,7 @@ use ritornel_engine::credit_sources::{Matched, external};
 use ritornel_engine::identification::Identifier;
 use ritornel_engine::{Error, LibraryStore};
 
+use super::artwork::clean_credit;
 use super::pages::not_found;
 use super::playback::refused;
 use super::{Core, Stores};
@@ -109,7 +110,11 @@ impl Core {
             let artists: Vec<&str> = counted.artists().into_iter().collect();
             let stored = at.artist_links(&artists)?;
             let merged = counted.merged(&titles, &verified_in(&stored));
-            let (signals, portraits) = merged.signals(at, evidence.release, may_have_portrait)?;
+            let (signals, mut portraits) =
+                merged.signals(at, evidence.release, may_have_portrait)?;
+            for (_, of) in portraits.shown.values_mut() {
+                clean_credit(&of.source, &mut of.credit);
+            }
             let lineup = match with_lead {
                 true => {
                     let year = counted.first_year(evidence.first_year);

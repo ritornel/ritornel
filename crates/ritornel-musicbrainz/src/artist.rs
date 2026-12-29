@@ -79,6 +79,17 @@ struct Address {
 #[derive(Deserialize)]
 struct Related {
     id: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+fn subject_kind(said: Option<&str>) -> SubjectKind {
+    match said {
+        Some("Person") => SubjectKind::Person,
+        Some("Group" | "Orchestra" | "Choir") => SubjectKind::Group,
+        Some("Other" | "Character") => SubjectKind::Other,
+        _ => SubjectKind::Unknown,
+    }
 }
 
 fn read_links(body: &str) -> Result<SubjectLinks, Error> {
@@ -98,22 +109,22 @@ fn read_links(body: &str) -> Result<SubjectLinks, Error> {
         })
     };
     Ok(SubjectLinks {
-        kind: match artist.kind.as_deref() {
-            Some("Person") => SubjectKind::Person,
-            Some("Group" | "Orchestra" | "Choir") => SubjectKind::Group,
-            Some("Other" | "Character") => SubjectKind::Other,
-            _ => SubjectKind::Unknown,
-        },
+        kind: subject_kind(artist.kind.as_deref()),
         wikidata: link("wikidata", wikidata_id),
         discogs: link("discogs", discogs_artist),
         members: artist.relations.iter().filter_map(member).collect(),
     })
 }
 
-/// The member of a group that a relation of the group names.
+/// The member of a group that a relation of the group names. Another group within it, or
+/// whatever else is known to be no person, is none.
 fn member(of: &Relation) -> Option<MemberLink> {
     let is_member = of.kind == "member of band" && of.direction.as_deref() == Some("backward");
     let artist = of.artist.as_ref().filter(|_| is_member)?;
+    let kind = subject_kind(artist.kind.as_deref());
+    if matches!(kind, SubjectKind::Group | SubjectKind::Other) {
+        return None;
+    }
     Some(MemberLink {
         mbid: ExternalId::new(ARTIST, &artist.id).mbid_of(ARTIST)?,
         begin_year: year(of.begin.as_deref()),
@@ -131,11 +142,20 @@ fn is_guest(attribute: &str) -> bool {
     words.any(|word| GUEST.iter().any(|of| word.eq_ignore_ascii_case(of)))
 }
 
-/// The year of a date such as `1987-05`. MusicBrainz writes `????` for one that is not known.
+/// The year of a date such as `1987`, `1987-05` or `1987-05-01`. MusicBrainz writes question
+/// marks for a part that is not known. What is no such date has no year.
 fn year(date: Option<&str>) -> Option<i32> {
-    let year = date?.split('-').next()?;
-    let is_year = year.len() == 4 && year.bytes().all(|of| of.is_ascii_digit());
-    year.parse().ok().filter(|_| is_year)
+    let mut parts = date?.split('-');
+    let number = |part: &str, len: usize| {
+        let is_number = part.len() == len && part.bytes().all(|of| of.is_ascii_digit());
+        part.parse::<i32>().ok().filter(|of| is_number && *of > 0)
+    };
+    let year = number(parts.next()?, 4)?;
+    let mut is_within = |most: i32| {
+        let part = parts.next();
+        part.is_none_or(|of| of == "??" || number(of, 2).is_some_and(|of| of <= most))
+    };
+    (is_within(12) && is_within(31) && parts.next().is_none()).then_some(year)
 }
 
 /// The item at a Wikidata address: `/wiki/Q42`, or `/entity/Q42`.
@@ -275,6 +295,57 @@ mod tests {
             member(3, [None, None], false, true),
         ];
         assert_eq!(links.members, expected);
+    }
+
+    #[test]
+    fn only_a_person_is_a_member() {
+        for (kind, is_member) in [
+            (json!("Person"), true),
+            (json!(null), true),
+            (json!("Something new"), true),
+            (json!("Group"), false),
+            (json!("Orchestra"), false),
+            (json!("Choir"), false),
+            (json!("Other"), false),
+            (json!("Character"), false),
+        ] {
+            let mut of = has(1, [Some("1980"), None], false, &[]);
+            of["artist"]["type"] = kind.clone();
+            let links = read_links(&artist(json!("Group"), &[of])).unwrap();
+            assert_eq!(!links.members.is_empty(), is_member, "{kind}");
+        }
+        let mut untyped = has(1, [None, None], false, &[]);
+        untyped["artist"].as_object_mut().unwrap().remove("type");
+        let links = read_links(&artist(json!("Group"), &[untyped])).unwrap();
+        assert_eq!(links.members.len(), 1);
+    }
+
+    #[test]
+    fn year_is_of_a_whole_date() {
+        for (date, expected) in [
+            ("2005", Some(2005)),
+            ("2005-07", Some(2005)),
+            ("2005-07-31", Some(2005)),
+            ("2005-??-12", Some(2005)),
+            ("0000", None),
+            ("0000-05", None),
+            ("-2005", None),
+            ("+205", None),
+            ("205", None),
+            ("????-05", None),
+            ("2005-invalid", None),
+            ("2005-", None),
+            ("2005-7", None),
+            ("2005-13", None),
+            ("2005-07-00", None),
+            ("2005-07-32", None),
+            ("2005-07-01-01", None),
+            ("2005-07-01T00", None),
+            ("", None),
+        ] {
+            assert_eq!(year(Some(date)), expected, "{date}");
+        }
+        assert_eq!(year(None), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! memory by the revision of its documents, and only what has changed is read again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use ritornel_domain::credits::PersonSignals;
 use ritornel_domain::identify::Identifier;
@@ -58,15 +58,20 @@ impl Connections {
         release: Id,
         people: &[BTreeSet<PersonId>],
     ) -> Result<Vec<PersonSignals>, Error> {
-        let read = |known: &mut Known| {
-            known.refresh(connection, artists)?;
-            known.signals(connection, release, people)
-        };
-        match self.0.lock() {
-            Ok(mut known) => read(&mut known),
-            // A panic left it half made. All of it can be read again.
-            Err(_) => read(&mut Known::default()),
+        let mut known = self.known()?;
+        known.refresh(connection, artists)?;
+        known.signals(connection, release, people)
+    }
+
+    /// What is known so far. A panic may have left it half made: it is dropped then, and
+    /// all of it is read again.
+    fn known(&self) -> Result<MutexGuard<'_, Known>, Error> {
+        if let Err(mut poisoned) = self.0.lock() {
+            **poisoned.get_mut() = Known::default();
+            self.0.clear_poison();
         }
+        let known = self.0.lock();
+        known.map_err(|_| Error::Corrupt("the lock of whom albums credit is poisoned"))
     }
 }
 
@@ -133,12 +138,13 @@ impl Known {
         let mut before = std::mem::take(&mut self.groups);
         let is_artist = |of: &Subject| of.source == LINKS_FROM && of.id.scheme == ARTIST;
         for (of, rev) in documents.iter().filter(|(of, _)| is_artist(of)) {
-            let known = before.remove(&of.id.value);
+            let id = of.id.value.to_ascii_lowercase();
+            let known = before.remove(&id);
             let group = match known.filter(|(at, _)| at == rev) {
                 Some(known) => known,
                 None => (*rev, (artists.members)(&document_text(connection, of)?)),
             };
-            self.groups.insert(of.id.value.to_ascii_lowercase(), group);
+            self.groups.insert(id, group);
         }
         Ok(())
     }
@@ -149,7 +155,7 @@ impl Known {
         release: Id,
         people: &[BTreeSet<PersonId>],
     ) -> Result<Vec<PersonSignals>, Error> {
-        let excluded = beside(connection, release)?;
+        let excluded = self.beside(connection, release)?;
         let mut bands: HashMap<&str, Vec<&str>> = HashMap::new();
         for (group, (_, members)) in &self.groups {
             for member in members {
@@ -226,6 +232,39 @@ impl Known {
         });
         Ok(signals.collect())
     }
+
+    /// The releases of the album that this one is of, and all by any of its artists: by
+    /// whoever the library has them as, and by their MusicBrainz ID, as
+    /// [`signals`](Self::signals) counts them.
+    fn beside(&self, connection: &Connection, release: Id) -> Result<BTreeSet<i64>, Error> {
+        let mut same = connection.prepare_cached(
+            "SELECT other.id FROM release r JOIN release other USING (release_group_id)
+             WHERE r.public_uuid = ?1",
+        )?;
+        let same = same.query_map([release.as_bytes()], |row| row.get("id"))?;
+        let mut beside: BTreeSet<i64> = same.collect::<Result<_, _>>()?;
+        let is_same = |album: &&Album| album.releases.iter().any(|(of, _)| beside.contains(of));
+        let matched = self.albums.values().filter(is_same);
+        let mut ids: BTreeSet<String> = matched.flat_map(|of| &of.artists).cloned().collect();
+        let mut artists = connection.prepare_cached(
+            "SELECT DISTINCT coalesce(s.successor_id, p.artist_id) AS artist
+             FROM release r
+             JOIN artist_credit_name p ON p.artist_credit_id = r.display_artist_credit_id
+             LEFT JOIN entity_successor s ON s.entity_id = p.artist_id
+             WHERE r.public_uuid = ?1",
+        )?;
+        let artists = artists.query_map([release.as_bytes()], |row| row.get("artist"))?;
+        let artists = artists.collect::<Result<Vec<i64>, _>>()?;
+        ids.extend(tags_of(connection, &artists)?);
+        let named = releases_by(connection, &artists)?.into_iter();
+        beside.extend(named.map(|(_, (of, _))| of));
+        let tagged = tagged_with(connection, ids.iter())?.into_iter();
+        beside.extend(tagged.map(|(_, (of, _))| of));
+        let albums = self.albums.values();
+        let albums = albums.filter(|of| !of.artists.is_disjoint(&ids));
+        beside.extend(albums.flat_map(|of| &of.releases).map(|(of, _)| *of));
+        Ok(beside)
+    }
 }
 
 impl Album {
@@ -273,44 +312,17 @@ fn documents_of(
         .collect()
 }
 
-/// The releases of the album that this one is of, and all by any of its artists.
-fn beside(connection: &Connection, release: Id) -> Result<BTreeSet<i64>, Error> {
-    let mut same = connection.prepare_cached(
-        "SELECT other.id FROM release r JOIN release other USING (release_group_id)
-         WHERE r.public_uuid = ?1",
-    )?;
-    let same = same.query_map([release.as_bytes()], |row| row.get("id"))?;
-    let mut beside: BTreeSet<i64> = same.collect::<Result<_, _>>()?;
-    let mut artists = connection.prepare_cached(
-        "SELECT DISTINCT coalesce(s.successor_id, p.artist_id) AS artist
-         FROM release r
-         JOIN artist_credit_name p ON p.artist_credit_id = r.display_artist_credit_id
-         LEFT JOIN entity_successor s ON s.entity_id = p.artist_id
-         WHERE r.public_uuid = ?1",
-    )?;
-    let artists = artists.query_map([release.as_bytes()], |row| row.get("artist"))?;
-    let artists = artists.collect::<Result<Vec<i64>, _>>()?;
-    beside.extend(
-        releases_by(connection, &artists)?
-            .into_iter()
-            .map(|(_, (of, _))| of),
-    );
-    Ok(beside)
-}
-
 /// The releases by the artists whose tags have one of these MusicBrainz IDs.
 fn tagged_with<'a>(
     connection: &Connection,
     mbids: impl Iterator<Item = &'a String>,
 ) -> Result<Vec<(String, Release)>, Error> {
-    let mbids = serde_json::to_string(&mbids.collect::<Vec<_>>())?;
-    let mut tagged = connection.prepare_cached(
-        "SELECT k.key_value, coalesce(s.successor_id, k.artist_id) AS artist
-         FROM json_each(?1) wanted
-         JOIN artist_key k ON k.key_kind = 'mbid' AND k.key_value = wanted.value
-         LEFT JOIN entity_successor s ON s.entity_id = k.artist_id",
-    )?;
-    let tagged = tagged.query_map([mbids], |row| {
+    let mbids: Vec<_> = mbids.collect();
+    if mbids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tagged = connection.prepare_cached(TAGGED_WITH)?;
+    let tagged = tagged.query_map([serde_json::to_string(&mbids)?], |row| {
         Ok((row.get("artist")?, row.get("key_value")?))
     })?;
     let mut ids: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -327,8 +339,20 @@ fn tagged_with<'a>(
     Ok(releases.collect())
 }
 
+/// The MusicBrainz IDs in the tags of these artists, and of whoever was joined to one.
+fn tags_of(connection: &Connection, artists: &[i64]) -> Result<BTreeSet<String>, Error> {
+    let mut tags = connection.prepare_cached(TAGS_OF)?;
+    let tags = tags.query_map([serde_json::to_string(artists)?], |row| {
+        row.get("key_value")
+    })?;
+    Ok(tags.collect::<Result<_, _>>()?)
+}
+
 /// The releases on the wall that are by these artists, or by whoever was joined to one.
 fn releases_by(connection: &Connection, artists: &[i64]) -> Result<Vec<(i64, Release)>, Error> {
+    if artists.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut releases = connection.prepare_cached(RELEASES_BY)?;
     let releases = releases.query_map([serde_json::to_string(artists)?], |row| {
         let release = (row.get("id")?, row.get("release_group_id")?);
@@ -336,6 +360,22 @@ fn releases_by(connection: &Connection, artists: &[i64]) -> Result<Vec<(i64, Rel
     })?;
     Ok(releases.collect::<Result<_, _>>()?)
 }
+
+/// The joins are crossed to keep their order: without statistics SQLite would go through
+/// every key.
+const TAGGED_WITH: &str = "SELECT k.key_value, coalesce(s.successor_id, k.artist_id) AS artist
+     FROM json_each(?1) wanted
+     CROSS JOIN artist_key k ON k.key_kind = 'mbid' AND k.key_value = wanted.value
+     LEFT JOIN entity_successor s ON s.entity_id = k.artist_id";
+
+const TAGS_OF: &str = "WITH wanted (named) AS (
+       SELECT value FROM json_each(?1)
+       UNION ALL
+       SELECT entity_id FROM json_each(?1)
+       CROSS JOIN entity_successor ON successor_id = value AND kind = 'artist'
+     )
+     SELECT DISTINCT k.key_value FROM wanted
+     CROSS JOIN artist_key k ON k.artist_id = named AND k.key_kind = 'mbid'";
 
 const RELEASES_BY: &str = "WITH wanted (artist, named) AS (
        SELECT value, value FROM json_each(?1)
@@ -353,28 +393,50 @@ const RELEASES_BY: &str = "WITH wanted (artist, named) AS (
 mod tests {
     use super::*;
 
-    /// A page is read often, so none of this may go through all releases or credits.
     #[test]
-    fn releases_of_an_artist_are_found_by_indexes() {
+    fn panic_leaves_nothing_behind_and_later_reads_are_kept() {
+        let connections = Connections::default();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut known = connections.known().unwrap();
+            known.at = Some(1);
+            panic!("halfway");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(connections.known().unwrap().at, None);
+        connections.known().unwrap().at = Some(2);
+        assert_eq!(connections.known().unwrap().at, Some(2));
+    }
+
+    /// A page is read often, so none of this may go through all releases, credits or keys.
+    #[test]
+    fn artists_and_their_releases_are_found_by_indexes() {
         let connection = Connection::open_in_memory().unwrap();
         // The tables of its search index come with the index, and cannot be made again.
         for statement in include_str!("../../../schema/library.sql").split("\n\n") {
             let _ = connection.execute_batch(statement);
         }
-        let mut plan = connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {RELEASES_BY}"))
-            .unwrap();
-        let steps = plan.query_map(["[1]"], |row| row.get::<_, String>("detail"));
-        let steps: Vec<String> = steps.unwrap().collect::<Result<_, _>>().unwrap();
-        for index in [
+        let by_name = [
             "entity_successor_successor",
             "artist_credit_name_artist",
             "release_display_artist_credit",
+        ];
+        for (query, indexes) in [
+            (RELEASES_BY, &by_name[..]),
+            // By the kind alone it would go through every tag.
+            (TAGGED_WITH, &["(key_kind=? AND key_value=?)"]),
+            (TAGS_OF, &["entity_successor_successor", "artist_key"]),
         ] {
-            assert!(steps.iter().any(|of| of.contains(index)), "{steps:#?}");
+            let mut plan = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .unwrap();
+            let steps = plan.query_map(["[1]"], |row| row.get::<_, String>("detail"));
+            let steps: Vec<String> = steps.unwrap().collect::<Result<_, _>>().unwrap();
+            for index in indexes {
+                assert!(steps.iter().any(|of| of.contains(index)), "{steps:#?}");
+            }
+            let scans = steps.iter().filter(|of| of.starts_with("SCAN"));
+            let is_of_input = |of: &&String| of.contains("json_each") || of.contains("wanted");
+            assert_eq!(scans.filter(|of| !is_of_input(of)).count(), 0, "{steps:#?}");
         }
-        let scans = steps.iter().filter(|of| of.starts_with("SCAN"));
-        let is_of_input = |of: &&String| of.contains("json_each") || of.contains("wanted");
-        assert_eq!(scans.filter(|of| !is_of_input(of)).count(), 0, "{steps:#?}");
     }
 }

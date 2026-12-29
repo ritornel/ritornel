@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ritornel_contract::{
-    EVENT_METHOD, Event, Frame, Id, LibrarySubject, Notification, Permission, PermissionSet,
-    TokenRole, Topic,
+    CONTRACT_VERSION, EVENT_METHOD, Event, Frame, Id, LibrarySubject, Notification, Permission,
+    PermissionSet, TokenRole, Topic,
 };
 use ritornel_engine::Client;
 use tokio::sync::{Notify, watch};
@@ -307,6 +307,13 @@ impl Session {
     /// Notes which contract the client speaks.
     pub(crate) fn speaks(&self, contract_version: u32) {
         self.state().contract_version = Some(contract_version);
+    }
+
+    /// The contract to answer the client by: what it speaks, or this server's own where
+    /// that is older or the client has not said.
+    pub(crate) fn contract(&self) -> u32 {
+        let spoken = self.state().contract_version;
+        spoken.map_or(CONTRACT_VERSION, |spoken| spoken.min(CONTRACT_VERSION))
     }
 
     /// Whether the client knows what this contract added. One that has not said hello is

@@ -46,6 +46,16 @@ fn unreadable(error: CoverError) -> RpcError {
     }
 }
 
+/// Cleans the credit of a picture from Wikimedia Commons, which may be stored as an earlier
+/// version read it.
+pub(super) fn clean_credit(source: &str, credit: &mut Option<String>) {
+    if source == "wikimedia"
+        && let Some(line) = credit
+    {
+        *line = ritornel_source::clean_commons_credit(line);
+    }
+}
+
 /// The refusal for what the library does not have.
 fn missing(subject: ArtworkSubject) -> RpcError {
     not_found(match subject {
@@ -72,12 +82,15 @@ impl Core {
         } = found.ok_or_else(|| missing(params.subject))?;
         let providers = self.providers();
         let name = |key: &str| providers.name_of(key).to_owned();
-        let source = |of: TileSource| ArtworkTileSource {
-            name: name(&of.key),
-            key: of.key,
-            edition_unsure: of.edition_unsure,
-            credit: of.credit,
-            credit_url: of.credit_url,
+        let source = |mut of: TileSource| {
+            clean_credit(&of.key, &mut of.credit);
+            ArtworkTileSource {
+                name: name(&of.key),
+                key: of.key,
+                edition_unsure: of.edition_unsure,
+                credit: of.credit,
+                credit_url: of.credit_url,
+            }
         };
         let tile = |of: Tile| ArtworkTile {
             tile_id: of.id,

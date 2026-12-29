@@ -29,7 +29,7 @@ struct Links {
 }
 
 /// One time that somebody was in a group.
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Member {
     mbid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,7 +42,7 @@ struct Member {
     guest: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Person,
@@ -54,6 +54,16 @@ enum Kind {
 fn read(body: &str) -> Option<Links> {
     let links: Links = serde_json::from_str(body).ok()?;
     (1..=FORMAT).contains(&links.format).then_some(links)
+}
+
+/// Whether an album's credits go by both of these alike: by what the artist is, who belongs
+/// to them and who they are at Discogs. What cannot be read says nothing of them.
+fn is_same_to_credits(before: &str, after: &str) -> bool {
+    let said = |body| {
+        let links = read(body).map(|of| (of.kind, of.members, of.discogs));
+        links.unwrap_or((Kind::Unknown, Vec::new(), None))
+    };
+    said(before) == said(after)
 }
 
 /// Whether this is of a group, and from before its members were kept. Nobody else has any,
@@ -169,7 +179,8 @@ pub(crate) fn discogs_id_in(body: &str) -> Option<u64> {
 
 /// Stores what `source` said of an artist, in place of what it said before. One that it
 /// does not have is stored as one of whom nothing is known. One who is neither a person
-/// nor a group loses the portrait that they have as somebody credited.
+/// nor a group loses the portrait that they have as somebody credited. Clients are told
+/// where credits may read another way by it.
 pub fn store_links(
     library: &LibraryStore,
     source: &str,
@@ -213,7 +224,8 @@ pub fn store_links(
         version: FORMAT,
         said: Said::Found(body),
     };
-    library.store_artist_document(document, hides.map(PersonId::MusicBrainz))
+    let hides = hides.map(PersonId::MusicBrainz);
+    library.store_artist_document(document, hides, is_same_to_credits)
 }
 
 #[cfg(test)]
@@ -246,6 +258,27 @@ mod tests {
             let of = stored(&format!(r#"{{"format":{format},"kind":"group"}}"#));
             assert_eq!(links_in(&of), None, "{format}");
             assert!(!needs_lineup_refresh(&of), "{format}");
+        }
+    }
+
+    #[test]
+    fn credits_go_by_the_lineup_and_not_by_a_picture() {
+        let bare = r#"{"format":2,"kind":"group"}"#;
+        for (before, after, is_same) in [
+            (BAND, BAND, true),
+            ("", r#"{"format":2,"kind":"unknown"}"#, true),
+            (
+                bare,
+                r#"{"format":2,"kind":"group","wikidata":"Q42"}"#,
+                true,
+            ),
+            (r#"{"format":1,"kind":"group"}"#, bare, true),
+            ("", bare, false),
+            (bare, BAND, false),
+            (bare, r#"{"format":2,"kind":"person"}"#, false),
+            (bare, r#"{"format":2,"kind":"group","discogs":"72"}"#, false),
+        ] {
+            assert_eq!(is_same_to_credits(before, after), is_same, "{after}");
         }
     }
 

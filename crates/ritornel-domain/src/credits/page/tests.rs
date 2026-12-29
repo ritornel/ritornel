@@ -1770,13 +1770,18 @@ fn dates_decide_whether_a_member_leads() {
 
 #[test]
 fn member_without_a_known_release_year_does_not_lead() {
+    let left = member("3", Some(1980), Some(1985));
     let lineup = BandLineup {
-        members: vec![member("1", Some(1980), None)],
+        members: vec![member("1", Some(1980), None), member("2", None, None), left],
         ..BandLineup::default()
     };
-    let credits = [("player", "Ida#1", "Cello", WHOLE)];
+    let credits = ["Ida#1", "Una#2", "Wim#3"].map(|who| ("player", who, "Cello", WHOLE));
     let page = page_with(&credits, &lineup, &BTreeMap::new());
     assert_eq!(page.lead, []);
+    // Whoever may have been in it is marked, with dates or without.
+    let marks = page.first[0].entries.iter();
+    let marks: Vec<_> = marks.map(|of| (&*of.name, of.band_member)).collect();
+    assert_eq!(marks, [("Ida", true), ("Una", true), ("Wim", false)]);
 }
 
 #[test]

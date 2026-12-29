@@ -588,6 +588,69 @@ fn satellite_falls_back_to_the_largest_size_that_its_hub_serves() {
     });
 }
 
+/// Has a client of the contract before this one make a call that its satellite hands on to
+/// this hub. Gives the versions that the satellite says hello with for it.
+async fn hellos_for_an_older_client(hub: PeerConfig) -> (Vec<u32>, u64) {
+    let hub = SyntheticPeer::start(hub).await.unwrap();
+    let dir = scratch_dir();
+    let sat = start_real_server(dir.path()).await;
+    let owner = connect_local_owner(dir.path(), &sat).await;
+    owner
+        .call::<LinkManage>(&LinkManageParams::Join {
+            command_id: test_id(60).into(),
+            link: SecretUrl::new(hub.invite_link().to_string()),
+        })
+        .await
+        .unwrap();
+    owner.call::<LibraryStats>(&NoParams {}).await.unwrap();
+    let before = hub.hello_versions().await;
+    assert!(
+        before.iter().all(|of| *of == CONTRACT_VERSION),
+        "{before:?}"
+    );
+
+    let token = std::fs::read_to_string(dir.path().join("credential")).unwrap();
+    let older = Client::connect(sat.endpoint(), &Credential::new(token))
+        .await
+        .unwrap();
+    let range = ContractRange::new(CONTRACT_VERSION - 1, MIN_CONTRACT_VERSION);
+    let hello = hello_params("older-client", ClientKind::Desktop, range);
+    older.hello(&hello).await.unwrap();
+    older.call::<LibraryStats>(&NoParams {}).await.unwrap();
+    let hellos = hub.hello_versions().await.split_off(before.len());
+    let rejected = hub.stats().await.rejected_hellos;
+    drop((owner, older));
+    sat.stop().await.unwrap();
+    hub.stop().await;
+    (hellos, rejected)
+}
+
+/// The hub words `albums.credits` by the contract of who asks: without `lead` for a client
+/// that does not know it.
+#[test]
+fn satellite_asks_its_hub_by_the_contract_of_its_client() {
+    run_async(async {
+        let hub = PeerConfig {
+            contract_range: ContractRange::CURRENT,
+            ..PeerConfig::floor_compatible_hub(60)
+        };
+        let (hellos, rejected) = hellos_for_an_older_client(hub).await;
+        assert_eq!((hellos, rejected), (vec![CONTRACT_VERSION - 1], 0));
+    });
+}
+
+#[test]
+fn satellite_reaches_a_hub_that_takes_no_client_as_old() {
+    run_async(async {
+        let hub = PeerConfig {
+            contract_range: ContractRange::new(CONTRACT_VERSION, CONTRACT_VERSION),
+            ..PeerConfig::floor_compatible_hub(61)
+        };
+        let (hellos, rejected) = hellos_for_an_older_client(hub).await;
+        assert_eq!((hellos, rejected), (vec![CONTRACT_VERSION], 1));
+    });
+}
+
 #[test]
 fn newer_satellite_links_older_real_hub_with_capability_degradation() {
     run_async(async {

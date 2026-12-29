@@ -155,7 +155,7 @@ pub struct Credited {
 pub enum Basis {
     /// The editions with the album's track list.
     Compatible,
-    /// All of the editions, as those had nobody.
+    /// All of the editions, as those had nobody, or as it is work on a pressing.
     Editions,
     /// The evidence of recordings.
     Recordings,
@@ -198,7 +198,9 @@ impl Person {
 /// `editions` are evidence of what was printed, and they vote. `recordings`
 /// is a release that is evidence of who made the recordings, whatever an
 /// edition prints. A credit of its for a recording is on every track that
-/// holds it. `verified` is what is known of the artists in either. What is of
+/// holds it. Work on a pressing counts whatever tracks its edition has, so the caller
+/// leaves it out of editions that are neither the album's own nor have its tracks.
+/// `verified` is what is known of the artists in either. What is of
 /// nobody here changes nothing.
 ///
 /// The order of the editions, and of credits and artists in any release,

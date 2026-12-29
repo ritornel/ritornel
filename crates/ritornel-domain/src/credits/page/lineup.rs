@@ -68,10 +68,16 @@ impl BandLineup {
         keys.iter().any(is_solo) || self.times(keys).any(|of| self.is_confirmed(of))
     }
 
-    /// Whether they were in the band by their dates, or may have been as there are none.
+    /// Whether they were in the band by their dates, or may have been: as there are none,
+    /// or as they are not known to have left and nobody says when the album came out.
     pub(super) fn has_member(&self, keys: &[Key]) -> bool {
-        self.times(keys)
-            .any(|of| of.is_undated() || self.is_confirmed(of))
+        self.times(keys).any(|of| {
+            let is_in = match self.release_year {
+                Some(year) => of.is_in(year),
+                None => !of.ended && of.end_year.is_none(),
+            };
+            of.is_undated() || is_in
+        })
     }
 
     fn is_confirmed(&self, of: &BandMember) -> bool {

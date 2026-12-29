@@ -1,12 +1,12 @@
 //! Reads the replies of Wikidata and of Wikimedia Commons. It uses no network and
 //! no clock.
 
-use ritornel_source::{Error, PictureCredit, Reply, SubjectKind};
+use ritornel_source::{Error, PictureCredit, Reply, SubjectKind, author_name, commons_credit};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::credit::{author_name, credit_line, plain_text};
+use crate::credit::plain_text;
 use crate::{COPY_WIDTH, is_file_name};
 
 /// A picture on Wikimedia Commons, and which of its copies to download.
@@ -226,7 +226,7 @@ impl ImageInfo {
             plain_text(said.and_then(Value::as_str).unwrap_or_default())
         };
         let credit = PictureCredit {
-            line: credit_line(&author_name(&said("Artist")), &said("LicenseShortName")),
+            line: commons_credit(&author_name(&said("Artist")), &said("LicenseShortName")),
             link: Some(self.descriptionurl).filter(|url| !url.is_empty()),
         };
         let copy = self.thumburl.zip(self.thumbwidth.zip(self.thumbheight));

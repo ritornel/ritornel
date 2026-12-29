@@ -51,7 +51,7 @@ The studio classes are producer, writer, player, recording and mixing. Any other
 3. Whoever the evidence of recordings credits in a studio class is added. For somebody who is there already, it adds tracks (see "Scope").
 4. A band may give way to the writers (see below).
 
-Every other class stops after the first step. So where one edition is compatible, no other edition and no recording adds to the mastering, artwork or business, also when that edition names nobody for it. An album without any edition has nobody in these three either.
+Every other class stops after the first step. So where one edition is compatible, no other edition and no recording adds to the mastering, artwork or business, also when that edition names nobody for it. An album without any edition has nobody in these three either. Work on a pressing (`pressing`) takes the first step alone and with every edition given, compatible or not: the caller has left it out of the editions that it should not count of (see "On the page").
 
 An *act* is an artist that a release credits the album to by identifier. One with only a name may be somebody else, and takes no part in what follows. Editions often credit a song to the band, where evidence of its recording names the members who wrote it. A *band* is an act that is verified to be a group (`Credited::is_band`). It gives up the titles that those writers cover, unless the evidence of recordings credits it as a writer too, and is left out if it has no title left.
 
@@ -103,14 +103,14 @@ Each `Credited` lists every credit that was taken to be of that person (`SourceC
 
 No other class is shown. That includes `other`, which is what a source has no class for, such as thanks.
 
-**Work on a pressing** is that of the album's own edition (`Counted::printed` in `credit_page.rs`): the release at MusicBrainz that it is matched to, and the edition at Discogs that this links to. Where either names anybody for it, what the other editions say of theirs does not count. Where neither does, the compatible editions vote as on any other class.
+**Work on a pressing** is that of the album's own edition (`Counted::printed` in `credit_page.rs`): the release at MusicBrainz that it is matched to, and the edition at Discogs that this links to. Where either names anybody for it, what the other editions say of theirs does not count. These two count whatever their track lists are, as a listener may have more or fewer tracks. Where neither names anybody, the compatible editions vote as on any other class.
 
 **Lead.** Whoever the album is by goes before the headings, with one entry for all that they did under the first three. `lineup_of` in `artist_links.rs` makes the `BandLineup` from what MusicBrainz said of the album's artists, and another source of memberships can fill it in as well. Somebody leads when any of the first three headings has them and either holds:
 
 - They are an artist of the album, and known to be one person.
 - They are a member of a group that is one, and their dates have them in it in the year that the album came out: they joined by then, if it is known when, and had not left, if it is known when. One of the two has to be known. Somebody who left at a time that nobody gives is not taken to have been there. Whoever was in it several times needs one of those to fit.
 
-Guests, substitutes and those who were with a band on tour are no members here. A band itself never leads, nor does somebody who stands for nobody in particular. An entry of a member is marked `band_member` wherever it is, and so is that of one without any dates, who stays under the headings. The year is the first that the library's files, MusicBrainz's release or any of the editions gives (`Counted::first_year`), as the copy itself is often a later edition. A role that somebody has under two headings is there once, on the tracks of both.
+Guests, substitutes and those who were with a band on tour are no members here. A band itself never leads, nor does somebody who stands for nobody in particular. An entry of a member is marked `band_member` wherever it is, and so is that of one without any dates, who stays under the headings. Where nobody says when the album came out, nobody leads by their dates, and whoever is not known to have left is marked. The year is the first that the library's files, MusicBrainz's release or any of the editions gives (`Counted::first_year`), as the copy itself is often a later edition. A role that somebody has under two headings is there once, on the tracks of both.
 
 **One entry for each person.** Somebody has one entry under a heading, whatever the number of classes. Whoever assisted on the recording and also mixed is under Assistants for the first and under Production and sound for the second. An assistant in a class that is not split, such as artwork, stays there. Two people of one name have an entry each, marked `same_name`. An entry also keeps the mark `placeholder`.
 
@@ -153,7 +153,7 @@ Those who lead go by the most tracks and then by name.
 
 `Connections` in `crates/ritornel-catalog/src/connections.rs` counts, for everybody on a page, the albums on the wall that are by them or by a band that they belong to, and the albums whose stored documents credit them. An album is by somebody when the tags of its artist have their MusicBrainz ID, or when the release that it is matched to says so. Memberships are those that MusicBrainz told of. Thanks and other credits without a class count for nothing.
 
-Neither the album itself counts, nor any other by one of its artists. Otherwise the regular producer of a band would seem better known for each further album of that band.
+Neither the album itself counts, nor any other by one of its artists, whether the library has them as one artist or their MusicBrainz ID says so. Otherwise the regular producer of a band would seem better known for each further album of that band.
 
 No column has whom a document credits, so that is kept in memory, by the revisions of the documents of each album. Reading a page after the library has changed looks at those revisions and opens only the documents that are new. The first page after a start opens those of all matched albums. The albums of an artist are found by index. With 1,000 albums of nine documents each, that takes about 0.3 seconds once, and then 5 ms, or 14 ms after the library has changed (`library_signals_cost` in `crates/ritornel-engine`, in a release build on an Apple silicon Mac).
 
@@ -270,7 +270,7 @@ What an older reader could not find or read is so no last word while the service
 - When the answer for an album in view has changed, it is told at once.
 - Any other change is told half a minute after the last word at the soonest (`TELL_EVERY`), and together with all that changed by then. The first word of a run comes no sooner either while more is being asked.
 
-An album whose match changes has other credits too, and that is told as `identification`.
+An album whose match changes has other credits too, and that is told as `identification`. When MusicBrainz says something else of what an artist is, who is in their group or who they are at Discogs, the write itself sends `credits` (`store_links` in `crates/ritornel-engine/src/artist_links.rs`).
 
 **What it costs.** An album of 20 tracks, with 300 credits at MusicBrainz and 150 in each of eight editions, takes about 10 ms to read, merge and arrange in a release build on an Apple silicon Mac with mains power that was at other work too, and its 275 entries are 95 KB. With 6,000 credits in each of the nine, which no album is known to have, it is a little over half a second, and 1,529 of its 6,000 entries fit (`album_credits_cost` in `crates/ritornel-engine`). So nothing worked out is kept.
 
@@ -376,7 +376,6 @@ Two identifiers that were joined by name are not given to clients as a pair.
 - An edition that credits somebody on tracks the provider could not make out has no say in which tracks they are on.
 - A band whose members nobody names has no entry under Performers once guests are on half of its tracks.
 - An act that is not known to be a group stays among the writers beside its members, until MusicBrainz was asked what it is.
-- What MusicBrainz says of an artist, their members included, may come after a client has read the page. The entries change the next time that the credits are read, and no `credits` event tells of it.
 - The two services may word one role differently, as "Writer" and "Composer". Somebody whom both credit has both.
 - Whoever is in a band at MusicBrainz without any dates does not lead, and is only marked as a member. Neither does anybody before MusicBrainz was asked about the album's artist.
 - A band whose first year is known only by a later edition has its members of that year lead.

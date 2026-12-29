@@ -310,7 +310,7 @@ What the sources said stays in both cases, so with lookups on only the pictures 
 - The portrait of somebody credited stays after the last album that credits them is gone, and counts as one that shows.
 - Somebody whom only Discogs knows and whose pictures there have no face has each of them downloaded once, to find that out (except untyped credits appearing solely under `Artwork` or `Business`, which stop after the primary picture).
 - A portrait already stored from a mismatched Wikidata item stays until that key is looked up again.
-- The credit of a picture from Wikimedia Commons is stored as it was read, so one from before its author was cleaned stays until that key is looked up again.
+- The credit of a picture from Wikimedia Commons is stored as it was read. One from before its author was cleaned is cleaned each time that a call gives it (`clean_credit` in `apps/server/src/dispatch/artwork.rs`), and the stored line stays until that key is looked up again.
 - A group whose portrait is a folder's or a listener's choice, and whose header is a choice, is not looked for, so an answer without its members stays.
 - An artist who became part of another keeps their rows under the old `entity`, where nothing reads them. A choice by MusicBrainz ID follows.
 - A pick that was made before its picture was downloaded, was replaced after its offer had gone and is put back is downloaded again, as its record does not say which bytes it was.

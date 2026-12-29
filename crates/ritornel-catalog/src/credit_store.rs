@@ -633,13 +633,21 @@ impl Catalog {
     }
 
     /// Stores what a source said that an artist is and links to. Where that is somebody
-    /// who may have no portrait, as `hides` says, theirs shows no longer.
+    /// who may have no portrait, as `hides` says, theirs shows no longer. `is_same` tells
+    /// whether an album's credits go by the text before, which is empty where there was
+    /// none, as by the new one.
     pub fn store_artist_document(
         &self,
         document: Document,
         hides: Option<PersonId>,
+        is_same: fn(&str, &str) -> bool,
     ) -> Result<(), Error> {
         self.write_credits(move |write| {
+            if let Said::Found(body) = &document.said
+                && !is_same(&document_text(write.connection(), &document.of)?, body)
+            {
+                write.touch(InvalidationSet::CREDITS);
+            }
             write_documents(write, &[document], |_| true)?;
             hides.map_or(Ok(()), |person| hide_person(write, person))
         })

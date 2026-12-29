@@ -57,6 +57,10 @@ fn square(side: u32, colour: [u8; 3]) -> Vec<u8> {
     png_of(RgbImage::from_pixel(side, side, Rgb(colour)))
 }
 
+const OLD_CREDIT: &str =
+    "User:Wren (talk) at https://wren.example/a_(b) — CC BY 4.0 (Wikimedia Commons)";
+const CLEANED: &str = "Wren — CC BY 4.0 (Wikimedia Commons)";
+
 /// An album whose files name this artist, with this ID if there is one.
 fn write_by(music: &Path, album: &str, artist: &str, mbid: Option<&str>) {
     let folder = music.join(album);
@@ -206,6 +210,31 @@ impl Rig {
                 .get_pixel(portrait.width() / 2, portrait.height() / 2)
                 .0,
         )
+    }
+
+    /// Has every picture be from Wikimedia Commons, credited as it was stored once.
+    fn has_old_commons_credits(&self) {
+        let request = ritornel_engine::WriteRequest {
+            method: "test.old_credits",
+            command: None,
+            client: None,
+        };
+        let request = request.scoped(
+            ritornel_engine::WriteScope::NonCatalog,
+            ritornel_engine::InvalidationSet::NONE,
+        );
+        let write = |library: &LibraryStore| {
+            library.write(request, |write| {
+                for table in ["artwork_offer", "artwork_display"] {
+                    let sql =
+                        format!("UPDATE {table} SET credit_line = ?1 WHERE source = 'wikimedia'");
+                    assert!(write.connection().execute(&sql, [OLD_CREDIT])? > 0);
+                }
+                Ok(String::new())
+            })
+        };
+        let written = self.core.with_library(|_, library| write(library));
+        written.unwrap().unwrap();
     }
 
     fn artist_offers(&self, kind: &str) -> Value {
@@ -805,6 +834,23 @@ mod order {
             assert_eq!(link, "https://commons.example/File:Wren.png");
         }
         assert_eq!(rig.sizes("artist_header"), ["1300 x 433"]);
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stored_commons_credit_is_cleaned() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Group"), Some("Q42"), None);
+        fakes.has_commons((1300, 900), &drawn(1300, 900, &[]));
+        let mut rig = started(fakes).await;
+        rig.has_old_commons_credits();
+        let id = rig.artist().artist.artist_id;
+        let page = rig.call("artists.get", json!({ "artistId": id }));
+        let offers = rig.artist_offers("artist_portrait");
+        let offered = &offers["tiles"][0]["sources"][0];
+        for source in [&page["portraitSource"], &page["headerSource"], offered] {
+            assert_eq!(source["credit"], CLEANED);
+        }
         rig.stop().await;
     }
 
