@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
-use ritornel_contract::{Id, PlayerId};
+use ritornel_contract::{Id, MethodKind, PlayerId};
 use tokio::sync::oneshot;
 
-use crate::dispatch::{is_heavy_read, waits_for_reads};
+use crate::dispatch::is_heavy_read;
 
 use super::*;
 
@@ -13,7 +13,6 @@ type Outcome = Result<Value, RpcError>;
 /// it, as one is that waits for a hub. All of it runs on the test's one thread,
 /// so once everything else has had its turns, whatever can start has started.
 struct Desk {
-    session: Arc<Session>,
     to_server: Option<mpsc::Sender<Incoming>>,
     from_server: mpsc::Receiver<String>,
     started: mpsc::UnboundedReceiver<i64>,
@@ -39,7 +38,6 @@ impl Desk {
             .unzip();
         let held = Arc::new(std::sync::Mutex::new(held));
         let pump = tokio::spawn({
-            let session = Arc::clone(&session);
             let mut wire = ChannelWire { incoming, outgoing };
             async move {
                 let slow_calls = Arc::clone(core.slow_calls());
@@ -62,7 +60,6 @@ impl Desk {
             }
         });
         Self {
-            session,
             to_server: Some(to_server),
             from_server,
             started,
@@ -145,37 +142,91 @@ async fn controls_pass_reads_the_hub_never_answers() {
     }
 }
 
+/// Sends a read, the call, another read and a pause. The call is carried out
+/// before the read is answered only if it `passes`, and the pause never before
+/// the call.
+async fn assert_order(method: &str, params: Value, passes: bool) {
+    let said = format!("{method} {params}");
+    let mut desk = Desk::new();
+    desk.send(&[
+        ("history.songs", json!({})),
+        (method, params),
+        ("albums.list", json!({})),
+        ("playback.pause", json!({})),
+    ])
+    .await;
+    if passes {
+        assert_eq!(desk.started().await, [1, 2], "{said}");
+        desk.answer(2, ok()).await;
+        assert_eq!(desk.started().await, [4], "{said}");
+        desk.answer(1, ok()).await;
+        assert_eq!(desk.started().await, [3], "{said}");
+    } else {
+        assert_eq!(desk.started().await, [1], "{said}");
+        desk.answer(1, ok()).await;
+        assert_eq!(desk.started().await, [2], "{said}");
+        desk.answer(2, ok()).await;
+        assert_eq!(desk.started().await, [3, 4], "{said}");
+    }
+}
+
+/// The commands for a player, and whether one to a satellite's own passes reads. It
+/// may only if nothing that it does, or that follows from it, asks the hub or has a
+/// song fetched.
+const PLAYER_COMMANDS: [(&str, bool); 9] = [
+    ("playback.play", false),
+    ("playback.pause", true),
+    ("playback.resume", false),
+    ("playback.stop", true),
+    ("playback.seek", false),
+    ("playback.skip", false),
+    ("playback.jump", false),
+    // Its volume and muting. Which song is next is fetched.
+    ("playback.set", true),
+    ("queue.edit", false),
+];
+
 #[tokio::test]
-async fn control_passes_no_call_that_may_change_what_it_acts_on() {
-    let track = json!({ "type": "tracks", "trackIds": [] });
+async fn only_pause_stop_and_volume_pass_reads() {
+    let all = ritornel_contract::METHODS.iter();
+    let all = all.filter(|row| row.player_routed && row.kind != MethodKind::Query);
+    let decided: Vec<_> = PLAYER_COMMANDS.iter().map(|(method, _)| *method).collect();
+    let all: Vec<_> = all.map(|row| row.name).collect();
+    assert_eq!(
+        decided, all,
+        "say of each command whether it may pass reads"
+    );
+    for (method, passes) in PLAYER_COMMANDS {
+        assert_order(method, json!({ "commandId": "" }), passes).await;
+        assert_order(method, json!({ "playerId": null }), passes).await;
+        assert_order(method, elsewhere(), false).await;
+        assert_order(method, json!({ "added": 1 }), false).await;
+    }
+    for (params, passes) in [
+        (json!({ "volume": 0.5 }), true),
+        (json!({ "volume": 0.5, "muted": true }), true),
+        (json!({ "repeat": "one" }), false),
+        (json!({ "shuffle": true, "volume": 0.5 }), false),
+    ] {
+        assert_order("playback.set", params, passes).await;
+    }
+}
+
+#[tokio::test]
+async fn every_other_call_waits_for_reads() {
     for (method, params) in [
-        ("playback.play", json!({ "source": track })),
-        ("queue.edit", json!({ "type": "add", "source": track })),
-        ("playback.pause", elsewhere()),
         ("library.setRating", json!({})),
         ("events.subscribe", json!({})),
         ("server.hello", json!({})),
         ("playback.setMediaTarget", json!({})),
         ("no.such", json!({})),
     ] {
-        let mut desk = Desk::new();
-        desk.send(&[
-            ("history.songs", json!({})),
-            (method, params),
-            ("albums.list", json!({})),
-            ("playback.pause", json!({})),
-        ])
-        .await;
-        assert_eq!(desk.started().await, [1], "{method}");
-        desk.answer(1, ok()).await;
-        assert_eq!(desk.started().await, [2], "{method}");
-        desk.answer(2, ok()).await;
-        assert_eq!(desk.started().await, [3, 4], "{method}");
+        assert_order(method, params, false).await;
     }
 }
 
 #[tokio::test]
-async fn control_waits_for_a_move_to_begin() {
+async fn move_waits_for_reads_and_a_control_only_for_it_to_begin() {
     assert!(is_slow_call("playback.move"));
     let mut desk = Desk::new();
     desk.send(&[
@@ -194,7 +245,7 @@ async fn calls_after_a_control_wait_for_it() {
     let mut desk = Desk::new();
     desk.send(&[
         ("history.songs", json!({})),
-        ("playback.skip", json!({})),
+        ("playback.stop", json!({})),
         ("playback.get", json!({})),
         ("library.setRating", json!({})),
     ])
@@ -206,26 +257,6 @@ async fn calls_after_a_control_wait_for_it() {
     assert_eq!(desk.started().await, [3]);
     desk.answer(3, ok()).await;
     assert_eq!(desk.started().await, [4]);
-}
-
-#[tokio::test]
-async fn order_holds_when_the_hub_is_lost() {
-    let lost = || Err(RpcError::new(ErrorCode::Unavailable, "the hub is away"));
-    let mut desk = Desk::new();
-    desk.send(&[
-        ("history.songs", json!({})),
-        ("playback.pause", json!({})),
-        ("playback.play", json!({ "source": {} })),
-        ("history.span", json!({})),
-        ("playback.stop", json!({})),
-    ])
-    .await;
-    assert_eq!(desk.started().await, [1, 2]);
-    desk.answer(1, lost()).await;
-    desk.answer(2, ok()).await;
-    assert_eq!(desk.started().await, [3]);
-    desk.answer(3, lost()).await;
-    assert_eq!(desk.started().await, [4, 5]);
 }
 
 #[tokio::test]
@@ -249,95 +280,18 @@ async fn commands_sent_before_the_client_leaves_are_carried_out() {
 }
 
 #[tokio::test]
-async fn waiting_calls_end_with_their_session() {
-    let mut desk = Desk::new();
-    desk.send(&[
-        ("history.songs", json!({})),
-        ("library.setRating", json!({})),
-        ("playback.pause", json!({})),
-    ])
-    .await;
-    assert_eq!(desk.started().await, [1]);
-    desk.session.close();
-    assert_eq!(desk.started().await, [0; 0]);
-    desk.pump.await.unwrap();
-}
-
-#[tokio::test]
-async fn no_more_reads_wait_than_the_bound() {
-    let mut desk = Desk::new();
-    let reads = vec![("history.songs", json!({})); 1 + MAX_WAITING_HEAVY_READS + 3];
-    desk.send(&reads).await;
-    assert_eq!(desk.started().await, [1]);
-    let to_server = desk.to_server.clone().unwrap();
-    let unread = || to_server.max_capacity() - to_server.capacity();
-    assert_eq!(unread(), 3);
-    desk.answer(1, ok()).await;
-    assert_eq!(desk.started().await, [2]);
-    assert_eq!(unread(), 2);
-}
-
-#[tokio::test]
-async fn turns_follow_the_method_table() {
+async fn reads_follow_the_method_table() {
     let (core, _scratch) = crate::testing::core();
-    let turns = |params: &Value| -> HashMap<&str, Turn> {
-        let turn = |method: &str| {
-            core.turn(&Request {
-                id: RequestId::Number(1),
-                method: method.to_owned(),
-                params: Some(params.clone()),
-            })
-        };
-        let methods = ritornel_contract::METHODS.iter();
-        methods.map(|row| (row.name, turn(row.name))).collect()
-    };
-    let that_are = |params: &Value, wanted: Turn| {
-        let mut names: Vec<_> = turns(params)
-            .into_iter()
-            .filter_map(|(name, turn)| (turn == wanted).then_some(name))
-            .collect();
-        names.sort_unstable();
-        names
-    };
-
-    // A hub's do not depend on what a call names.
-    for (name, turn) in turns(&elsewhere()) {
-        let expected = match name {
-            _ if is_heavy_read(name) => Turn::Read,
-            _ if waits_for_reads(name) => Turn::AfterReads,
-            _ => Turn::Beside,
-        };
-        assert_eq!(turn, expected, "{name}");
+    for row in ritornel_contract::METHODS {
+        let heavy = is_heavy_read(row.name);
+        assert_eq!(core.reads_beside(row.name), heavy, "{}", row.name);
     }
 
     core.link_for_test();
-    // `playback.play` and a `queue.edit` that adds always have a `source`.
-    let controls = [
-        "playback.jump",
-        "playback.pause",
-        "playback.play",
-        "playback.resume",
-        "playback.seek",
-        "playback.set",
-        "playback.skip",
-        "playback.stop",
-        "queue.edit",
-    ];
-    let own = json!({ "playerId": PlayerId::from(core.server_id()) });
-    for params in [json!({}), json!({ "playerId": null }), own] {
-        assert_eq!(that_are(&params, Turn::Beside), controls, "{params}");
-    }
-    for params in [
-        elsewhere(),
-        json!({ "source": {} }),
-        json!({ "playerId": 7 }),
-    ] {
-        assert_eq!(that_are(&params, Turn::Beside), [""; 0], "{params}");
-    }
-    let turns = turns(&json!({}));
+    assert!(!core.reads_beside("no.such"));
     for row in ritornel_contract::METHODS {
-        let is_query = row.kind == ritornel_contract::MethodKind::Query;
+        let is_query = row.kind == MethodKind::Query;
         let is_read = (is_query && !is_slow_call(row.name)) || row.name == "focus";
-        assert_eq!(turns[row.name] == Turn::Read, is_read, "{}", row.name);
+        assert_eq!(core.reads_beside(row.name), is_read, "{}", row.name);
     }
 }

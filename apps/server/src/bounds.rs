@@ -31,10 +31,10 @@ pub(crate) const MAX_SESSION_SLOW_CALLS: usize = 6;
 /// disconnect and reconnect while slow calls are in flight.
 pub(crate) const MAX_SERVER_SLOW_CALLS: usize = 32;
 
-/// How many reads of one session (`dispatch::Turn::Read`) may wait
-/// for the one before them. The transport reads no more frames until one of
-/// them starts, so a client cannot make the queue grow.
-pub(crate) const MAX_WAITING_HEAVY_READS: usize = 32;
+/// How many reads of one session (`Core::reads_beside`) may wait for the one
+/// before them. The transport reads no more frames until one of them starts, so
+/// a client cannot make the queue grow.
+pub(crate) const MAX_WAITING_READS: usize = 32;
 
 /// How long a connection has to send the whole head of a request, counted
 /// from when the server starts waiting for one. It is also how long a

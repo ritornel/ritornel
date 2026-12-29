@@ -15,7 +15,7 @@ use std::time::Duration;
 use ritornel_contract::methods::{
     self, CurationLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport,
     HistoryRebuild, ImportsStage, LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime,
-    PlaybackMove, ServerBackup,
+    PlaybackMove, PlaybackPause, PlaybackSet, PlaybackStop, ServerBackup,
 };
 use ritornel_contract::{
     Acknowledged, CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason,
@@ -188,18 +188,6 @@ impl Drop for ScanGuard<'_> {
     }
 }
 
-/// How a call is ordered against the reads that run beside a session's ordered
-/// calls. See "Transport-neutral dispatcher" in docs/internals/contract.md.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Turn {
-    /// It is one of those reads.
-    Read,
-    /// It waits for the reads before it.
-    AfterReads,
-    /// It waits for the ordered calls before it, and for no read.
-    Beside,
-}
-
 /// Whether a call may run beside a session's ordered calls once the session
 /// has greeted: calls that wait on a device, the disk or the network and would
 /// otherwise stall other screens or playback on the same socket.
@@ -246,13 +234,27 @@ pub(crate) fn is_heavy_read(method: &str) -> bool {
     )
 }
 
-/// Whether a call waits for the heavy reads sent before it: every command but
-/// those for a player. So no read sent before a change is answered after it.
-pub(crate) fn waits_for_reads(method: &str) -> bool {
+/// Whether a call to a hub waits for the reads beside it that were sent before
+/// it: every command but those for a player. So no read sent before a change is
+/// answered after it.
+fn waits_for_reads(method: &str) -> bool {
     MethodId::from_name(method).is_some_and(|id| {
         let row = id.info();
         row.kind == MethodKind::Command && !row.needs.contains(&Permission::PlaybackControl)
     })
+}
+
+/// Whether a command to a satellite's own player only pauses or stops it, or sets
+/// its volume or muting. No other passes the reads before it: it may ask the hub,
+/// or have a song fetched, over a connection that has died with a read on it.
+fn needs_no_hub(request: &Request) -> bool {
+    let method = request.method.as_str();
+    let params = request.params.as_ref().and_then(Value::as_object);
+    let known = |name: &String| matches!(&**name, "commandId" | "playerId" | "volume" | "muted");
+    matches!(
+        method,
+        PlaybackPause::NAME | PlaybackSet::NAME | PlaybackStop::NAME
+    ) && params.is_some_and(|params| params.keys().all(known))
 }
 
 /// Cloned database handles released from `Core.stores` and `Core.topology`
@@ -1834,37 +1836,29 @@ impl Core {
         }
     }
 
-    /// The turn a call takes. On a satellite every read may wait for the hub, and
-    /// only a command that its own player carries out alone waits for none.
-    pub(crate) fn turn(&self, request: &Request) -> Turn {
-        let name = request.method.as_str();
+    /// Whether a call is a read that runs beside its session's ordered calls. A
+    /// hub's are the heavy ones. On a satellite every read may wait for the hub,
+    /// so all of them are, but for those that are slow calls.
+    pub(crate) fn reads_beside(&self, method: &str) -> bool {
         if self.uplink().is_none() {
-            return match name {
-                _ if is_heavy_read(name) => Turn::Read,
-                _ if waits_for_reads(name) => Turn::AfterReads,
-                _ => Turn::Beside,
-            };
+            return is_heavy_read(method);
         }
-        let Some(row) = MethodId::from_name(name).map(MethodId::info) else {
-            return Turn::AfterReads;
-        };
-        let params = request.params.as_ref();
-        let given = |name| params.and_then(|p| p.get(name)).filter(|v| !v.is_null());
-        let here = serde_json::json!(ritornel_contract::PlayerId::from(self.server_id));
-        match row.kind {
-            MethodKind::Query if !is_slow_call(name) => Turn::Read,
-            // It changes only the session at the hub, as `focus` does.
-            MethodKind::Session if row.on_satellite == OnSatellite::Forward => Turn::Read,
-            // One with a `source` names tracks, which are read from the hub.
-            MethodKind::Command
-                if row.player_routed
-                    && given("source").is_none()
-                    && given("playerId").is_none_or(|player| *player == here) =>
-            {
-                Turn::Beside
-            }
-            _ => Turn::AfterReads,
+        MethodId::from_name(method).is_some_and(|id| {
+            // `focus` changes nothing but what the hub knows is on screen, and is
+            // forwarded, so it may wait for the hub as well.
+            id == MethodId::Focus || (id.info().kind == MethodKind::Query && !is_slow_call(method))
+        })
+    }
+
+    /// Whether a call waits for the reads beside it that were sent before it. On a
+    /// satellite every call does but the few of its own player that need no hub.
+    pub(crate) fn follows_reads(&self, request: &Request) -> bool {
+        if self.uplink().is_none() {
+            return waits_for_reads(&request.method);
         }
+        let player = request.params.as_ref().and_then(|p| p.get("playerId"));
+        let own = serde_json::json!(ritornel_contract::PlayerId::from(self.server_id));
+        !needs_no_hub(request) || player.is_some_and(|id| !id.is_null() && *id != own)
     }
 
     /// Answers one decoded request on a blocking thread and returns its
