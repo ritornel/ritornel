@@ -152,6 +152,7 @@ Matching text-only imported scrobbles (`scrobble_subject` source items) to the l
 
 - **Joins are derived, and only a set is kept.** A redirect that is worked out each time goes when its reason does and leaves nothing to clean up. A set is the exception, as joining the folders takes away the matches it was found by.
 - **An ID joins artists only with a spelling of one name.** Two names of one ID may be a person and their band as a service files them, so they are left to a person to merge.
+- **An ID stays with the files it was made for.** When what shared an ID parts and each part has as many votes for it, the part with more of its founding files keeps it (`KeepRank::origin_votes`), and with it every correction. So an album that was joined with half of another for a while gets its ID back whole.
 
 ## Later
 
@@ -163,3 +164,4 @@ Matching text-only imported scrobbles (`scrobble_subject` source items) to the l
 - **Title of a disc from an earlier document.** A credit document stored before the titles of media were has none, and is not asked for again for them. The disc then goes by its files' album title, until the document is fetched for another reason.
 - **Three media of which two are unknown.** A document from before the media were stored says only how many tracks there are in all. With more than one medium that no folder was matched to, the folders make no set.
 - **Two copies of one disc in one package.** Nothing says which of them belongs to the set, so none is made.
+- **An ID can still go with more votes.** An album has a vote for each of its releases in the library, and a release one for each of its files. When two albums that were joined part, the one with more releases keeps the ID and what was corrected by it, whichever it was made for.

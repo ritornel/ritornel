@@ -16,6 +16,7 @@ use ritornel_domain::library::{ItemOut, Method, Ref, Resolution};
 use ritornel_domain::{Policy, resolve};
 use ritornel_store::{InvalidationSet, WriteScope};
 
+use crate::proposal_tests::aiff;
 use crate::scan_tests::Rig;
 use crate::{Error, JobState, ScanSettings, WriteRequest};
 
@@ -3481,4 +3482,85 @@ fn malformed_release_date_edit_preserves_prior_edit() {
             value
         );
     }
+}
+
+/// Puts an album of these songs in a folder, under a release's MusicBrainz ID.
+fn put_album(rig: &mut Rig, folder: &str, title: &str, release: u8, songs: &[u32]) {
+    let id = format!("MusicBrainz Album Id\0{release}f1c2d4e-5a6b-4c7d-8e9f-000000000001");
+    for (at, &song) in songs.iter().enumerate() {
+        let (name, number) = (format!("Song {song}"), (at + 1).to_string());
+        let tags = [
+            ("TIT2", name.as_str()),
+            ("TPE1", "Moss Arcade"),
+            ("TPE2", "Moss Arcade"),
+            ("TALB", title),
+            ("TRCK", number.as_str()),
+            ("TXXX", id.as_str()),
+        ];
+        let path = rig.root().join(format!("{folder}/{song}.aiff"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, aiff(1, song, &tags)).unwrap();
+    }
+}
+
+/// A scan adds an album of the name and artist of one that a person corrected.
+/// The half that is read first shares songs with it, so the two are one while a
+/// correction made then resolves what is there. The rest parts them again.
+#[test]
+fn correction_stays_on_its_album_when_half_of_another_joined_it() {
+    let mut rig = Rig::new();
+    put_album(
+        &mut rig,
+        "A",
+        "Greatest Hits",
+        9,
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    );
+    rig.scan();
+    put_album(&mut rig, "B", "Greatest Hits", 1, &[1, 2, 3, 31, 32]);
+    put_album(&mut rig, "C", "Greatest Hits", 1, &[33, 34, 35, 36, 37]);
+    let half = ScanSettings {
+        batch_files: 5,
+        ..ScanSettings::default()
+    };
+    let cut_off = ScanSettings {
+        fail_after_step: Some(1),
+        ..half
+    };
+    let source = rig.main.clone();
+    let cut = rig.try_scan(&source, cut_off);
+    assert!(matches!(cut, Err(Error::FailPoint)), "{cut:?}");
+    let group = rig.library.read(|connection| {
+        let sql = "SELECT e.public_uuid FROM placement p
+                   JOIN entity e ON e.id = p.release_group_id
+                   JOIN source_item si ON si.id = p.source_item_id
+                   WHERE si.provider_key = 'A/1.aiff'";
+        Ok(connection.query_row(sql, [], |row| row.get::<_, [u8; 16]>(0))?)
+    });
+    let request = WriteRequest {
+        method: "library.editMetadata",
+        command: None,
+        client: None,
+    };
+    let group = crate::Id::from_bytes(group.unwrap());
+    let kind = ritornel_domain::library::Kind::ReleaseGroup;
+    let edit = rig
+        .library
+        .set_metadata_edit(request, kind, group, "original_date", "1971");
+    assert!(edit.unwrap().projected);
+    let corrected = |rig: &Rig| {
+        rig.rows(
+            "SELECT DISTINCT substr(si.provider_key, 1, 1) FROM placement p
+             JOIN source_item si ON si.id = p.source_item_id
+             JOIN release_group g ON g.id = p.release_group_id
+             WHERE g.display_first_year = 1971 ORDER BY 1",
+        )
+    };
+    assert_eq!(
+        corrected(&rig),
+        ["A", "B"],
+        "half of the other is one with it"
+    );
+    rig.resume(half).unwrap();
+    assert_eq!(corrected(&rig), ["A"]);
 }

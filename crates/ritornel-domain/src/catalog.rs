@@ -387,7 +387,8 @@ struct KeepRank {
 
 /// Gives each cluster the row that best preserves its identity: first live
 /// rows its members sit on now (protecting owner-input rows and native
-/// members ahead of guests from emptied rows), then currently-empty rows
+/// members ahead of guests from emptied rows, and of equals the one with the
+/// files that the row was made for), then currently-empty rows
 /// remembered by its members' origin or emptied memory. Each row goes to at
 /// most one cluster.
 fn keep_rows<K: Copy + Eq + Hash + Ord>(
@@ -409,6 +410,7 @@ fn keep_rows<K: Copy + Eq + Hash + Ord>(
         }
         for (row, (total, native)) in live_counts {
             let has_native = native > 0;
+            let founders = cluster.members.iter().map(|item| (row, *item));
             let rank = KeepRank {
                 live: true,
                 owner: owner_rows.contains(&row),
@@ -416,7 +418,7 @@ fn keep_rows<K: Copy + Eq + Hash + Ord>(
                 primary_votes: if has_native { native } else { total },
                 secondary_votes: total,
                 preferred: preferred.contains(&(row, index)),
-                origin_votes: 0,
+                origin_votes: founders.filter(|of| memory.origin_set.contains(of)).count(),
                 emptied_rev: 0,
             };
             ballots.push((rank, row, index));
@@ -2906,5 +2908,71 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         releases,
         appearances,
         successors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROW: ReleaseGroupKey = ReleaseGroupKey::from_raw(1);
+
+    /// Which of these clusters keeps a row that they share, made for the files 1
+    /// and 2. Each is its key, how many votes it has for the row, and its files.
+    fn keeper(clusters: &[(&str, usize, &[i64])]) -> Option<String> {
+        let files = |files: &[i64]| -> Vec<SourceItemKey> {
+            files.iter().copied().map(SourceItemKey::from_raw).collect()
+        };
+        let mut library = Library::default();
+        let founded = (Kind::ReleaseGroup, ROW.into());
+        library.origin_memory.insert(founded, files(&[1, 2]));
+        let clusters = clusters.iter().map(|(key, votes, members)| ClusterVotes {
+            key: (*key).to_owned(),
+            live_votes: vec![(ROW, true); *votes],
+            members: files(members),
+        });
+        let clusters: Vec<_> = clusters.collect();
+        let kept = keep_rows(
+            &clusters,
+            &HashSet::from([ROW]),
+            &HashMap::new(),
+            &MemoryIndex::new(&library, Kind::ReleaseGroup),
+            &HashSet::new(),
+            &HashSet::new(),
+            |_, _| true,
+        );
+        let mut kept = clusters
+            .into_iter()
+            .zip(kept)
+            .filter(|(_, row)| row.is_some());
+        let keeper = kept.next().map(|(cluster, _)| cluster.key);
+        assert!(kept.next().is_none(), "one row goes to one cluster");
+        keeper
+    }
+
+    /// Asks in both orders of the clusters and of the first one's files.
+    fn keeps(one: (&str, usize, &[i64]), other: (&str, usize, &[i64])) -> String {
+        let mut turned = one.2.to_vec();
+        turned.reverse();
+        let kept = keeper(&[one, other]).unwrap();
+        assert_eq!(keeper(&[other, (one.0, one.1, &turned)]).unwrap(), kept);
+        kept
+    }
+
+    #[test]
+    fn tie_leaves_the_row_with_the_files_it_was_made_for() {
+        assert_eq!(keeps(("z", 1, &[1, 2]), ("a", 1, &[3, 4, 5])), "z");
+        assert_eq!(keeps(("z", 1, &[1, 2, 3]), ("a", 1, &[4])), "z");
+    }
+
+    #[test]
+    fn more_votes_outweigh_the_files_a_row_was_made_for() {
+        assert_eq!(keeps(("z", 1, &[1, 2]), ("a", 2, &[3, 4])), "a");
+    }
+
+    #[test]
+    fn tie_with_as_many_founding_files_goes_by_the_key() {
+        assert_eq!(keeps(("z", 1, &[1, 3]), ("a", 1, &[2, 4])), "a");
+        assert_eq!(keeps(("z", 1, &[3]), ("a", 1, &[4])), "a");
     }
 }
