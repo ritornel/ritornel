@@ -409,6 +409,82 @@ mod disc_sets {
         assert_eq!(titles(&rig).len(), 1);
     }
 
+    fn edit_title(rig: &Rig, title: &str) -> bool {
+        let release = releases(rig)[0];
+        let edited =
+            rig.library
+                .set_metadata_edit(request(), Kind::Release, release, "album", title);
+        edited.unwrap().projected
+    }
+
+    /// A look, and whether it had to resolve the library for itself.
+    fn resolves(rig: &Rig) -> bool {
+        let before = rig.library.resolving_look_count();
+        assert!(!reconcile(&rig.library, &attaching("")).unwrap());
+        let policy = attaching("");
+        let is_noted = rig.library.unreconciled(&policy).unwrap().is_none();
+        let resolved = rig.library.resolving_look_count() > before;
+        assert!(is_noted || resolved);
+        resolved
+    }
+
+    #[tokio::test]
+    async fn look_takes_over_what_the_projection_resolved() {
+        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        assert!(edit_title(&rig, "Tin Weather, Again"));
+        assert!(!resolves(&rig));
+        rip(&mut rig, "Moss Arcade/Late", "Late", &FIRST, 30);
+        assert_eq!(rig.scan().new, 3);
+        assert!(!resolves(&rig));
+        assert!(rig.library.plan().unwrap().is_none());
+        assert_eq!(titles(&rig), ["Late", "Tin Weather, Again"]);
+    }
+
+    /// Where the merged one leads could be another once more is known of the rows.
+    #[tokio::test]
+    async fn look_resolves_what_led_a_row_elsewhere() {
+        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        rip(&mut rig, "Moss Arcade/Late", "Late", &FIRST, 30);
+        rig.scan();
+        assert!(!resolves(&rig));
+        let merged = rig
+            .library
+            .merge(request(), Kind::Release, releases(&rig), answered);
+        let merged = merged.unwrap().written.result_json;
+        assert!(resolves(&rig));
+        undo(&rig, &merged);
+        assert!(resolves(&rig));
+    }
+
+    #[tokio::test]
+    async fn look_resolves_a_correction_that_was_not_projected() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        assert!(edit_title(&rig, "Tin Weather, Again"));
+        rig.library.fail_next_catalog_projections(10);
+        assert!(!edit_title(&rig, "Tin Weather"));
+        assert!(resolves(&rig));
+    }
+
+    #[tokio::test]
+    async fn look_resolves_files_that_were_not_projected() {
+        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        assert!(edit_title(&rig, "Tin Weather, Again"));
+        rip(&mut rig, "Moss Arcade/Late", "Late", &FIRST, 30);
+        rig.library.fail_next_catalog_projections(10);
+        let source = rig.main.clone();
+        assert!(
+            rig.try_scan(&source, crate::ScanSettings::default())
+                .is_err()
+        );
+        let before = rig.library.resolving_look_count();
+        reconcile(&rig.library, &attaching("")).unwrap();
+        assert!(rig.library.resolving_look_count() > before);
+    }
+
     /// The next start projects the catalog, and looks at what is shown then.
     #[tokio::test]
     async fn look_is_not_noted_while_the_catalog_is_behind() {
@@ -1373,7 +1449,10 @@ mod artists {
 
     /// An album by each spelling, and each matched to one by the artist of that ID.
     async fn two_albums(names: [&str; 2], ids: [&str; 2]) -> Rig {
-        let mut rig = Rig::new();
+        two_albums_of(Rig::new(), names, ids).await
+    }
+
+    async fn two_albums_of(mut rig: Rig, names: [&str; 2], ids: [&str; 2]) -> Rig {
         let albums = [("Tin Weather", FIRST, 10), ("Night Side", SECOND, 20)];
         for ((title, songs, seed), name) in albums.iter().zip(names) {
             let tags = [("TALB", *title), ("TPE1", name), ("TPE2", name)];
@@ -1401,6 +1480,43 @@ mod artists {
         let of = ArtworkOf::Portrait(artist.artist.artist_id.into());
         let record = rig.library.artwork_record(of).unwrap()?;
         record.of.matched().map(|id| id.value.clone())
+    }
+
+    /// What a projection resolved is taken over by a look only for the credits of then.
+    #[tokio::test]
+    async fn credits_stored_since_a_projection_join_the_artists() {
+        let rig = two_albums(["Moss Trio", "The Moss Trio"], [TRIO, OTHER_TRIO]).await;
+        assert!(!join(&rig));
+        let release = albums(&rig)["Tin Weather"].release_id.into();
+        let edited =
+            rig.library
+                .set_metadata_edit(request(), Kind::Release, release, "date", "1987");
+        assert!(edited.unwrap().projected);
+        for title in ["Tin Weather", "Night Side"] {
+            let songs = if title == "Tin Weather" {
+                FIRST
+            } else {
+                SECOND
+            };
+            describe(
+                &rig,
+                title,
+                by_artist("The Moss Trio", TRIO),
+                &[&songs],
+                false,
+            );
+        }
+        assert!(join(&rig));
+        assert_eq!(wall(&rig), [("The Moss Trio".to_owned(), 2)]);
+    }
+
+    #[tokio::test]
+    async fn start_joins_artists_that_were_matched_before_the_stop() {
+        let names = ["Moss Trio", "The Moss Trio"];
+        let mut rig = two_albums_of(Rig::on_disk(), names, [TRIO; 2]).await;
+        rig.restart();
+        assert!(join(&rig));
+        assert_eq!(wall(&rig), [("The Moss Trio".to_owned(), 2)]);
     }
 
     #[tokio::test]

@@ -61,6 +61,7 @@ struct TestHooks {
     pause_gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     post_sync_gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     rehydrate_count: usize,
+    look_count: usize,
 }
 
 /// Lock-free progress callback invoked with `(done, total)` track counts
@@ -460,6 +461,19 @@ impl crate::Catalog {
             ctrl.test_hooks.post_sync_gate = Some((entered_tx, release_rx));
         }
         (entered_rx, release_tx)
+    }
+
+    /// How often a look for joins resolved the library, and did not take over what the last
+    /// projection had resolved.
+    pub fn resolving_look_count(&self) -> usize {
+        let ctrl = self.resolver.shared.ctrl();
+        ctrl.map_or(0, |ctrl| ctrl.test_hooks.look_count)
+    }
+
+    pub(crate) fn count_resolving_look(&self) {
+        if let Ok(mut ctrl) = self.resolver.shared.ctrl() {
+            ctrl.test_hooks.look_count += 1;
+        }
     }
 
     pub fn resident_rehydrate_count(&self) -> usize {

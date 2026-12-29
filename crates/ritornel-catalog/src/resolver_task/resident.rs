@@ -832,6 +832,11 @@ pub(crate) struct ResidentCatalog {
     artists: ArtistReader,
     credits: CreditCache,
     evidence: EvidenceMark,
+    /// Whether the last projection resolved just what this holds, but for the rows that it
+    /// made of it. To resolve it once more would then change nothing. Only where an emptied
+    /// row leads may be another once the new rows have their numbers, so it is not said of
+    /// a projection that led any elsewhere.
+    pub(crate) is_resolved: bool,
 }
 
 enum SyncDelta {
@@ -951,6 +956,7 @@ impl ResidentCatalog {
             artists,
             credits,
             evidence,
+            is_resolved: false,
         })
     }
 
@@ -961,11 +967,17 @@ impl ResidentCatalog {
         if mark == self.evidence {
             return Ok(());
         }
+        let was_resolved = std::mem::take(&mut self.is_resolved);
         let (artists, credits, library) = (self.artists, &mut self.credits, &mut self.library);
+        let matched = std::mem::take(&mut library.matched);
+        let credited = std::mem::take(&mut library.credited);
         self.evidence = store.read_snapshot(|connection| {
             reconciliation::load(connection, artists, credits, library)?;
             evidence_mark(connection)
         })?;
+        // The mark moves with each projection, too.
+        self.is_resolved =
+            was_resolved && matched == library.matched && credited == library.credited;
         Ok(())
     }
 
@@ -1172,6 +1184,7 @@ impl ResidentCatalog {
                 if let Some(decisions) = new_decisions {
                     self.raw_curation = decisions;
                 }
+                self.is_resolved &= !items_changed && !curation_changed;
                 if curation_changed || (items_changed && !self.raw_curation.is_empty()) {
                     self.reset_and_apply_curation()?;
                 }
@@ -1436,6 +1449,7 @@ impl ResidentCatalog {
             self.shown.derived_schema_version = ritornel_store::DERIVED_SCHEMA_VERSION;
         }
         self.pending_facts.clear();
+        self.is_resolved = !delta.align_source_items;
         // Only advance `hydrated_rev` past `synced_rev` when no durable item,
         // curation (`decline`/`stop_asking`), or arbitrary write landed since
         // `synced_rev`; otherwise keep `synced_rev` so the next `sync_durable`

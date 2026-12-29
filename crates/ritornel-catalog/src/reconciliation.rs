@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use ritornel_contract::Id;
 use ritornel_domain::identify::{Candidate, Identifier, Policy as MatchPolicy};
 use ritornel_domain::key::{ReleaseKey, SourceItemKey};
-use ritornel_domain::library::{CreditedArtist, DiscSet, Library, Matched, Ref};
+use ritornel_domain::library::{CreditedArtist, DiscSet, Item, Library, Matched, Ref};
 use ritornel_domain::{Policy, reconcile};
 use ritornel_store::{InvalidationSet, WriteScope, active_curation_rows};
 use rusqlite::Connection;
@@ -453,20 +453,32 @@ impl Catalog {
         let (found, parted, regroups, is_noted) =
             self.resolver.with_resident_unless_stopped(|resident| {
                 let library = &resident.library;
+                let shown = &resident.shown;
                 let check = || self.resolver.check();
-                let resolved = ritornel_domain::resolve_unless(library, &policy, &check)?;
-                let on = resolved_releases_by_item(&resolved, library);
+                let (on, regroups) = if resident.is_resolved {
+                    // It shows already what would come of it.
+                    let on = |item: &Item| {
+                        let release = resident.canonical_release_of(item)?;
+                        Some((item.id.raw(), Ref::Row(ReleaseKey::from_raw(release))))
+                    };
+                    (library.items.iter().filter_map(on).collect(), false)
+                } else {
+                    #[cfg(feature = "test-helpers")]
+                    self.count_resolving_look();
+                    let resolved = ritornel_domain::resolve_unless(library, &policy, &check)?;
+                    let on = resolved_releases_by_item(&resolved, library);
+                    let plan = Plan::new(resolved, library, shown, policy.version);
+                    (on, plan.regroups())
+                };
                 let parted = library
                     .disc_sets
                     .iter()
                     .filter(|set| !is_one_release(set, &on));
                 let parted: Vec<DiscSet> = parted.cloned().collect();
                 let found = resident.effective_sets(found, &policy, &check)?;
-                let plan = Plan::new(resolved, library, &resident.shown, policy.version);
-                let shown = &resident.shown;
                 let is_behind = shown.projected_catalog_revision < shown.catalog_revision;
                 let is_noted = !is_behind && !library.items.is_empty();
-                Ok((found, parted, plan.regroups(), is_noted))
+                Ok((found, parted, regroups, is_noted))
             })?;
         let (sets, gone) = self.read_snapshot(move |connection| {
             let stored = stored_sets(connection)?;
