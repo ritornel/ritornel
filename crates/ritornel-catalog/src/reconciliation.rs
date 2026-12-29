@@ -463,8 +463,6 @@ impl Catalog {
                     };
                     (library.items.iter().filter_map(on).collect(), false)
                 } else {
-                    #[cfg(feature = "test-helpers")]
-                    self.count_resolving_look();
                     let resolved = ritornel_domain::resolve_unless(library, &policy, &check)?;
                     let on = resolved_releases_by_item(&resolved, library);
                     let plan = Plan::new(resolved, library, shown, policy.version);

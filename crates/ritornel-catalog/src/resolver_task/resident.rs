@@ -832,10 +832,9 @@ pub(crate) struct ResidentCatalog {
     artists: ArtistReader,
     credits: CreditCache,
     evidence: EvidenceMark,
-    /// Whether the last projection resolved just what this holds, but for the rows that it
-    /// made of it. To resolve it once more would then change nothing. Only where an emptied
-    /// row leads may be another once the new rows have their numbers, so it is not said of
-    /// a projection that led any elsewhere.
+    /// Whether the last projection resolved just this `library`, and left all of it as it
+    /// was. Nothing else goes into [`ritornel_domain::resolve`] but the policy, which is
+    /// one for each build, so to resolve it again gives what is shown already.
     pub(crate) is_resolved: bool,
 }
 
@@ -1209,6 +1208,20 @@ impl ResidentCatalog {
         delta: CatalogDurableDelta,
     ) {
         let res = &patch.resolution;
+        // Rows that exist go before new ones, and guards go by the row that a file was on. So
+        // a projection that numbers a row, or moves or empties anything, is no answer about
+        // the library that it leaves. Rows are only added here.
+        let rows = |of: &Library| {
+            of.credits.len() + of.groups.len() + of.releases.len() + of.appearances.len()
+        };
+        let rows_before = rows(&self.library);
+        let is_same = delta.bindings.is_empty()
+            && delta.release_group_updates.is_empty()
+            && delta.emptied_memory_inserts.is_empty()
+            && delta.emptied_memory_deletes.is_empty()
+            && delta.artist_key_inserts.is_empty()
+            && delta.stale_artist_key_deletes.is_empty()
+            && delta.normalizer_version.is_none();
         if patch.wipe_display {
             self.shown.search.clear();
         }
@@ -1449,7 +1462,7 @@ impl ResidentCatalog {
             self.shown.derived_schema_version = ritornel_store::DERIVED_SCHEMA_VERSION;
         }
         self.pending_facts.clear();
-        self.is_resolved = !delta.align_source_items;
+        self.is_resolved = is_same && rows(&self.library) == rows_before;
         // Only advance `hydrated_rev` past `synced_rev` when no durable item,
         // curation (`decline`/`stop_asking`), or arbitrary write landed since
         // `synced_rev`; otherwise keep `synced_rev` so the next `sync_durable`

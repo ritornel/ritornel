@@ -417,45 +417,32 @@ mod disc_sets {
         edited.unwrap().projected
     }
 
-    /// A look, and whether it had to resolve the library for itself.
-    fn resolves(rig: &Rig) -> bool {
-        let before = rig.library.resolving_look_count();
-        assert!(!reconcile(&rig.library, &attaching("")).unwrap());
-        let policy = attaching("");
-        let is_noted = rig.library.unreconciled(&policy).unwrap().is_none();
-        let resolved = rig.library.resolving_look_count() > before;
-        assert!(is_noted || resolved);
-        resolved
+    #[tokio::test]
+    async fn look_takes_over_a_correction() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        assert!(edit_title(&rig, "Tin Weather, Again"));
+        assert!(rig.library.is_resident_resolved());
+        assert!(!join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather, Again"]);
     }
 
     #[tokio::test]
-    async fn look_takes_over_what_the_projection_resolved() {
+    async fn look_resolves_what_was_added_or_moved() {
         let mut rig = folders([MAIN, BONUS], "Night Side").await;
         assert!(join(&rig));
         assert!(edit_title(&rig, "Tin Weather, Again"));
-        assert!(!resolves(&rig));
-        rip(&mut rig, "Moss Arcade/Late", "Late", &FIRST, 30);
-        assert_eq!(rig.scan().new, 3);
-        assert!(!resolves(&rig));
-        assert!(rig.library.plan().unwrap().is_none());
-        assert_eq!(titles(&rig), ["Late", "Tin Weather, Again"]);
-    }
-
-    /// Where the merged one leads could be another once more is known of the rows.
-    #[tokio::test]
-    async fn look_resolves_what_led_a_row_elsewhere() {
-        let mut rig = folders([MAIN, BONUS], "Night Side").await;
-        assert!(join(&rig));
         rip(&mut rig, "Moss Arcade/Late", "Late", &FIRST, 30);
         rig.scan();
-        assert!(!resolves(&rig));
+        assert!(!rig.library.is_resident_resolved());
+        let both = releases(&rig);
         let merged = rig
             .library
-            .merge(request(), Kind::Release, releases(&rig), answered);
-        let merged = merged.unwrap().written.result_json;
-        assert!(resolves(&rig));
-        undo(&rig, &merged);
-        assert!(resolves(&rig));
+            .merge(request(), Kind::Release, both, answered)
+            .unwrap();
+        assert!(!rig.library.is_resident_resolved());
+        undo(&rig, &merged.written.result_json);
+        assert!(!rig.library.is_resident_resolved());
     }
 
     #[tokio::test]
@@ -465,7 +452,7 @@ mod disc_sets {
         assert!(edit_title(&rig, "Tin Weather, Again"));
         rig.library.fail_next_catalog_projections(10);
         assert!(!edit_title(&rig, "Tin Weather"));
-        assert!(resolves(&rig));
+        assert!(!rig.library.is_resident_resolved());
     }
 
     #[tokio::test]
@@ -480,9 +467,7 @@ mod disc_sets {
             rig.try_scan(&source, crate::ScanSettings::default())
                 .is_err()
         );
-        let before = rig.library.resolving_look_count();
-        reconcile(&rig.library, &attaching("")).unwrap();
-        assert!(rig.library.resolving_look_count() > before);
+        assert!(!rig.library.is_resident_resolved());
     }
 
     /// The next start projects the catalog, and looks at what is shown then.
@@ -1821,5 +1806,283 @@ mod merges {
             .keep_apart(request(), vec![one, other], answered)
             .unwrap();
         assert!(merge().is_err());
+    }
+}
+
+/// Changes whose first projection is not the last word on the library that it leaves.
+mod second_looks {
+    use super::*;
+
+    /// A file of the invented artist, by its song's place and seed.
+    fn put(rig: &mut Rig, path: &str, album: &str, (number, song): (usize, Song), seed: u32) {
+        let number = number.to_string();
+        let tags = [
+            ("TIT2", song.0),
+            ("TPE1", "Moss Arcade"),
+            ("TRCK", &number),
+            ("TALB", album),
+            ("TPE2", "Moss Arcade"),
+        ];
+        write(rig, path, &aiff(song.1, seed, &tags));
+    }
+
+    fn release(rig: &Rig, title: &str) -> Id {
+        albums(rig)[title].release_id.into()
+    }
+
+    fn correct(rig: &Rig, kind: Kind, of: Id, field: &str, value: &str) {
+        let edited = rig
+            .library
+            .set_metadata_edit(request(), kind, of, field, value);
+        assert!(edited.unwrap().projected);
+    }
+
+    /// Expects that nothing is left to change where a look would take over what was resolved,
+    /// and nowhere once the looks are done: a resolution of all that is stored tells.
+    fn settled(rig: &Rig, what: &str) {
+        let policy = attaching("");
+        if rig.library.is_resident_resolved() {
+            assert!(rig.library.plan().unwrap().is_none(), "taken over: {what}");
+        }
+        let looks = (0..8).take_while(|_| reconcile(&rig.library, &policy).unwrap());
+        assert!(looks.count() < 8, "it goes on: {what}");
+        assert!(rig.library.plan().unwrap().is_none(), "left: {what}");
+    }
+
+    /// The copy leaves its corrected album for a release of its own, as that keeps it from
+    /// the other corrected one. Only then is it nobody's, and goes there.
+    #[test]
+    fn retagged_copy_reaches_another_corrected_album() {
+        let mut rig = Rig::new();
+        for (at, song) in (1..).zip(FIRST) {
+            put(
+                &mut rig,
+                &format!("Mixed/a{at}.aiff"),
+                "Tin Weather",
+                (at, song),
+                10,
+            );
+        }
+        put(
+            &mut rig,
+            "Mixed/copy.aiff",
+            "Tin Weather",
+            (1, FIRST[0]),
+            40,
+        );
+        for (at, song) in (1..).zip(SECOND).skip(1) {
+            put(
+                &mut rig,
+                &format!("Mixed/b{at}.aiff"),
+                "Night Side",
+                (at, song),
+                20,
+            );
+        }
+        rig.scan();
+        for title in ["Tin Weather", "Night Side"] {
+            correct(&rig, Kind::Release, release(&rig, title), "date", "1987");
+        }
+        settled(&rig, "the corrections");
+        put(&mut rig, "Mixed/copy.aiff", "Night Side", (1, FIRST[0]), 40);
+        rig.scan();
+        assert!(rig.library.plan().unwrap().is_some());
+        settled(&rig, "the copy");
+        assert_eq!(albums(&rig)["Night Side"].tracks.len(), 3);
+    }
+
+    /// The same of an edition and two corrected albums.
+    #[test]
+    fn renamed_edition_reaches_another_corrected_album() {
+        let mut rig = Rig::new();
+        for (folder, album, seed) in [
+            ("One", "Tin Weather", 10),
+            ("Two", "Tin Weather", 40),
+            ("Three", "Tin Weather", 70),
+            ("Four", "Night Side", 100),
+        ] {
+            rip(&mut rig, folder, album, &FIRST, seed);
+        }
+        rig.scan();
+        for title in ["Tin Weather", "Night Side"] {
+            let group = albums(&rig)[title].release_group_id.into();
+            correct(&rig, Kind::ReleaseGroup, group, "original_date", "1987");
+        }
+        settled(&rig, "the corrections");
+        let edition = albums(&rig)["Tin Weather"].versions[0].release_id.into();
+        correct(&rig, Kind::Release, edition, "album", "Night Side");
+        assert!(rig.library.plan().unwrap().is_some());
+        settled(&rig, "the edition");
+        assert_eq!(albums(&rig)["Night Side"].versions.len(), 1);
+    }
+
+    /// How many random series are run, each of its own number and always the same.
+    const SERIES: u64 = 6;
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut of = self.0;
+            of = (of ^ (of >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            of = (of ^ (of >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((of ^ (of >> 31)) % end as u64) as usize
+        }
+
+        fn of<T: Clone>(&mut self, all: &[T]) -> T {
+            all[self.below(all.len())].clone()
+        }
+    }
+
+    const ALBUMS: [&str; 4] = [
+        "Tin Weather",
+        "Night Side",
+        "Tin Weather Vol. 2",
+        "Tin Weather (Bonus Disc)",
+    ];
+    const CHANGES: [&str; 17] = [
+        "match",
+        "match",
+        "credit",
+        "date",
+        "group date",
+        "title",
+        "artist",
+        "merge",
+        "apart",
+        "undo",
+        "undo",
+        "retag",
+        "retag",
+        "retag",
+        "add",
+        "remove",
+        "restart",
+    ];
+
+    /// Attaches a release at MusicBrainz, as a lookup would.
+    fn attached_to(rig: &Rig, random: &mut Random) {
+        let read = rig.library.identifiable().unwrap().unwrap();
+        let (release, evidence) = random.of(&read.releases);
+        let at_service = random.of(&["1", "2", "3"]);
+        let album = random.of(&["g", "h"]);
+        let mut found = on_discs(at_service, album, &[&FIRST], 0);
+        found.title = evidence.album.names[0].clone();
+        let found = crate::identification::Match {
+            found: crate::identification::candidate(
+                &ReleaseCredits {
+                    edition: found.edition,
+                    album: Some(found.album),
+                    ..tagged(&FIRST).1.releases.remove(0)
+                },
+                None,
+            ),
+            fit: ritornel_domain::identify::Fit::Exact,
+            complete: true,
+            reason: None,
+        };
+        let versions = Versions {
+            policy: attaching("").recorded_version(),
+            reader: READER.to_owned(),
+        };
+        let decision = Identified {
+            step: Some("disc_id"),
+            decision: Decision::Attach(found),
+        };
+        let decision = decision.into_stored(&evidence, versions).unwrap();
+        let all = BTreeMap::from([(release, decision)]).into();
+        assert!(rig.library.store_decisions(read.mark, all).unwrap());
+    }
+
+    /// Corrected albums whose files move between them, twins in one folder, editions, and
+    /// matches that come at any time.
+    #[test]
+    fn random_changes_leave_nothing_to_resolve() {
+        for series in 0..SERIES {
+            let mut random = Random(series);
+            let mut rig = Rig::on_disk();
+            let (mut files, mut seed) = (Vec::<String>::new(), 0);
+            let mut store = |rig: &mut Rig, random: &mut Random, path: &str| {
+                seed += 10;
+                let songs = random.of(&[FIRST, FIRST, SECOND]);
+                let at = random.below(3);
+                put(rig, path, random.of(&ALBUMS), (at + 1, songs[at]), seed);
+            };
+            for at in 0..14 {
+                files.push(format!("{}/{at}.aiff", random.of(&["One", "Two", "Three"])));
+                store(&mut rig, &mut random, &files[at]);
+            }
+            rig.scan();
+            let mut answers = Vec::new();
+            let mut done = Vec::new();
+            for _ in 0..20 {
+                let change = random.of(&CHANGES);
+                done.push(change);
+                let pages: Vec<AlbumPage> = albums(&rig).into_values().collect();
+                let page = random.of(&pages);
+                let release: Id = page.release_id.into();
+                let edit = |kind, of, field, value: &str| {
+                    let edited = rig
+                        .library
+                        .set_metadata_edit(request(), kind, of, field, value);
+                    edited.unwrap();
+                };
+                let year = random.of(&["1987", "1990"]);
+                match change {
+                    "match" => attached_to(&rig, &mut random),
+                    "credit" => {
+                        let by = by_artist("The Moss Trio", random.of(&[TRIO, OTHER_TRIO]));
+                        describe(&rig, random.of(&["1", "2", "3"]), by, &[&FIRST], false);
+                    }
+                    "date" => edit(Kind::Release, release, "date", year),
+                    "group date" => {
+                        let group = page.release_group_id.into();
+                        edit(Kind::ReleaseGroup, group, "original_date", year);
+                    }
+                    "title" => edit(Kind::Release, release, "album", random.of(&ALBUMS)),
+                    "artist" => {
+                        let artist = artist(&rig, &wall(&rig)[0].0).artist.artist_id.into();
+                        edit(Kind::Artist, artist, "name", random.of(&["Moss", "Arcade"]));
+                    }
+                    "merge" | "apart" => {
+                        let both = vec![release, random.of(&pages).release_id.into()];
+                        let made = match change {
+                            "merge" => {
+                                let library = &rig.library;
+                                library.merge(request(), Kind::Release, both, answered)
+                            }
+                            _ => rig.library.keep_apart(request(), both, answered),
+                        };
+                        // Two that are one already are refused.
+                        answers.extend(made.ok().map(|made| made.written.result_json));
+                    }
+                    "undo" if !answers.is_empty() => {
+                        let answer = answers.swap_remove(random.below(answers.len()));
+                        undo(&rig, &answer);
+                    }
+                    "retag" => {
+                        for _ in 0..=random.below(3) {
+                            let path = random.of(&files);
+                            store(&mut rig, &mut random, &path);
+                        }
+                        rig.scan();
+                    }
+                    "add" => {
+                        files.push(format!("One/{}.aiff", 100 + done.len()));
+                        store(&mut rig, &mut random, files.last().unwrap());
+                        rig.scan();
+                    }
+                    "remove" if files.len() > 6 => {
+                        let path = files.swap_remove(random.below(files.len()));
+                        std::fs::remove_file(rig.root().join(path)).unwrap();
+                        rig.scan();
+                    }
+                    "restart" => rig.restart(),
+                    _ => {}
+                }
+                settled(&rig, &format!("series {series}: {done:?}"));
+            }
+        }
     }
 }
