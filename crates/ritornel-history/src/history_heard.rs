@@ -86,13 +86,12 @@ use crate::answer::shorten;
 use crate::history_pages::ZONES_APART_MS;
 use crate::{Error, Id, Today};
 
-/// Whether a file reaches release `r`. The order and the indexes are given,
-/// since SQLite goes by statistics that may be of a much smaller library.
 const REACHED_RELEASE_SQL: &str = "EXISTS (
-  SELECT 1 FROM track y INDEXED BY track_release
-  CROSS JOIN placement asg INDEXED BY placement_track ON asg.track_id = y.id
-  CROSS JOIN source_item si NOT INDEXED ON si.id = asg.source_item_id
-  WHERE y.release_id = r.id AND y.id NOT IN (SELECT entity_id FROM entity_successor)
+  SELECT 1 FROM track y
+  JOIN placement asg ON asg.track_id = y.id
+  JOIN source_item si ON si.id = asg.source_item_id
+  WHERE y.release_id = r.id
+    AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = y.id)
     AND si.item_kind = 'file' AND si.retired_at_ms IS NULL
 )";
 

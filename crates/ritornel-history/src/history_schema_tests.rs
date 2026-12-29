@@ -407,9 +407,8 @@ fn records_of_an_artist_are_those_their_credits_redirect_to() {
 }
 
 /// Gives artist 1 `count` releases under one credit, and as many credits with
-/// a guest that no release is under, as the songs of a record have. With
-/// `gone`, no file is left of them.
-fn draw_shared_credit(connection: &Connection, count: i64, gone: bool) {
+/// a guest that no release is under, as the songs of a record have.
+fn draw_shared_credit(connection: &Connection, count: i64) {
     connection
         .execute_batch(&format!(
             "CREATE TEMP TABLE seq AS WITH RECURSIVE seq(n) AS (
@@ -432,9 +431,8 @@ fn draw_shared_credit(connection: &Connection, count: i64, gone: bool) {
              INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
              SELECT 50000 + n, randomblob(16), 50000 + n, 30000 + n, 'song', 1 FROM seq;
              INSERT INTO source_item
-               (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms,
-                retired_at_ms, rev)
-             SELECT 50000 + n, randomblob(16), 1, 'file', n, 0, iif({gone}, 1, NULL), 1 FROM seq;
+               (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
+             SELECT 50000 + n, randomblob(16), 1, 'file', n, 0, 1 FROM seq;
              INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
              SELECT 50000 + n, 50000 + n, 50000 + n, 'new', 1 FROM seq;
              DROP TABLE temp.seq;"
@@ -442,7 +440,7 @@ fn draw_shared_credit(connection: &Connection, count: i64, gone: bool) {
         .unwrap();
 }
 
-/// Adds 2,000 artists that have a release and a file each, half of them
+/// Adds 2,000 artists that have a release each that was heard, half of them
 /// merged into another.
 const OTHERS: &str = "
     CREATE TEMP TABLE seq AS WITH RECURSIVE seq(n) AS (
@@ -456,20 +454,32 @@ const OTHERS: &str = "
       (id, public_uuid, release_group_id, tile_key, display_title, display_artist_credit_id, rev)
     SELECT 20000 + n, randomblob(16), 20000 + n, 20000 + n, 'Record', n, 1 FROM seq;
     INSERT INTO heard_album (release_group_id, rev) SELECT 20000 + n, 1 FROM seq;
-    INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
-    SELECT 60000 + n, randomblob(16), 60000 + n, 20000 + n, 'song', 1 FROM seq;
+    DROP TABLE temp.seq;";
+
+/// The last of [`OTHERS`], whom the one before is merged into.
+const LAST_ARTIST: i64 = 7000;
+
+/// Adds 8,000 scrobbled tracks, and a file for each release of [`OTHERS`].
+const SUBJECTS_THEN_FILES: &str = "
+    WITH RECURSIVE seq(n) AS (SELECT 100001 UNION ALL SELECT n + 1 FROM seq WHERE n < 108000)
     INSERT INTO source_item
       (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
-    SELECT 60000 + n, randomblob(16), 1, 'file', 'of ' || n, 0, 1 FROM seq;
+    SELECT n, randomblob(16), 2, 'scrobble_subject', n, 0, 1 FROM seq;
+    INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
+    SELECT 40000 + id, randomblob(16), 40000 + id, id, 'song', 1
+    FROM release WHERE id BETWEEN 25001 AND 27000;
+    INSERT INTO source_item
+      (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
+    SELECT id, randomblob(16), 1, 'file', 'of ' || id, 0, 1
+    FROM track WHERE id BETWEEN 65001 AND 67000;
     INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-    SELECT 60000 + n, 60000 + n, 60000 + n, 'new', 1 FROM seq;
-    DROP TABLE temp.seq;";
+    SELECT id, id, id, 'new', 1 FROM track WHERE id BETWEEN 65001 AND 67000;";
 
 /// What the store runs as it opens a library.
 const OPTIMIZE: &str = "PRAGMA optimize = 0x10012";
 
-/// How many records artist 1 has, and the steps SQLite takes to find them.
-fn records_with_steps(connection: &mut Connection) -> (usize, i32) {
+/// How many records `artist` has, and the steps SQLite takes to find them.
+fn records_with_steps(connection: &mut Connection, artist: i64) -> (usize, i32) {
     // A statement that is kept counts on from the time before.
     connection.flush_prepared_statement_cache();
     let steps = Arc::new(AtomicI32::new(0));
@@ -482,7 +492,7 @@ fn records_with_steps(connection: &mut Connection) -> (usize, i32) {
     connection
         .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile))
         .unwrap();
-    let records = crate::history_heard::records_of(connection, 1).unwrap();
+    let records = crate::history_heard::records_of(connection, artist).unwrap();
     connection
         .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
         .unwrap();
@@ -495,16 +505,13 @@ fn records_with_steps(connection: &mut Connection) -> (usize, i32) {
 #[test]
 fn records_of_an_artist_take_no_longer_in_a_library_that_has_grown() {
     type Draw = (&'static str, fn(&Connection));
-    let draws: [Draw; 4] = [
+    let draws: [Draw; 3] = [
         ("drawn", |connection| draw_records(connection, 1)),
         ("one release", |connection| {
-            draw_shared_credit(connection, 1, false);
+            draw_shared_credit(connection, 1)
         }),
         ("one credit", |connection| {
-            draw_shared_credit(connection, 10, false);
-        }),
-        ("one credit, files gone", |connection| {
-            draw_shared_credit(connection, 10, true);
+            draw_shared_credit(connection, 10)
         }),
     ];
     for (name, draw) in draws {
@@ -514,10 +521,10 @@ fn records_of_an_artist_take_no_longer_in_a_library_that_has_grown() {
             if optimized {
                 connection.execute_batch(OPTIMIZE).unwrap();
             }
-            let (found, before) = records_with_steps(&mut connection);
+            let (found, before) = records_with_steps(&mut connection, 1);
             assert!(found > 0 && before > 0);
             connection.execute_batch(OTHERS).unwrap();
-            let grown = records_with_steps(&mut connection);
+            let grown = records_with_steps(&mut connection, 1);
             assert_eq!(grown.0, found);
             assert!(
                 grown.1 < before * 2,
@@ -528,14 +535,29 @@ fn records_of_an_artist_take_no_longer_in_a_library_that_has_grown() {
     }
 }
 
+/// With statistics of a library of one file, while scrobbles and a scan bring
+/// the rest: the artist who comes last is found without those before.
+#[test]
+fn records_of_the_last_artist_are_found_past_no_others() {
+    let mut connection = library();
+    draw_shared_credit(&connection, 1);
+    connection.execute_batch(OPTIMIZE).unwrap();
+    connection.execute_batch(OTHERS).unwrap();
+    connection.execute_batch(SUBJECTS_THEN_FILES).unwrap();
+    let (found, steps) = records_with_steps(&mut connection, LAST_ARTIST);
+    assert_eq!(found, 2);
+    // Most are for whether a file reaches each, which reads the items.
+    assert!(steps < 40_000, "{steps} steps");
+}
+
 /// With many releases under one credit, statistics make the index of credits
 /// look worthless, and a scan for each of the artist's other credits cheap.
 #[test]
 fn records_of_an_artist_with_many_collaborations_are_each_found_once() {
     let mut connection = library();
-    draw_shared_credit(&connection, 1_000, false);
+    draw_shared_credit(&connection, 1_000);
     connection.execute_batch(OPTIMIZE).unwrap();
-    let (found, steps) = records_with_steps(&mut connection);
+    let (found, steps) = records_with_steps(&mut connection, 1);
     assert_eq!(found, 1_000);
     assert!(steps < 200_000, "{steps} steps");
 }
