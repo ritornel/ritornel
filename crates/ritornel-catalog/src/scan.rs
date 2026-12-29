@@ -1057,7 +1057,7 @@ impl ScanRun {
             match library.resolve_with(request, self.cancel.clone()) {
                 Ok(done) => self.count(done.map(|(_, done)| done).unwrap_or_default()),
                 Err(error) => {
-                    tracing::warn!(%error, "the end of the scan shows what was read so far");
+                    tracing::warn!(%error, "the albums read so far are not shown yet");
                     return Ok(());
                 }
             }
