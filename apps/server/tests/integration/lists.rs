@@ -598,7 +598,8 @@ async fn write_notifies_library_subscribers_with_catalog_revision(via: Via) {
         .unwrap();
     assert!(after.catalog_revision > before.catalog_revision);
     assert_eq!(library[0].catalog_revision, after.catalog_revision);
-    assert_eq!(library[0].library_revision, after.library_revision);
+    // A look for joins may have been noted since.
+    assert!(library[0].library_revision <= after.library_revision);
 
     let album_page = client
         .call::<AlbumsGet>(&AlbumGetParams {

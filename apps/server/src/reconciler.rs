@@ -333,18 +333,18 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
 mod tests {
     use super::*;
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn shutdown_ends_a_look_that_is_left_to_the_next_start() {
-        let policy = Arc::new(Policy::shipped().unwrap());
+    #[test]
+    fn shutdown_leaves_a_look_to_the_next_start() {
+        let policy = Policy::shipped().unwrap();
         for stops in [false, true] {
             let (core, _scratch) = crate::testing::core();
             crate::testing::create_library(&core);
             if stops {
                 core.begin_shutdown();
             }
-            join(&core, &policy).await;
-            let left = core.with_library(|_, library| library.unreconciled(&policy));
-            assert_eq!(left.unwrap().unwrap().is_some(), stops);
+            let look = |_: &_, library: &_| reconciliation::reconcile(library, &policy);
+            let is_stopped = matches!(core.with_library(look), Some(Err(Error::WriterStopped)));
+            assert_eq!(is_stopped, stops);
         }
     }
 }

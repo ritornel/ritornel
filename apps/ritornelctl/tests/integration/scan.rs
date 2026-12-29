@@ -175,8 +175,9 @@ fn a_scan_cut_off_when_the_server_dies_is_taken_up_by_the_next_run_and_finishes(
     // steps, and this one wrote the other two in one and then resolved the
     // library (4 writes after creation and source = 6, or 7 when startup
     // catch-up projects the two already-durable files before the resumed
-    // scan writes the remaining pair).
+    // scan writes the remaining pair). A look for joins that found none is
+    // one more, before the scan and after it.
     let rev = stats["libraryRevision"].as_u64();
-    assert!(matches!(rev, Some(6 | 7)), "unexpected revision: {rev:?}");
+    assert!(matches!(rev, Some(6..=9)), "unexpected revision: {rev:?}");
     server.stop();
 }

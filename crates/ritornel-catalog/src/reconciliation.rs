@@ -448,7 +448,7 @@ impl Catalog {
         let _ = self.catch_up_catalog()?;
         let policy = Policy::current();
         // A set that a person's word or edits leave without effect is not kept.
-        let (found, parted, regroups) = self.resolver.with_resident(|resident| {
+        let (found, parted, regroups, is_empty) = self.resolver.with_resident(|resident| {
             let library = &resident.library;
             let check = || self.resolver.check();
             let resolved = ritornel_domain::resolve_unless(library, &policy, &check)?;
@@ -460,7 +460,7 @@ impl Catalog {
             let parted: Vec<DiscSet> = parted.cloned().collect();
             let found = resident.effective_sets(found, &policy, &check)?;
             let plan = Plan::new(resolved, library, &resident.shown, policy.version);
-            Ok((found, parted, plan.regroups()))
+            Ok((found, parted, plan.regroups(), library.items.is_empty()))
         })?;
         let (sets, gone) = self.read_snapshot(move |connection| {
             let stored = stored_sets(connection)?;
@@ -493,6 +493,10 @@ impl Catalog {
         })?;
         self.resolver.check()?;
         let is_settled = !regroups && sets.is_empty() && gone.is_empty();
+        if is_settled && is_empty {
+            // To look at no file costs nothing, and a new library stays as it was made.
+            return Ok(false);
+        }
         let scope = match is_settled {
             true => WriteScope::NonCatalog,
             false => WriteScope::CurationOnly,
