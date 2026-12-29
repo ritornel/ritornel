@@ -1023,20 +1023,14 @@ impl ResidentCatalog {
         &mut self,
         store: &Arc<ritornel_store::LibraryStore>,
     ) -> Result<(i64, i64, bool), Error> {
-        let (since, expected_proj) = (self.hydrated_rev, self.projected_catalog_rev);
-        let expected_versions = self.shown.versions.clone();
-        let expected_meta_vers = (
-            self.shown.derived_schema_version,
-            self.shown.normalizer_version,
-        );
-        let store_for_snap = Arc::clone(store);
-        let synced = store.read_snapshot(move |conn| {
+        let since = self.hydrated_rev;
+        let synced = store.read_snapshot(|conn| {
             // Pin the SQLite WAL snapshot FIRST, then read `write_revs_since`
             // (recorded before `transaction.commit()` with Release ordering),
             // so any commit visible in this snapshot is guaranteed to be
             // reflected in `check_*`.
             let wm = watermarks(conn)?;
-            if wm.projected_catalog_rev != expected_proj {
+            if wm.projected_catalog_rev != self.projected_catalog_rev {
                 return Ok(SyncDelta::Rehydrate);
             }
             if wm.rev == since {
@@ -1045,8 +1039,7 @@ impl ResidentCatalog {
                     proj_rev: wm.projected_catalog_rev,
                 });
             }
-            let (check_external, check_items, check_curation) =
-                store_for_snap.write_revs_since(since);
+            let (check_external, check_items, check_curation) = store.write_revs_since(since);
             if check_external {
                 let stored_versions: Text = conn
                     .query_row(
@@ -1055,7 +1048,7 @@ impl ResidentCatalog {
                         |r| r.get(0),
                     )
                     .optional()?;
-                if stored_versions != expected_versions {
+                if stored_versions != self.shown.versions {
                     return Ok(SyncDelta::Rehydrate);
                 }
                 let meta_vers: (i64, i64) = conn.query_row(
@@ -1064,7 +1057,12 @@ impl ResidentCatalog {
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                if meta_vers != expected_meta_vers {
+                if meta_vers
+                    != (
+                        self.shown.derived_schema_version,
+                        self.shown.normalizer_version,
+                    )
+                {
                     return Ok(SyncDelta::Rehydrate);
                 }
                 let external_mutation: bool = conn.query_row(

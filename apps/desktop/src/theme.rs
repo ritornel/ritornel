@@ -201,9 +201,6 @@ pub(crate) fn flush_soft(window: &mut gpui::Window, cx: &mut gpui::App) {
     let gone = SOFT.with(|soft| {
         let mut cache = soft.borrow_mut();
         cache.advance_frame();
-        if cache.evicted.is_empty() {
-            return Vec::new();
-        }
         cache.take_unshared_evicted()
     });
     for image in gone {

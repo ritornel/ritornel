@@ -676,12 +676,12 @@ fn apply_job(
     } = whole;
     before_commit();
     let applied = core.with_library(|_, library| {
-        library.history().apply_streams_guarded(
+        library.history().apply_streams_with(
             step(&job, ritornel_engine::APPLY_METHOD, &params),
             run,
             streams,
             reader,
-            cancel.clone(),
+            Some(cancel.clone()),
         )
     });
     match applied {
@@ -751,10 +751,10 @@ fn undo_job(
     };
     before_commit();
     let undone = core.with_library(|_, library| {
-        library.history().undo_streams_guarded(
+        library.history().undo_streams_with(
             step(&job, ritornel_engine::UNDO_METHOD, &params),
             params.run_id,
-            cancel.clone(),
+            Some(cancel.clone()),
         )
     });
     match undone {

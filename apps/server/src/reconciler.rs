@@ -57,6 +57,8 @@ impl Stage {
 pub(crate) struct Reconciler {
     /// How often each stage was woken.
     wakes: watch::Sender<BTreeMap<Stage, u64>>,
+    #[cfg(all(test, feature = "musicbrainz"))]
+    pub(crate) waiting: watch::Sender<Option<Waiting>>,
     /// The last catalog that a commit showed.
     catalog: AtomicI64,
     /// Who may be asked now.
@@ -68,6 +70,16 @@ pub(crate) struct Reconciler {
     pub(crate) identifying: Identifying,
     pub(crate) crediting: Crediting,
     pub(crate) artwork: Artwork,
+}
+
+/// What the loop is waiting for. The receivers retain the versions it planned against.
+#[cfg(all(test, feature = "musicbrainz"))]
+#[derive(Debug)]
+pub(crate) struct Waiting {
+    pub(crate) wakes: watch::Receiver<BTreeMap<Stage, u64>>,
+    pub(crate) looks: watch::Receiver<usize>,
+    pub(crate) again: Option<Instant>,
+    pub(crate) idle: bool,
 }
 
 impl Reconciler {
@@ -239,6 +251,8 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     let mut lanes: HashMap<tokio::task::Id, Lane> = HashMap::new();
     let mut joins_at = Instant::now();
     while !*stop.borrow() {
+        #[cfg(all(test, feature = "musicbrainz"))]
+        reconciler.waiting.send_replace(None);
         // A listener who looks at pictures goes first.
         let is_looking = *looks.borrow_and_update() > 0;
         let woken = wakes.borrow_and_update().clone();
@@ -294,6 +308,15 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
         let again = plans.values().filter_map(Plan::again);
         let again = again.chain(core.identifying().stores_at(false));
         let again = again.chain(is_matching.then_some(joins_at)).min();
+        // Tests can advance time once the deadline is fixed. Even if select! yields
+        // before polling the timer, sleep_until still uses that absolute deadline.
+        #[cfg(all(test, feature = "musicbrainz"))]
+        reconciler.waiting.send_replace(Some(Waiting {
+            wakes: wakes.clone(),
+            looks: looks.clone(),
+            again,
+            idle: running.is_empty(),
+        }));
         tokio::select! {
             biased;
             () = stopped(&mut stop) => break,

@@ -136,13 +136,9 @@ impl Tracked {
             .map_or_else(Hsla::default, |(_, color)| *color)
     }
 
-    fn glyphs(line: &ShapedLine) -> usize {
-        line.runs.iter().map(|run| run.glyphs.len()).sum()
-    }
-
     fn measured(&self, window: &Window) -> (f32, ShapedLine, Option<Box<ShapedLine>>) {
         let width = |line: &ShapedLine, tracking| {
-            line.width.as_f32() + tracking * Self::glyphs(line).saturating_sub(1) as f32
+            line.width.as_f32() + tracking * letters(line).count().saturating_sub(1) as f32
         };
         let from = self.shape(window, self.size);
         let start = width(&from, self.tracking);
@@ -273,44 +269,9 @@ impl Element for Tracked {
     }
 }
 
-/// Paints `text` as `tracked` would, its middle at `centre` and its
-/// baseline at `baseline`: a name written on a picture, as SVG's
-/// `text-anchor="middle"` sets it.
-#[allow(clippy::too_many_arguments)]
-pub fn paint_centred(
-    text: impl Into<SharedString>,
-    size: f32,
-    weight: FontWeight,
-    color: impl Into<Hsla>,
-    tracking_em: f32,
-    centre: f32,
-    baseline: f32,
-    window: &mut Window,
-) {
-    // One colour: the line's runs are of it alone.
-    let color: Hsla = color.into();
-    let line = tracked(text, size, size, weight, color, tracking_em);
-    let shaped = line.shape(window, size);
-    let width =
-        f32::from(shaped.width) + line.tracking * Tracked::glyphs(&shaped).saturating_sub(1) as f32;
-    let left = centre - width / 2.;
-    let raster = px(line.size);
-    for (at, (font, glyph)) in letters(&shaped).enumerate() {
-        let origin = point(
-            px(left + f32::from(glyph.position.x) + line.tracking * at as f32),
-            px(baseline) + glyph.position.y,
-        );
-        if glyph.is_emoji {
-            let _ = window.paint_emoji(origin, font, glyph.id, raster);
-        } else {
-            let _ = window.paint_glyph(origin, font, glyph.id, raster, color);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use gpui::{Context, IntoElement, ParentElement, Render, Styled, canvas, div, hsla};
+    use gpui::{Context, IntoElement, ParentElement, Render, div, hsla};
 
     use super::*;
 
@@ -319,29 +280,19 @@ mod tests {
     impl Render for Label {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let text = self.0.clone();
-            div().size_full().child(
-                canvas(
-                    |_, _, _| (),
-                    move |_, (), window, _| {
-                        paint_centred(
-                            text.clone(),
-                            18.,
-                            FontWeight::MEDIUM,
-                            hsla(0., 0., 0.1, 1.),
-                            -0.02,
-                            120.,
-                            40.,
-                            window,
-                        );
-                    },
-                )
-                .size_full(),
-            )
+            div().child(tracked(
+                text,
+                18.,
+                24.,
+                FontWeight::MEDIUM,
+                hsla(0., 0., 0.1, 1.),
+                -0.02,
+            ))
         }
     }
 
     #[gpui::test]
-    fn paint_centred_renders_text_and_emoji(cx: &mut gpui::TestAppContext) {
+    fn tracked_renders_text_and_emoji(cx: &mut gpui::TestAppContext) {
         let (_view, cx) = cx.add_window_view(|_, _| Label("Café 🎵".into()));
         assert!(cx.refresh().is_ok());
     }

@@ -29,9 +29,7 @@ struct Read {
     plays_by_year: BTreeMap<i32, (u64, u64)>,
     listener: ListenerKey,
     zone_periods: Vec<ritornel_domain::history::TimeZonePeriod>,
-    stored: HashMap<Vec<u8>, SpotifyStream>,
-    observations: HashMap<Vec<u8>, ObservationKey>,
-    owners: HashMap<Vec<u8>, ListenerKey>,
+    stored: Stored,
     corrections: Vec<Correction>,
     in_force: Vec<Stream>,
     others: Vec<OtherListener>,
@@ -199,7 +197,7 @@ impl crate::History<'_> {
     pub fn stream_dry_run(&self, records: Vec<SpotifyStream>) -> Result<ImportReport, Error> {
         let made_at = self.clock().now_ms();
         let read = self.read_snapshot(read)?;
-        let streams = keyed(records, &read.stored);
+        let streams = keyed(records, &read.stored.records);
         Ok(report(&read, &streams, made_at))
     }
 }
@@ -219,12 +217,9 @@ fn read(connection: &Connection) -> Result<Read, Error> {
     // decide.
     let set_aside_ids = ritornel_domain::history::excluded(&corrections);
     let (scrobbles, excluded, echoes) = offered(connection, &set_aside_ids, listener)?;
-    let Stored {
-        records: stored,
-        observations,
-        owners,
-    } = stored_streams(connection)?;
-    let set_aside = observations
+    let stored = stored_streams(connection)?;
+    let set_aside = stored
+        .observations
         .iter()
         .filter(|(_, observation)| set_aside_ids.contains(observation))
         .map(|(key, _)| key.clone())
@@ -233,7 +228,8 @@ fn read(connection: &Connection) -> Result<Read, Error> {
         .into_iter()
         .partition(|stream| stream.listener == listener);
     // Every other listener with a stream stored, in force or not.
-    let mut by_listener: BTreeMap<ListenerKey, Vec<StreamImport>> = owners
+    let mut by_listener: BTreeMap<ListenerKey, Vec<StreamImport>> = stored
+        .owners
         .values()
         .filter(|owner| **owner != listener)
         .map(|owner| (*owner, Vec::new()))
@@ -269,8 +265,6 @@ fn read(connection: &Connection) -> Result<Read, Error> {
         listener,
         zone_periods: zone_periods(connection)?,
         stored,
-        observations,
-        owners,
         corrections,
         in_force: as_streams(in_force),
         others,
@@ -291,9 +285,9 @@ fn report(read: &Read, streams: &[Stream], made_at: i64) -> ImportReport {
         listener: read.listener,
         zone_periods: &read.zone_periods,
         corrections: &read.corrections,
-        observations: &read.observations,
-        stored: &read.stored,
-        owners: &read.owners,
+        observations: &read.stored.observations,
+        stored: &read.stored.records,
+        owners: &read.stored.owners,
         set_aside: &read.set_aside,
         made_at,
     })
@@ -602,18 +596,7 @@ impl crate::History<'_> {
 
     /// As [`apply_streams`](Self::apply_streams), checking `cancel` inside
     /// `BEGIN IMMEDIATE` before any mutation.
-    pub fn apply_streams_guarded(
-        &self,
-        request: WriteRequest,
-        run: Id,
-        records: Vec<SpotifyStream>,
-        reader: String,
-        cancel: crate::JobCancel,
-    ) -> Result<(StoredRun, Option<ImportReport>), Error> {
-        self.apply_streams_with(request, run, records, reader, Some(cancel))
-    }
-
-    fn apply_streams_with(
+    pub fn apply_streams_with(
         &self,
         request: WriteRequest,
         run: Id,
@@ -641,7 +624,7 @@ impl crate::History<'_> {
             // Keyed against what is stored as this write sees it, so that a
             // row a run stored before keeps its key.
             let read = read(write.connection())?;
-            let streams = keyed(records, &read.stored);
+            let streams = keyed(records, &read.stored.records);
             let _ = sent.send(report(&read, &streams, write.now_ms()));
             // What the report read is not held while the run is stored.
             drop(read);
@@ -674,16 +657,7 @@ impl crate::History<'_> {
 
     /// As [`undo_streams`](Self::undo_streams), checking `cancel` inside
     /// `BEGIN IMMEDIATE` before any mutation.
-    pub fn undo_streams_guarded(
-        &self,
-        request: WriteRequest,
-        run: Id,
-        cancel: crate::JobCancel,
-    ) -> Result<StoredRun, Error> {
-        self.undo_streams_with(request, run, Some(cancel))
-    }
-
-    fn undo_streams_with(
+    pub fn undo_streams_with(
         &self,
         request: WriteRequest,
         run: Id,

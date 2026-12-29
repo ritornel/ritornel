@@ -15,8 +15,8 @@ use crate::key::{
     RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey, TrackKey,
 };
 use crate::library::{
-    AcrossAlbums, ArtistKeyKind, Current, Decision, ExistingArtistKey, ExistingCredit,
-    ExistingRelease, Item, Kind, Library, MetadataEdit, Method, Ref, Resolution, WithheldCause,
+    ArtistKeyKind, Current, Decision, ExistingArtistKey, ExistingCredit, ExistingRelease, Item,
+    Kind, Library, MetadataEdit, Method, Ref, Resolution, WithheldCause,
 };
 use crate::normalize::NORMALIZER_VERSION;
 use crate::resolve::{Policy, Replacement, judge_replacements, markers_of};
@@ -340,13 +340,7 @@ impl World {
                     method: out.decision.as_ref().unwrap().method,
                     by_user: false,
                     needs_review: out.decision.as_ref().unwrap().needs_review,
-                    across_albums: out
-                        .decision
-                        .as_ref()
-                        .unwrap()
-                        .evidence
-                        .across_albums
-                        .is_some(),
+                    across_albums: out.decision.as_ref().unwrap().evidence.across_albums,
                 });
             } else if let Some(current) = &mut item.current
                 && let Some(rel) = current.release
@@ -1650,16 +1644,6 @@ fn names_that_the_same_audio_showed_to_be_one_widen_the_candidates() {
     let later = world.add(file("C/1.flac", 2).song("Salt Road", "Ne$ta", 200));
     let by_alias = world.add(file("D/1.flac", 3).song("Salt Road", "Nesta", 200));
     let resolution = world.settle();
-    assert_eq!(
-        decision(&resolution, same_audio).aliases,
-        [crate::library::LearnedAlias {
-            kind: Kind::Artist,
-            name_a: "nesta".to_owned(),
-            name_b: "neta".to_owned(),
-            spelling_a: "Nesta".to_owned(),
-            spelling_b: "Ne$ta".to_owned(),
-        }]
-    );
     let decided = decision(&resolution, by_alias);
     assert_eq!(decided.method, Method::TagsDuration);
     assert_eq!(decided.penalties.unwrap().artist, 0.0);
@@ -2960,19 +2944,14 @@ fn under_policy_2_tags_bind_across_albums_when_the_lengths_all_but_agree() {
         assert_eq!(decided.method, Method::TagsDuration, "{apart}");
         assert!(!decided.needs_review);
         assert_eq!(world.recording(album), world.recording(compilation));
-        assert_eq!(
-            decided.evidence.across_albums,
-            Some(AcrossAlbums {
-                length_difference_ms: apart
-            })
-        );
+        assert!(decided.evidence.across_albums);
         assert_eq!(decided.evidence.withheld, None);
     }
     // Beyond it, held back for review as before.
     let (_, _, _, decided) = after_first(on_album(), at(21), Policy::v2());
     assert_eq!((decided.method, decided.needs_review), (Method::New, true));
     assert!(decided.evidence.withheld.is_some());
-    assert_eq!(decided.evidence.across_albums, None);
+    assert!(!decided.evidence.across_albums);
     // 0 makes no exception, even for an equal length.
     let none = Policy {
         across_albums_within_ms: 0,
@@ -2984,14 +2963,14 @@ fn under_policy_2_tags_bind_across_albums_when_the_lengths_all_but_agree() {
     // across albums without one: neither marks its evidence.
     let (_, _, _, decided) = after_first(on_album(), at(0), Policy::v1());
     assert_eq!(decided.method, Method::TagsDuration);
-    assert_eq!(decided.evidence.across_albums, None);
+    assert!(!decided.evidence.across_albums);
     let copy = file("Backup/Field Notes/03.flac", 3)
         .song("Coal Light", "Ada Wren", 216)
         .on("Field Notes", None, 3)
         .by("Ada Wren");
     let (_, _, _, decided) = after_first(on_album(), copy, Policy::v2());
     assert_eq!(decided.method, Method::TagsDuration);
-    assert_eq!(decided.evidence.across_albums, None);
+    assert!(!decided.evidence.across_albums);
 }
 
 #[test]
@@ -3009,12 +2988,7 @@ fn a_binding_policy_1_made_across_albums_at_an_equal_length_is_marked_by_policy_
     );
     world.policy = Policy::v2();
     let resolution = world.settle();
-    assert!(
-        decision(&resolution, equal)
-            .evidence
-            .across_albums
-            .is_some()
-    );
+    assert!(decision(&resolution, equal).evidence.across_albums);
     assert_eq!(world.recording(album), world.recording(equal));
     world.assert_settled();
 }

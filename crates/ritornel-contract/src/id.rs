@@ -158,8 +158,7 @@ pub struct EntityId<K: IdKind>([u8; 16], PhantomData<fn() -> K>);
 impl<K: IdKind> EntityId<K> {
     /// Builds a time-ordered UUIDv7 entity ID from `unix_ms` and 10 random bytes.
     pub fn new_v7(unix_ms: i64, random: [u8; 10]) -> Self {
-        const { assert_valid_prefix(K::PREFIX) };
-        Self(*Id::new_v7(unix_ms, random).as_bytes(), PhantomData)
+        Id::new_v7(unix_ms, random).into()
     }
 
     /// Wraps raw 16-byte storage form (for example a SQLite `BLOB(16)`).
@@ -210,7 +209,6 @@ impl<K: IdKind> Ord for EntityId<K> {
 
 impl<K: IdKind> fmt::Display for EntityId<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const { assert_valid_prefix(K::PREFIX) };
         write!(f, "{}_{}", K::PREFIX, crate::hex::encode(&self.0))
     }
 }
@@ -225,13 +223,11 @@ impl<K: IdKind> FromStr for EntityId<K> {
     type Err = NotAnId;
 
     fn from_str(text: &str) -> Result<Self, NotAnId> {
-        const { assert_valid_prefix(K::PREFIX) };
         let (prefix, hex_part) = text.split_once('_').ok_or(NotAnId)?;
+        // Decoding takes either case, and an ID has one spelling.
         if prefix != K::PREFIX
             || hex_part.len() != 32
-            || !hex_part
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || hex_part.bytes().any(|b| b.is_ascii_uppercase())
         {
             return Err(NotAnId);
         }

@@ -891,7 +891,7 @@ impl<'a> Run<'a> {
             .writing_both(|server, library| -> Result<_, Ended> {
                 let root = match held {
                     Some(root) if !library.sync_root_used(root)? => root,
-                    _ => Token(*server.fresh_id()?.as_bytes()),
+                    _ => Token(*server.new_id()?.as_bytes()),
                 };
                 if let Some(held) = held.filter(|held| *held != root && here.is_some()) {
                     server.expect_sync_root(self.device.id, held, root)?;

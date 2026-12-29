@@ -783,7 +783,7 @@ impl SearchBox {
                 if self.view.settled && index == self.view.selected {
                     selected_child = Some(child_idx);
                 }
-                card = card.child(self.row(index, hit, window, cx));
+                card = card.child(self.row(index, hit, cx));
                 child_idx += 1;
             }
         }
@@ -810,13 +810,7 @@ impl SearchBox {
         ))
     }
 
-    fn row(
-        &mut self,
-        index: usize,
-        hit: &Hit,
-        _window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn row(&mut self, index: usize, hit: &Hit, cx: &mut Context<Self>) -> AnyElement {
         let (title, sub, art, key, round) = Self::shown(hit);
         let hit_key = hit.key();
         let asked = self.view.asked;
