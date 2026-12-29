@@ -1659,10 +1659,7 @@ async fn a_local_client_finds_the_server_through_its_data_directory() {
                 .server_id,
             running.server.server_id().into()
         );
-        // The credential it read is the local one, and it is not printed.
-        ritornel_client::health(found.endpoint, found.credential())
-            .await
-            .unwrap();
+        // The credential it read, which that session was opened with, is not printed.
         assert!(!format!("{found:?}").contains(&running.token()));
 
         running.server.stop().await.unwrap();

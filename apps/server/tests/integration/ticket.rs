@@ -615,24 +615,29 @@ async fn neither_a_ticket_nor_the_credential_is_in_anything_the_server_writes() 
         let found = ritornel_client::local::find(&data_dir).await.unwrap();
         let endpoint = found.endpoint;
         let token = token_in(&data_dir);
+        let ticket = async || {
+            let credential = Credential::new(&token);
+            let issued = ritornel_client::ticket(endpoint, &credential).await;
+            issued.unwrap().ticket.into_inner()
+        };
 
         // Every way a ticket passes through the server: used by a program,
         // used a second time, presented by a stranger, expired by being
         // spent, and one that is never used at all.
-        let used = found.ticket().await.unwrap().ticket.into_inner();
+        let used = ticket().await;
         let mut socket = with_ticket(endpoint, &used, None).await.unwrap();
         call(&mut socket, 1, "server.hello", hello()).await;
         call(&mut socket, 2, "server.status", json!({})).await;
         assert_eq!(with_ticket(endpoint, &used, None).await.err(), Some(401));
 
-        let stolen = found.ticket().await.unwrap().ticket.into_inner();
+        let stolen = ticket().await;
         assert_eq!(
             with_ticket(endpoint, &stolen, Some("https://example.com"))
                 .await
                 .err(),
             Some(403)
         );
-        let unused = found.ticket().await.unwrap().ticket.into_inner();
+        let unused = ticket().await;
         let made_up = "5e471e15e471e15e471e15e471e15e471e15e471e15e471e15e471e15e471e10";
         assert_eq!(with_ticket(endpoint, made_up, None).await.err(), Some(401));
         // The credential in the wrong places, where a careless log would

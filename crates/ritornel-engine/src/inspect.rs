@@ -47,7 +47,7 @@ pub struct LibraryQueueDepths {
 }
 
 /// Paged conflicts and stuck deliveries from `library.db`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LibraryConflicts {
     /// Total rows in `history_ingest_conflict`.
     pub ingest_conflicts_total: u64,
