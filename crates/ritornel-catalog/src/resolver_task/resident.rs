@@ -833,7 +833,7 @@ pub(crate) struct ResidentCatalog {
     credits: CreditCache,
     evidence: EvidenceMark,
     /// Whether the last projection resolved just this `library`, and left all of it as it
-    /// was. Nothing else goes into [`ritornel_domain::resolve`] but the policy, which is
+    /// was. Nothing else goes into [`ritornel_domain::resolve()`] but the policy, which is
     /// one for each build, so to resolve it again gives what is shown already.
     pub(crate) is_resolved: bool,
 }

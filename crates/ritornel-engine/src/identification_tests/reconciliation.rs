@@ -1610,6 +1610,7 @@ mod artists {
     async fn refused_match_takes_the_artists_apart_again() {
         let rig = two_albums(["Moss Trio", "The Moss Trio"], [TRIO; 2]).await;
         join(&rig);
+        assert!(!rig.library.is_resident_resolved(), "new credits");
         let release = super::super::by_hand::open(&rig)["Night Side"];
         refuse(&rig.library, 1, release, "Night Side").unwrap();
         assert!(join(&rig));
@@ -1916,6 +1917,42 @@ mod second_looks {
         assert_eq!(albums(&rig)["Night Side"].versions.len(), 1);
     }
 
+    /// Each of these projections changes one thing alone in what the next would resolve.
+    #[test]
+    fn look_resolves_after_what_moves_nothing_else() {
+        let mut rig = Rig::new();
+        rip(&mut rig, "One", "Tin Weather", &FIRST, 10);
+        rip(&mut rig, "Two", "Tin Weather", &FIRST, 40);
+        rip(&mut rig, "Three", "Night Side", &FIRST, 70);
+        rig.scan();
+        let edition = albums(&rig)["Tin Weather"].versions[0].release_id.into();
+        correct(&rig, Kind::Release, edition, "album", "Night Side");
+        assert!(!rig.library.is_resident_resolved(), "an edition moved");
+
+        put(
+            &mut rig,
+            "Three/copy.aiff",
+            "Night Side",
+            (1, FIRST[0]),
+            100,
+        );
+        rig.scan();
+        assert!(!rig.library.is_resident_resolved(), "a file came");
+
+        let scoped = request().scoped(
+            ritornel_store::WriteScope::Arbitrary,
+            ritornel_store::InvalidationSet::NONE,
+        );
+        let older = "UPDATE library_meta SET normalizer_version = normalizer_version - 1";
+        let write = rig.library.write(scoped, |write| {
+            write.connection().execute_batch(older)?;
+            Ok(String::new())
+        });
+        write.unwrap();
+        rig.library.catch_up_catalog().unwrap();
+        assert!(!rig.library.is_resident_resolved(), "other names");
+    }
+
     /// How many random series are run, each of its own number and always the same.
     const SERIES: u64 = 6;
 
@@ -1964,6 +2001,9 @@ mod second_looks {
     /// Attaches a release at MusicBrainz, as a lookup would.
     fn attached_to(rig: &Rig, random: &mut Random) {
         let read = rig.library.identifiable().unwrap().unwrap();
+        if read.releases.is_empty() {
+            return;
+        }
         let (release, evidence) = random.of(&read.releases);
         let at_service = random.of(&["1", "2", "3"]);
         let album = random.of(&["g", "h"]);
