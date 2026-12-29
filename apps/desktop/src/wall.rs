@@ -75,6 +75,7 @@ const PAGE: usize = 100;
 /// Pages of rows kept in memory (20,000 rows).
 const KEEP_PAGES: usize = 200;
 const PAGES_IN_FLIGHT: usize = 4;
+const FAR_PAGES_IN_FLIGHT: usize = 2;
 /// How often to restart a refresh when its visible pages disagree.
 const PAGE_RETRIES: u8 = 2;
 /// After a read fails, nothing more is read for this long, doubled with each
@@ -2968,18 +2969,19 @@ impl Wall {
                 self.fetch_page(page, cx);
             }
         }
-        // Then every other page, nearest first, while there is nothing nearer
-        // to read: a tile whose row is read can show its colour the moment it
-        // is in view. One at a time, as what is asked for next (an artist's
-        // page, a cover) waits behind it on a slow link.
-        if self.kind != WallKind::Songs
-            && self.pages_in_flight == 0
-            && self.pages.len() < KEEP_PAGES
-            && let Some(page) = (0..self.total.div_ceil(PAGE))
-                .filter(|page| !self.pages.contains_key(page))
-                .min_by_key(|page| page.abs_diff(here))
-        {
-            self.fetch_page(page, cx);
+        // Then every other page, nearest first, while there is little nearer to
+        // read: a tile whose row is read can show its colour the moment it is
+        // in view. Two at a time keep a slow link busy, and are all that what
+        // is asked for next (an artist's page, a cover) waits behind.
+        for _ in self.pages_in_flight..FAR_PAGES_IN_FLIGHT {
+            if self.kind != WallKind::Songs
+                && self.pages.len() < KEEP_PAGES
+                && let Some(page) = (0..self.total.div_ceil(PAGE))
+                    .filter(|page| !self.pages.contains_key(page))
+                    .min_by_key(|page| page.abs_diff(here))
+            {
+                self.fetch_page(page, cx);
+            }
         }
         let wants = Wants {
             grid_px: (Style::Grid.max_side() * scale).ceil() as u32,
@@ -5104,21 +5106,15 @@ mod tests {
     }
 
     #[gpui::test]
-    fn far_pages_are_read_one_at_a_time_nearest_first(cx: &mut gpui::TestAppContext) {
+    fn far_pages_are_read_two_at_a_time_nearest_first(cx: &mut gpui::TestAppContext) {
         let (wall, _link, fake, cx) = live_wall(cx);
         only_page_of(520, &wall, &fake, cx);
-        for far in [400, 600, 300, 700, 200, 800, 100, 900, 0] {
-            wait_for(&wall, cx, "asked for a page", |_| !fake.held().is_empty());
+        for two in [400, 600, 300, 700, 200, 800, 100, 900, 0].windows(2) {
+            wait_for(&wall, cx, "asked for two pages", |_| fake.held().len() > 1);
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
-            assert_eq!(fake.held(), [far]);
+            assert_eq!(fake.held(), two);
             fake.let_go(0);
-            wait_for(&wall, cx, "took a page in", |wall| {
-                matches!(
-                    wall.pages.get(&(far as usize / PAGE)),
-                    Some(Page::Ready { .. })
-                )
-            });
         }
     }
 
@@ -5126,13 +5122,13 @@ mod tests {
     fn jump_is_read_while_a_far_page_is(cx: &mut gpui::TestAppContext) {
         let (wall, _link, fake, cx) = live_wall(cx);
         only_page_of(520, &wall, &fake, cx);
-        wait_for(&wall, cx, "asked for a page", |_| fake.held() == [400]);
+        wait_for(&wall, cx, "asked for a page", |_| fake.held() == [400, 600]);
         wall.update(cx, |wall, cx| {
             wall.jump(950);
             cx.notify();
         });
         wait_for(&wall, cx, "asked for the page on screen", |_| {
-            fake.held() == [400, 900]
+            fake.held() == [400, 600, 900]
         });
     }
 
@@ -5158,26 +5154,26 @@ mod tests {
     fn late_answers_from_before_a_refresh_are_let_go(cx: &mut gpui::TestAppContext) {
         let (wall, link, fake, cx) = live_wall(cx);
         only_page_of(520, &wall, &fake, cx);
-        wait_for(&wall, cx, "asked for a page", |_| fake.held().len() == 1);
+        wait_for(&wall, cx, "asked for two pages", |_| fake.held().len() == 2);
         library_moves(&fake, &link, true, cx);
         cx.executor().advance_clock(Duration::from_secs(2));
-        // The refresh is asked for after the page, and answered before it.
-        wait_for(&wall, cx, "asked again", |_| fake.held().len() == 2);
-        fake.let_go(1);
+        // The refresh is asked for after them, and answered before.
+        wait_for(&wall, cx, "asked again", |_| fake.held().len() == 3);
+        fake.let_go(2);
         wait_for(&wall, cx, "refreshed", |wall| wall.library_revision == 11);
-        wait_for(&wall, cx, "read on", |wall| wall.pages_in_flight == 1);
-        wait_for(&wall, cx, "asked for a page of the new list", |_| {
-            fake.held().len() == 2
+        wait_for(&wall, cx, "asked for pages of the new list", |_| {
+            fake.held().len() == 4
         });
-        // The late one first, and then the new list's.
-        fake.let_go(0);
-        fake.let_go(0);
-        wait_for(&wall, cx, "took both in and asked on", |wall| {
+        // The late ones first, and then one of the new list.
+        for _ in 0..3 {
+            fake.let_go(0);
+        }
+        wait_for(&wall, cx, "took them in and asked on", |wall| {
             read(wall) == 2 && fake.held().len() == wall.pages_in_flight
         });
         wall.update(cx, |wall, _| {
             assert_one_list(wall);
-            assert_eq!(wall.pages_in_flight, 1);
+            assert_eq!(wall.pages_in_flight, FAR_PAGES_IN_FLIGHT);
         });
     }
 
@@ -6584,7 +6580,6 @@ mod tests {
                 && w.totals.contains_key(&WallKind::Albums)
         });
         draw(&wall, &fake, 1, cx);
-        let epoch = wall.read_with(cx, |w, _| w.epoch);
         wall.update_in(cx, |w, window, cx| {
             assert_eq!(w.count(), "600 of 1,000 albums");
             assert_eq!(
@@ -6600,7 +6595,7 @@ mod tests {
             assert_eq!(w.top, top);
             w.replace(PAGE_RETRIES, cx);
         });
-        until(&wall, &fake, cx, |w| w.epoch > epoch);
+        until(&wall, &fake, cx, |w| w.replacing.is_none());
         let calls = fake
             .queries
             .lock()
