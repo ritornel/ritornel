@@ -242,8 +242,8 @@ impl Catalog {
             .run_explicit(request, cancel, ExplicitMode::Resolve)
     }
 
-    /// Has a resolution that is under way end soon, and none begin that no job asked for.
-    /// What it was for is found again at the next start.
+    /// Has a look for joins, or a projection that nobody asked for, end soon, and none begin.
+    /// The next start does what is left. Corrections, previews and jobs go on.
     pub fn stop_resolving(&self) {
         self.resolver.stop_resolving();
     }

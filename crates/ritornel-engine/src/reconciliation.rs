@@ -49,9 +49,10 @@ pub fn would_attach(policy: &Policy, decision: &StoredDecision) -> bool {
 /// The releases of an album that were kept as one here, by where their files are or
 /// what they are called, and whose audio is of one source.
 ///
-/// A change to this or to [`set_of`] raises `CATALOG_VERSION`. Otherwise, up to the next
-/// release of the program, a library that was looked at is not looked at again for it, not
-/// even by a start.
+/// A change to anything that decides a set raises `CATALOG_VERSION`: this, [`stem`],
+/// [`set_of`], [`program`] and [`joint_media`] among them. Otherwise, up to the next release
+/// of the program, a library that was looked at is not looked at again for it, not even by
+/// a start.
 fn packages(album: &SetParts) -> Vec<Vec<&SetPart>> {
     let mut packages: Vec<Vec<&SetPart>> = Vec::new();
     for part in &album.parts {

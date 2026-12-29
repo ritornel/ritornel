@@ -387,7 +387,7 @@ impl Catalog {
         &self,
         stands: impl Fn(&StoredDecision) -> bool,
     ) -> Result<Vec<SetParts>, Error> {
-        self.resolver.with_resident(|resident| {
+        self.resolver.with_resident_unless_stopped(|resident| {
             self.read_snapshot(|connection| set_parts(connection, resident, stands))
         })
     }
@@ -450,23 +450,24 @@ impl Catalog {
         let _ = self.catch_up_catalog()?;
         let policy = Policy::current();
         // A set that a person's word or edits leave without effect is not kept.
-        let (found, parted, regroups, is_noted) = self.resolver.with_resident(|resident| {
-            let library = &resident.library;
-            let check = || self.resolver.check();
-            let resolved = ritornel_domain::resolve_unless(library, &policy, &check)?;
-            let on = resolved_releases_by_item(&resolved, library);
-            let parted = library
-                .disc_sets
-                .iter()
-                .filter(|set| !is_one_release(set, &on));
-            let parted: Vec<DiscSet> = parted.cloned().collect();
-            let found = resident.effective_sets(found, &policy, &check)?;
-            let plan = Plan::new(resolved, library, &resident.shown, policy.version);
-            let shown = &resident.shown;
-            let is_behind = shown.projected_catalog_revision < shown.catalog_revision;
-            let is_noted = !is_behind && !library.items.is_empty();
-            Ok((found, parted, plan.regroups(), is_noted))
-        })?;
+        let (found, parted, regroups, is_noted) =
+            self.resolver.with_resident_unless_stopped(|resident| {
+                let library = &resident.library;
+                let check = || self.resolver.check();
+                let resolved = ritornel_domain::resolve_unless(library, &policy, &check)?;
+                let on = resolved_releases_by_item(&resolved, library);
+                let parted = library
+                    .disc_sets
+                    .iter()
+                    .filter(|set| !is_one_release(set, &on));
+                let parted: Vec<DiscSet> = parted.cloned().collect();
+                let found = resident.effective_sets(found, &policy, &check)?;
+                let plan = Plan::new(resolved, library, &resident.shown, policy.version);
+                let shown = &resident.shown;
+                let is_behind = shown.projected_catalog_revision < shown.catalog_revision;
+                let is_noted = !is_behind && !library.items.is_empty();
+                Ok((found, parted, plan.regroups(), is_noted))
+            })?;
         let (sets, gone) = self.read_snapshot(move |connection| {
             let stored = stored_sets(connection)?;
             let mut gone = sets_refused(connection, &stored)?;

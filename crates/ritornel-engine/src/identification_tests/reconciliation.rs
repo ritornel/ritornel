@@ -389,6 +389,26 @@ mod disc_sets {
         assert_eq!(titles(&rig), ["Tin Weather"]);
     }
 
+    /// The catalog is read into memory for it once the server stops, and it is made all the
+    /// same. The next start shows it.
+    #[tokio::test]
+    async fn correction_is_made_during_a_stop() {
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
+        let both = releases(&rig);
+        rig.restart();
+        rig.library.stop_resolving();
+        let shown = rig.library.preview_merge(Kind::Release, &both).unwrap();
+        assert_eq!((shown.now.len(), shown.after.len()), (2, 1));
+        let merged = rig
+            .library
+            .merge(request(), Kind::Release, both, answered)
+            .unwrap();
+        assert!(!merged.projected);
+        rig.restart();
+        assert!(rig.library.catch_up_catalog_unbounded().unwrap().projected);
+        assert_eq!(titles(&rig).len(), 1);
+    }
+
     /// The next start projects the catalog, and looks at what is shown then.
     #[tokio::test]
     async fn look_is_not_noted_while_the_catalog_is_behind() {

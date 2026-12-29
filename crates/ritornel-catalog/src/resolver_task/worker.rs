@@ -235,8 +235,19 @@ impl ResolverHandle {
         &self.shared.store
     }
 
-    /// Runs `work` against the synced resident catalog without reloading from SQLite.
+    /// Runs `work` against the synced resident catalog without reloading from SQLite. A
+    /// stop does not end it, as somebody waits for the answer.
     pub(crate) fn with_resident<T>(
+        &self,
+        work: impl FnOnce(&ResidentCatalog) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut guard = self.shared.resident()?;
+        work(sync_resident(&self.shared, &mut guard, &|| Ok(()))?)
+    }
+
+    /// As [`with_resident`](Self::with_resident), for what the next start does as well: a
+    /// stop ends it with [`Error::WriterStopped`].
+    pub(crate) fn with_resident_unless_stopped<T>(
         &self,
         work: impl FnOnce(&ResidentCatalog) -> Result<T, Error>,
     ) -> Result<T, Error> {
@@ -264,7 +275,7 @@ impl ResolverHandle {
                 } => (rev, cat_rev, proj_rev, snap),
             };
             let mut guard = self.shared.resident()?;
-            let state = sync_resident(&self.shared, &mut guard, &|| self.check())?;
+            let state = sync_resident(&self.shared, &mut guard, &|| Ok(()))?;
             if state.shown.catalog_revision == cat_rev
                 && state.shown.projected_catalog_revision == proj_rev
                 && revs_catalog_consistent(&self.shared.store, rev, state.hydrated_rev)
@@ -656,10 +667,12 @@ fn run_projection_cycle(
     policy: &Policy,
     job: CycleJob,
 ) -> Result<Option<(Written, Resolved)>, Error> {
-    // A job has its own word for a stop, and may be cancelled too.
-    let cancel = job.cancel.clone();
+    // A job has its own word for a stop, and may be cancelled too. What else was asked for
+    // is finished.
+    let (cancel, is_asked_for) = (job.cancel.clone(), job.explicit);
     let check = || match &cancel {
         Some(cancel) => cancel.check(),
+        None if is_asked_for => Ok(()),
         None => shared.check(),
     };
     let mut tries = 0usize;
