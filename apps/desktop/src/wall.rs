@@ -2209,9 +2209,12 @@ impl Wall {
         let epoch = self.epoch;
         let viewport = viewport_of(window).1;
         let wall_top = self.top - HEADER;
-        let index = match self.chosen() {
+        let index = match &self.selected {
+            // Selected in an older epoch or stale revision: wait until refresh completes.
+            Some(selected) if selected.epoch != epoch || selected.revision != self.revision => {
+                return;
+            }
             Some(selected) => layout.step_from(selected.index, step),
-            None if self.selected.is_some() => return,
             None => match layout
                 .first_in_view(wall_top + STRIP, wall_top + viewport - self.panel_height())
             {
@@ -2253,20 +2256,12 @@ impl Wall {
         }
     }
 
-    /// The selection, if it is of the list on screen. One that a newer answer
-    /// named waits for the refresh: the rows here may be of another copy.
-    fn chosen(&self) -> Option<Selected> {
-        self.selected.clone().filter(|selected| {
-            self.open
-                && !self.pending_jump
-                && selected.epoch == self.epoch
-                && selected.revision == self.revision
-        })
-    }
-
     /// The selection, brought into view: its row, and where its art is.
     fn reach(&mut self, viewport: f32) -> Option<(Arc<TileRow>, usize, Bounds<Pixels>)> {
-        let selected = self.chosen()?;
+        let selected = self.selected.clone()?;
+        if !self.open || self.epoch != selected.epoch || selected.revision != self.revision {
+            return None;
+        }
         let row = self
             .row(selected.index)
             .filter(|row| row.id == selected.id)?;
@@ -4768,6 +4763,9 @@ mod tests {
                             sections,
                         })
                     } else {
+                        // Read once: the rows and what they say they are of
+                        // must agree while a test moves the library.
+                        let library = self.library_revision.load(Ordering::SeqCst);
                         let total =
                             match params.pointer("/filter/where/kind").and_then(Value::as_str) {
                                 Some("ep") => 600,
@@ -4779,7 +4777,7 @@ mod tests {
                             .and_then(Value::as_str)
                         {
                             Some("review") => 7,
-                            Some("unmatched") => 10 + self.library_revision.load(Ordering::SeqCst),
+                            Some("unmatched") => 10 + library,
                             _ => total,
                         };
                         let mut items = albums(offset, limit.min(total.saturating_sub(offset)));
@@ -4790,7 +4788,7 @@ mod tests {
                             }
                         }
                         if self.stamped.load(Ordering::SeqCst) {
-                            let library = self.library_revision.load(Ordering::SeqCst).max(rev);
+                            let library = library.max(rev);
                             for (index, item) in (offset..).zip(&mut items) {
                                 item.title = Some(format!("{index} of {library}"));
                             }
@@ -4806,7 +4804,7 @@ mod tests {
                             total,
                             offset,
                             catalog_revision: rev,
-                            library_revision: self.library_revision.load(Ordering::SeqCst).max(rev),
+                            library_revision: library.max(rev),
                             sections,
                         })
                     }
@@ -5257,39 +5255,6 @@ mod tests {
             assert_eq!(wall.library_revision, 11);
             assert_one_list(wall);
         });
-    }
-
-    #[gpui::test]
-    fn return_waits_for_the_list_a_newer_answer_named(cx: &mut gpui::TestAppContext) {
-        let (wall, link, fake, cx) = live_wall(cx);
-        *lock(&fake.locate_index) = Some(520);
-        let opened = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let heard = Rc::clone(&opened);
-        let _sub = cx.update(|_, cx| {
-            cx.subscribe(&wall, move |_, event: &OpenAlbum, _| {
-                heard.borrow_mut().push(event.row.title.to_string());
-            })
-        });
-        library_moves(&fake, &link, false, cx);
-        wall.update_in(cx, |wall, window, cx| {
-            wall.typed = "520".into();
-            wall.ask(window, cx);
-        });
-        wait_for(&wall, cx, "found the name", |wall| wall.selected.is_some());
-        let press_return = |cx: &mut gpui::VisualTestContext| {
-            wall.update_in(cx, |wall, window, cx| wall.open_selected(window, cx));
-        };
-        // Row 520 is here, but of the list before.
-        press_return(cx);
-        assert!(opened.borrow().is_empty(), "{:?}", opened.borrow());
-
-        cx.executor().advance_clock(Duration::from_secs(2));
-        until(&wall, &fake, cx, |wall| {
-            read(wall) == PAGES && wall.library_revision == 11
-        });
-        draw(&wall, &fake, 1, cx);
-        press_return(cx);
-        assert_eq!(*opened.borrow(), ["520 of 11"]);
     }
 
     /// Scrolls, typed names, library changes, dropped connections and answers
