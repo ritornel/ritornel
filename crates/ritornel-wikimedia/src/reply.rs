@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::credit::{credit_line, plain_text};
+use crate::credit::{author_name, credit_line, plain_text};
 use crate::{COPY_WIDTH, is_file_name};
 
 /// A picture on Wikimedia Commons, and which of its copies to download.
@@ -226,7 +226,7 @@ impl ImageInfo {
             plain_text(said.and_then(Value::as_str).unwrap_or_default())
         };
         let credit = PictureCredit {
-            line: credit_line(&said("Artist"), &said("LicenseShortName")),
+            line: credit_line(&author_name(&said("Artist")), &said("LicenseShortName")),
             link: Some(self.descriptionurl).filter(|url| !url.is_empty()),
         };
         let copy = self.thumburl.zip(self.thumbwidth.zip(self.thumbheight));
