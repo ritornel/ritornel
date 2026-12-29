@@ -380,7 +380,7 @@ impl ServerStore {
                     WHERE used.public_uuid = ?2 AND used.revoked_at_ms IS NULL
                       AND used.peer_server_uuid = session.peer_server_uuid
                       AND used.id > session.id)",
-                &[session.as_bytes()],
+                session,
             )
         })
     }
@@ -392,7 +392,7 @@ impl ServerStore {
                 transaction,
                 now_ms,
                 "peer_server_uuid IS NOT NULL AND public_uuid = ?2",
-                &[session.as_bytes()],
+                session,
             )?;
             Ok(!revoked.is_empty())
         })
@@ -411,12 +411,7 @@ impl ServerStore {
             if receipt(transaction, &command)?.is_some() {
                 return Ok(None);
             }
-            let revoked = revoke(
-                transaction,
-                now_ms,
-                "peer_server_uuid = ?2",
-                &[peer.as_bytes()],
-            )?;
+            let revoked = revoke(transaction, now_ms, "peer_server_uuid = ?2", peer)?;
             if revoked.is_empty() {
                 return Err(Error::NotFound("a link session of that server"));
             }
@@ -568,22 +563,20 @@ fn mark_listens_of(transaction: &Transaction<'_>, library: Id) -> Result<(), Err
 }
 
 /// Revokes the sessions that `which` picks and that are not revoked yet,
-/// and returns their public IDs. `which` is this module's own SQL, whose
-/// parameters `params` begin at `?2`.
+/// and returns their public IDs. `which` is this module's own SQL, where
+/// `?2` is `id`.
 fn revoke(
     transaction: &Transaction<'_>,
     now_ms: i64,
     which: &str,
-    params: &[&dyn rusqlite::ToSql],
+    id: Id,
 ) -> Result<Vec<Id>, Error> {
     let mut statement = transaction.prepare(&format!(
         "UPDATE session SET revoked_at_ms = ?1
          WHERE revoked_at_ms IS NULL AND {which} RETURNING public_uuid"
     ))?;
-    let mut all: Vec<&dyn rusqlite::ToSql> = vec![&now_ms];
-    all.extend(params);
     let revoked = statement
-        .query_map(all.as_slice(), |row| {
+        .query_map((now_ms, id.as_bytes()), |row| {
             Ok(Id::from_bytes(sql_row::scalar::<[u8; 16]>(row)?))
         })?
         .collect::<Result<_, _>>()?;

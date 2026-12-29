@@ -95,23 +95,14 @@ fn reads_as_rip_log(text: &str) -> bool {
 /// The bytes of a sidecar as text. Rip logs come as UTF-16 with a byte
 /// order mark, as UTF-8, and as Windows-1252.
 pub fn decode(bytes: &[u8]) -> String {
-    let units = |big: bool| {
+    let utf16 = |unit: fn([u8; 2]) -> u16| {
         let (pairs, _) = bytes.get(2..).unwrap_or_default().as_chunks::<2>();
-        pairs.iter().map(move |pair| {
-            if big {
-                u16::from_be_bytes(*pair)
-            } else {
-                u16::from_le_bytes(*pair)
-            }
-        })
+        let units: Vec<u16> = pairs.iter().copied().map(unit).collect();
+        String::from_utf16_lossy(&units)
     };
     match bytes {
-        [0xFF, 0xFE, ..] => char::decode_utf16(units(false))
-            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect(),
-        [0xFE, 0xFF, ..] => char::decode_utf16(units(true))
-            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect(),
+        [0xFF, 0xFE, ..] => utf16(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => utf16(u16::from_be_bytes),
         _ => {
             let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
             match std::str::from_utf8(bytes) {
@@ -155,13 +146,8 @@ impl Toc {
     /// "Disc ID Calculation".
     pub fn disc_id(&self) -> Option<String> {
         let count = self.starts.len();
-        let increasing = self
-            .starts
-            .iter()
-            .chain(std::iter::once(&self.lead_out))
-            .collect::<Vec<_>>()
-            .windows(2)
-            .all(|pair| matches!(pair, [a, b] if a < b));
+        let increasing = self.starts.is_sorted_by(|a, b| a < b)
+            && self.starts.last().is_some_and(|last| *last < self.lead_out);
         if !(1..=99).contains(&count) || !increasing || self.lead_out > MAX_SECTOR {
             return None;
         }

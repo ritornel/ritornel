@@ -154,16 +154,15 @@ pub use ritornel_domain::{
 };
 pub use ritornel_history::{
     APPLY_METHOD, ContextId, CorrectionTargets, DELIVERY_METHOD, Dismissal, Doubtful, Due,
-    ELIGIBILITY_VERSION, EXPORT_FORMAT, EXPORT_VERSION, Exported, Failing, Held, History,
-    ImportReport, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, LONGEST_RETRY_MS, LOVES_METHOD,
-    ListenRecord, ListenRow, ListenerZones, LostScrobbles, LoveRow, MATCH_METHOD, Observations,
-    PlayCursor, PlayRow, Playing, RECHECK_AFTER_MS, Rebuilt, SEND_WITHIN_MS, SERVICES, Said,
-    SearchWarmCancel, SendStamps, Settled, StoredRun, StoredStream, Today, TrackDetail,
-    UNDO_METHOD, ZonePeriodRow, dismiss_record, failing_deliveries, failing_jobs, recent_answer,
-    record_dismissal, session_refused, validate_history_albums, validate_history_artists,
-    validate_history_neighbors, validate_history_plays, validate_history_search,
-    validate_history_session, validate_history_sessions, validate_history_songs,
-    validate_history_span,
+    EXPORT_FORMAT, EXPORT_VERSION, Exported, Failing, Held, History, ImportReport, IngestOutcome,
+    Ingested, LISTEN_RECORD_VERSION, LONGEST_RETRY_MS, LOVES_METHOD, ListenRecord, ListenRow,
+    ListenerZones, LostScrobbles, LoveRow, MATCH_METHOD, Observations, PlayCursor, PlayRow,
+    Playing, RECHECK_AFTER_MS, Rebuilt, SEND_WITHIN_MS, SERVICES, Said, SearchWarmCancel,
+    SendStamps, Settled, StoredRun, StoredStream, Today, TrackDetail, UNDO_METHOD, ZonePeriodRow,
+    dismiss_record, failing_deliveries, failing_jobs, recent_answer, record_dismissal,
+    session_refused, validate_history_albums, validate_history_artists, validate_history_neighbors,
+    validate_history_plays, validate_history_search, validate_history_session,
+    validate_history_sessions, validate_history_songs, validate_history_span,
 };
 #[cfg(feature = "portable-sync")]
 pub use ritornel_history::{

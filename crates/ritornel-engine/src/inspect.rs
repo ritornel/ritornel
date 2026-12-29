@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ritornel_contract::{
-    EntityProvenance, Id, InspectedAudioAsset, InspectedDelivery, InspectedIdentifierClaim,
-    InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
-    InspectedObservation, InspectedPlayAdjustment, InspectedSourceItem, InspectedSourceRevision,
-    LibraryRevisionEntry, LibraryRevisionsPage, OpsEntityKind, OpsEntityParams, PlayProvenance,
-    hex,
+    EntityProvenance, Id, InspectedAudioAsset, InspectedDelivery, InspectedEntity,
+    InspectedIdentifierClaim, InspectedIdentityExclusion, InspectedIngestConflict,
+    InspectedMetadataClaim, InspectedObservation, InspectedPlayAdjustment, InspectedSourceItem,
+    InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage, OpsEntityKind,
+    PlayProvenance, hex,
 };
 use ritornel_store::ops::{
     clamp_limit, format_key, id_from_blob, truncate_text, unsigned, unsigned_u32,
@@ -399,8 +399,8 @@ impl LibraryStore {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Some(EntityProvenance {
-                entity: OpsEntityParams::of(kind, id).into(),
-                canonical: canonical_id.map(|cid| OpsEntityParams::of(kind, cid).into()),
+                entity: InspectedEntity::of(kind, id),
+                canonical: canonical_id.map(|cid| InspectedEntity::of(kind, cid)),
                 title,
                 artist,
                 source_items,
