@@ -177,7 +177,7 @@ A listener can see every cover that there is for an album, also for one with art
 - **A second look at the same album joins the first.** What is under way or stored by then is not asked for again, and what failed is tried once more.
 - **What an artist links to is asked for first.** The services that are asked by it, or whose pictures are judged by it, follow in the same look. Every key is `asking` until it was said, also where it was known before and is only asked for again.
 - **It asks for a picture once,** whether it was picked, offered by one key or by two (`Tried`).
-- **It says how far it is.** Each step sends a `library` event with the word `artwork_offers`, which is sent for nothing else and changes nothing that shows. Looking is over once neither a key of `artwork.offers` nor its `pickState` is `asking`.
+- **It says how far it is.** Each step sends a `library` event with the word `artwork_offers`, which is sent for nothing else and changes nothing that shows. Looking is over once neither a key of `artwork.offers` nor its `pickState` is `asking`. A lane stores each answer before it marks the step as tried. The chooser reads lane progress before it reads the library, so it cannot report a completed download alongside an older tile that still lacks the picture.
 
 It sends an album's artist and title to Apple also when the album has a match or art, unless `itunes_names` is off.
 
