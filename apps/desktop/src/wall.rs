@@ -5889,8 +5889,16 @@ mod tests {
         .expect("answer original request");
         until(&wall, &fake, cx, |wall| wall.covers.image(good).is_some());
 
-        // After eviction the same cover decodes from the compressed cache on resume.
+        // The loader may be late, and sees only the latest list. One without the cover,
+        // which this request comes from, has to reach it before the cover is let go:
+        // the wall itself lets go of none until frames after it last wanted it.
         draw(&wall, &fake, 1, cx);
+        wall.update(cx, |wall, cx| wall.resume(cx));
+        until(&wall, &fake, cx, |wall| {
+            missing(wall) && requests.load(Ordering::SeqCst) == 3
+        });
+
+        // After eviction the same cover decodes from the compressed cache on resume.
         wall.update(cx, |wall, cx| {
             wall.covers.drain(None, cx);
             wall.resume(cx);
@@ -5898,13 +5906,13 @@ mod tests {
         until(&wall, &fake, cx, |wall| {
             wall.covers.image(good).is_some()
                 && missing(wall)
-                && requests.load(Ordering::SeqCst) == 3
+                && requests.load(Ordering::SeqCst) == 4
         });
         assert!(held.try_recv().is_err());
 
         wall.update(cx, |wall, cx| wall.start(Arc::new(session()), cx));
         until(&wall, &fake, cx, |wall| {
-            missing(wall) && requests.load(Ordering::SeqCst) == 4
+            missing(wall) && requests.load(Ordering::SeqCst) == 5
         });
     }
 
