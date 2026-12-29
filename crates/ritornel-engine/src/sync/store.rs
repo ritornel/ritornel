@@ -1,7 +1,7 @@
 //! What a plan is made from, read from the library, and what the last run left
 //! written back to it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use ritornel_contract::{
@@ -31,7 +31,7 @@ use super::subset::{Rule, Unit, claim};
 use ritornel_store::{InvalidationSet, ScopedWriteRequest, WriteScope};
 
 use crate::library_store::Write;
-use crate::list::{ListError, WITH_MERGED, row_tracks};
+use crate::list::{ListError, WITH_MERGED, row_keys, row_tracks};
 use crate::transcode::{
     AudioAsset, Codec, GainTags, Mp3, Profile, ProjectionKey, RitornelId, Sent, SourceChoice,
     SourceCopy, Tags, Target, choose_source, out_of_band_projection_key, projection_key,
@@ -371,13 +371,11 @@ pub(super) struct Shown {
     pub(super) art: Option<(Id, blake3::Hash)>,
 }
 
-/// What each of these appearances shows. One that was merged into another, or
-/// whose recording has no row, shows nothing, and one with no entry was not
-/// asked for.
+/// What each of these appearances shows, but for one merged into another.
 pub(super) fn shown(
     connection: &Connection,
     appearances: &[i64],
-) -> Result<HashMap<i64, Option<Shown>>, Error> {
+) -> Result<HashMap<i64, Shown>, Error> {
     let mut statement = connection.prepare(
         "SELECT ta.id, ta.public_uuid, rel.public_uuid,
                 coalesce(ta.display_title, rec.display_title),
@@ -432,13 +430,7 @@ pub(super) fn shown(
             },
         ))
     })?;
-    let mut found: HashMap<i64, Option<Shown>> =
-        appearances.iter().map(|one| (*one, None)).collect();
-    for row in rows {
-        let (appearance, shown) = row?;
-        found.insert(appearance, Some(shown));
-    }
-    Ok(found)
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error> {
@@ -492,7 +484,13 @@ fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error>
     })
 }
 
-fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>, ListError> {
+/// Every rule of a target as it is stored, each made into what `of` makes of
+/// its ID, its role, its unit, its query and its limit.
+fn each_rule<T>(
+    connection: &Connection,
+    target: i64,
+    mut of: impl FnMut(Id, DeviceRole, DeviceUnit, SavedQuery, Option<usize>) -> Result<T, ListError>,
+) -> Result<Vec<T>, ListError> {
     type Stored = (Id, String, String, String, Option<i64>);
     let mut statement = connection.prepare(
         "SELECT public_uuid, role, unit, query_json, row_limit FROM sync_rule
@@ -514,22 +512,70 @@ fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>,
         .map(|(id, role, unit, query, limit)| {
             let saved = serde_json::from_str::<SavedQuery>(&query).map_err(Error::from)?;
             let limit = limit.and_then(|limit| usize::try_from(limit).ok());
-            Ok(Rule {
-                id,
-                role: match role.as_str() {
-                    "always" => DeviceRole::Always,
-                    "exclude" => DeviceRole::Exclude,
-                    _ => DeviceRole::InOrder,
-                },
-                unit: if unit == "albums" {
-                    DeviceUnit::Albums
-                } else {
-                    DeviceUnit::Tracks
-                },
-                rows: row_tracks(connection, saved.list, &saved.query, limit, now_ms)?,
-            })
+            let role = match role.as_str() {
+                "always" => DeviceRole::Always,
+                "exclude" => DeviceRole::Exclude,
+                _ => DeviceRole::InOrder,
+            };
+            let unit = if unit == "albums" {
+                DeviceUnit::Albums
+            } else {
+                DeviceUnit::Tracks
+            };
+            of(id, role, unit, saved, limit)
         })
         .collect()
+}
+
+fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>, ListError> {
+    each_rule(connection, target, |id, role, unit, saved, limit| {
+        let rows = row_tracks(connection, saved.list, &saved.query, limit, now_ms)?;
+        Ok(Rule {
+            id,
+            role,
+            unit,
+            rows,
+        })
+    })
+}
+
+/// Which of these songs a target's rules want, asked of each song by its own
+/// row: whether a rule names it, or the album it is on. All it has in common
+/// with [`rules`] is how a rule is stored, and which rows a query lists.
+fn asked_for(
+    connection: &Connection,
+    target: i64,
+    now_ms: i64,
+    songs: &[i64],
+) -> Result<HashSet<i64>, ListError> {
+    let mut album = connection.prepare(
+        "SELECT r.tile_key FROM track ta
+         LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+         JOIN release r ON r.id = coalesce(srel.successor_id, ta.release_id)
+         WHERE ta.id = ?1 AND ta.filed_title IS NOT NULL AND r.listed = 1",
+    )?;
+    let (mut wanted, mut excluded) = (HashSet::new(), HashSet::new());
+    each_rule(connection, target, |_, role, _, saved, limit| {
+        let rows = row_keys(connection, &saved.list, &saved.query, limit, now_ms)?;
+        let rows: HashSet<i64> = rows.into_iter().collect();
+        for song in songs.iter().copied() {
+            let key = match saved.list {
+                ListKind::Tracks => Some(song),
+                _ => album
+                    .query_row([song], |row| row.get(0))
+                    .optional()?
+                    .flatten(),
+            };
+            if key.is_some_and(|key| rows.contains(&key)) {
+                match role {
+                    DeviceRole::Exclude => excluded.insert(song),
+                    _ => wanted.insert(song),
+                };
+            }
+        }
+        Ok(())
+    })?;
+    Ok(&wanted - &excluded)
 }
 
 fn signature(bytes: i64, sampled: [u8; 32]) -> Signature {
@@ -792,12 +838,6 @@ fn names(shown: &Shown) -> Names {
     }
 }
 
-/// Why there is no plan where a song it wants was not asked for. Passed over, the
-/// song would count as not wanted, and the device's copy of it be removed.
-fn not_read() -> ListError {
-    ListError::Engine(Error::Corrupt("a song a plan wants was not read"))
-}
-
 struct BuiltTracks {
     tracks: HashMap<i64, Track>,
     recipes: HashMap<i64, Recipe>,
@@ -833,7 +873,7 @@ fn build_tracks(
     let mut tracks = HashMap::new();
     let mut recipes = HashMap::new();
     for appearance in read.units.iter().flat_map(|unit| &unit.tracks).copied() {
-        let Some(shown) = read.shown.get(&appearance).ok_or_else(not_read)? else {
+        let Some(shown) = read.shown.get(&appearance) else {
             continue;
         };
         let track = |file| Track {
@@ -843,7 +883,11 @@ fn build_tracks(
             names: names(shown),
             file,
         };
-        let rows = read.copies.get(&appearance).ok_or_else(not_read)?;
+        let rows = read
+            .copies
+            .get(&appearance)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let offered: Vec<SourceCopy<'_>> = rows
             .iter()
             .map(|copy| SourceCopy {
@@ -1098,44 +1142,9 @@ impl LibraryStore {
         format: Option<DeviceFormat>,
         known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
     ) -> Result<SyncInputs, ListError> {
-        let now_ms = self.clock_now_ms();
-        let library = self.library_id();
-        let key_kind = device.key_kind;
-        let mut read = self.read_snapshot(move |connection| {
-            // A query that is wrong is an answer, not a failed read.
-            Ok(read_inputs(connection, target, server, key_kind, now_ms))
-        })??;
-        if let Some(format) = format {
-            read.settings.format = format;
-        }
-        let BuiltTracks { tracks, recipes } = build_tracks(
-            &read,
-            &read.settings,
-            library,
-            &device.plays,
-            device.metadata_mode,
-            &known,
-        )?;
-        let places = read
-            .copies
-            .into_iter()
-            .map(|(appearance, rows)| {
-                let places = rows.into_iter().map(|copy| copy.place).collect();
-                (appearance, places)
-            })
-            .collect();
-        Ok(SyncInputs {
-            revision: read.revision,
-            settings: read.settings,
-            epoch: read.epoch,
-            units: read.units,
-            tracks,
-            baselines: read.baselines,
-            doubted: read.doubted,
-            recipes,
-            places,
-            roots: roots.clone(),
-        })
+        let snapshot = self.sync_snapshot(target, server, roots, device)?;
+        let format = format.unwrap_or(snapshot.read.settings.format);
+        snapshot.inputs_for(&device.plays, format, known)
     }
 
     /// Reads one library snapshot of `target` to evaluate several candidate
@@ -1152,6 +1161,7 @@ impl LibraryStore {
         let library = self.library_id();
         let key_kind = device.key_kind;
         let read = self.read_snapshot(move |connection| {
+            // A query that is wrong is an answer, not a failed read.
             Ok(read_inputs(connection, target, server, key_kind, now_ms))
         })??;
         let places = places_of(&read.copies);
@@ -1997,7 +2007,7 @@ struct Read {
     baselines: Vec<Baseline>,
     doubted: BTreeSet<ObjectKey>,
     copies: HashMap<i64, Vec<CopyRow>>,
-    shown: HashMap<i64, Option<Shown>>,
+    shown: HashMap<i64, Shown>,
 }
 
 fn read_inputs(
@@ -2023,7 +2033,7 @@ fn read_inputs(
     // master is there, so its copies are read as well.
     let held = baselines.iter().map(|baseline| baseline.appearance);
     let placed: Vec<i64> = wanted.iter().copied().chain(held).collect();
-    Ok(Read {
+    let mut read = Read {
         revision,
         settings: settings(connection, row)?,
         epoch: epoch(connection, row)?.map(|(_, number, root)| (number, root)),
@@ -2032,7 +2042,35 @@ fn read_inputs(
         shown: shown(connection, &wanted)?,
         units,
         baselines,
-    })
+    };
+    keep_asked_for(connection, row, now_ms, &mut read)?;
+    Ok(read)
+}
+
+/// Leaves the device's copy of a song alone where `read` has the song wanted no
+/// more and the rules, asked of it by itself, want it. A plan does nothing to a
+/// file it has no record of, so none can remove it.
+fn keep_asked_for(
+    connection: &Connection,
+    target: i64,
+    now_ms: i64,
+    read: &mut Read,
+) -> Result<(), ListError> {
+    let held = read.baselines.iter().map(|baseline| baseline.appearance);
+    let unwanted: Vec<i64> = held.filter(|song| !read.shown.contains_key(song)).collect();
+    if unwanted.is_empty() {
+        return Ok(());
+    }
+    let kept = asked_for(connection, target, now_ms, &unwanted)?;
+    if !kept.is_empty() {
+        let songs = kept.len();
+        tracing::warn!(
+            songs,
+            "a sync plan left out songs its rules want: they stay on the device"
+        );
+        read.baselines.retain(|one| !kept.contains(&one.appearance));
+    }
+    Ok(())
 }
 
 /// A folder target whose root is about to be another.

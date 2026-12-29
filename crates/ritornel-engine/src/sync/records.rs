@@ -1346,14 +1346,11 @@ impl LibraryStore {
     pub fn sync_labels(&self, appearances: &[i64]) -> Result<HashMap<i64, SyncLabel>, Error> {
         self.read_snapshot(|connection| {
             let mut all = shown(connection, appearances)?;
-            let on_album = album_tracks(
-                connection,
-                all.values().flatten().filter_map(|one| one.release),
-            )?;
+            let on_album = album_tracks(connection, all.values().filter_map(|one| one.release))?;
             Ok(appearances
                 .iter()
                 .filter_map(|appearance| {
-                    let one = all.remove(appearance)??;
+                    let one = all.remove(appearance)?;
                     Some((
                         *appearance,
                         SyncLabel {

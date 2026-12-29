@@ -355,9 +355,28 @@ pub const WITH_MERGED: &str = "(SELECT value FROM json_each(?1)
      UNION ALL SELECT entity_id FROM entity_successor
      WHERE successor_id IN (SELECT value FROM json_each(?1)))";
 
-/// The first `limit` rows of a query on a list of albums or songs, each as its
-/// tracks: a song, or the tracks of the release an album's tile shows, in
-/// disc and track order. `connection` is already in a read transaction.
+/// The keys of the first `limit` rows of a query on a list of albums or songs:
+/// each a song's row, or an album's `tile_key`. `connection` is already in a
+/// read transaction.
+pub fn row_keys(
+    connection: &Connection,
+    kind: &ListKind,
+    query: &Query,
+    limit: Option<usize>,
+    now_ms: i64,
+) -> Result<Vec<i64>, ListError> {
+    if *kind == ListKind::Artists {
+        return Err(ListError::Invalid(
+            "a device's source is a list of albums or of songs".to_owned(),
+        ));
+    }
+    let plan = open::Plan::of(kind.clone(), query)?;
+    let first = Some((0, limit.unwrap_or(usize::MAX)));
+    Ok(open::resolve(connection, &plan, now_ms, first, false)?.ids)
+}
+
+/// The rows of [`row_keys`], each as its tracks: a song, or the tracks of the
+/// release an album's tile shows, in disc and track order.
 pub fn row_tracks(
     connection: &Connection,
     kind: ListKind,
@@ -365,20 +384,7 @@ pub fn row_tracks(
     limit: Option<usize>,
     now_ms: i64,
 ) -> Result<Vec<RowTracks>, ListError> {
-    if kind == ListKind::Artists {
-        return Err(ListError::Invalid(
-            "a device's source is a list of albums or of songs".to_owned(),
-        ));
-    }
-    let plan = open::Plan::of(kind.clone(), query)?;
-    let ids = open::resolve(
-        connection,
-        &plan,
-        now_ms,
-        Some((0, limit.unwrap_or(usize::MAX))),
-        false,
-    )?
-    .ids;
+    let ids = row_keys(connection, &kind, query, limit, now_ms)?;
     if kind == ListKind::Tracks {
         let mut releases: HashMap<i64, Option<i64>> = HashMap::new();
         for_each_in(
