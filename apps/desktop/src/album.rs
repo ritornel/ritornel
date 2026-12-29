@@ -1513,7 +1513,7 @@ impl Render for Album {
                 .debug_selector(|| "album-tracks".into())
                 .relative()
                 .w(px(tracks_width))
-                .child(self.credits_preview(window, cx))
+                .children(self.credits_preview(window, cx))
                 .child(
                     div()
                         .relative()

@@ -1395,3 +1395,66 @@ fn preview_restores_the_exact_track_offset(cx: &mut TestAppContext) {
     assert_eq!(top(&open), 0.);
     assert!(!open.drawn("back-to-tracks"));
 }
+
+/// Credits is too near the end to come to the top of the window. Opening the later
+/// headings makes room for it to.
+#[gpui::test]
+fn back_to_tracks_outlasts_a_page_that_grows(cx: &mut TestAppContext) {
+    let mut answer = credited(vec![section("pressing", true, 40)], vec![]);
+    answer["lead"] = people("Band", 4);
+    let mut open = Open::new(answer, cx);
+    let state = open.page.read_with(open.cx, |page, _| page.scroll.clone());
+    for height in [800., 1000.] {
+        open.cx.simulate_resize(size(px(1100.), px(height)));
+        state.update(open.cx, |s, cx| s.jump(-s.top(), height, cx));
+        open.draw();
+        let at = |open: &Open<'_>| state.read_with(open.cx, |s, _| (s.top(), s.max()));
+        open.click("credits-preview");
+        open.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        open.draw();
+        let (landed, end) = at(&open);
+        assert!(landed > 16., "{height}");
+        assert_eq!(landed, end, "{height}");
+        assert!(open.drawn("back-to-tracks"), "{height}");
+
+        open.click("later-credits");
+        open.draw();
+        let (top, end) = at(&open);
+        assert_eq!(top, landed, "{height}");
+        let heading = open.page.read_with(open.cx, |page, cx| {
+            page.credits.destination(page.scroll.read(cx))
+        });
+        assert!(end > landed && heading > Some(landed + 8.), "{height}");
+        assert!(open.drawn("back-to-tracks"), "{height}");
+
+        let scroll = |open: &mut Open<'_>, dy: f32| {
+            state.update(open.cx, |s, cx| s.jump(dy, height, cx));
+            open.draw();
+            open.drawn("back-to-tracks")
+        };
+        assert!(scroll(&mut open, -2.), "{height}");
+        assert!(!scroll(&mut open, -8.), "{height}");
+        // It does not come back by itself.
+        assert!(!scroll(&mut open, 10.), "{height}");
+        open.click("later-credits");
+    }
+}
+
+#[gpui::test]
+fn hub_without_credits_leaves_no_room_for_them(cx: &mut TestAppContext) {
+    let mut open = Open::new(credited(vec![], vec![]), cx);
+    let row_top = |open: &mut Open<'_>| {
+        open.page
+            .update(open.cx, |page, cx| page.mark(track_id(0).into(), cx));
+        open.draw();
+        open.page.read_with(open.cx, |page, cx| {
+            let row = page.tracks.read(cx).marked.take();
+            f32::from(row.unwrap_or_else(|| panic!("no first track")).origin.y)
+        })
+    };
+    let before = row_top(&mut open);
+    open.linked_to(Some(20));
+    assert_eq!(row_top(&mut open), before - PREVIEW - theme::space::LG);
+}

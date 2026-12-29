@@ -69,7 +69,7 @@ pub(super) struct Credits {
     editions: HashSet<SharedString>,
     expanded: HashSet<SharedString>,
     bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
-    back: Option<f32>,
+    back: Option<Back>,
     travel: Option<Travel>,
     /// The listener's word about the match, on its way to the server.
     deciding: Option<Task<()>>,
@@ -418,6 +418,14 @@ fn lineup(width: f32, count: usize) -> (usize, f32) {
     (columns, side)
 }
 
+/// The way back from Credits.
+struct Back {
+    /// Where the listener was.
+    from: f32,
+    /// Where the jump ended, which is short of the heading at the end of a page.
+    landed: f32,
+}
+
 struct Travel {
     start: Instant,
     from: f32,
@@ -426,6 +434,15 @@ struct Travel {
 }
 
 impl Credits {
+    /// Whether the listener scrolled back above Credits by more than a slip of the hand.
+    /// The heading can come nearer to the top once the page has grown, so they are not
+    /// above it before they are above where they landed.
+    fn is_left(&self, scroll: &ritornel_ui::ScrollState) -> bool {
+        const SLIP: f32 = 8.;
+        let back = self.back.as_ref().zip(self.destination(scroll));
+        back.is_some_and(|(back, heading)| scroll.top() + SLIP < heading.min(back.landed))
+    }
+
     fn destination(&self, scroll: &ritornel_ui::ScrollState) -> Option<f32> {
         let top = f32::from(self.bounds.get()?.top()) - scroll.head()?;
         Some((top - crate::banner::STRIP - theme::space::XL).clamp(0., scroll.max()))
@@ -437,11 +454,7 @@ impl Credits {
             self.travel = None;
         }
         let Some(travel) = &mut self.travel else {
-            if self.back.is_some()
-                && self
-                    .destination(scroll)
-                    .is_some_and(|y| scroll.top() + 1. < y)
-            {
+            if self.is_left(scroll) {
                 self.back = None;
             }
             return false;
@@ -661,11 +674,14 @@ impl Album {
         div().flex().flex_col().gap(px(DOWN)).children(rows)
     }
 
-    pub(super) fn credits_preview(&self, window: &gpui::Window, cx: &Context<Self>) -> Div {
+    pub(super) fn credits_preview(&self, window: &gpui::Window, cx: &Context<Self>) -> Option<Div> {
+        if self.net.predates::<AlbumsCredits>() {
+            return None;
+        }
         // The tracks keep their place as credits arrive or change.
         let row = div().flex().h(px(PREVIEW + theme::space::LG));
         let Some(shown) = self.credits.shown.as_ref().filter(|of| of.has_credits()) else {
-            return row;
+            return Some(row);
         };
         let preview = shown
             .preview()
@@ -693,11 +709,14 @@ impl Album {
                 if let Some(target) = page.credits.destination(scroll)
                     && target > scroll.top()
                 {
-                    page.credits.back = Some(scroll.top());
+                    page.credits.back = Some(Back {
+                        from: scroll.top(),
+                        landed: target,
+                    });
                     page.move_to(target, cx);
                 }
             }));
-        row.items_start().child(ritornel_ui::reveal_focus(button))
+        Some(row.items_start().child(ritornel_ui::reveal_focus(button)))
     }
 
     fn move_to(&mut self, to: f32, cx: &mut Context<Self>) {
@@ -1032,12 +1051,12 @@ impl Album {
                         .min_h(px(theme::control::COMPACT))
                         .child(ritornel_ui::capture_bounds(self.credits.bounds.clone()))
                         .child(theme::text::PANEL_TITLE.tracked(words::TITLE, theme::ink()))
-                        .children(self.credits.back.map(|_| {
+                        .children(self.credits.back.as_ref().map(|_| {
                             Button::new("back-to-tracks", "Back to tracks", Role::Quiet)
                                 .compact()
                                 .on_click(cx.listener(|page, _, _, cx| {
-                                    if let Some(top) = page.credits.back.take() {
-                                        page.move_to(top, cx);
+                                    if let Some(back) = page.credits.back.take() {
+                                        page.move_to(back.from, cx);
                                     }
                                 }))
                         })),

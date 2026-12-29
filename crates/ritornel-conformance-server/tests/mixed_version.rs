@@ -589,7 +589,8 @@ fn satellite_falls_back_to_the_largest_size_that_its_hub_serves() {
 }
 
 /// Has a client of the contract before this one make a call that its satellite hands on to
-/// this hub. Gives the versions that the satellite says hello with for it.
+/// this hub. Gives the versions that the satellite says hello with from then on. Its own
+/// connections may be among them, as the one that says it is there comes when it comes.
 async fn hellos_for_an_older_client(hub: PeerConfig) -> (Vec<u32>, u64) {
     let hub = SyntheticPeer::start(hub).await.unwrap();
     let dir = scratch_dir();
@@ -635,7 +636,10 @@ fn satellite_asks_its_hub_by_the_contract_of_its_client() {
             ..PeerConfig::floor_compatible_hub(60)
         };
         let (hellos, rejected) = hellos_for_an_older_client(hub).await;
-        assert_eq!((hellos, rejected), (vec![CONTRACT_VERSION - 1], 0));
+        let (own, for_client): (Vec<_>, Vec<_>) =
+            hellos.into_iter().partition(|of| *of == CONTRACT_VERSION);
+        assert_eq!(for_client, [CONTRACT_VERSION - 1], "beside {own:?}");
+        assert_eq!(rejected, 0);
     });
 }
 
@@ -647,7 +651,12 @@ fn satellite_reaches_a_hub_that_takes_no_client_as_old() {
             ..PeerConfig::floor_compatible_hub(61)
         };
         let (hellos, rejected) = hellos_for_an_older_client(hub).await;
-        assert_eq!((hellos, rejected), (vec![CONTRACT_VERSION], 1));
+        assert!(!hellos.is_empty());
+        assert!(
+            hellos.iter().all(|of| *of == CONTRACT_VERSION),
+            "{hellos:?}"
+        );
+        assert_eq!(rejected, 1);
     });
 }
 

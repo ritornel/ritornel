@@ -148,7 +148,11 @@ pub fn lineup_of(
             }
             SubjectKind::Group => {
                 let members = links.members.into_iter();
-                let people = members.filter(|of| kind_of(&of.mbid) != Some(SubjectKind::Group));
+                // One that is no person by what is said of them alone is no member.
+                let people = members.filter(|of| {
+                    let kind = kind_of(&of.mbid);
+                    !matches!(kind, Some(SubjectKind::Group | SubjectKind::Other))
+                });
                 lineup.members.extend(people.map(|of| BandMember {
                     id: id(of.mbid),
                     begin_year: of.begin_year,
@@ -338,5 +342,25 @@ mod tests {
             (vec!["solo".to_owned()], "a b c".to_owned())
         );
         assert_eq!(by(&["vague"]), (vec![], vec![]));
+    }
+
+    /// The band's reply gives no type for them, and their own document comes later.
+    #[test]
+    fn member_who_turns_out_to_be_nobody_leaves_the_lineup() {
+        let band = r#"{"format":2,"kind":"group","members":[{"mbid":"mascot","begin":1980}]}"#;
+        let mut documents = BTreeMap::from([("band".to_owned(), stored(band))]);
+        for (own, is_member) in [
+            (None, true),
+            (Some("unknown"), true),
+            (Some("person"), true),
+            (Some("other"), false),
+        ] {
+            if let Some(kind) = own {
+                let own = stored(&format!(r#"{{"format":2,"kind":"{kind}"}}"#));
+                documents.insert("mascot".to_owned(), own);
+            }
+            let lineup = lineup_of(&["band"].into(), Some(1987), &documents);
+            assert_eq!(!lineup.members.is_empty(), is_member, "{own:?}");
+        }
     }
 }
