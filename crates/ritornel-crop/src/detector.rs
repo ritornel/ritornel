@@ -330,16 +330,19 @@ mod tests {
     }
 
     #[test]
-    fn two_drawn_faces_give_the_centre_square() {
-        let picture = drawn(1500, 900, &[(400.0, 450.0), (1100.0, 450.0)]);
+    fn square_follows_two_off_centre_faces() {
+        let picture = drawn(1500, 900, &[(800.0, 450.0), (1250.0, 450.0)]);
         let detector = Detector::new().unwrap();
         let faces = detector.detect(&picture).unwrap();
         assert_eq!(faces.len(), 2);
         assert!(has_face(&faces));
-        assert_eq!(
-            portrait_crop(1500, 900, &faces, Framing::Unknown),
-            portrait_crop(1500, 900, &[], Framing::Unknown)
-        );
+        let crop = portrait_crop(1500, 900, &faces, Framing::Unknown).unwrap();
+        assert_eq!((crop.width, crop.height), (900, 900));
+        assert!(crop.x > 300, "{crop:?}");
+        for face in faces {
+            assert!(face.x * 1500.0 >= crop.x as f32);
+            assert!((face.x + face.width) * 1500.0 <= (crop.x + crop.width) as f32);
+        }
     }
 
     #[test]

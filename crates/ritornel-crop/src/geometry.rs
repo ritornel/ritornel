@@ -7,6 +7,8 @@ use image::DynamicImage;
 pub const CROP_RULE_VERSION: u32 = 2;
 /// The least score that says a picture has a face.
 pub(crate) const FACE_THRESHOLD: f32 = 0.6;
+/// When a portrait has a confident detection, weaker ones cannot cancel its zoom.
+const FRAMING_THRESHOLD: f32 = 0.8;
 /// Keep enough pixels for the portrait even when the face is distant.
 const MIN_PORTRAIT_SIDE: u32 = 224;
 
@@ -78,8 +80,8 @@ pub fn has_face(faces: &[Face]) -> bool {
     faces.iter().any(Face::counts)
 }
 
-/// A lone face sets the zoom. Only for a known person can a much smaller
-/// face be discounted as a spectator or part of the background.
+/// A lone face sets the zoom unless the subject is a group. A full-size
+/// square can still move along the longer side to keep the faces in view.
 #[must_use]
 pub fn portrait_crop(
     width: u32,
@@ -94,28 +96,91 @@ pub fn portrait_crop(
     let (across, down) = (f64::from(width), f64::from(height));
     let size = |face: &Face| (f64::from(face.width) * across).max(f64::from(face.height) * down);
     let faces = faces.iter().filter(|face| face.counts());
+    let confident =
+        framing != Framing::Group && faces.clone().any(|face| face.score >= FRAMING_THRESHOLD);
+    let faces = faces.filter(|face| !confident || face.score >= FRAMING_THRESHOLD);
     let largest = faces.clone().map(size).fold(0.0, f64::max);
-    let mut detected =
-        faces.filter(|face| framing != Framing::Person || size(face) >= LIKE * largest);
-    let (side, x, y) = match (framing, detected.next(), detected.next()) {
-        (Framing::Person | Framing::Unknown, Some(face), None) => {
+    let faces = faces.filter(|face| framing != Framing::Person || size(face) >= LIKE * largest);
+    let mut detected = faces.clone();
+    if framing != Framing::Group
+        && let Some(face) = detected.next()
+        && detected.next().is_none()
+    {
+        let side = (ROOM * size(face) / LARGER).round() as u32;
+        let side = side.max(MIN_PORTRAIT_SIDE);
+        if side < shorter {
             let w = f64::from(face.width) * across;
             let h = f64::from(face.height) * down;
-            let side = (ROOM * size(face) / LARGER).round() as u32;
-            let side = side.clamp(MIN_PORTRAIT_SIDE.min(shorter), shorter);
             let start = |middle: f64| (middle - f64::from(side) / 2.0).round() as u32;
             let x = start(f64::from(face.x) * across + w / 2.0);
             let y = start(f64::from(face.y) * down + h / 2.0 + ABOVE * h / LARGER);
-            (side, x.min(width - side), y.min(height - side))
+            return Some(CropRect {
+                x: x.min(width - side),
+                y: y.min(height - side),
+                width: side,
+                height: side,
+            });
         }
-        _ => (shorter, (width - shorter) / 2, (height - shorter) / 2),
+    }
+    let (x, y) = if width > height {
+        let x = face_offset(faces, Axis::Horizontal, width, shorter);
+        (x.unwrap_or((width - shorter) / 2), 0)
+    } else {
+        let y = face_offset(faces, Axis::Vertical, height, shorter);
+        (0, y.unwrap_or((height - shorter) / 2))
     };
     Some(CropRect {
         x,
         y,
-        width: side,
-        height: side,
+        width: shorter,
+        height: shorter,
     })
+}
+
+enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+/// Place a window along one axis. If the whole span cannot fit, follow
+/// the tallest face, preferring the uppermost on a tie even on wide photos.
+fn face_offset<'a>(
+    faces: impl Iterator<Item = &'a Face> + Clone,
+    axis: Axis,
+    length: u32,
+    window: u32,
+) -> Option<u32> {
+    let bounds = |face: &Face| {
+        let (start, size) = match axis {
+            Axis::Horizontal => (face.x, face.width),
+            Axis::Vertical => (face.y, face.height),
+        };
+        let start = f64::from(start) * f64::from(length);
+        (start, start + f64::from(size) * f64::from(length))
+    };
+    let span = faces
+        .clone()
+        .map(bounds)
+        .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))?;
+    // Normalized coordinates can put an exact fit a fraction of a pixel over.
+    let (start, end) = if (span.1 - span.0).round() <= f64::from(window) {
+        span
+    } else {
+        let tallest = faces.max_by(|a, b| {
+            a.height
+                .total_cmp(&b.height)
+                .then(b.y.total_cmp(&a.y))
+                .then(b.x.total_cmp(&a.x))
+        })?;
+        bounds(tallest)
+    };
+    let room = f64::from(window) - (end - start);
+    let share = match axis {
+        Axis::Vertical if room > 0.0 => 0.6,
+        _ => 0.5,
+    };
+    let offset = (start - room * share).round() as u32;
+    Some(offset.min(length - window))
 }
 
 /// The band to show across the top of a page: as wide as the picture allows and
@@ -127,32 +192,12 @@ pub fn header_crop(width: u32, height: u32, faces: &[Face]) -> Option<CropRect> 
     }
     let crop_width = (f64::from(width).min(f64::from(height) * HEADER_ASPECT)) as u32;
     let crop_height = ((f64::from(width) / HEADER_ASPECT).round() as u32).clamp(1, height);
-    let band = f64::from(crop_height);
-    let boxes = faces.iter().filter(|face| face.counts()).map(|face| {
-        let top = f64::from(face.y) * f64::from(height);
-        (top, top + f64::from(face.height) * f64::from(height))
-    });
-    let span = boxes
-        .clone()
-        .reduce(|(top, bottom), (a, b)| (top.min(a), bottom.max(b)));
-    let spare = height - crop_height;
-    // If the whole group cannot fit, keep the tallest face in view even
-    // when it is taller than the band. Prefer the uppermost on a tie.
-    let focus = span
-        .filter(|(top, bottom)| bottom - top <= band)
-        .or_else(|| {
-            boxes.max_by(|(a, b), (c, d)| (b - a).total_cmp(&(d - c)).then(c.total_cmp(a)))
-        });
-    let y = match focus {
-        Some((top, bottom)) => {
-            let room = band - (bottom - top);
-            top - room * if room >= 0.0 { 0.6 } else { 0.5 }
-        }
-        None => f64::from(spare) * HEADER_TOP_SHARE,
-    };
+    let faces = faces.iter().filter(|face| face.counts());
+    let y = face_offset(faces, Axis::Vertical, height, crop_height)
+        .unwrap_or_else(|| (f64::from(height - crop_height) * HEADER_TOP_SHARE).round() as u32);
     Some(CropRect {
         x: (width - crop_width).div_ceil(2),
-        y: (y.round() as u32).min(spare),
+        y,
         width: crop_width,
         height: crop_height,
     })
@@ -223,12 +268,12 @@ mod tests {
         assert_eq!(cut(1000, 0.0, 0.0, 0.12), Some(rect(0, 0, 250, 250)));
         assert_eq!(cut(1000, 0.88, 0.88, 0.12), Some(rect(750, 750, 250, 250)));
         // A close face takes the whole width, and still sets the height.
-        assert_eq!(cut(600, 0.1, 0.1, 0.8), Some(rect(0, 238, 600, 600)));
+        assert_eq!(cut(600, 0.1, 0.1, 0.8), Some(rect(0, 200, 600, 600)));
     }
 
     #[test]
-    fn group_keeps_the_whole_short_side() {
-        for faces in [vec![], vec![solo(0.95)], vec![solo(0.8), solo(0.6)]] {
+    fn group_without_faces_keeps_the_centre_square() {
+        for faces in [vec![], vec![solo(0.59)]] {
             assert_eq!(
                 portrait_crop(600, 1000, &faces, Framing::Group),
                 Some(CENTRE)
@@ -237,16 +282,61 @@ mod tests {
     }
 
     #[test]
-    fn second_face_at_threshold_prevents_zoom() {
+    fn confident_face_outweighs_a_weak_second_detection() {
         for framing in [Framing::Person, Framing::Unknown] {
-            let cut = |score| {
-                let faces = [solo(0.95), face(0.8, 0.1, 0.08, score)];
+            let cut = |first, second| {
+                let faces = [solo(first), face(0.6, 0.1, 0.22, second)];
                 portrait_crop(1000, 1000, &faces, framing)
             };
-            assert_eq!(cut(0.59), Some(rect(175, 281, 250, 250)));
-            assert_eq!(cut(0.6), Some(rect(0, 0, 1000, 1000)));
-            assert_eq!(cut(0.95), Some(rect(0, 0, 1000, 1000)));
+            let zoom = Some(rect(175, 281, 250, 250));
+            assert_eq!(cut(0.8, 0.65), zoom);
+            assert_eq!(cut(0.95, 0.799), zoom);
+            assert_eq!(cut(0.95, 0.8), Some(rect(0, 0, 1000, 1000)));
+            assert_eq!(cut(0.79, 0.6), Some(rect(0, 0, 1000, 1000)));
         }
+    }
+
+    #[test]
+    fn tall_square_leaves_headroom_above_the_top_row() {
+        let faces = [face(0.1, 0.2, 0.1, 0.95), face(0.6, 0.3, 0.1, 0.8)];
+        for kind in [Framing::Person, Framing::Unknown, Framing::Group] {
+            assert_eq!(
+                portrait_crop(600, 1200, &faces, kind),
+                Some(rect(0, 24, 600, 600))
+            );
+        }
+    }
+
+    #[test]
+    fn wide_group_moves_the_full_square_even_for_one_face() {
+        let right = face(0.8, 0.25, 0.1, 0.9);
+        let other = face(0.6, 0.4, 0.1, 0.65);
+        let cut = |faces: &[Face]| portrait_crop(1600, 600, faces, Framing::Group);
+        assert_eq!(cut(&[right]), Some(rect(1000, 0, 600, 600)));
+        assert_eq!(cut(&[right, other]), Some(rect(900, 0, 600, 600)));
+        assert_eq!(cut(&[other, right]), cut(&[right, other]));
+        assert_eq!(cut(&[]), Some(rect(500, 0, 600, 600)));
+    }
+
+    #[test]
+    fn group_span_that_fits_to_the_pixel_keeps_both_edges() {
+        let faces = [face(0.1, 0.4, 0.1, 0.9), face(0.6, 0.4, 0.1, 0.9)];
+        let crop = portrait_crop(1000, 600, &faces, Framing::Group);
+        assert_eq!(crop, Some(rect(100, 0, 600, 600)));
+    }
+
+    #[test]
+    fn separated_faces_follow_the_tallest_then_uppermost() {
+        let left = face(0.1, 0.4, 0.15, 0.9);
+        let high = face(0.8, 0.1, 0.15, 0.9);
+        let cut = |faces: &[Face]| portrait_crop(1600, 600, faces, Framing::Group);
+        assert_eq!(cut(&[left, high]), cut(&[high]));
+        assert_eq!(cut(&[high, left]), cut(&[high]));
+        let tall = Face {
+            height: 0.25,
+            ..left
+        };
+        assert_eq!(cut(&[tall, high]), cut(&[tall]));
     }
 
     #[test]
@@ -263,15 +353,15 @@ mod tests {
             y: 0.5,
             width: 25.0 / 1920.0,
             height: 25.0 / 1080.0,
-            score: 0.61,
+            score: 0.81,
         };
         let alone = portrait_crop(1920, 1080, &[prominent], Framing::Person).unwrap();
         assert_eq!((alone.x, alone.width), (0, 542));
         for faces in [[prominent, spectator], [spectator, prominent]] {
             let cut = |kind| portrait_crop(1920, 1080, &faces, kind).unwrap();
             assert_eq!(cut(Framing::Person), alone);
-            assert_eq!(cut(Framing::Unknown), rect(420, 0, 1080, 1080));
-            assert_eq!(cut(Framing::Group), rect(420, 0, 1080, 1080));
+            assert_eq!(cut(Framing::Unknown), rect(0, 0, 1080, 1080));
+            assert_eq!(cut(Framing::Group), rect(0, 0, 1080, 1080));
         }
     }
 
@@ -311,7 +401,7 @@ mod tests {
             |width, x| portrait_crop(width, 1000, &[face(x, 0.49, 0.02, 0.6)], Framing::Person);
         assert_eq!(cut(1000, 0.49), Some(rect(388, 389, 224, 224)));
         assert_eq!(cut(1000, 0.98), Some(rect(776, 389, 224, 224)));
-        assert_eq!(cut(170, 0.49), Some(rect(0, 416, 170, 170)));
+        assert_eq!(cut(170, 0.49), Some(rect(0, 400, 170, 170)));
     }
 
     #[test]

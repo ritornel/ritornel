@@ -55,19 +55,14 @@ impl Cropper {
         let original = ritornel_engine::covers::decode(file)
             .map_err(|error| failed(format!("the picture cannot be read: {error}")))?;
         let size = (original.width(), original.height());
-        // Group portraits always use the central square and need no face check.
-        let faces = if kind == SubjectKind::Group && role != ArtworkRole::Header {
-            Vec::new()
-        } else {
-            let detector = self
-                .detector
-                .get_or_init(|| ritornel_crop::Detector::new().map_err(|error| error.to_string()));
-            detector
-                .as_ref()
-                .map_err(|why| failed(why.clone()))?
-                .detect(&original)
-                .map_err(|error| failed(error.to_string()))?
-        };
+        let detector = self
+            .detector
+            .get_or_init(|| ritornel_crop::Detector::new().map_err(|error| error.to_string()));
+        let faces = detector
+            .as_ref()
+            .map_err(|why| failed(why.clone()))?
+            .detect(&original)
+            .map_err(|error| failed(error.to_string()))?;
         let (crop, only_picked) = if role == ArtworkRole::Header {
             (header_crop(size.0, size.1, &faces), false)
         } else {

@@ -364,14 +364,19 @@ mod crops {
     }
 
     #[tokio::test]
-    async fn portrait_of_several_faces_is_the_middle_square() {
+    async fn group_square_follows_both_members_to_the_right() {
         let fakes = Fakes::start();
         fakes.is_a(json!("Group"), None, None);
-        let band = drawn(1500, 900, &[(400.0, 450.0), (1100.0, 450.0)]);
+        let band = drawn(1500, 900, &[(800.0, 450.0), (1250.0, 450.0)]);
         fakes.has_fanart(&[band], &[]);
         let mut rig = started(fakes).await;
         assert_eq!(rig.sizes("artist_portrait"), ["900 x 900"]);
         assert!(is_near(rig.middle().await, PLAIN));
+        let portrait = rig.portrait(1024).await.unwrap();
+        assert_eq!(portrait.dimensions(), (900, 900));
+        for x in [225, 675] {
+            assert!(!is_near(Some(portrait.get_pixel(x, 450).0), PLAIN));
+        }
         rig.stop().await;
     }
 
@@ -382,7 +387,24 @@ mod crops {
         fakes.has_fanart(&[face()], &[]);
         let mut rig = started(fakes).await;
         assert_eq!(rig.sizes("artist_portrait"), ["900 x 900"]);
-        assert!(is_near(rig.middle().await, PLAIN));
+        assert!(!is_near(rig.middle().await, PLAIN));
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn group_with_no_faces_keeps_the_centre_of_a_tall_picture() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Group"), None, None);
+        let photo = RgbImage::from_fn(400, 1000, |_, y| {
+            Rgb(if (300..700).contains(&y) { GREEN } else { RED })
+        });
+        fakes.has_fanart(&[png_of(photo)], &[]);
+        let mut rig = started(fakes).await;
+        let portrait = rig.portrait(512).await.unwrap();
+        assert_eq!(portrait.dimensions(), (400, 400));
+        for y in [5, 200, 394] {
+            assert!(is_near(Some(portrait.get_pixel(200, y).0), GREEN));
+        }
         rig.stop().await;
     }
 
