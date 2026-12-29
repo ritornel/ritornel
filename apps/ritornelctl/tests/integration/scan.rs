@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::support::{ABORTED, Scratch, Server, json, logs, ok, ritornelctl};
+use super::support::{ABORTED, Scratch, Server, json, logs, ok, ritornelctl, until};
 
 fn scratch() -> Scratch {
     Scratch::new("ritornelctl-scan-")
@@ -68,7 +68,6 @@ fn scan_adds_the_folder_scans_it_and_the_stats_say_what_came_out() {
 
     let stdout = ok(&data_dir, &["library", "stats"]);
     for line in [
-        "Library revision  4\n",
         "Files             4\n",
         "Unreadable        1 (25.0%)\n",
         "With an MBID      2 (50.0%)\n",
@@ -91,11 +90,15 @@ fn scan_adds_the_folder_scans_it_and_the_stats_say_what_came_out() {
     }
 
     // The folder is a source now, so a second scan adds nothing: it finds
-    // every file unchanged, and the library stays at its revision.
+    // every file unchanged, and the library stays at its revision. The first was
+    // resolved at 4, and at 5 it was noted that there was nothing to join.
+    until(&data_dir, &["library", "stats"], |stats| {
+        stats["libraryRevision"] == 5
+    });
     let again = json(&data_dir, &["scan", folder]);
     assert_eq!(again["job"]["state"], "succeeded");
     assert_eq!(again["job"]["scan"]["unchanged"], 4);
-    assert_eq!(json(&data_dir, &["library", "stats"])["libraryRevision"], 4);
+    assert_eq!(json(&data_dir, &["library", "stats"])["libraryRevision"], 5);
     // The server watches its sources, and the system may tell it of a
     // change in the folder after the scans, so it may have rescanned it as
     // well: every job listed is a scan, and the second scan is one.
@@ -175,8 +178,9 @@ fn a_scan_cut_off_when_the_server_dies_is_taken_up_by_the_next_run_and_finishes(
     // steps, and this one wrote the other two in one and then resolved the
     // library (4 writes after creation and source = 6, or 7 when startup
     // catch-up projects the two already-durable files before the resumed
-    // scan writes the remaining pair).
+    // scan writes the remaining pair). A look for joins that found none is
+    // one more, before the scan and after it.
     let rev = stats["libraryRevision"].as_u64();
-    assert!(matches!(rev, Some(6 | 7)), "unexpected revision: {rev:?}");
+    assert!(matches!(rev, Some(6..=9)), "unexpected revision: {rev:?}");
     server.stop();
 }

@@ -973,6 +973,7 @@ impl Core {
     /// Signals background server loops and media followers to wind down cleanly.
     pub(crate) fn begin_shutdown(&self) {
         self.shutdown.send_replace(true);
+        self.with_library(|_, library| library.stop_resolving());
         #[cfg(feature = "media-session")]
         self.unfollow();
     }

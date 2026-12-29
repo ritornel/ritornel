@@ -19,7 +19,7 @@ use crate::platform::{mode_of, seal};
 use crate::testing::{CountingEntropy, FixedClock, Scratch};
 use crate::{
     Command, Entropy, Error, Fingerprint, Id, JobState, LibraryStore, NewJob, Role, ScanSettings,
-    ServerIdentity, ServerStore, Source, WriteRequest, run_scan,
+    ServerIdentity, ServerStore, Source, WriteRequest, Written, run_scan,
 };
 
 const T0: i64 = 1_763_000_000_000;
@@ -47,6 +47,37 @@ impl Rig {
     /// As [`Rig::new`], whose entropy repeats after a hundred IDs or so of one
     /// moment.
     pub(crate) fn with_entropy(entropy: Arc<dyn Entropy>) -> Self {
+        Self::holding(entropy, |_, hub, creation, clock, entropy| {
+            LibraryStore::create_in_memory(hub, creation, |_| String::new(), clock, entropy)
+        })
+    }
+
+    /// With its library in a file, for [`Self::restart`].
+    pub(crate) fn on_disk() -> Self {
+        let entropy = Arc::new(CountingEntropy::default());
+        Self::holding(entropy, |folder, hub, creation, clock, entropy| {
+            let path = folder.join("library.db");
+            LibraryStore::create(&path, hub, creation, |_| String::new(), clock, entropy)
+        })
+    }
+
+    /// Opens the library of [`Self::on_disk`] again, as the next start does.
+    pub(crate) fn restart(&mut self) {
+        let path = self.scratch.path().join("library.db");
+        let (clock, entropy) = (self.clock.clone(), Arc::new(crate::OsEntropy));
+        self.library = LibraryStore::open(&path, id(0x11), clock, entropy).unwrap();
+    }
+
+    fn holding(
+        entropy: Arc<dyn Entropy>,
+        create: impl FnOnce(
+            &Path,
+            &ServerIdentity,
+            WriteRequest,
+            Arc<FixedClock>,
+            Arc<dyn Entropy>,
+        ) -> Result<(LibraryStore, Written), Error>,
+    ) -> Self {
         let scratch = Scratch::new();
         let clock = Arc::new(FixedClock::at(T0));
         let server = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
@@ -63,14 +94,8 @@ impl Rig {
             command: None,
             client: None,
         };
-        let (library, _) = LibraryStore::create_in_memory(
-            &hub,
-            creation,
-            |_| String::new(),
-            clock.clone(),
-            entropy,
-        )
-        .unwrap();
+        let created = create(scratch.path(), &hub, creation, clock.clone(), entropy);
+        let (library, _) = created.unwrap();
         let mut rig = Self {
             scratch,
             clock,

@@ -19,6 +19,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{SubjectRow, settle, settle_artists};
+use crate::credit_store::IS_ARTLESS;
 use crate::curation_store::release_row;
 use crate::identification::{Evidence, EvidenceHashes, Releases};
 use crate::library_store::Write;
@@ -170,9 +171,10 @@ pub struct Mark(EvidenceKey);
 pub struct Identifiable {
     /// How far it had come.
     pub mark: Mark,
-    /// What each release with files is identified by, the most played first,
-    /// and of those played alike the one added last. One that a listener chose
-    /// the album of is not among them, as nothing is to be found out about it.
+    /// What each release with files is identified by: those without a cover
+    /// first, then the most played, and of those played alike the one added
+    /// last. One that a listener chose the album of is not among them, as
+    /// nothing is to be found out about it.
     pub releases: Vec<(Id, Evidence)>,
     /// The decisions, by release. One may be about a release that has no files
     /// now, such as one on a drive that is not there. One that cannot be read
@@ -557,9 +559,11 @@ impl Catalog {
             let releases = Releases::read(connection)?;
             let ordered = rows(
                 connection,
-                "SELECT public_uuid FROM release r
-                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
-                 ORDER BY plays DESC, added_at_ms DESC, id DESC",
+                &format!(
+                    "SELECT public_uuid FROM release r
+                     WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+                     ORDER BY {IS_ARTLESS} DESC, plays DESC, added_at_ms DESC, id DESC"
+                ),
                 |row| Ok(Id::from_bytes(row.get("public_uuid")?)),
             )?;
             let decisions = decisions(connection)?;

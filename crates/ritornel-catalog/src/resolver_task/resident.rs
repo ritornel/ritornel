@@ -162,6 +162,9 @@ impl Shown {
 
 pub(super) type EntityMembers = HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>;
 
+/// Fails once what is under way is to end.
+pub(super) type Check<'a> = &'a dyn Fn() -> Result<(), Error>;
+
 /// Shared item + cover + facts loader for full hydration, incremental durable
 /// sync, and the files of one release.
 fn load_items(
@@ -169,6 +172,7 @@ fn load_items(
     which: Which<'_>,
     cached_facts: Option<&HashMap<i64, (i64, String)>>,
     pending_facts: &mut Vec<FactsUpsert>,
+    check: Check<'_>,
 ) -> Result<Vec<Item>, Error> {
     let (condition, param) = which.condition()?;
     // A corrected image can change the cover of another source. Reload all
@@ -258,6 +262,7 @@ fn load_items(
     )?;
     let mut items = Vec::with_capacity(raw_items.len());
     for (id, source, path, rev_id, audio, lossless, retired, first_seen_ms) in raw_items {
+        check()?;
         let facts = match rev_id {
             Some(rev_id) => {
                 let cached = match cached_facts {
@@ -329,7 +334,7 @@ struct LoadedSnapshot {
 
 /// Reads the library and derived catalog state in one read transaction.
 pub(crate) fn load_in(connection: &Connection) -> Result<(Library, Shown), Error> {
-    let loaded = load_snapshot(connection)?;
+    let loaded = load_snapshot(connection, &|| Ok(()))?;
     Ok((loaded.library, loaded.shown))
 }
 
@@ -340,7 +345,13 @@ pub(crate) fn load_files(connection: &Connection, files: &BTreeSet<i64>) -> Resu
         return Ok(Library::default());
     }
     let mut library = Library {
-        items: load_items(connection, Which::Only(files), None, &mut Vec::new())?,
+        items: load_items(
+            connection,
+            Which::Only(files),
+            None,
+            &mut Vec::new(),
+            &|| Ok(()),
+        )?,
         ..Library::default()
     };
     let decisions = load_raw_curation(connection)?;
@@ -349,7 +360,7 @@ pub(crate) fn load_files(connection: &Connection, files: &BTreeSet<i64>) -> Resu
     Ok(library)
 }
 
-fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
+fn load_snapshot(connection: &Connection, check: Check<'_>) -> Result<LoadedSnapshot, Error> {
     let mut library = Library::default();
     let mut shown = Shown::default();
     let mut pending_facts = Vec::new();
@@ -368,6 +379,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     .into_iter()
     .collect();
 
+    check()?;
     shown.successors = rows(
         connection,
         "SELECT entity_id, successor_id FROM entity_successor",
@@ -412,6 +424,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         if let Some(app) = appearance {
             placement_apps.push((app, recording, release));
         }
+        check()?;
         if r.get::<_, String>(9)? != "file" {
             continue;
         }
@@ -444,6 +457,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         Which::Since(None),
         Some(&cached_facts),
         &mut pending_facts,
+        check,
     )?;
     for item in &mut library.items {
         item.current = current.get(&item.id).copied();
@@ -465,6 +479,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     )?
     .into_iter()
     .collect();
+    check()?;
     let mut projected_live = Vec::new();
     for (id, rec, rel, disp, live) in rows(
         connection,
@@ -698,6 +713,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
             entry.1.push(item);
         }
     }
+    check()?;
     let raw_curation = load_raw_curation(connection)?;
     crate::curation_store::apply_active_decision_rows(
         &mut library,
@@ -906,10 +922,11 @@ impl ResidentCatalog {
     pub(super) fn hydrate(
         store: &ritornel_store::LibraryStore,
         artists: ArtistReader,
+        check: Check<'_>,
     ) -> Result<Self, Error> {
         let mut credits = CreditCache::default();
         let (loaded, evidence) = store.read_snapshot(|connection| {
-            let mut loaded = load_snapshot(connection)?;
+            let mut loaded = load_snapshot(connection, check)?;
             reconciliation::load(connection, artists, &mut credits, &mut loaded.library)?;
             Ok((loaded, evidence_mark(connection)?))
         })?;
@@ -992,12 +1009,14 @@ impl ResidentCatalog {
 
     /// Incrementally syncs committed durable writes since `self.hydrated_rev`.
     ///
-    /// Returns `(catalog_rev, projected_catalog_rev, rehydrated)`.
+    /// Returns `(catalog_rev, projected_catalog_rev, rehydrated)`. Where `check` fails,
+    /// this stays as it was, and the next sync reads it all again.
     pub(super) fn sync_durable(
         &mut self,
         store: &Arc<ritornel_store::LibraryStore>,
+        check: Check<'_>,
     ) -> Result<(i64, i64, bool), Error> {
-        let synced = self.sync_library(store)?;
+        let synced = self.sync_library(store, check)?;
         self.sync_evidence(store)?;
         Ok(synced)
     }
@@ -1005,6 +1024,7 @@ impl ResidentCatalog {
     fn sync_library(
         &mut self,
         store: &Arc<ritornel_store::LibraryStore>,
+        check: Check<'_>,
     ) -> Result<(i64, i64, bool), Error> {
         let since = self.hydrated_rev;
         let synced = store.read_snapshot(|conn| {
@@ -1074,7 +1094,7 @@ impl ResidentCatalog {
             }
             let mut new_facts = Vec::new();
             let item_updates = if check_items {
-                load_items(conn, Which::Since(Some(since)), None, &mut new_facts)?
+                load_items(conn, Which::Since(Some(since)), None, &mut new_facts, check)?
             } else {
                 Vec::new()
             };
@@ -1102,7 +1122,7 @@ impl ResidentCatalog {
 
         match synced {
             SyncDelta::Rehydrate => {
-                *self = Self::hydrate(store, self.artists)?;
+                *self = Self::hydrate(store, self.artists, check)?;
                 Ok((
                     self.shown.catalog_revision,
                     self.shown.projected_catalog_revision,

@@ -5714,3 +5714,23 @@ mod artist_redirects {
         }
     }
 }
+
+/// The files are what takes long, so a stop is asked about before each.
+#[test]
+fn check_that_fails_ends_a_resolution() {
+    let mut world = World::default();
+    for audio in 1..=5 {
+        world.add(file("a/b", audio).song("Low Sun", "Moss Arcade", 100 * audio));
+    }
+    let asked = std::cell::Cell::new(0);
+    let check = || {
+        asked.set(asked.get() + 1);
+        if asked.get() < 3 {
+            Ok(())
+        } else {
+            Err("stopped")
+        }
+    };
+    let ended = catalog::resolve_unless(&world.library, &world.policy, &check);
+    assert_eq!((ended.err(), asked.get()), (Some("stopped"), 3));
+}

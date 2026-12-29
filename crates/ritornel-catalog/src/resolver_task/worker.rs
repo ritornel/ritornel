@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, mpsc};
 use std::time::Duration;
 
@@ -10,10 +11,9 @@ use ritornel_domain::Policy;
 
 use super::evidence::{EvidenceCache, build_evidence_cache, evidence_key};
 use super::plan::Plan;
-use super::resident::ResidentCatalog;
+use super::resident::{Check, ResidentCatalog};
 use super::{CATALOG_PROJECT_METHOD, ProjectionWait, Resolved, unsigned, versions, watermarks};
 use crate::artist_ids::ArtistReader;
-use crate::reconciliation::EvidenceMark;
 use crate::{Error, WriteRequest, Written};
 
 /// Default timeout interactive writers wait for `ResolverTask` to project.
@@ -109,17 +109,24 @@ impl Drop for WorkerAliveGuard {
 
 struct ResolverShared {
     store: Arc<ritornel_store::LibraryStore>,
+    /// Whether what takes long is to end, as the server is stopping.
+    stopping: AtomicBool,
     resident: Mutex<Option<ResidentCatalog>>,
     control: Mutex<Control>,
     wake_worker: Condvar,
     wake_waiters: Condvar,
     evidence_cache: RwLock<Option<Arc<EvidenceCache>>>,
     artists: ArtistReader,
-    /// What [`Catalog::reconcile`](crate::Catalog::reconcile) last looked at.
-    reconciled: Mutex<Option<EvidenceMark>>,
 }
 
 impl ResolverShared {
+    fn check(&self) -> Result<(), Error> {
+        match self.stopping.load(Ordering::Relaxed) {
+            true => Err(Error::WriterStopped),
+            false => Ok(()),
+        }
+    }
+
     fn ctrl(&self) -> Result<MutexGuard<'_, Control>, Error> {
         self.control.lock().map_err(|_| Error::WriterPanicked)
     }
@@ -155,6 +162,7 @@ impl ResolverHandle {
         let wm = store.read(watermarks).unwrap_or_default();
         let shared = Arc::new(ResolverShared {
             store,
+            stopping: AtomicBool::new(false),
             resident: Mutex::new(None),
             control: Mutex::new(Control {
                 worker_alive: true,
@@ -169,7 +177,6 @@ impl ResolverHandle {
             wake_waiters: Condvar::new(),
             evidence_cache: RwLock::new(None),
             artists,
-            reconciled: Mutex::new(None),
         });
         let worker_shared = Arc::clone(&shared);
         let handle = match std::thread::Builder::new()
@@ -215,29 +222,37 @@ impl ResolverHandle {
         }
     }
 
-    /// The evidence that the catalog was last seen to show.
-    pub(crate) fn reconciled(&self) -> Result<Option<EvidenceMark>, Error> {
-        let reconciled = self.shared.reconciled.lock();
-        Ok(*reconciled.map_err(|_| Error::WriterPanicked)?)
+    /// Fails once [`Catalog::stop_resolving`](crate::Catalog::stop_resolving) was called.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.shared.check()
     }
 
-    pub(crate) fn set_reconciled(&self, mark: EvidenceMark) -> Result<(), Error> {
-        let reconciled = self.shared.reconciled.lock();
-        *reconciled.map_err(|_| Error::WriterPanicked)? = Some(mark);
-        Ok(())
+    pub(super) fn stop_resolving(&self) {
+        self.shared.stopping.store(true, Ordering::Relaxed);
     }
 
     pub(super) fn store(&self) -> &Arc<ritornel_store::LibraryStore> {
         &self.shared.store
     }
 
-    /// Runs `work` against the synced resident catalog without reloading from SQLite.
+    /// Runs `work` against the synced resident catalog without reloading from SQLite. A
+    /// stop does not end it, as somebody waits for the answer.
     pub(crate) fn with_resident<T>(
         &self,
         work: impl FnOnce(&ResidentCatalog) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let mut guard = self.shared.resident()?;
-        work(sync_resident(&self.shared, &mut guard)?)
+        work(sync_resident(&self.shared, &mut guard, &|| Ok(()))?)
+    }
+
+    /// As [`with_resident`](Self::with_resident), for what the next start does as well: a
+    /// stop ends it with [`Error::WriterStopped`].
+    pub(crate) fn with_resident_unless_stopped<T>(
+        &self,
+        work: impl FnOnce(&ResidentCatalog) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut guard = self.shared.resident()?;
+        work(sync_resident(&self.shared, &mut guard, &|| self.check())?)
     }
 
     /// Pairs a SQLite snapshot with a synced resident catalog, retrying up to
@@ -260,7 +275,7 @@ impl ResolverHandle {
                 } => (rev, cat_rev, proj_rev, snap),
             };
             let mut guard = self.shared.resident()?;
-            let state = sync_resident(&self.shared, &mut guard)?;
+            let state = sync_resident(&self.shared, &mut guard, &|| Ok(()))?;
             if state.shown.catalog_revision == cat_rev
                 && state.shown.projected_catalog_revision == proj_rev
                 && revs_catalog_consistent(&self.shared.store, rev, state.hydrated_rev)
@@ -464,11 +479,15 @@ impl Drop for ResolverHandle {
 fn sync_resident<'a>(
     shared: &ResolverShared,
     guard: &'a mut Option<ResidentCatalog>,
+    check: Check<'_>,
 ) -> Result<&'a mut ResidentCatalog, Error> {
     match guard {
-        None => Ok(guard.insert(ResidentCatalog::hydrate(&shared.store, shared.artists)?)),
+        None => {
+            let read = ResidentCatalog::hydrate(&shared.store, shared.artists, check)?;
+            Ok(guard.insert(read))
+        }
         Some(state) => {
-            let (_, _, rehydrated) = state.sync_durable(&shared.store)?;
+            let (_, _, rehydrated) = state.sync_durable(&shared.store, check)?;
             #[cfg(feature = "test-helpers")]
             if rehydrated {
                 shared.ctrl()?.test_hooks.rehydrate_count += 1;
@@ -627,7 +646,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                     ctrl.last_resolved = outcome.as_ref().map_or(Resolved::default(), |(_, r)| *r);
                 }
                 Err(err) => {
-                    if reply.is_none() {
+                    if reply.is_none() && !matches!(err, Error::WriterStopped) {
                         tracing::error!(%err, "background catalog projection failed");
                     }
                     ctrl.last_failed_cycle = ctrl.cycle;
@@ -648,12 +667,18 @@ fn run_projection_cycle(
     policy: &Policy,
     job: CycleJob,
 ) -> Result<Option<(Written, Resolved)>, Error> {
+    // A job has its own word for a stop, and may be cancelled too. What else was asked for
+    // is finished.
+    let (cancel, is_asked_for) = (job.cancel.clone(), job.explicit);
+    let check = || match &cancel {
+        Some(cancel) => cancel.check(),
+        None if is_asked_for => Ok(()),
+        None => shared.check(),
+    };
     let mut tries = 0usize;
     loop {
-        if let Some(cancel) = &job.cancel {
-            cancel.check()?;
-        }
-        let state = sync_resident(shared, resident)?;
+        check()?;
+        let state = sync_resident(shared, resident, &check)?;
         let (target_cat_rev, db_proj_rev) = (
             state.shown.catalog_revision,
             state.shown.projected_catalog_revision,
@@ -694,7 +719,7 @@ fn run_projection_cycle(
             return Ok(None);
         }
 
-        let resolution = ritornel_domain::resolve(&state.library, policy);
+        let resolution = ritornel_domain::resolve_unless(&state.library, policy, &check)?;
         let plan = Plan::build(
             resolution,
             &state.library,
@@ -771,7 +796,7 @@ mod tests {
     fn poison_resident(resolver: &ResolverHandle) {
         let shared = &resolver.shared;
         let mut guard = shared.resident().unwrap();
-        let state = sync_resident(shared, &mut guard).unwrap();
+        let state = sync_resident(shared, &mut guard, &|| Ok(())).unwrap();
         state
             .raw_curation
             .push((1, "dirty".to_owned(), String::new()));
@@ -781,6 +806,74 @@ mod tests {
         }));
         assert!(panic.is_err());
         assert!(shared.resident.is_poisoned());
+    }
+
+    /// A scan that found a large folder is cancelled while its files are read into the
+    /// catalog in memory, at each of them: that is as it was, and is whole the next time.
+    #[test]
+    fn load_that_is_cut_off_leaves_the_resident_as_it_was() {
+        use crate::resolver_task::evidence::tests::{seed_folder_with_audio, test_store};
+        use ritornel_store::{InvalidationSet, WriteScope};
+        let (_dir, _db, store) = test_store();
+        let seed = |scope, folder: i64| {
+            let request = WriteRequest {
+                method: "test.seed",
+                command: None,
+                client: None,
+            };
+            let scoped = request.scoped(scope, InvalidationSet::NONE);
+            let written = store.write(scoped, move |write| {
+                let (connection, rev) = (write.connection(), write.rev());
+                if folder == 0 {
+                    connection.execute_batch(
+                        "INSERT INTO source
+                             (id, role, public_uuid, server_id, kind, name, created_at_ms, rev)
+                         VALUES (10, 'root', randomblob(16), (SELECT id FROM server LIMIT 1),
+                                 'master', 'main', 1000, 1);
+                         INSERT INTO source
+                             (id, role, public_uuid, kind, name, root_id, created_at_ms, rev)
+                         VALUES (1, 'items', randomblob(16), 'folder', 'main', 10, 1000, 1);",
+                    )?;
+                }
+                seed_folder_with_audio(connection, 1, &folder.to_string(), folder * 10 + 1, rev);
+                Ok(String::new())
+            });
+            written.unwrap();
+        };
+        let artists = ArtistReader {
+            is_mbid: |_| true,
+            is_placeholder: |_| false,
+            read: |_| Vec::new(),
+        };
+        seed(WriteScope::Arbitrary, 0);
+        let resolver = ResolverHandle::start(Arc::clone(&store), artists);
+        let shared = &resolver.shared;
+        let mut resident = shared.resident().unwrap();
+        let synced = |of: &ResidentCatalog| (of.library.items.len(), of.hydrated_rev);
+        let mut before = synced(sync_resident(shared, &mut resident, &|| Ok(())).unwrap());
+        assert_eq!(before.0, 3);
+        // The new files alone, and the whole library, as a write of any scope has it.
+        for (scope, folder) in [(WriteScope::ItemsOnly, 1), (WriteScope::Arbitrary, 2)] {
+            seed(scope, folder);
+            let mut asks = 0;
+            loop {
+                let left = std::cell::Cell::new(asks);
+                let check = || match left.replace(left.get() - 1) {
+                    0 => Err(Error::WriterStopped),
+                    _ => Ok(()),
+                };
+                let ended = sync_resident(shared, &mut resident, &check).map(|of| synced(of));
+                asks += 1;
+                if let Ok(after) = ended {
+                    assert_eq!(after.0, before.0 + 3);
+                    before = after;
+                    break;
+                }
+                assert!(matches!(ended, Err(Error::WriterStopped)));
+                assert_eq!(synced(resident.as_ref().unwrap()), before);
+            }
+            assert!(asks > 3, "each of the files is asked before: {asks}");
+        }
     }
 
     #[test]
