@@ -31,7 +31,13 @@ budget_mib() {
   if [[ -z "${CI:-}" ]] && ! { [[ -f "$file" ]] && command -v python3 >/dev/null; }; then
     return 0
   fi
-  python3 -c 'import sys, tomllib; print(int(tomllib.load(open(sys.argv[1], "rb"))["binaries"][sys.argv[2]]))' "$file" "$1"
+  python3 - "$file" "$1" <<'PY'
+import sys, tomllib
+cap = tomllib.load(open(sys.argv[1], "rb"))["binaries"][sys.argv[2]]
+if type(cap) is not int:
+    sys.exit(f"error: [binaries].{sys.argv[2]} must be a whole number of MiB, got {cap!r}")
+print(cap)
+PY
 }
 
 work=$(mktemp -d)

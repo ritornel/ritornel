@@ -94,7 +94,7 @@ ritornel-crop     ◄── ritornel-server (optional; no workspace dependency)
 
 Key boundary rules:
 
-- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`, `ritornel-ui`) links `ritornel-engine`, `ritornel-playback`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, `ritornel-crop`, or `rusqlite`. `ritornel-ui` also forbids `ritornel-client`. `ritornel-client`, `ritornelctl` and `ritornel-desktop-gpui` link no source of pictures either (`ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb`, `ritornel-wikimedia`).
+- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`, `ritornel-ui`) links `ritornel-engine`, `ritornel-playback`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, `ritornel-crop`, `rusqlite`, or a source of pictures (`ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb`, `ritornel-wikimedia`). `ritornel-ui` also forbids `ritornel-client`.
 - `ritornel-audio` depends directly only on `ritornel-domain` and (behind `confinement`, on Windows) `ritornel-windows`. It has no SQLite, async runtime, or platform audio dependency.
 - `ritornel-store` depends directly only on `ritornel-contract` among workspace crates (`scripts/check-deps.py` caps its workspace dependencies to `ritornel-domain` and `ritornel-contract`). It has no async runtime (`tokio`), audio, or network dependency.
 - `ritornel-catalog` and `ritornel-history` never depend on each other; both sit over `ritornel-store`, `ritornel-domain`, and `ritornel-contract`.

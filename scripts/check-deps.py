@@ -175,8 +175,7 @@ only("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-de
 forbid("ritornel-engine", "ritornel-sync")
 # The server declares no family, nor the traits, in any of its tables, even for
 # tests or builds, which the trees above do not count.
-server = next(package for package in packages if package["name"] == "ritornel-server")
-for dep in server["dependencies"]:
+for dep in (dep for package in packages if package["name"] == "ritornel-server" for dep in package["dependencies"]):
     if dep["name"] == "ritornel-device" or dep["name"].startswith("ritornel-device-"):
         print(f"error: apps/server/Cargo.toml declares {dep['name']} in {dep['kind'] or 'normal'} dependencies", file=sys.stderr)
         failed = True

@@ -74,10 +74,6 @@ VALID_LIBRARY_ROLES = frozenset(
 VALID_LAYERS = frozenset({"evidence", "decision", "rebuildable", "bookkeeping"})
 
 
-def _unquote_ident(groups: tuple[str | None, ...]) -> str:
-    return next(g for g in groups if g is not None)
-
-
 class Schema(NamedTuple):
     tables: dict[str, list[str]]
     fts: dict[str, tuple[list[str], str]]
@@ -93,8 +89,8 @@ def load_schema(path: pathlib.Path, errors: list[str], allow_search_text_shadows
     try:
         conn.executescript(cleaned)
         rows = conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall()
-        # SQLite makes `sqlite_sequence` for the first AUTOINCREMENT column.
-        schema = Schema({}, {}, {}, any(name == "sqlite_sequence" for _, name, _, _ in rows))
+        autoincrement = re.search(r"\bAUTOINCREMENT\b", gl.bare_sql(sql_text), re.IGNORECASE) is not None
+        schema = Schema({}, {}, {}, autoincrement)
         for kind, name, table, ddl in rows:
             if kind == "trigger":
                 schema.triggers.setdefault(table, set()).add(name)
