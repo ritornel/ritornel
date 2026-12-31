@@ -15,7 +15,6 @@ import os
 import pathlib
 import subprocess
 import sys
-import tomllib
 from concurrent.futures import ThreadPoolExecutor
 
 os.chdir(pathlib.Path(__file__).resolve().parent.parent)
@@ -107,14 +106,25 @@ def only(package: str, *allowed: str, direct: bool = False) -> None:
     forbid(package, *(member for member in members if member != package and member not in allowed), direct=direct)
 
 
-# Clients do not link the engine, playback, history layer, transcode layer, storage layer, audio reader, face detector, or SQLite.
-forbid("ritornelctl", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-crop", "rusqlite")
-forbid("ritornel-client", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-crop", "rusqlite")
-forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-crop", "rusqlite", manifest="apps/desktop/Cargo.toml")
+DESKTOP = "apps/desktop/Cargo.toml"
+PICTURE_SOURCES = ("ritornel-itunes", "ritornel-fanarttv", "ritornel-theaudiodb", "ritornel-wikimedia")
+PLUGINS = ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", *PICTURE_SOURCES)
+# The conformance and mixed-version test harness, and the offline restore verifier.
+UNSHIPPED = ("ritornel-conformance-server", "ritornel-diff")
+
+# Clients do not link the engine, playback, history layer, transcode layer, storage layer, audio reader, face detector, SQLite,
+# a source of pictures or an unshipped tool.
+for client, manifest in (
+    ("ritornelctl", "Cargo.toml"),
+    ("ritornel-client", "Cargo.toml"),
+    ("ritornel-desktop-gpui", DESKTOP),
+    ("ritornel-ui", DESKTOP),
+):
+    forbid(client, "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-crop", "rusqlite", *PICTURE_SOURCES, *UNSHIPPED, manifest=manifest)
 # Neither shared controls nor their gallery may pull in application crates.
-forbid("ritornel-ui-gallery", *members, "ritornel-desktop-gpui", manifest="apps/desktop/Cargo.toml")
-forbid("ritornel-desktop-gpui", "ritornel-ui-gallery", manifest="apps/desktop/Cargo.toml")
-forbid("ritornel-ui", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-crop", "rusqlite", "ritornel-client", "ritornel-contract", "ritornel-domain", manifest="apps/desktop/Cargo.toml")
+forbid("ritornel-ui-gallery", *members, "ritornel-desktop-gpui", manifest=DESKTOP)
+forbid("ritornel-desktop-gpui", "ritornel-ui-gallery", manifest=DESKTOP)
+forbid("ritornel-ui", "ritornel-client", "ritornel-contract", "ritornel-domain", manifest=DESKTOP)
 
 # Domain itself reaches contract. Audio must only reach contract through domain.
 # Store is pure SQLite over domain and contract; history sits on store with no
@@ -143,86 +153,43 @@ forbid("ritornel-domain", "rusqlite")
 # A plugin builds on the traits and on nothing of the core's, and the core
 # builds on no plugin.
 only("ritornel-source")
-only("ritornel-lastfm", "ritornel-source")
-forbid("ritornel-lastfm", "rusqlite")
-forbid("ritornel-engine", "ritornel-lastfm", "scrobl")
-only("ritornel-musicbrainz", "ritornel-source")
-forbid("ritornel-musicbrainz", "rusqlite")
-forbid("ritornel-engine", "ritornel-musicbrainz", "reqwest")
-only("ritornel-discogs", "ritornel-source")
-forbid("ritornel-discogs", "rusqlite")
-forbid("ritornel-engine", "ritornel-discogs")
-only("ritornel-itunes", "ritornel-source")
-forbid("ritornel-itunes", "rusqlite")
-forbid("ritornel-engine", "ritornel-itunes")
-only("ritornel-fanarttv", "ritornel-source")
-forbid("ritornel-fanarttv", "rusqlite")
-forbid("ritornel-engine", "ritornel-fanarttv")
-only("ritornel-theaudiodb", "ritornel-source")
-forbid("ritornel-theaudiodb", "rusqlite")
-forbid("ritornel-engine", "ritornel-theaudiodb")
-only("ritornel-wikimedia", "ritornel-source")
-forbid("ritornel-wikimedia", "rusqlite")
-forbid("ritornel-engine", "ritornel-wikimedia")
+for plugin in PLUGINS:
+    only(plugin, "ritornel-source")
+    forbid(plugin, "rusqlite")
+forbid("ritornel-engine", *PLUGINS, "scrobl", "reqwest")
 
 # The faces are found in the server alone, so that the catalog, which the iOS player
 # is built with, has no model.
 forbid("ritornel-engine", "ritornel-crop")
 
-# Nor does a client build on a source of pictures.
-PICTURE_SOURCES = ("ritornel-itunes", "ritornel-fanarttv", "ritornel-theaudiodb", "ritornel-wikimedia")
-forbid("ritornelctl", *PICTURE_SOURCES)
-forbid("ritornel-client", *PICTURE_SOURCES)
-forbid("ritornel-desktop-gpui", *PICTURE_SOURCES, manifest="apps/desktop/Cargo.toml")
-
 # A device family builds on these traits and on nothing of the core's, and
 # the core builds on no family but the folder, which it holds itself.
 only("ritornel-device", "ritornel-windows")
-only("ritornel-device-rockbox", "ritornel-device", "ritornel-windows")
-forbid("ritornel-device-rockbox", "rusqlite")
-forbid("ritornel-engine", "ritornel-device-rockbox")
-only("ritornel-device-zune", "ritornel-device", "ritornel-windows")
-forbid("ritornel-device-zune", "rusqlite")
-forbid("ritornel-engine", "ritornel-device-zune")
+for family in ("ritornel-device-rockbox", "ritornel-device-zune"):
+    only(family, "ritornel-device", "ritornel-windows")
+    forbid(family, "rusqlite")
+    forbid("ritornel-engine", family)
 
 # Sync registers the families, and the server reaches them through it alone.
 only("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-windows")
 forbid("ritornel-engine", "ritornel-sync")
-forbid("ritornel-server", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", direct=True)
-
-# Nor does it declare a family, or the traits, in any of its tables, even for
+# The server declares no family, nor the traits, in any of its tables, even for
 # tests or builds, which the trees above do not count.
-server = tomllib.loads(pathlib.Path("apps/server/Cargo.toml").read_text(encoding="utf-8"))
-kinds = ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies")
-tables = [server, *server.get("target", {}).values()]
-for kind, deps in ((kind, table.get(kind, {})) for table in tables for kind in kinds):
-    for key, spec in deps.items():
-        package = spec.get("package", key) if isinstance(spec, dict) else key
-        if package == "ritornel-device" or package.startswith("ritornel-device-"):
-            print(f"error: apps/server/Cargo.toml declares {package} in {kind}", file=sys.stderr)
-            failed = True
+server = next(package for package in packages if package["name"] == "ritornel-server")
+for dep in server["dependencies"]:
+    if dep["name"] == "ritornel-device" or dep["name"].startswith("ritornel-device-"):
+        print(f"error: apps/server/Cargo.toml declares {dep['name']} in {dep['kind'] or 'normal'} dependencies", file=sys.stderr)
+        failed = True
 
 # What Windows asks for that takes unsafe code stands beside the core: it
 # builds on no crate of the workspace, and the engine, the server and the
 # tests build on it.
 only("ritornel-windows")
 
-# Unshipped conformance and mixed-version test harness: never linked by shipped crates.
-forbid("ritornel-server", "ritornel-conformance-server")
-forbid("ritornel-engine", "ritornel-conformance-server")
-forbid("ritornelctl", "ritornel-conformance-server")
-forbid("ritornel-client", "ritornel-conformance-server")
-forbid("ritornel-desktop-gpui", "ritornel-conformance-server", manifest="apps/desktop/Cargo.toml")
-forbid("ritornel-ui", "ritornel-conformance-server", manifest="apps/desktop/Cargo.toml")
-
-# The offline restore verifier stands on the store alone and nothing ships with it.
+# The offline restore verifier stands on the store alone, and nothing ships with an unshipped tool.
 only("ritornel-diff", "ritornel-store", "ritornel-domain", "ritornel-contract")
-forbid("ritornel-server", "ritornel-diff")
-forbid("ritornel-engine", "ritornel-diff")
-forbid("ritornelctl", "ritornel-diff")
-forbid("ritornel-client", "ritornel-diff")
-forbid("ritornel-desktop-gpui", "ritornel-diff", manifest="apps/desktop/Cargo.toml")
-forbid("ritornel-ui", "ritornel-diff", manifest="apps/desktop/Cargo.toml")
+forbid("ritornel-server", *UNSHIPPED)
+forbid("ritornel-engine", *UNSHIPPED)
 
 check_rules()
 
@@ -252,7 +219,7 @@ for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ri
 # Built without any feature, it has no plugin, and no reqwest, which only the
 # plugins that ask a web service bring.
 bare = server_built_with()
-for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", *PICTURE_SOURCES, "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "ritornel-crop", "gif", "image-webp"):
+for crate in (*PLUGINS, "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "ritornel-crop", "gif", "image-webp"):
     if crate in bare:
         print(f"error: ritornel-server without any feature is built with {crate}", file=sys.stderr)
         failed = True
