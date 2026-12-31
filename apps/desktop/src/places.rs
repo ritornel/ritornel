@@ -1684,12 +1684,16 @@ pub(crate) mod tests {
             }
         }
 
+        pub(crate) fn release(&self) {
+            self.release.notify_one();
+        }
+
         pub(crate) fn release_and_flush(
             &self,
             client: &ritornel_client::Client,
             cx: &mut gpui::VisualTestContext,
         ) {
-            self.release.notify_one();
+            self.release();
             until(cx, "held reply sent", |_| {
                 self.sent.load(std::sync::atomic::Ordering::SeqCst)
             });

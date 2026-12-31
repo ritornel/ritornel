@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Entity, Subscription, Task};
@@ -412,9 +413,10 @@ pub(crate) struct Player {
     /// Reads the state again after a read failed while the song kept
     /// through a move waits on it.
     read_again_later: Option<Task<()>>,
-    /// Ends when the last volume sent has been answered: the next waits
-    /// for it, so the place hears them in order.
-    volume_sent: Option<oneshot::Receiver<()>>,
+    /// Ends when the last sound set has been answered: the next waits for
+    /// it, so the place hears them in order. With it, the newest level set
+    /// since the sound was last muted or unmuted.
+    volume_sent: Option<(oneshot::Receiver<()>, Arc<AtomicU64>)>,
     /// Reads the state again if the volume set is never confirmed.
     volume_check: Option<Task<()>>,
     /// Whether the place is out of reach: the clock holds.
@@ -1022,7 +1024,9 @@ impl Player {
     }
 
     /// Sets the place's sound and shows it at once. Each set waits for the
-    /// one before, so the place hears them in order. Reports of another
+    /// one before, so the place hears them in order, and a level that a newer
+    /// one has overtaken by then is not sent: a place slow to answer does not
+    /// trail behind the hand. Muting is always sent. Reports of another
     /// sound that follow soon after were sent before it, and pass
     /// (`settled`); if none confirms it, or it fails, the state is read
     /// again.
@@ -1057,16 +1061,23 @@ impl Player {
             shuffle: None,
             repeat: None,
         };
+        let must_send = volume.is_none() || self.sounds_unanswered == 0;
         self.sounds_unanswered += 1;
         let client = Arc::clone(&net.client);
-        let before = self.volume_sent.take();
+        let (before, newest) = self.volume_sent.take().unzip();
+        let newest = newest.filter(|_| volume.is_some()).unwrap_or_default();
+        newest.store(set.id, Ordering::Release);
         let (sent, answered) = oneshot::channel();
-        self.volume_sent = Some(answered);
+        self.volume_sent = Some((answered, Arc::clone(&newest)));
         let call = net.rt().spawn(async move {
             if let Some(before) = before {
                 let _ = before.await;
             }
-            let answer = client.call::<PlaybackSet>(&params).await;
+            let answer = if must_send || newest.load(Ordering::Acquire) == set.id {
+                client.call::<PlaybackSet>(&params).await.map(drop)
+            } else {
+                Ok(())
+            };
             let _ = sent.send(());
             answer
         });
@@ -2758,5 +2769,190 @@ mod tests {
         let writable = Arc::new(Net::satellite(client, true));
         link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(writable)));
         assert!(player.read_with(cx, |p, _| p.can_rate()));
+    }
+
+    use crate::places::tests::{Answers, Asked, Gate, LIVING_ROOM, Rig, place, until};
+    use gpui::TestAppContext;
+    use ritornel_contract::{Event, PlaybackEvent, PlayerId, RpcError, ServerRole};
+    use serde_json::{Value, json};
+
+    /// A player on a server that answers its first sound set only when let go.
+    struct Slow {
+        rig: Rig,
+        asked: Asked,
+        first: Gate,
+    }
+
+    impl Slow {
+        /// `refused` of the sound sets, by their number, are refused.
+        fn connect(refused: &[usize], cx: &mut TestAppContext) -> Self {
+            let mut planned = vec![(
+                "players.list".to_owned(),
+                Ok(json!({ "players": [place(LIVING_ROOM, "Living Room", false, true)] })),
+            )];
+            for revision in 1..=4 {
+                let mut state = crate::places::tests::state(0.9);
+                state.revision = revision;
+                planned.push(("playback.get".to_owned(), Ok(json!(state))));
+            }
+            for nth in 0..8 {
+                let answer = if refused.contains(&nth) {
+                    Err(RpcError::new(ErrorCode::Unavailable, "out of reach"))
+                } else {
+                    Ok(json!({
+                        "commandId": ritornel_contract::CommandId::from(id_of(1)),
+                        "status": "done",
+                        "queueRevision": 1,
+                    }))
+                };
+                planned.push(("playback.set".to_owned(), answer));
+            }
+            let first = Gate::on("playback.set", 0);
+            let answers = Answers::new(std::sync::Mutex::new(planned.into()));
+            let (client, asked) = crate::places::tests::scripted(answers, [&first]);
+            let rig = crate::places::tests::rig(cx, None);
+            let net = Net::test_session(client, ServerRole::Hub).with_players();
+            crate::places::tests::connect(&rig, net, cx);
+            until(cx, "read the player", |cx| {
+                crate::places::tests::listed(&rig, cx)
+            });
+            Self { rig, asked, first }
+        }
+
+        fn set(&self, levels: &[f64], cx: &mut TestAppContext) {
+            self.rig.player.update(cx, |player, cx| {
+                for level in levels {
+                    player.set_volume(*level, cx);
+                }
+            });
+        }
+
+        fn mute(&self, muted: bool, cx: &mut TestAppContext) {
+            let player = &self.rig.player;
+            player.update(cx, |player, cx| player.set_muted(muted, cx));
+        }
+
+        /// The sets heard for `place`, once there are `count` of them: a level, or none for muting.
+        fn heard(
+            &self,
+            place: Option<Id>,
+            count: usize,
+            cx: &mut TestAppContext,
+        ) -> Vec<Option<f64>> {
+            let of = |sets: Vec<Value>| -> Vec<_> {
+                let place = place.map_or(Value::Null, |id| json!(PlayerId::from(id)));
+                sets.iter()
+                    .filter(|set| set["playerId"] == place)
+                    .map(|set| set["volume"].as_f64())
+                    .collect()
+            };
+            until(cx, "heard the sets", |_| {
+                of(self.asked.of("playback.set")).len() >= count
+            });
+            of(self.asked.of("playback.set"))
+        }
+
+        /// The level that stands once every set to the place played on is answered: none if
+        /// the last was refused.
+        fn answered(&self, cx: &mut TestAppContext) -> Option<f64> {
+            let player = &self.rig.player;
+            until(cx, "heard back from the place", |cx| {
+                player.read_with(cx, |player, _| player.sounds_unanswered == 0)
+            });
+            player.read_with(cx, |player, _| player.volume_set?.volume)
+        }
+
+        /// What is shown once the place reports `volume`.
+        fn shown_after(&self, volume: f64, revision: u64, cx: &mut TestAppContext) -> Option<f64> {
+            let mut state = crate::places::tests::state(volume);
+            state.revision = revision;
+            let player_id = None;
+            let report = Event::Playback(Box::new(PlaybackEvent { player_id, state }));
+            let link = &self.rig.link;
+            link.update(cx, |_, cx| cx.emit(LinkEvent::Server(report)));
+            self.shown(cx)
+        }
+
+        fn shown(&self, cx: &mut TestAppContext) -> Option<f64> {
+            let player = &self.rig.player;
+            player.read_with(cx, |player, _| {
+                player.state.as_ref().map(|state| state.volume)
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn levels_waiting_for_a_slow_answer_give_way_to_the_newest(cx: &mut TestAppContext) {
+        let slow = Slow::connect(&[], cx);
+        slow.set(&[0.1, 0.2, 0.3, 0.4], cx);
+        assert_eq!(slow.heard(None, 1, cx), [Some(0.1)]);
+        // Late word of the first leaves the slider alone, and a pause waits for no level.
+        assert_eq!(slow.shown_after(0.1, 10, cx), Some(0.4));
+        slow.rig.player.update(cx, |player, cx| player.toggle(cx));
+        until(cx, "paused", |_| {
+            !slow.asked.of("playback.pause").is_empty()
+        });
+        assert_eq!(slow.heard(None, 1, cx), [Some(0.1)]);
+
+        slow.first.release();
+        assert_eq!(slow.heard(None, 2, cx), [Some(0.1), Some(0.4)]);
+        assert_eq!(slow.answered(cx), Some(0.4));
+        slow.set(&[0.5], cx);
+        assert_eq!(slow.heard(None, 3, cx), [Some(0.1), Some(0.4), Some(0.5)]);
+    }
+
+    #[gpui::test]
+    fn muting_keeps_its_place_among_levels(cx: &mut TestAppContext) {
+        let slow = Slow::connect(&[], cx);
+        slow.set(&[0.1, 0.2, 0.3], cx);
+        slow.mute(true, cx);
+        slow.set(&[0.4, 0.5], cx);
+        slow.mute(true, cx);
+        slow.mute(false, cx);
+        slow.first.release();
+        assert_eq!(
+            slow.heard(None, 6, cx),
+            [Some(0.1), Some(0.3), None, Some(0.5), None, None]
+        );
+        let sets = slow.asked.of("playback.set");
+        let muted: Vec<_> = sets.iter().map(|set| set["muted"].as_bool()).collect();
+        let expected = [false, false, true, false, true, false];
+        assert_eq!(muted, expected.map(Some));
+    }
+
+    #[gpui::test]
+    fn last_level_is_sent_after_an_earlier_one_fails(cx: &mut TestAppContext) {
+        let slow = Slow::connect(&[0], cx);
+        slow.set(&[0.1, 0.2, 0.3], cx);
+        slow.first.release();
+        assert_eq!(slow.heard(None, 2, cx), [Some(0.1), Some(0.3)]);
+        assert_eq!(slow.answered(cx), Some(0.3));
+    }
+
+    #[gpui::test]
+    fn last_level_refused_shows_the_places_own(cx: &mut TestAppContext) {
+        let slow = Slow::connect(&[1], cx);
+        slow.set(&[0.1, 0.2, 0.3], cx);
+        slow.first.release();
+        assert_eq!(slow.heard(None, 2, cx), [Some(0.1), Some(0.3)]);
+        until(cx, "showed the place's level again", |cx| {
+            slow.shown(cx) == Some(0.9)
+        });
+    }
+
+    #[gpui::test]
+    fn levels_of_two_places_do_not_displace_each_other(cx: &mut TestAppContext) {
+        let slow = Slow::connect(&[], cx);
+        slow.set(&[0.1, 0.2, 0.3], cx);
+        let player = slow.rig.player.clone();
+        player.update(cx, |player, cx| player.retarget(Some(LIVING_ROOM), cx));
+        until(cx, "read the living room", |cx| slow.shown(cx).is_some());
+        slow.set(&[0.7], cx);
+        assert_eq!(slow.heard(Some(LIVING_ROOM), 1, cx), [Some(0.7)]);
+        // The place left still gets the last level set there.
+        slow.first.release();
+        assert_eq!(slow.heard(None, 2, cx), [Some(0.1), Some(0.3)]);
+        assert_eq!(slow.heard(Some(LIVING_ROOM), 1, cx), [Some(0.7)]);
+        assert_eq!(slow.answered(cx), Some(0.7));
     }
 }
