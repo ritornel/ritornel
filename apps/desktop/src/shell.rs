@@ -502,10 +502,16 @@ impl AppState {
 /// Main window root view. Keeps [`Shell`] behind a cached view boundary while
 /// rendering [`ScrubBar`] as a sibling at `PlayerBar`'s flex-laid-out slot so
 /// the 4 Hz playback ticker re-renders only `ScrubBar`.
+///
+/// GPUI leaves what a cached view draws again out of the frame's accessibility
+/// tree, so while a screen reader is on `Shell` is rendered with every frame.
 pub(crate) struct MainWindow {
     pub(crate) shell: Entity<Shell>,
     pub(crate) scrub: Entity<ScrubBar>,
     slot: ScrubSlot,
+    /// Stands in for a screen reader, which GPUI's test window cannot have.
+    #[cfg(test)]
+    reader: bool,
 }
 
 impl MainWindow {
@@ -523,7 +529,13 @@ impl MainWindow {
             main.shell.update(cx, |shell, cx| shell.close_window(cx));
         })
         .detach();
-        Self { shell, scrub, slot }
+        Self {
+            shell,
+            scrub,
+            slot,
+            #[cfg(test)]
+            reader: false,
+        }
     }
 }
 
@@ -536,6 +548,14 @@ impl Render for MainWindow {
         let shell = self.shell.read(cx);
         let focus = shell.focus.clone();
         let chooser = shell.artwork.read(cx).chooser();
+        let reader = window.is_a11y_active();
+        #[cfg(test)]
+        let reader = reader || self.reader;
+        let page = if reader {
+            self.shell.clone().into_element()
+        } else {
+            self.shell.clone().cached(full)
+        };
         let main = div()
             .id("shell")
             .track_focus(&focus)
@@ -567,7 +587,7 @@ impl Render for MainWindow {
             // Keep this bubble-only so Lean back's keystroke interceptor stops
             // stray keys before any descendant capture/bubble handler runs.
             .on_key_down(window.listener_for(&self.shell, Shell::window_key))
-            .child(self.shell.clone().cached(full))
+            .child(page)
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
             .children(crate::sandbox::line(cx));
         // A sibling of the shortcut scope so the modal owns the keys.
@@ -3641,7 +3661,7 @@ mod scrub_isolation_tests {
     }
 
     struct Mounted {
-        _root: Entity<MainWindow>,
+        root: Entity<MainWindow>,
         link: Entity<Link>,
         shell: Entity<Shell>,
         bar: Entity<PlayerBar>,
@@ -3661,7 +3681,7 @@ mod scrub_isolation_tests {
         let bar = shell.read_with(cx, |shell, _| shell.bar.clone());
         (
             Mounted {
-                _root: root,
+                root,
                 link,
                 shell,
                 bar,
@@ -3989,6 +4009,70 @@ mod scrub_isolation_tests {
             (85_000..=95_000).contains(&pos),
             "releasing at 75% of 120s should seek near 90s, got {pos} ms"
         );
+    }
+
+    /// GPUI's tree holds only what is rendered in a frame, so for a reader to
+    /// keep the page it is rendered in each, whatever asked for the frame.
+    #[gpui::test]
+    fn partial_draws_render_the_page_for_a_screen_reader(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                root,
+                link,
+                shell,
+                bar,
+                scrub,
+            },
+            cx,
+        ) = mount_main(cx);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state: playback_state(1, "playing", Id::from_bytes([16; 16]), 10_000),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+        let artwork = shell.read_with(cx, |shell, _| shell.artwork.clone());
+        let renders = |cx: &mut gpui::VisualTestContext| {
+            (
+                shell.read_with(cx, |shell, _| shell.renders),
+                bar.read_with(cx, |bar, _| bar.renders),
+                scrub.read_with(cx, |scrub, _| scrub.renders),
+            )
+        };
+        for reader in [false, true, false] {
+            root.update(cx, |root, cx| {
+                root.reader = reader;
+                cx.notify();
+            });
+            // The first cached draw after a reader has gone renders the page.
+            cx.run_until_parked();
+
+            let before = renders(cx);
+            cx.executor().advance_clock(Duration::from_millis(1_010));
+            cx.run_until_parked();
+            let ticked = renders(cx);
+            assert!(ticked.2 > before.2, "the seek bar ticks");
+            let drawn = ticked.2 - before.2;
+            let expected = if reader { drawn } else { 0 };
+            assert_eq!(
+                (ticked.0 - before.0, ticked.1 - before.1),
+                (expected, expected),
+                "page and player bar at {drawn} ticks, reader {reader}"
+            );
+
+            artwork.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            let covered = renders(cx);
+            let expected = usize::from(reader);
+            assert_eq!(
+                (covered.0 - ticked.0, covered.1 - ticked.1),
+                (expected, expected),
+                "page and player bar when the cover chooser changes, reader {reader}"
+            );
+        }
     }
 
     #[gpui::test]
