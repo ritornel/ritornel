@@ -17,7 +17,6 @@ import sys
 import tempfile
 
 scripts = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(scripts))
 import guardrails_lib as gl
 
 script = scripts / "check-budgets.py"
@@ -510,7 +509,6 @@ def base_budgets(
     max_shipped: int = 20,
     max_exemptions: int = 0,
     extra_crate: str = "",
-    replica_required: bool = False,
     max_replica_vtables: int = 0,
 ) -> str:
     return f"""[workspace]
@@ -528,7 +526,6 @@ max_library_tables = 1
 max_library_virtual_tables = 0
 max_library_views = 0
 max_server_tables = 1
-replica_schema_required = {'true' if replica_required else 'false'}
 max_replica_tables = 1
 max_replica_virtual_tables = {max_replica_vtables}
 
@@ -541,7 +538,6 @@ max_player_server_mib = 20
 max_ritornelctl_mib = 10
 
 [crates."crates/alpha"]
-baseline_loc = 5
 shipped = true
 {extra_crate}
 """
@@ -577,6 +573,7 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
     # Commented CREATE TABLE is ignored; quoted CREATE TABLE "a" is counted.
     write(root / "schema/library.sql", '-- CREATE TABLE commented (id INTEGER);\nCREATE TABLE "a" (id INTEGER);\n')
     write(root / "schema/server.sql", "CREATE TABLE s (id INTEGER);\n")
+    write(root / "schema/replica.sql", "CREATE TABLE r (id INTEGER);\n")
     write(root / "contract/contract.json", '{"methods": {"m.one": {}}}\n')
     write(root / "contract/contract.ts", "export type One = string;\n")
     write(root / "budgets.toml", base_budgets(max_shipped=6, max_exemptions=0))
@@ -636,15 +633,15 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
     write(root / "contract/contract.json", '{"methods": {"m.one": {}}}\n')
 
     # Replica virtual table budget enforced; missing required replica.sql fails closed.
-    write(root / "budgets.toml", base_budgets(max_shipped=20, max_exemptions=0, replica_required=True, max_replica_vtables=0))
-    expect(False, "when replica_schema_required = true and replica.sql is missing")
+    (root / "schema/replica.sql").unlink()
+    expect(False, "when replica.sql is missing")
     write(root / "schema/replica.sql", "CREATE TABLE r (id INTEGER);\nCREATE VIRTUAL TABLE f USING fts5(x);\n")
     expect(False, "when replica.sql exceeds max_replica_virtual_tables")
-    write(root / "budgets.toml", base_budgets(max_shipped=20, max_exemptions=0, replica_required=True, max_replica_vtables=1))
+    write(root / "budgets.toml", base_budgets(max_shipped=20, max_exemptions=0, max_replica_vtables=1))
     expect(True, "when replica.sql is within table and virtual-table budgets")
 
     # The crate ships four code lines.
-    (root / "schema/replica.sql").unlink()
+    write(root / "schema/replica.sql", "CREATE TABLE r (id INTEGER);\n")
     write(root / "budgets.toml", base_budgets(max_shipped=4))
     expect(True, "at max_shipped_loc")
     write(root / "budgets.toml", base_budgets(max_shipped=3))
@@ -678,10 +675,10 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
         root / "apps/desktop/crates/ui/src/lib.rs",
         "pub fn one() {}\npub fn two() {}\n",
     )
-    discovered = gl.discover_crates(root, use_cargo=False)
+    discovered = sorted(gl.crate_workspaces(root, use_cargo=False))
     check(
         discovered == ["apps/desktop", "apps/desktop/crates/ui", "crates/alpha"],
-        f"discover_crates must include nested desktop workspace members once, got {discovered}",
+        f"crate_workspaces must include nested desktop workspace members once, got {discovered}",
     )
     crate_dirs = {os.path.realpath(root / c) for c in discovered}
     desktop_loc = cb.measure_crate(root / "apps/desktop", exclude_dirs=crate_dirs).loc
@@ -693,15 +690,15 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
     write(
         root / "budgets.toml",
         base_budgets(max_shipped=7)
-        + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
-        + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
+        + '[crates."apps/desktop"]\nshipped = true\n'
+        + '[crates."apps/desktop/crates/ui"]\nshipped = true\n',
     )
     expect(True, "when nested desktop workspace member is registered and counted once (4+1+2=7)")
     write(
         root / "budgets.toml",
         base_budgets(max_shipped=6)
-        + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
-        + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
+        + '[crates."apps/desktop"]\nshipped = true\n'
+        + '[crates."apps/desktop/crates/ui"]\nshipped = true\n',
     )
     expect(False, "when nested desktop workspace member pushes total shipped LOC over cap (7>6)")
 
@@ -720,8 +717,8 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
     write(
         root / "budgets.toml",
         base_budgets(max_shipped=8, max_exemptions=1)
-        + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
-        + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
+        + '[crates."apps/desktop"]\nshipped = true\n'
+        + '[crates."apps/desktop/crates/ui"]\nshipped = true\n',
     )
     expect(False, "when stray Cargo.toml subdirectory pushes total shipped LOC over cap (9>8)")
 

@@ -23,7 +23,6 @@ import subprocess
 import sys
 import tomllib
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import guardrails_lib as gl
 
 parser = argparse.ArgumentParser(description=__doc__)

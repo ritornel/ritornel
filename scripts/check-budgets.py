@@ -2,8 +2,7 @@
 #
 # Every crate in the root Cargo workspace (via `cargo metadata`) and
 # apps/desktop must appear under [crates] in budgets.toml; an unlisted crate
-# fails CI. Per-crate `max_loc` is enforced when set; otherwise per-crate
-# shipped code lines are printed against `baseline_loc`. Test code (files,
+# fails CI. Per-crate `max_loc` is enforced when set. Test code (files,
 # `#[cfg(test)]` modules and items) is excluded from code-line and exemption
 # counts so size budgets never reward deleting tests, and blank and comment
 # lines are never counted. Shipped code lines are held to `max_shipped_loc`.
@@ -21,7 +20,6 @@ import sys
 import tomllib
 from collections.abc import Iterator
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import guardrails_lib as gl
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -326,14 +324,14 @@ def format_markdown(
     max_exemptions: int,
     lib_counts: tuple[int, int, int],
     srv_tables: int,
-    rep_counts: tuple[int, int, int] | None,
+    rep_counts: tuple[int, int, int],
     schema_budget: dict[str, object],
     rpcs: int,
     wire_types: int,
     contract_budget: dict[str, object],
     debt_counts: dict[str, tuple[int, int]],
     dep_counts: dict[str, tuple[int, int]],
-    rows: list[tuple[str, int, int, int | None, bool]],
+    rows: list[tuple[str, int, int | None, bool]],
 ) -> str:
     lib_t, lib_v, lib_views = lib_counts
     lines = [
@@ -345,16 +343,11 @@ def format_markdown(
         f"| `library.sql` tables / vtables / views | {lib_t} / {lib_v} / {lib_views} | "
         f"{schema_budget['max_library_tables']} / {schema_budget['max_library_virtual_tables']} / {schema_budget['max_library_views']} |",
         f"| `server.sql` tables | {srv_tables} | {schema_budget['max_server_tables']} |",
-    ]
-    if rep_counts is not None:
-        lines.append(
-            f"| `replica.sql` tables / vtables | {rep_counts[0]} / {rep_counts[1]} | "
-            f"{schema_budget['max_replica_tables']} / {schema_budget['max_replica_virtual_tables']} |"
-        )
-    lines.append(
+        f"| `replica.sql` tables / vtables | {rep_counts[0]} / {rep_counts[1]} | "
+        f"{schema_budget['max_replica_tables']} / {schema_budget['max_replica_virtual_tables']} |",
         f"| Contract RPCs / wire types | {rpcs} / {wire_types} | "
-        f"{contract_budget['max_rpcs']} / {contract_budget['max_wire_types']} |"
-    )
+        f"{contract_budget['max_rpcs']} / {contract_budget['max_wire_types']} |",
+    ]
     for name, (val, limit) in debt_counts.items():
         lines.append(f"| `{name}` | {val} | {limit} |")
     for name, (val, limit) in dep_counts.items():
@@ -362,17 +355,15 @@ def format_markdown(
 
     lines.extend([
         "",
-        "<details><summary>Per-crate shipped code lines vs. v0.1 baseline</summary>",
+        "<details><summary>Per-crate shipped code lines</summary>",
         "",
-        "| Crate | Actual | Baseline | Delta | Cap |",
-        "|---|---:|---:|---:|---:|",
+        "| Crate | Actual | Cap |",
+        "|---|---:|---:|",
     ])
-    for c, loc, baseline, max_loc, shipped in rows:
-        delta = loc - baseline
-        sign = "+" if delta > 0 else ""
+    for c, loc, max_loc, shipped in rows:
         cap_str = f"{max_loc:,}" if max_loc is not None else "tracking"
         tag = "" if shipped else " *(tool)*"
-        lines.append(f"| `{c}`{tag} | {loc:,} | {baseline:,} | {sign}{delta:,} | {cap_str} |")
+        lines.append(f"| `{c}`{tag} | {loc:,} | {cap_str} |")
     lines.append("\n</details>\n")
     return "\n".join(lines)
 
@@ -402,7 +393,7 @@ def main() -> None:
     if not args.skip_cargo:
         members = gl.workspace_members(root) + gl.workspace_members(root, "apps/desktop/Cargo.toml")
     target_roots = {m.dir: m.target_roots for m in members}
-    actual_crates = gl.discover_crates(root, use_cargo=not args.skip_cargo)
+    actual_crates = sorted(gl.crate_workspaces(root, use_cargo=not args.skip_cargo))
     budget_crates = sorted(crate_budgets.keys())
     for c in actual_crates:
         if c not in crate_budgets:
@@ -411,7 +402,7 @@ def main() -> None:
         if c not in actual_crates:
             errors.append(f"stale crate {c!r} in budgets.toml: no longer in Cargo workspace")
 
-    rows: list[tuple[str, int, int, int | None, bool]] = []
+    rows: list[tuple[str, int, int | None, bool]] = []
     crate_debt: dict[str, CrateCounts] = {}
     shipped_loc = 0
     total_exemptions = gl.count_cargo_toml_allows(root / "Cargo.toml")
@@ -420,7 +411,6 @@ def main() -> None:
     for c in actual_crates:
         crate_real = os.path.realpath(root / c)
         entry = crate_budgets.get(c, {})
-        baseline = int(entry.get("baseline_loc", 0))
         shipped = bool(entry.get("shipped", True))
         counts = measure_crate(
             root / c, target_roots.get(crate_real), crate_dirs,
@@ -435,7 +425,7 @@ def main() -> None:
             shipped_loc += loc
         if max_loc is not None and loc > max_loc:
             errors.append(f"{c}: shipped code lines {loc} exceed locked max_loc {max_loc}")
-        rows.append((c, loc, baseline, max_loc, shipped))
+        rows.append((c, loc, max_loc, shipped))
 
     max_shipped_loc = int(ws_budget["max_shipped_loc"])
     if shipped_loc > max_shipped_loc:
@@ -463,45 +453,26 @@ def main() -> None:
         for crate, counts in crate_debt.items():
             print(f"{crate}: positional_row_gets={counts.row_gets}, poison_into_inner={counts.poison}", file=sys.stderr)
 
-    lib_sql = root / "schema" / "library.sql"
-    srv_sql = root / "schema" / "server.sql"
-    rep_sql = root / "schema" / "replica.sql"
+    schema_counts = []
+    for db in ("library", "server", "replica"):
+        path = root / "schema" / f"{db}.sql"
+        if path.exists():
+            schema_counts.append(gl.count_sql_objects(path))
+        else:
+            errors.append(f"missing required schema snapshot {path.relative_to(root)}")
+            schema_counts.append((0, 0, 0))
+    lib_counts, (srv_tables, _, _), rep_counts = schema_counts
 
-    if not lib_sql.exists():
-        errors.append(f"missing required schema snapshot {lib_sql.relative_to(root)}")
-        lib_counts = (0, 0, 0)
-    else:
-        lib_counts = gl.count_sql_objects(lib_sql)
-
-    if not srv_sql.exists():
-        errors.append(f"missing required schema snapshot {srv_sql.relative_to(root)}")
-        srv_tables = 0
-    else:
-        srv_tables, _, _ = gl.count_sql_objects(srv_sql)
-
-    rep_required = bool(schema_budget.get("replica_schema_required", True))
-    rep_counts: tuple[int, int, int] | None = None
-    if rep_sql.exists():
-        rep_counts = gl.count_sql_objects(rep_sql)
-    elif rep_required:
-        errors.append(f"missing required schema snapshot {rep_sql.relative_to(root)}")
-
-    for label, val, limit in (
-        ("library.sql tables", lib_counts[0], int(schema_budget["max_library_tables"])),
-        ("library.sql virtual tables", lib_counts[1], int(schema_budget["max_library_virtual_tables"])),
-        ("library.sql views", lib_counts[2], int(schema_budget["max_library_views"])),
-        ("server.sql tables", srv_tables, int(schema_budget["max_server_tables"])),
+    for label, val, cap in (
+        ("library.sql tables", lib_counts[0], "max_library_tables"),
+        ("library.sql virtual tables", lib_counts[1], "max_library_virtual_tables"),
+        ("library.sql views", lib_counts[2], "max_library_views"),
+        ("server.sql tables", srv_tables, "max_server_tables"),
+        ("replica.sql tables", rep_counts[0], "max_replica_tables"),
+        ("replica.sql virtual tables", rep_counts[1], "max_replica_virtual_tables"),
     ):
-        if val > limit:
-            errors.append(f"{label}: {val} exceeds budget {limit}")
-
-    if rep_counts is not None:
-        if rep_counts[0] > int(schema_budget["max_replica_tables"]):
-            errors.append(f"replica.sql tables: {rep_counts[0]} exceeds budget {schema_budget['max_replica_tables']}")
-        if rep_counts[1] > int(schema_budget["max_replica_virtual_tables"]):
-            errors.append(
-                f"replica.sql virtual tables: {rep_counts[1]} exceeds budget {schema_budget['max_replica_virtual_tables']}"
-            )
+        if val > int(schema_budget[cap]):
+            errors.append(f"{label}: {val} exceeds budget {schema_budget[cap]}")
 
     contract_json = root / "contract" / "contract.json"
     contract_ts = root / "contract" / "contract.ts"
@@ -556,11 +527,10 @@ def main() -> None:
             if val > limit:
                 errors.append(f"{name} external normal dependencies ({val}) exceed budget ({limit})")
 
-    print(f"{'Crate':34s} {'Actual':>8s} {'Baseline':>8s} {'Delta':>8s} {'Cap':>10s}")
-    for c, loc, baseline, max_loc, _ in rows:
-        delta = loc - baseline
+    print(f"{'Crate':34s} {'Actual':>8s} {'Cap':>10s}")
+    for c, loc, max_loc, _ in rows:
         cap_str = str(max_loc) if max_loc is not None else "tracking"
-        print(f"{c:34s} {loc:8d} {baseline:8d} {delta:+8d} {cap_str:>10s}")
+        print(f"{c:34s} {loc:8d} {cap_str:>10s}")
     print(
         f"Shipped code lines: {shipped_loc:,}/{max_shipped_loc:,} "
         f"({shipped_loc - max_shipped_loc:+,}) against max_shipped_loc"
