@@ -601,8 +601,8 @@ thread_local! {
     static PENDING_DROPS: std::cell::RefCell<PendingDrops> = Default::default();
 }
 
-/// Drops `image` from every window's sprite atlas immediately when nothing else
-/// still holds a clone, or queues it for `flush_dropped` once the last external
+/// Drops `image` from every window's sprite atlas when nothing else still
+/// holds a clone, or queues it for `flush_dropped` once the last external
 /// borrower lets go so it is never stranded in the atlas.
 pub(crate) fn drop_unshared(
     image: Arc<RenderImage>,
@@ -615,7 +615,12 @@ pub(crate) fn drop_unshared(
         return;
     }
     if Arc::strong_count(&image) == 1 {
-        cx.drop_image(image, window);
+        match window {
+            Some(window) => cx.drop_image(image, Some(window)),
+            // GPUI cannot reach the window being updated, whose atlas would
+            // keep the picture for good: dropped once that update is over.
+            None => cx.defer(move |cx| cx.drop_image(image, None)),
+        }
     } else {
         PENDING_DROPS.with(|pending| pending.borrow_mut().push(image));
     }
@@ -1631,6 +1636,44 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    struct Hung(Option<Arc<RenderImage>>);
+
+    impl gpui::Render for Hung {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{ParentElement as _, Styled as _};
+            let picture = self.0.clone();
+            gpui::div()
+                .size_full()
+                .children(picture.map(|picture| crate::theme::art_image(picture, 40., 0., 1.)))
+        }
+    }
+
+    #[gpui::test]
+    fn picture_dropped_during_its_windows_update_leaves_the_atlas(cx: &mut gpui::TestAppContext) {
+        let made = || RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(4, 4))]);
+        let picture = Arc::new(made());
+        let mut twin = made();
+        twin.id = picture.id;
+        let shown = Arc::clone(&picture);
+        let (view, cx) = cx.add_window_view(|_, _| Hung(Some(shown)));
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&twin)));
+        for _ in 0..2 {
+            view.update(cx, |hung, cx| {
+                hung.0 = None;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(Arc::strong_count(&picture), 1);
+        cx.update(|_, cx| drop_unshared(picture, None, cx));
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&twin)));
+    }
 
     #[test]
     fn decode_holds_permit_until_blocking_work_exits_after_abort()
