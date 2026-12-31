@@ -8,8 +8,9 @@
 //! read with the scan's own reader. [`Covers::render`] finds a source that still has
 //! them, decodes them, scales them to fit the size asked for, writes the
 //! result as a JPEG in `cache/tmp/` and renames it into
-//! `cache/covers/`, where [`Covers::cached`] finds it next time. A cover
-//! whose files are all gone is gone too.
+//! `cache/covers/`, where [`Covers::cached`] finds it next time. A small size
+//! is made from a larger copy there instead, if a file of the library has the
+//! picture. A cover whose files are all gone is gone too.
 //!
 //! A picture that was downloaded for an album without art of its own is kept
 //! in `cache/pictures/`, which [`Covers::render`] reads when no file has it. A
@@ -112,7 +113,7 @@ pub struct Timings {
     pub lookup_us: u64,
     /// Reading its bytes.
     pub read_us: u64,
-    /// Decoding them.
+    /// Decoding them, and reading and decoding a larger copy.
     pub decode_us: u64,
     /// Scaling and writing the JPEG.
     pub resize_us: u64,
@@ -360,8 +361,30 @@ impl Covers {
             .ok_or(CoverError::NotFound)
     }
 
-    /// Makes the cover `art` at `size` from its source, keeps it in the
-    /// cache, and returns it.
+    /// The picture of `art` from a larger copy in the cache, at least twice
+    /// `size`. A picture has another ID once its bytes change, so a copy is
+    /// never of another one. Only copies that are square are used: rounding
+    /// the sides twice could make another shape a pixel wider or higher. A
+    /// picture that only a download has is read whole each time, which tells
+    /// that it is used, or lost.
+    fn larger_copy(
+        &self,
+        library: &Catalog,
+        art: Id,
+        size: u32,
+    ) -> Result<Option<image::DynamicImage>, CoverError> {
+        if size >= FROM_ORIGINAL || library.picture_sources(art)?.is_empty() {
+            return Ok(None);
+        }
+        Ok(IMAGE_SIZES
+            .iter()
+            .filter(|larger| **larger >= FROM_ORIGINAL.max(2 * size))
+            .find_map(|larger| decode(&self.cached(art, *larger)?).ok())
+            .filter(|copy| copy.width() == copy.height() && copy.width() >= 2 * size))
+    }
+
+    /// Makes the cover `art` at `size` from a larger copy or its source, keeps
+    /// it in the cache, and returns it.
     pub fn render(
         &self,
         library: &Catalog,
@@ -374,20 +397,28 @@ impl Covers {
         }
         let mut timings = Timings::default();
         let started = std::time::Instant::now();
-        let original = self.original(library, servers, art, &mut timings.lookup_us)?;
-        timings.read_us = micros(started).saturating_sub(timings.lookup_us);
-        let started = std::time::Instant::now();
-        let decoded = decode(&original).map_err(|error| {
-            CoverError::Failed(format!("the picture could not be decoded: {error}"))
-        })?;
+        let copy = self.larger_copy(library, art, size)?;
         timings.decode_us = micros(started);
+        let decoded = if let Some(copy) = copy {
+            copy
+        } else {
+            let started = std::time::Instant::now();
+            let original = self.original(library, servers, art, &mut timings.lookup_us)?;
+            timings.read_us = micros(started).saturating_sub(timings.lookup_us);
+            let started = std::time::Instant::now();
+            let decoded = decode(&original).map_err(|error| {
+                CoverError::Failed(format!("the picture could not be decoded: {error}"))
+            })?;
+            timings.decode_us += micros(started);
+            // The colour, from the decoded original, the first time.
+            if self.cached_color(art).is_none() {
+                self.store_color(art, color_of(&decoded));
+            }
+            decoded
+        };
         let started = std::time::Instant::now();
         let bytes = scale(&decoded, size)?;
         timings.resize_us = micros(started);
-        // The colour, from the decoded picture, the first time.
-        if self.cached_color(art).is_none() {
-            self.store_color(art, color_of(&decoded));
-        }
         let started = std::time::Instant::now();
         self.store_file(&self.path(art, size), &bytes)?;
         timings.store_us = micros(started);
@@ -423,6 +454,11 @@ impl Covers {
 fn micros(since: std::time::Instant) -> u64 {
     u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
+
+/// Covers of this size and larger are always made from the original, and a
+/// smaller one only from the original or one of those. So none is a copy of a
+/// copy.
+const FROM_ORIGINAL: u32 = 512;
 
 /// The side of the square a picture is shrunk to before its colour is
 /// sampled.

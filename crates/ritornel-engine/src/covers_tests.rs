@@ -362,6 +362,111 @@ fn a_scanned_picture_is_read_from_its_file_while_it_is_the_same_picture() {
     ));
 }
 
+const RED: [u8; 3] = [200, 30, 30];
+const BLUE: [u8; 3] = [30, 30, 200];
+
+/// A JPEG of one colour, which tells what a cover was made from.
+fn plain(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+    let image = image::RgbImage::from_pixel(width, height, image::Rgb(color));
+    crate::covers::scale(&image::DynamicImage::ImageRgb8(image), 2048).unwrap()
+}
+
+/// A scanned folder whose image is red, 1,200 pixels wide and `height` high.
+fn red_folder(height: u32) -> (Rig, Covers, Id, std::path::PathBuf) {
+    let mut rig = Rig::new();
+    rig.put("Other/01.flac", "b.flac");
+    let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
+    let file = root.join("Other/cover.jpg");
+    std::fs::write(&file, plain(1_200, height, RED)).unwrap();
+    rig.scan();
+    let art = row_id(&rig.one("SELECT public_uuid FROM image"));
+    let covers = Covers::new(&root.join("../cache")).unwrap();
+    (rig, covers, art, file)
+}
+
+/// The size of the cover `art` at `size`, made now, and whether it is blue.
+fn made(rig: &Rig, covers: &Covers, art: Id, size: u32) -> ((u32, u32), bool) {
+    let _ = std::fs::remove_file(covers.path(art, size));
+    let cover = covers.render(&rig.library, &rig.server, art, size).unwrap();
+    let cover = image::load_from_memory(&cover.bytes).unwrap().to_rgb8();
+    let middle = cover.get_pixel(cover.width() / 2, cover.height() / 2);
+    (cover.dimensions(), middle[2] > middle[0])
+}
+
+#[test]
+fn a_small_cover_is_made_from_a_larger_copy_and_never_from_a_copy_of_a_copy() {
+    let (rig, covers, art, _) = red_folder(1_200);
+    // The copies are blue, and the original is red.
+    for (copy, from_it) in [
+        (256, &[][..]),
+        (384, &[]),
+        (512, &[64, 128, 256]),
+        (1024, &[64, 128, 256, 384]),
+    ] {
+        for size in [64, 128, 256, 384, 512] {
+            std::fs::write(covers.path(art, copy), plain(copy, copy, BLUE)).unwrap();
+            if size != copy {
+                let expected = ((size, size), from_it.contains(&size));
+                assert_eq!(made(&rig, &covers, art, size), expected, "{size} by {copy}");
+            }
+            std::fs::remove_file(covers.path(art, size)).unwrap();
+        }
+        let _ = std::fs::remove_file(covers.path(art, copy));
+    }
+    // The colour is still only measured in the original.
+    let colour = covers.path(art, 64).with_file_name(format!("{art}.color"));
+    std::fs::remove_file(colour).unwrap();
+    std::fs::write(covers.path(art, 512), plain(512, 512, BLUE)).unwrap();
+    assert!(made(&rig, &covers, art, 128).1);
+    assert_eq!(covers.cached_color(art), None);
+}
+
+#[test]
+fn a_copy_that_is_damaged_small_or_not_square_is_passed_over() {
+    let (rig, covers, art, _) = red_folder(1_200);
+    let whole = plain(512, 512, BLUE);
+    let mut junk = vec![0x55; 4_000];
+    junk.splice(..2, [0xFF, 0xD8]);
+    junk.splice(3_998.., [0xFF, 0xD9]);
+    for copy in [
+        Vec::new(),
+        whole[..whole.len() / 2].to_vec(),
+        junk,
+        plain(255, 255, BLUE),
+        plain(512, 511, BLUE),
+    ] {
+        std::fs::write(covers.path(art, 512), copy).unwrap();
+        assert_eq!(made(&rig, &covers, art, 128), ((128, 128), false));
+    }
+    // A picture of another shape has the sides it always had. From the copy of
+    // 512 by 302 it would be 76 high.
+    let (rig, covers, art, _) = red_folder(707);
+    assert_eq!(made(&rig, &covers, art, 512).0, (512, 302));
+    assert_eq!(made(&rig, &covers, art, 128).0, (128, 75));
+}
+
+#[test]
+fn a_replaced_or_missing_cover_does_not_come_back_from_a_larger_copy() {
+    let (mut rig, covers, art, file) = red_folder(1_200);
+    made(&rig, &covers, art, 512);
+    // Its folder cannot be read now, and the library still has it there.
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(made(&rig, &covers, art, 128), ((128, 128), false));
+    // Another picture in its place is another ID, with no copy of the first.
+    std::fs::write(&file, plain(1_200, 1_200, BLUE)).unwrap();
+    rig.scan();
+    let now = "SELECT p.public_uuid FROM image p JOIN revision_image rp ON rp.image_id = p.id
+               JOIN source_item si ON si.current_revision_id = rp.revision_id";
+    let new = row_id(&rig.one(now));
+    assert_ne!(new, art);
+    assert_eq!(made(&rig, &covers, new, 128), ((128, 128), true));
+    // No file of the library has the first one any more.
+    std::fs::remove_file(covers.path(art, 128)).unwrap();
+    assert!(covers.cached(art, 512).is_some());
+    let gone = covers.render(&rig.library, &rig.server, art, 128);
+    assert!(matches!(gone, Err(CoverError::NotFound)), "{gone:?}");
+}
+
 #[test]
 fn a_picture_whose_folder_became_a_link_out_of_its_root_is_not_read() {
     let mut rig = Rig::new();
