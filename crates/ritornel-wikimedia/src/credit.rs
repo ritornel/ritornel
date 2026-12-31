@@ -1,16 +1,5 @@
-//! The line that a file on Wikimedia Commons is credited with. Its page gives the
-//! author as HTML.
-
-/// Names the author and the licence, as far as they are known, and where the
-/// picture is from.
-pub(crate) fn credit_line(author: &str, licence: &str) -> String {
-    const FROM: &str = "Wikimedia Commons";
-    match (author, licence) {
-        ("", "") => FROM.to_owned(),
-        ("", known) | (known, "") => format!("{known} ({FROM})"),
-        _ => format!("{author} — {licence} ({FROM})"),
-    }
-}
+//! The author of a file on Wikimedia Commons, whose page gives them as HTML. What a wiki
+//! adds to a name is taken out by [`ritornel_source::author_name`].
 
 /// What a piece of HTML shows, on one line.
 pub(crate) fn plain_text(html: &str) -> String {
@@ -132,21 +121,33 @@ fn referred(name: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
+    use ritornel_source::author_name;
+
     use super::*;
 
     #[test]
-    fn line_names_what_is_known() {
-        for (author, licence, expected) in [
+    fn author_is_read_without_what_a_wiki_adds() {
+        for (html, expected) in [
+            // As it comes with most files.
             (
-                "Wren Calloway",
-                "CC BY-SA 4.0",
-                "Wren Calloway — CC BY-SA 4.0 (Wikimedia Commons)",
+                r#"<a href="//commons.wikimedia.org/wiki/User:Wren" title="User:Wren">Wren</a>"#,
+                "Wren",
             ),
-            ("", "Public domain", "Public domain (Wikimedia Commons)"),
-            ("Wren Calloway", "", "Wren Calloway (Wikimedia Commons)"),
-            ("", "", "Wikimedia Commons"),
+            (
+                r#"<a href="//c.example/User:Wren">Wren</a> (<a href="//c.example/x">talk</a>)"#,
+                "Wren",
+            ),
+            (
+                "Wren (<a>talk</a> · <a>contribs</a>), Bram [talk]",
+                "Wren, Bram",
+            ),
+            (
+                r#"<a href="https://www.flickr.com/people/1@N00">Wren Calloway</a> from Leeds, UK"#,
+                "Wren Calloway from Leeds, UK",
+            ),
+            (r#"<a href="x">https://www.flickr.com/wren</a> (talk)"#, ""),
         ] {
-            assert_eq!(credit_line(author, licence), expected);
+            assert_eq!(author_name(&plain_text(html)), expected, "{html}");
         }
     }
 

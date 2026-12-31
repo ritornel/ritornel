@@ -895,6 +895,7 @@ mod tests {
             kind: SubjectKind::Person,
             wikidata: Some("Q42".to_owned()),
             discogs: Some("72".to_owned()),
+            members: Vec::new(),
         };
         let policy = ArtworkPolicy::shipped(ArtworkRole::Portrait).unwrap();
         let by = |artist: &ArtistInput<'_>| -> Vec<String> {

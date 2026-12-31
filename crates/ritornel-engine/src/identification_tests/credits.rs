@@ -1,5 +1,6 @@
 //! Which albums credits are wanted of, and what is stored for them.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use ritornel_catalog::credit_store::{Choice, Credited, Document, Said, Subject};
@@ -460,7 +461,9 @@ fn page_goes_by_the_titles_of_now() {
         ..Counted::default()
     };
     let on = |now: [&str; 2]| {
-        let mut sections = counted.page(&now, &[], &words()).first.into_iter();
+        let merged = counted.merged(&now, &[]);
+        let page = merged.page(&now, &words(), &Default::default(), &Default::default());
+        let mut sections = page.first.into_iter();
         let writing = sections.find(|section| section.entries[0].name.ends_with('1'));
         writing.map(|section| section.entries[0].tracks.clone())
     };
@@ -569,14 +572,18 @@ async fn album_credits_cost() {
             let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
             let began = Instant::now();
             let matched = evidence.matched.unwrap();
-            let page = Counted::of(&matched, Some(&policy), |_, _| true).page(&titles, &[], &words);
+            let counted = Counted::of(&matched, Some(&policy), |_, _| true);
+            let merged = counted.merged(&titles, &[]);
+            let page = merged.page(&titles, &words, &Default::default(), &Default::default());
             let mut answer = AlbumCredits {
                 release_id: release.into(),
                 identification: evidence.identification,
                 providers: Vec::new(),
                 track_ids: Vec::new(),
+                lead: Vec::new(),
                 sections: Vec::new(),
                 more_entries: 0,
+                details: None,
                 portrait_sources: Vec::new(),
                 library_revision: evidence.library_revision,
             };
@@ -592,5 +599,74 @@ async fn album_credits_cost() {
                  {bytes} bytes"
             );
         }
+    }
+}
+
+/// Prints what it costs to look up everybody of a page in a library of 1,000 albums with
+/// nine documents each: after a start, again, and after something was written. Run it with
+///
+/// ```text
+/// cargo test --release -p ritornel-engine library_signals_cost -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "measures; run it by name with --ignored"]
+#[allow(clippy::print_stderr)]
+async fn library_signals_cost() {
+    const ALBUMS: usize = 1_000;
+    let (rig, release) = attached_match().await;
+    let library = &rig.library;
+    let titles: Vec<String> = (0..12).map(|at| format!("Paper Tides Nr {at}")).collect();
+    // All say the same, and are stored in one write: only reading them is measured.
+    let recorded = played_by("musicbrainz", 1, &titles, 150);
+    let printed = played_by("discogs", 1, &titles, 80);
+    let about = |of: &Document, id: usize| {
+        let mut of = of.clone();
+        of.of.id.value = id.to_string();
+        of
+    };
+    let (mut documents, mut rows) = (Vec::new(), String::new());
+    for album in 0..ALBUMS {
+        let to = 1_000_000 + album;
+        let editions = (1..=8).map(|nth| 10 * to + nth);
+        documents.push(about(&recorded, to));
+        documents.extend(editions.map(|id| about(&printed, id)));
+        let chosen: Vec<_> = documents[documents.len() - 8..]
+            .iter()
+            .map(|of| &of.of.id)
+            .collect();
+        let chosen = serde_json::to_string(&chosen).unwrap();
+        for (id, kind) in [(to, "release_group"), (2 * to, "release")] {
+            rows += &format!("INSERT INTO entity VALUES ({id}, '{kind}', randomblob(16), 1);");
+        }
+        rows += &format!(
+            "INSERT INTO release_group (id, public_uuid, rev)
+             SELECT id, public_uuid, 1 FROM entity WHERE id = {to};
+             INSERT INTO release (id, public_uuid, release_group_id, tile_key, listed, rev)
+             SELECT id, public_uuid, {to}, {to}, 1, 1 FROM entity WHERE id = 2 * {to};
+             INSERT INTO release_identification
+               (release_id, outcome, step, edition_scheme, edition_value, basis_json,
+                identifying_hash, describing_hash, policy_version, reader_version,
+                decided_at_ms, rev)
+             VALUES (2 * {to}, 'attached', 'tag', 'musicbrainz:release', '{to}', '{{}}',
+                randomblob(32), randomblob(32), '1', '1', 1, 1);
+             INSERT INTO credit_album
+             VALUES ('musicbrainz:release', '{to}', 'discogs', '{chosen}', '1', 1);"
+        );
+    }
+    keep(library, documents).unwrap();
+    tamper(library, &rows);
+    let person = |number| BTreeSet::from([crate::artwork::PersonId::Discogs(number)]);
+    let people: Vec<_> = (1..=300).map(person).collect();
+    for what in ["after a start", "again", "after a write"] {
+        if what == "after a write" {
+            tamper(library, "UPDATE release SET plays = 1 WHERE id = 2000000");
+        }
+        let began = Instant::now();
+        let signals = library
+            .credits_snapshot(|at| at.signals(release, &people))
+            .unwrap();
+        let took = began.elapsed();
+        assert_eq!(signals[0].credited_albums as usize, ALBUMS);
+        eprintln!("{what}: {took:?}");
     }
 }

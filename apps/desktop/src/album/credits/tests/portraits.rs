@@ -36,6 +36,7 @@ fn pictured() -> Value {
     answer["portraitSources"] = json!([{
         "source": "commons", "credit": "Grey Ink", "creditUrl": "https://ink.example/1"
     }]);
+    answer["sections"][0]["entries"][0]["portraitSource"] = answer["portraitSources"][0].clone();
     answer
 }
 
@@ -60,15 +61,9 @@ fn initials_keep_whole_letters() {
 #[gpui::test]
 fn older_reply_needs_no_portrait_fields(cx: &mut TestAppContext) {
     let mut open = Open::new(cast(), cx);
-    let circle = open
-        .cx
-        .debug_bounds("initials-performers 1")
-        .unwrap_or_default();
+    let circle = open.cx.debug_bounds("initials-0-0").unwrap_or_default();
     assert_eq!(circle.size, size(px(56.), px(56.)));
-    let entry = open
-        .cx
-        .debug_bounds("credit-performers 1")
-        .unwrap_or_default();
+    let entry = open.cx.debug_bounds("credit-0-0").unwrap_or_default();
     assert_eq!(circle.left(), entry.left());
     assert!(!open.drawn("credits-portraits"));
 }
@@ -83,17 +78,14 @@ fn expanded_rows_request_only_their_own_portraits(cx: &mut TestAppContext) {
     open.until("ask for the visible portrait", |_| {
         pictures.asked(FACE, 64) == 1
     });
-    assert!(open.drawn("initials-performers 1"));
+    assert!(open.drawn("initials-0-0"));
     pictures.hold(&[]);
     open.until("decode the first picture", |p| {
         p.portraits.contains(FACE, 56)
     });
-    let circle = open
-        .cx
-        .debug_bounds("portrait-performers 1")
-        .unwrap_or_default();
+    let circle = open.cx.debug_bounds("portrait-0-0").unwrap_or_default();
     assert_eq!(circle.size, size(px(56.), px(56.)));
-    assert!(!open.drawn("initials-performers 1"));
+    assert!(!open.drawn("initials-0-0"));
     assert_eq!(pictures.all(), 1);
     open.click("all-Performers");
     open.until("decode the ninth picture", |p| {
@@ -122,7 +114,7 @@ fn returning_to_the_first_scale_keeps_its_picture(cx: &mut TestAppContext) {
     open.until("ask for the sharper picture", |_| {
         pictures.asked(FACE, 128) == 1
     });
-    assert!(open.drawn("portrait-performers 1"));
+    assert!(open.drawn("portrait-0-0"));
     open.cx.simulate_scale_factor_change(1.);
     open.draw();
     open.page.read_with(open.cx, |page, _| {
@@ -136,7 +128,7 @@ fn returning_to_the_first_scale_keeps_its_picture(cx: &mut TestAppContext) {
         p.portraits.contains(FACE, 112)
     });
     assert_eq!(pictures.asked(FACE, 64), 1);
-    assert!(open.drawn("portrait-performers 1"));
+    assert!(open.drawn("portrait-0-0"));
 }
 
 #[gpui::test]
@@ -152,7 +144,7 @@ fn portraits_load_only_within_a_few_rows_of_the_viewport(cx: &mut TestAppContext
     open.draw();
     let top = open
         .cx
-        .debug_bounds("initials-performers 21")
+        .debug_bounds("initials-0-20")
         .unwrap_or_default()
         .top();
     assert!(top > px(860.), "{top:?}");
@@ -167,15 +159,12 @@ fn portraits_load_only_within_a_few_rows_of_the_viewport(cx: &mut TestAppContext
     open.cx
         .simulate_window_resize(window, size(px(1100.), top - px(100.)));
     open.until("read ahead of the grid", |p| p.portraits.contains(FACE, 56));
-    let circle = open
-        .cx
-        .debug_bounds("portrait-performers 21")
-        .unwrap_or_default();
+    let circle = open.cx.debug_bounds("portrait-0-20").unwrap_or_default();
     assert_eq!(circle.top(), top);
     open.cx
         .simulate_window_resize(window, size(px(1100.), px(2000.)));
     open.draw();
-    assert!(open.drawn("portrait-performers 21"));
+    assert!(open.drawn("portrait-0-20"));
     assert_eq!(pictures.all(), 1);
 }
 
@@ -188,7 +177,7 @@ fn missing_portrait(open: &mut Open<'_>, pictures: &Pictures) {
     });
     pictures.missing(&[]);
     open.draw();
-    assert!(open.drawn("initials-performers 1"));
+    assert!(open.drawn("initials-0-0"));
     open.plan("albums.credits", Ok(pictured()));
 }
 
@@ -223,7 +212,7 @@ fn unresolved_credits_keep_the_decoded_portrait(cx: &mut TestAppContext) {
     open.change();
     open.finished();
     assert_eq!(pictures.asked(FACE, 64), 1);
-    assert!(open.drawn("portrait-performers 1"));
+    assert!(open.drawn("portrait-0-0"));
     open.plan("albums.credits", Ok(cast()));
     open.change();
     open.finished();
@@ -270,7 +259,7 @@ fn artwork_retries_a_missing_picture_under_the_same_id(cx: &mut TestAppContext) 
     open.event(5, vec![Artwork]);
     open.until("replace the initials", |p| p.portraits.contains(FACE, 56));
     assert_eq!(pictures.asked(FACE, 64), 2);
-    assert!(open.drawn("portrait-performers 1"));
+    assert!(open.drawn("portrait-0-0"));
 }
 
 #[gpui::test]
@@ -289,7 +278,7 @@ fn returning_hub_retries_missing_portraits(cx: &mut TestAppContext) {
     restate(&mut open, true);
     open.until("replace the initials", |p| p.portraits.contains(FACE, 56));
     assert_eq!(pictures.asked(FACE, 64), 2);
-    assert!(open.drawn("portrait-performers 1"));
+    assert!(open.drawn("portrait-0-0"));
 }
 
 #[gpui::test]
@@ -302,7 +291,7 @@ fn failed_portrait_retries_on_reconnect(cx: &mut TestAppContext) {
     open.until("finish the failed request", |p| {
         pictures.asked(FACE, 64) > 0 && !p.portraits.has_in_flight()
     });
-    assert!(open.drawn("initials-performers 1"));
+    assert!(open.drawn("initials-0-0"));
     pictures.fail(&[]);
     open.plan("albums.credits", Ok(pictured()));
     open.plan("albums.get", Ok(page_of(release(), 5)));
@@ -314,7 +303,7 @@ fn failed_portrait_retries_on_reconnect(cx: &mut TestAppContext) {
         )));
     });
     open.until("replace the initials", |p| p.portraits.contains(FACE, 56));
-    assert!(open.drawn("portrait-performers 1"));
+    assert!(open.drawn("portrait-0-0"));
 }
 
 #[gpui::test]
@@ -327,7 +316,7 @@ fn artwork_refreshes_the_open_grid_once(cx: &mut TestAppContext) {
     open.event(5, vec![Artwork]);
     open.until("show all three portraits", |p| p.portraits.len() == 3);
     assert_eq!(pictures.all(), 3);
-    assert!(open.drawn("portrait-performers 9") && open.drawn("portrait-artwork 1"));
+    assert!(open.drawn("portrait-0-8") && open.drawn("portrait-1-0"));
     assert!(open.drawn("credits-portraits"));
     assert_eq!((open.reads(), open.asked.of("albums.get").len()), (2, 1));
 
@@ -335,7 +324,7 @@ fn artwork_refreshes_the_open_grid_once(cx: &mut TestAppContext) {
     open.event(5, vec![Artwork, Credits]);
     open.finished();
     assert_eq!(open.reads(), 3);
-    assert!(open.drawn("initials-performers 9") && !open.drawn("credits-portraits"));
+    assert!(open.drawn("initials-0-8") && !open.drawn("credits-portraits"));
     open.plan("albums.get", Ok(page_of(release(), 6)));
     open.plan("history.album", Ok(history_json(6, 1)));
     open.plan("albums.credits", Ok(pictured()));
@@ -385,6 +374,8 @@ fn portrait_sources_only_link_web_pages(cx: &mut TestAppContext) {
         {"source":"other", "credit":"  "}
     ]);
     let mut open = Open::new(answer, cx);
+    open.hello(descriptor_with_contract(ServerRole::Hub, 27, None));
+    open.draw();
     let mut at = |id| open.cx.debug_bounds(id).unwrap_or_default();
     let sources = at("credits-sources");
     assert_eq!(
@@ -434,7 +425,7 @@ fn trimming_preserves_ids_but_changing_release_drops_them(cx: &mut TestAppContex
     open.page.update(open.cx, |page, cx| page.trim_behind(cx));
     // The shell can still paint an outgoing page during its fade.
     open.draw();
-    assert!(open.drawn("initials-performers 1"));
+    assert!(open.drawn("initials-0-0"));
     open.page.read_with(open.cx, |p, _| {
         assert!(!p.portraits.has_in_flight() && p.portraits.len() == 0);
     });
@@ -445,7 +436,7 @@ fn trimming_preserves_ids_but_changing_release_drops_them(cx: &mut TestAppContex
     });
     assert_eq!(pictures.asked(FACE, 64), 2);
     open.show(other_release(), 6, Ok(about(other_release(), cast())));
-    assert!(open.drawn("initials-performers 1") && !open.drawn("credits-portraits"));
+    assert!(open.drawn("initials-0-0") && !open.drawn("credits-portraits"));
     open.page.read_with(open.cx, |p, _| {
         assert!(!p.portraits.is_protected(FACE) && p.portraits.len() == 0);
     });
@@ -482,14 +473,14 @@ fn artwork_while_reading_keeps_the_first_match(cx: &mut TestAppContext) {
 
     first.release_and_flush(&open.client, open.cx);
     open.wait_for_read(2);
-    assert!(open.drawn("credit-performers 1") && open.drawn("credits-portraits"));
+    assert!(open.drawn("credit-0-0") && open.drawn("credits-portraits"));
     open.until("show the first portrait", |p| {
         p.portraits.contains(FACE, 56)
     });
-    assert!(open.drawn("portrait-performers 1"));
+    assert!(open.drawn("portrait-0-0"));
     next.release_and_flush(&open.client, open.cx);
     open.finished();
-    assert!(open.drawn("initials-performers 1"));
+    assert!(open.drawn("initials-0-0"));
 }
 
 #[gpui::test]
@@ -506,11 +497,113 @@ fn successive_artwork_changes_show_each_reply(cx: &mut TestAppContext) {
         open.event(5, vec![Artwork]);
         gate.release_and_flush(&open.client, open.cx);
         open.wait_for_read(index + 2);
-        assert!(open.drawn("credit-performers 1"));
+        assert!(open.drawn("credit-0-0"));
         assert_eq!(open.drawn("credits-portraits"), index == 1);
     }
     gates[2].release_and_flush(&open.client, open.cx);
     open.finished();
     assert_eq!(open.reads(), 3);
-    assert!(!open.drawn("credit-performers 1"));
+    assert!(!open.drawn("credit-0-0"));
+}
+
+#[gpui::test]
+fn lead_and_preview_share_the_large_image(cx: &mut TestAppContext) {
+    let (pictures, address) = Pictures::start();
+    let mut open = with_pictures(address, cx);
+    let mut answer = credited(vec![], vec![]);
+    answer["lead"] = people("Band", 1);
+    answer["lead"][0]["imageId"] = json!(ImageId::from(FACE));
+    open.plan("albums.credits", Ok(answer));
+    open.change();
+    open.until("load a protected lead portrait", |p| {
+        p.portraits.is_protected(FACE) && p.portraits.contains(FACE, 175)
+    });
+    assert_eq!(pictures.all(), 1);
+    assert!(open.drawn("portrait-preview-lead-0") && open.drawn("portrait-lead-0"));
+}
+
+#[gpui::test]
+fn preview_credits_a_featured_performer_in_a_folded_row(cx: &mut TestAppContext) {
+    let (_pictures, address) = Pictures::start();
+    let mut open = with_pictures(address, cx);
+    let mut answer = credited(vec![section("performers", false, 10)], vec![]);
+    let guest = &mut answer["sections"][0]["entries"][9];
+    guest["roles"][0]["text"] = json!("Featured");
+    guest["imageId"] = json!(ImageId::from(FACE));
+    guest["portraitSource"] = json!({
+        "source":"wikimedia", "credit":"Wren — CC BY 4.0 (Wikimedia Commons)",
+        "creditUrl":"https://example.org/File:Wren"
+    });
+    open.plan("albums.credits", Ok(answer));
+    open.change();
+    open.until("show the guest", |page| page.portraits.contains(FACE, 56));
+    assert!(open.drawn("portrait-preview-0-9") && !open.drawn("credit-0-9"));
+    assert!(open.drawn("credits-portraits"));
+    open.click("person-credit-0");
+    open.click("person-credit-0-file");
+    assert_eq!(
+        open.cx.opened_url().as_deref(),
+        Some("https://example.org/File:Wren")
+    );
+    open.click("all-Performers");
+    assert!(open.drawn("credit-0-9") && !open.drawn("person-credit-1"));
+}
+
+#[gpui::test]
+fn footer_follows_both_folds_and_the_lineup(cx: &mut TestAppContext) {
+    let mut answer = cast();
+    answer["lead"] = people("Lead", 1);
+    let source = |name| json!({"source":"other", "credit":name});
+    answer["portraitSources"] = json!([source("Hidden")]);
+    answer["sections"][0]["entries"][8]["portraitSource"] = source("Ninth");
+    answer["sections"][1]["entries"][0]["portraitSource"] = source("Later");
+    let mut open = Open::new(answer.clone(), cx);
+    assert!(!open.drawn("credits-portraits"));
+    open.click("all-Performers");
+    assert!(open.drawn("person-credit-0") && !open.drawn("person-credit-1"));
+    open.click("later-credits");
+    assert!(open.drawn("person-credit-1"));
+    open.click("all-Performers");
+    assert!(!open.drawn("person-credit-1"));
+    open.click("later-credits");
+    assert!(!open.drawn("credits-portraits"));
+    answer["lead"][0]["portraitSource"] = json!({
+        "source":"wikimedia", "credit":"User:Ink (talk) — CC BY 4.0 (Wikimedia Commons)",
+        "creditUrl":"https://example.org/File:Ink"
+    });
+    open.plan("albums.credits", Ok(answer));
+    open.change();
+    open.finished();
+    assert!(!open.drawn("person-credit-0-file"));
+    open.click("person-credit-0");
+    assert!(open.cx.opened_url().is_none());
+    open.click("person-credit-0-file");
+    assert_eq!(
+        open.cx.opened_url().as_deref(),
+        Some("https://example.org/File:Ink")
+    );
+}
+
+#[gpui::test]
+fn discogs_has_one_acknowledgment_across_the_footer(cx: &mut TestAppContext) {
+    let mut answer = cast();
+    for index in 0..2 {
+        answer["sections"][0]["entries"][index]["portraitSource"] = json!({
+            "source":"discogs", "credit":"Data provided by Discogs",
+            "creditUrl":format!("https://discogs.example/{index}")
+        });
+    }
+    let mut open = Open::new(answer.clone(), cx);
+    assert!(open.drawn("person-credit-0") && !open.drawn("person-credit-1"));
+    answer["providers"] = json!([provider("Discogs", "fetched")]);
+    open.plan("albums.credits", Ok(answer));
+    open.change();
+    open.finished();
+    assert!(!open.drawn("from-discogs") && open.drawn("credits-portraits"));
+    assert!(!open.drawn("person-credit-1"));
+    open.click("person-credit-0");
+    assert_eq!(
+        open.cx.opened_url().as_deref(),
+        Some("https://discogs.example/0")
+    );
 }

@@ -255,7 +255,8 @@ pub struct ReleaseCredits {
 
 /// What a source says about a release that its credits do not need. It is kept.
 /// Covers are looked for by its barcode, its media and its pictures, which a
-/// [`PictureSource`](crate::PictureSource) may offer. Nothing reads the rest yet.
+/// [`PictureSource`](crate::PictureSource) may offer, and an album's page shows its labels,
+/// genres and styles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Details {
     /// The barcode, as the source writes it.

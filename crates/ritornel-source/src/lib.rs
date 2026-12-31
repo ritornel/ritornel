@@ -34,6 +34,7 @@
 mod albums;
 #[cfg(feature = "client")]
 pub mod client;
+mod commons;
 mod credits;
 mod discs;
 #[cfg(any(test, feature = "fake"))]
@@ -51,6 +52,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 pub use albums::{AlbumReleases, AlbumSource, FoundRelease, SearchPage};
+pub use commons::{author_name, clean_commons_credit, commons_credit};
 pub use credits::{
     Contributor, Credit, CreditDescription, CreditSource, Details, Edition, EditionSource,
     Evidence, ExternalId, Label, Picture, Pressing, Qualifier, ReleaseCredits, Role, Scope, Track,
@@ -61,7 +63,9 @@ pub use pictures::{
     Download, EmptyOffers, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureOffers,
     PictureSource,
 };
-pub use subjects::{SubjectKind, SubjectLinks, SubjectSource, is_placeholder, is_wikidata_id};
+pub use subjects::{
+    MemberLink, SubjectKind, SubjectLinks, SubjectSource, is_placeholder, is_wikidata_id,
+};
 
 /// A boxed `Send` future returned by async plugin trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

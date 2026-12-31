@@ -6,18 +6,20 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use ritornel_contract::{
-    AlbumCredits, AlbumGetParams, AlbumRef, CreditPage, CreditProvider, Event,
+    AlbumCredits, AlbumDetails, AlbumGetParams, AlbumRef, CreditPage, CreditProvider, Event,
     IdentificationOutcome, LibraryChange, LibraryEvent, RpcError, TrackId,
 };
-use ritornel_engine::artist_links::{may_have_portrait, verified_in};
+use ritornel_engine::artist_links::{lineup_of, may_have_portrait, verified_in};
 use ritornel_engine::artwork::PersonId;
 use ritornel_engine::credit_page::{
-    Counted, CreditEvidence, MatchEvidence, Page, PersonPortraits, Words, fill, links_in, people_on,
+    BandLineup, Counted, CreditEvidence, MatchEvidence, Page, PersonPortraits, Words, fill,
+    links_in,
 };
 use ritornel_engine::credit_sources::{Matched, external};
 use ritornel_engine::identification::Identifier;
 use ritornel_engine::{Error, LibraryStore};
 
+use super::artwork::clean_credit;
 use super::pages::not_found;
 use super::playback::refused;
 use super::{Core, Stores};
@@ -25,6 +27,10 @@ use crate::crediting::Glance;
 use crate::identifying::settle;
 use crate::providers::CREDIT_SOURCES;
 use crate::reconciler::Stage;
+
+/// The contract that has the album's own people apart, as `lead`. A client of an earlier one
+/// would not know that they are missing, so it is given them under the headings.
+pub(super) const LEAD_SINCE: u32 = 28;
 
 /// Read once. A test reads the files, so none that is shipped is refused.
 fn words() -> &'static Words {
@@ -51,6 +57,8 @@ struct Read {
     matched: MatchEvidence,
     counted: Counted,
     page: Page,
+    /// What else is known of the album, with the releases that say it.
+    details: Option<(AlbumDetails, BTreeSet<Identifier>)>,
     portraits: PersonPortraits,
 }
 
@@ -63,8 +71,10 @@ fn answer_of(evidence: CreditEvidence) -> (AlbumCredits, Vec<TrackId>) {
         identification: evidence.identification,
         providers: Vec::new(),
         track_ids: Vec::new(),
+        lead: Vec::new(),
         sections: Vec::new(),
         more_entries: 0,
+        details: None,
         portrait_sources: Vec::new(),
         library_revision: evidence.library_revision,
     };
@@ -76,6 +86,7 @@ impl Core {
         &self,
         library: &LibraryStore,
         album: AlbumRef,
+        with_lead: bool,
     ) -> Result<Option<(CreditEvidence, Option<Read>)>, Error> {
         let sources: Vec<&str> = CREDIT_SOURCES.iter().map(|known| known.key).collect();
         let lookups = self.providers().online.is_some();
@@ -97,14 +108,28 @@ impl Core {
                 .map(|(_, title)| title.as_deref().unwrap_or_default())
                 .collect();
             let artists: Vec<&str> = counted.artists().into_iter().collect();
-            let verified = verified_in(&at.artist_links(&artists)?);
-            let page = counted.page(&titles, &verified, words());
+            let stored = at.artist_links(&artists)?;
+            let merged = counted.merged(&titles, &verified_in(&stored));
+            let (signals, mut portraits) =
+                merged.signals(at, evidence.release, may_have_portrait)?;
+            for (_, of) in portraits.shown.values_mut() {
+                clean_credit(&of.source, &mut of.credit);
+            }
+            let lineup = match with_lead {
+                true => {
+                    let year = counted.first_year(evidence.first_year);
+                    lineup_of(&counted.album_artists(), year, &stored)
+                }
+                false => BandLineup::default(),
+            };
+            let page = merged.page(&titles, words(), &lineup, &signals);
+            let details = counted.details(&titles);
             // Every page counts until it is known which entries fit.
-            let portraits = at.portraits(&people_on(&page), may_have_portrait)?;
             let read = Read {
                 matched,
                 counted,
                 page,
+                details,
                 portraits,
             };
             Ok(Some((evidence, Some(read))))
@@ -119,7 +144,7 @@ impl Core {
         library: &LibraryStore,
         album: AlbumRef,
     ) -> Result<Vec<(PersonId, bool)>, Error> {
-        let Some((evidence, Some(mut read))) = self.read_credits(library, album)? else {
+        let Some((evidence, Some(mut read))) = self.read_credits(library, album, true)? else {
             return Ok(Vec::new());
         };
         let (mut answer, tracks) = answer_of(evidence);
@@ -144,9 +169,13 @@ impl Core {
         &self,
         stores: &Stores,
         params: &AlbumGetParams,
+        with_lead: bool,
     ) -> Result<AlbumCredits, RpcError> {
         let (evidence, read) = self.library(stores, |library| {
-            let read = || self.read_credits(library, params.album).map_err(refused);
+            let read = || {
+                let read = self.read_credits(library, params.album, with_lead);
+                read.map_err(refused)
+            };
             let mut found = read()?;
             // It may have been identified and not be stored yet, or be stored since.
             if let Some((evidence, _)) = &found
@@ -162,8 +191,11 @@ impl Core {
             return Ok(answer);
         };
         answer.providers = self.credit_providers(&read.matched.album, &read.counted);
+        let (details, told) = read.details.unzip();
+        answer.details = details;
         let filled = fill(&mut answer, tracks, read.page, &read.portraits).map_err(refused)?;
-        let from: BTreeSet<String> = filled.from.iter().filter_map(address).collect();
+        let from = filled.from.iter().chain(told.iter().flatten());
+        let from: BTreeSet<String> = from.filter_map(address).collect();
         for provider in &mut answer.providers {
             provider.pages.retain(|page| from.contains(&page.url));
         }

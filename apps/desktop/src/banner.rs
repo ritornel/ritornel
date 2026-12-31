@@ -47,6 +47,7 @@ pub(crate) struct Banner {
     pub playable: bool,
     /// On artist pages the way back leads to the collection.
     pub artist: Option<ritornel_contract::ArtistId>,
+    pub choose_pictures: bool,
     /// A wide photograph cut by the hub. The blur fills in until it arrives.
     pub header: Option<Arc<RenderImage>>,
     /// The picture blurred, or a record's soft colour blurred, and when it came.
@@ -233,10 +234,8 @@ impl Banner {
                     .child(div().absolute().size_full().bg(color))
                     .children(frost::piece(frost::Fill::Solid(color), 1.));
             }
-            let mut left = theme::scrim::banner_left();
+            let left = theme::scrim::banner_left();
             if let Some(header) = self.header {
-                // A bright sky can run all the way behind the counts.
-                left.1.a = 0.20;
                 let opacity = self.picture.0;
                 banner = banner
                     .child(
@@ -489,7 +488,31 @@ impl Banner {
                     .child(facts),
             );
         }
-        (banner.child(controls).into_any_element(), animating)
+        banner = banner.child(controls);
+        if self.choose_pictures
+            && layout.detail > 0.
+            && let Some(artist_id) = self.artist
+        {
+            use ritornel_contract::ArtworkSubject::{ArtistHeader, ArtistPortrait};
+            let group = "artist-pictures";
+            banner = banner.group(group).child(
+                div()
+                    .absolute()
+                    .right(px(right))
+                    .top(px(offset + theme::space::LG))
+                    .flex()
+                    .gap(px(theme::space::MD))
+                    .child(crate::artwork::chooser_button(
+                        ArtistHeader { artist_id },
+                        group,
+                    ))
+                    .child(crate::artwork::chooser_button(
+                        ArtistPortrait { artist_id },
+                        group,
+                    )),
+            );
+        }
+        (banner.into_any_element(), animating)
     }
 }
 
@@ -617,6 +640,7 @@ pub(crate) mod tests {
     pub(crate) struct Scrolled {
         top: f32,
         played: Vec<Doing>,
+        rail: f32,
         header: Option<Arc<RenderImage>>,
         disabled: bool,
     }
@@ -624,6 +648,7 @@ pub(crate) mod tests {
     impl gpui::Render for Scrolled {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let banner = Banner {
+                choose_pictures: self.header.is_some(),
                 title: "Invented Album".into(),
                 release: None,
                 year: None,
@@ -646,8 +671,42 @@ pub(crate) mod tests {
                 }),
             };
             let width = f32::from(window.viewport_size().width);
-            let (banner, _) = banner.render(self.top, width, 40., 40., &actions, window, cx);
+            let (banner, _) =
+                banner.render(self.top, width, 40., 40. + self.rail, &actions, window, cx);
             div().relative().size_full().child(banner)
+        }
+    }
+
+    #[test]
+    fn banner_ink_reads_even_over_white_artwork() {
+        use ritornel_ui::accent::contrast;
+        use theme::{on_media, scrim};
+        let over = |ground, color: Rgba| theme::mix(ground, color, color.a);
+        let brightest = over(
+            over(on_media::white(), scrim::dim()),
+            scrim::banner_left().1,
+        );
+        for color in [on_media::ink(), on_media::dim(), on_media::white()] {
+            assert!(contrast(brightest, over(brightest, color)) >= 4.5);
+        }
+        assert!(contrast(on_media::dark(), on_media::ink()) >= 4.5);
+    }
+
+    #[gpui::test]
+    fn picture_choices_clear_docked_up_next(cx: &mut gpui::TestAppContext) {
+        let rail = 340.;
+        let (_, cx) = cx.add_window_view(|_, _| Scrolled {
+            rail,
+            header: Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+                RgbaImage::new(300, 100),
+            )]))),
+            ..Default::default()
+        });
+        cx.simulate_resize(gpui::size(px(1400.), px(640.)));
+        assert!(cx.refresh().is_ok());
+        for id in ["Choose Header", "Choose Portrait"] {
+            let button = cx.debug_bounds(id).unwrap_or_else(|| unreachable!());
+            assert!(button.right() <= px(1400. - rail));
         }
     }
 
@@ -659,7 +718,7 @@ pub(crate) mod tests {
             )]))),
             ..Default::default()
         });
-        for width in [600., 1100., 2000., 2600.] {
+        for width in [600., 1100., 2000., 2600., 3400.] {
             cx.simulate_resize(gpui::size(px(width), px(640.)));
             for top in [0., 22.5, 101.25, SLIDE, SLIDE + 100., 0.] {
                 view.update(cx, |v, cx| {
@@ -669,6 +728,18 @@ pub(crate) mod tests {
                 assert!(cx.refresh().is_ok());
                 let banner = cx.debug_bounds("banner").unwrap_or_default();
                 assert_eq!(cx.debug_bounds("artist-header"), Some(banner));
+                let header = cx.debug_bounds("Choose Header");
+                let portrait = cx.debug_bounds("Choose Portrait");
+                if top == 0. {
+                    let header = header.unwrap_or_else(|| unreachable!());
+                    let portrait = portrait.unwrap_or_else(|| unreachable!());
+                    assert!(header.right() < portrait.left() && portrait.right() <= banner.right());
+                    assert!(
+                        header.left() > cx.debug_bounds("banner-up").unwrap_or_default().right()
+                    );
+                } else if top >= SLIDE {
+                    assert!(header.is_none() && portrait.is_none());
+                }
                 assert_eq!(banner.size.width, px(width));
                 let bottom = HEIGHT - top.min(SLIDE);
                 assert!((f32::from(banner.bottom()) - bottom).abs() <= 0.5);

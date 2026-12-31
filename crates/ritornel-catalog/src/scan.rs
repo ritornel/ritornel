@@ -1861,6 +1861,8 @@ mod tests {
             is_placeholder: |_| false,
             read: |_| vec![],
             read_discogs: |_| None,
+            people: |_| Vec::new(),
+            members: |_| Vec::new(),
         };
         let library = Catalog::new(store, |_, _| Ok(0), |_, _| Ok(false), artists);
         library

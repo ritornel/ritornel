@@ -16,6 +16,7 @@ use ritornel_engine::covers::{CachedColor, ColorOutcome};
 use tokio::sync::watch as tokio_watch;
 use tracing::debug;
 
+use super::artwork::clean_credit;
 use super::{Core, Stores};
 
 /// How many missing-colour pictures are fetched per background colour-fill
@@ -90,6 +91,10 @@ impl Core {
                 .artist_page(params.artist_id.into())
                 .map_err(failed)?
                 .ok_or_else(|| not_found("artist"))?;
+            let pictures = [&mut page.portrait_source, &mut page.header_source];
+            for of in pictures.into_iter().flatten() {
+                clean_credit(&of.source, &mut of.credit);
+            }
             page.dominant_color =
                 self.dominant_color(stores, library, page.artist.image_id.map(Into::into));
             Ok(page)
@@ -131,6 +136,9 @@ impl Core {
                 .album_page(params.album)
                 .map_err(failed)?
                 .ok_or_else(|| not_found("album"))?;
+            if let Some(of) = &mut page.cover_source {
+                clean_credit(&of.source, &mut of.credit);
+            }
             page.dominant_color =
                 self.dominant_color(stores, library, page.tile.image_id.map(Into::into));
             Ok(page)

@@ -146,9 +146,20 @@
         "AlbumCredits": {
           "description": "The result of `albums.credits`.",
           "properties": {
+            "details": {
+              "$ref": "#/$defs/fromServer/$defs/AlbumDetails",
+              "description": "What else is known of the album. Omitted when nothing is. Since contract 28."
+            },
             "identification": {
               "$ref": "#/$defs/fromServer/$defs/Identification",
               "description": "Which album it is, as the row that a page of `identification.list` gives for it. It has credits while a match is in force, which is the outcomes `attached` and `chosen`."
+            },
+            "lead": {
+              "description": "Whoever the album is by: its solo artist, and those who were in its band when it came out. Each has one entry, with all that they did as performers, writers and in production and sound, and none under those headings. Omitted when nobody is known to be one, and for a client of an earlier contract, which has them under the headings. Since contract 28.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/CreditEntry"
+              },
+              "type": "array"
             },
             "libraryRevision": {
               "description": "The library revision this was read at.",
@@ -157,13 +168,13 @@
               "type": "integer"
             },
             "moreEntries": {
-              "description": "How many more entries there are under these headings and the ones after them, where the answer would have become too large.",
+              "description": "How many more entries there are, in `lead`, under these headings and under the ones after them, where the answer would have become too large.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
             },
             "portraitSources": {
-              "description": "The credits that the portraits in the sections require, each once, in the order that the sections have them. A client prints them in one line. Omitted when none of their sources asks for one. Since contract 23.",
+              "description": "The credits that the portraits of this answer require, each once, in the order that its entries have them. Since contract 28 each entry has its own as well. Omitted when none of their sources asks for one. Since contract 23.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/ArtworkSource"
               },
@@ -190,7 +201,7 @@
               "type": "array"
             },
             "trackIds": {
-              "description": "The album's tracks, in the order of `albums.get`. None without sections.",
+              "description": "The album's tracks, in the order of `albums.get`. None without entries.",
               "items": {
                 "pattern": "^track_[0-9a-f]{32}$",
                 "type": "string",
@@ -210,6 +221,38 @@
           ],
           "type": "object"
         },
+        "AlbumDetails": {
+          "description": "What a service says of an album besides who made it, in its own words. Each list has each thing once, and fifty at most.",
+          "properties": {
+            "genres": {
+              "description": "Its genres.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "labels": {
+              "description": "The labels that it came out on.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/AlbumLabel"
+              },
+              "type": "array"
+            },
+            "styles": {
+              "description": "Its styles, which say more than a genre.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "labels",
+            "genres",
+            "styles"
+          ],
+          "type": "object"
+        },
         "AlbumDisc": {
           "description": "One disc of a joined multi-disc release.",
           "properties": {
@@ -225,6 +268,23 @@
           },
           "required": [
             "disc"
+          ],
+          "type": "object"
+        },
+        "AlbumLabel": {
+          "description": "A label that an album came out on.",
+          "properties": {
+            "catalogueNumber": {
+              "description": "The number that it gave the album. Omitted where none is known.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Its name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
           ],
           "type": "object"
         },
@@ -2670,6 +2730,10 @@
         "CreditEntry": {
           "description": "Somebody under a heading.",
           "properties": {
+            "bandMember": {
+              "description": "Whether they were in a band that the album is by when it came out, or may have been, as nobody says when they were in it. Left out for anybody else. Since contract 28.",
+              "type": "boolean"
+            },
             "imageId": {
               "description": "Their portrait, a square. Omitted when none is known yet, or they get none. Since contract 23.",
               "pattern": "^image_[0-9a-f]{32}$",
@@ -2686,12 +2750,20 @@
               "description": "Their name. More than 200 characters are cut, and end in an ellipsis.",
               "type": "string"
             },
+            "portraitSource": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkSource",
+              "description": "The credit that this portrait requires. Omitted without one, and where its source asks for none. Since contract 28."
+            },
             "roles": {
               "description": "What they did, fifty at most.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/CreditRole"
               },
               "type": "array"
+            },
+            "sameName": {
+              "description": "Whether somebody else whom the album credits has the same name. Left out when nobody does. Since contract 28.",
+              "type": "boolean"
             },
             "tracks": {
               "description": "The tracks that they are credited on: every one for the whole album, and none when it is not known which. There may be more than their roles have.",
@@ -2741,6 +2813,11 @@
                 {
                   "const": "business",
                   "description": "Whoever did the business around it.",
+                  "type": "string"
+                },
+                {
+                  "const": "pressing",
+                  "description": "Whoever worked on this pressing alone, such as its liner notes. Since contract 28.",
                   "type": "string"
                 }
               ]
@@ -27853,7 +27930,7 @@
       "since": 25
     }
   },
-  "contractVersion": 27,
+  "contractVersion": 28,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"

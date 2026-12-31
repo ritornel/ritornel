@@ -55,8 +55,8 @@ mod media;
 pub mod methods;
 pub mod transcode;
 pub use album_credits::{
-    AlbumCredits, CreditEntry, CreditHeading, CreditPage, CreditProvider, CreditRole,
-    CreditSection, CreditState, MAX_CREDITS_BYTES, MAX_ENTRY_ROLES, TrackSpan,
+    AlbumCredits, AlbumDetails, AlbumLabel, CreditEntry, CreditHeading, CreditPage, CreditProvider,
+    CreditRole, CreditSection, CreditState, MAX_CREDITS_BYTES, MAX_ENTRY_ROLES, TrackSpan,
 };
 pub use artwork::{
     ArtworkChoice, ArtworkChooseParams, ArtworkChosen, ArtworkInForce, ArtworkKeyProgress,
@@ -248,7 +248,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 27;
+pub const CONTRACT_VERSION: u32 = 28;
 
 /// The oldest contract version this build accepts from a peer.
 ///

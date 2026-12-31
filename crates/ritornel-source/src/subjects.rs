@@ -38,6 +38,23 @@ pub struct SubjectLinks {
     pub wikidata: Option<String>,
     /// Their number at Discogs.
     pub discogs: Option<String>,
+    /// Who is or was in them, where they are a group.
+    pub members: Vec<MemberLink>,
+}
+
+/// One time that somebody was in a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberLink {
+    /// Their MusicBrainz ID, in lower case.
+    pub mbid: String,
+    /// The year that they joined, where it is known.
+    pub begin_year: Option<i32>,
+    /// The year that they left, where it is known.
+    pub end_year: Option<i32>,
+    /// Whether they are known to have left.
+    pub ended: bool,
+    /// Whether they were only a guest or a substitute, or with it on tour.
+    pub guest_or_touring: bool,
 }
 
 /// A service that says what an artist is, by the ID that it has for them.

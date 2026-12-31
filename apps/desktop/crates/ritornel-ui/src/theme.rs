@@ -772,9 +772,9 @@ pub mod scrim {
     pub fn cover_overlay() -> Rgba {
         rgba(0x00000073)
     }
-    /// Left-to-right banner gradient stops darkening behind banner text.
+    /// Keep even the far end dark enough for counts over a white photograph.
     pub fn banner_left() -> (Rgba, Rgba) {
-        (rgba(0x0c0c_0e9e), rgba(0x0c0c_0e0a))
+        (rgba(0x0c0c_0e9e), rgba(0x0c0c_0e6c))
     }
     /// Bottom-to-top banner gradient stops darkening behind banner text.
     pub fn banner_bottom() -> (Rgba, Rgba) {

@@ -7,9 +7,9 @@ use std::io::Write;
 
 use ritornel_client::contract::methods::AlbumsCredits;
 use ritornel_client::contract::{
-    AlbumCredits, AlbumGetParams, AlbumRef, ArtworkSource, CreditEntry, CreditHeading,
-    CreditProvider, CreditSection, CreditState, IdentificationOutcome, ReleaseGroupId, ReleaseId,
-    TrackSpan,
+    AlbumCredits, AlbumDetails, AlbumGetParams, AlbumLabel, AlbumRef, ArtworkSource, CreditEntry,
+    CreditHeading, CreditProvider, CreditSection, CreditState, IdentificationOutcome,
+    ReleaseGroupId, ReleaseId, TrackSpan,
 };
 use ritornel_client::local;
 
@@ -72,9 +72,16 @@ fn render(credits: &AlbumCredits, server: &ServerArgs) -> String {
         }
     }
     let tracks = credits.track_ids.len();
+    if !credits.lead.is_empty() {
+        text.push('\n');
+    }
+    for entry in &credits.lead {
+        text.push_str(&person(entry, tracks));
+    }
     for section in &credits.sections {
         text.push_str(&under(section, tracks));
     }
+    let is_empty = credits.lead.is_empty() && credits.sections.is_empty();
     let is_fetched = |of: &CreditProvider| of.state == CreditState::Fetched;
     if credits.more_entries > 0 {
         let _ = writeln!(
@@ -82,8 +89,11 @@ fn render(credits: &AlbumCredits, server: &ServerArgs) -> String {
             "\nAnd {} more that did not fit.",
             credits.more_entries
         );
-    } else if credits.sections.is_empty() && credits.providers.iter().any(is_fetched) {
+    } else if is_empty && credits.providers.iter().any(is_fetched) {
         text.push_str("\nWhat was fetched names nobody who made it.\n");
+    }
+    if let Some(details) = &credits.details {
+        text.push_str(&about(details));
     }
     if !credits.providers.is_empty() {
         text.push('\n');
@@ -100,6 +110,25 @@ fn render(credits: &AlbumCredits, server: &ServerArgs) -> String {
         }
     }
     text.push_str(&portraits(&credits.portrait_sources));
+    text
+}
+
+/// A line for each thing that is known of the album itself.
+fn about(details: &AlbumDetails) -> String {
+    let label = |of: &AlbumLabel| match &of.catalogue_number {
+        Some(number) => format!("{} ({number})", of.name),
+        None => of.name.clone(),
+    };
+    let mut text = "\n".to_owned();
+    for (what, said) in [
+        ("Label", details.labels.iter().map(label).collect()),
+        ("Genre", details.genres.clone()),
+        ("Style", details.styles.clone()),
+    ] {
+        if !said.is_empty() {
+            let _ = writeln!(text, "{what}: {}", safe_text(&said.join(", ")));
+        }
+    }
     text
 }
 
@@ -129,6 +158,7 @@ fn under(section: &CreditSection, tracks: usize) -> String {
         CreditHeading::Assistants => "Assistants",
         CreditHeading::Artwork => "Artwork",
         CreditHeading::Business => "Business",
+        CreditHeading::Pressing => "This pressing",
         CreditHeading::Unrecognized(word) => &safe_text(word),
     };
     let mut text = format!("\n{heading}\n");
@@ -250,6 +280,30 @@ mod tests {
             ..ServerArgs::default()
         };
         render(&serde_json::from_value(answer.clone()).unwrap(), &server)
+    }
+
+    #[test]
+    fn lead_and_details_are_around_the_headings() {
+        let mut answer = answer();
+        answer["lead"] = json!([entry(
+            "Una Vale",
+            &[span(0, 3)],
+            &[("Voice", &[span(0, 3)])]
+        )]);
+        answer["details"] = json!({
+            "labels": [{"name": "Fern Depot", "catalogueNumber": "FD 12"}, {"name": "Low Tide"}],
+            "genres": ["Rock"], "styles": [],
+        });
+        answer["sections"][0]["heading"] = json!("pressing");
+        let shown = shown(&answer);
+        let lead = shown.find("\n  Una Vale: Voice - all tracks\n");
+        assert!(lead < shown.find("\nThis pressing\n  Ada Quill"), "{shown}");
+        let details = "\nLabel: Fern Depot (FD 12), Low Tide\nGenre: Rock\n\nMusicBrainz: ";
+        assert!(shown.contains(details), "{shown}");
+        answer["sections"] = json!([]);
+        answer["moreEntries"] = json!(0);
+        let shown = self::shown(&answer);
+        assert!(!shown.contains("names nobody"), "{shown}");
     }
 
     #[test]

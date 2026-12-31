@@ -173,7 +173,7 @@ impl Album {
             return;
         };
         let release = row.release_id;
-        if self.identify.is_some() || self.deciding() {
+        if self.identify.is_some() || self.deciding() || !self.current_credits() {
             return;
         }
         let group = row.matched.as_ref().and_then(|of| of.album.clone());

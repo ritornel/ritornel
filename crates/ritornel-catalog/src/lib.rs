@@ -18,6 +18,7 @@ pub mod artist_ids;
 pub mod artist_pictures;
 pub mod artwork_decisions;
 pub mod artwork_store;
+mod connections;
 pub mod coverage;
 pub mod covers;
 pub mod credit_store;
@@ -62,6 +63,7 @@ pub struct Catalog {
     match_imports: fn(&ritornel_store::LibraryStore, Option<JobCancel>) -> Result<usize, Error>,
     find_names_again: fn(&rusqlite::Connection, i64) -> Result<bool, Error>,
     artwork: ArtworkRules,
+    connections: connections::Connections,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +99,7 @@ impl Catalog {
                 suggested: SuggestedCovers::default(),
                 artists,
             },
+            connections: connections::Connections::default(),
         }
     }
 

@@ -501,7 +501,7 @@ mod pictures {
             provider: Some("musicbrainz".to_owned()),
             asked_at_ms: days.map(|days| NOW - days * DAY),
             is_whole,
-            is_nobody: false,
+            ..LinkFacts::default()
         };
         let fanart = |answer| vec![key("fanarttv", KeyKind::Artist, answer)];
         let learn = ["musicbrainz links"];
@@ -527,6 +527,26 @@ mod pictures {
             ..links(Some(1), true)
         };
         assert_eq!(needed(portrait(nobody, fanart(Answer::Unasked))), [""; 0]);
+    }
+
+    #[test]
+    fn members_are_learnt_once_a_group_has_its_picture() {
+        let group = || LinkFacts {
+            provider: Some("musicbrainz".to_owned()),
+            asked_at_ms: Some(NOW),
+            is_whole: true,
+            is_nobody: false,
+            lacks_members: true,
+        };
+        let fanart = |answer| vec![key("fanarttv", KeyKind::Artist, answer)];
+        assert_eq!(
+            needed(portrait(group(), fanart(Answer::Unasked))),
+            ["fanarttv offers/artist_portrait/artist"]
+        );
+        for had in [one(Picture::Stored), Answer::NotThere { at_ms: NOW }] {
+            let facts = portrait(group(), fanart(had));
+            assert_eq!(needed(facts), ["musicbrainz links"]);
+        }
     }
 
     /// What it had before shows, and the next in the order of the policy is asked.

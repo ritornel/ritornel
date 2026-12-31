@@ -203,6 +203,8 @@ struct MutableState {
     stats: PeerStats,
     /// The size of each picture that was asked for, in order.
     asked_sizes: Vec<u32>,
+    /// The contract version of each `server.hello` that was accepted, in order.
+    hello_versions: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -278,6 +280,7 @@ impl SyntheticPeer {
                     ..PeerStats::default()
                 },
                 asked_sizes: Vec::new(),
+                hello_versions: Vec::new(),
             }),
             events,
         });
@@ -395,6 +398,11 @@ impl SyntheticPeer {
     /// The size of each picture that this peer was asked for, in order.
     pub async fn asked_sizes(&self) -> Vec<u32> {
         self.core.state.lock().await.asked_sizes.clone()
+    }
+
+    /// The contract version of each `server.hello` that was accepted, in order.
+    pub async fn hello_versions(&self) -> Vec<u32> {
+        self.core.state.lock().await.hello_versions.clone()
     }
 
     /// Replaces this peer's advertised capability flags, advances its server
@@ -881,7 +889,8 @@ async fn dispatch_rpc(
                     "minContractVersion must be between 1 and contractVersion",
                 ));
             }
-            let state = core.state.lock().await;
+            let mut state = core.state.lock().await;
+            state.hello_versions.push(parsed.contract_version);
             *greeted = true;
             Ok(core.descriptor_value(&state, is_link))
         }

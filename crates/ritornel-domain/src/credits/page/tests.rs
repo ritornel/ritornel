@@ -83,7 +83,15 @@ fn editions(credits: &[&[Said]]) -> Vec<Release> {
 fn page_of(editions: &[Release], recordings: Option<&Release>) -> Page {
     let words = Words::read(&FILES).unwrap();
     let credits = merge(&TITLES, editions, recordings, &[]);
-    arrange(&credits, &TITLES, editions, recordings, &words)
+    arrange(
+        &credits,
+        &TITLES,
+        editions,
+        recordings,
+        &words,
+        &BandLineup::default(),
+        &BTreeMap::new(),
+    )
 }
 
 /// The page of an album with one edition.
@@ -144,7 +152,6 @@ fn worded(scheme: &str, class: &str, text: &str) -> (String, Rank) {
 #[test]
 fn each_class_has_its_heading() {
     let page = page(&[
-        // Work on one pressing is under none for now.
         ("pressing", "Una#10", "Lacquer Cut By", WHOLE),
         ("pressing", "Una#10", "Liner Notes", WHOLE),
         ("business", "Tove#9", "A&R", WHOLE),
@@ -170,8 +177,10 @@ fn each_class_has_its_heading() {
         (Heading::Assistants, vec!["Runa"]),
         (Heading::Artwork, vec!["Sten"]),
         (Heading::Business, vec!["Tove"]),
+        (Heading::Pressing, vec!["Una"]),
     ];
     assert_eq!(names(&page), expected);
+    assert_eq!(page.later.last().unwrap().heading, Heading::Pressing);
 }
 
 #[test]
@@ -224,8 +233,8 @@ fn name_is_shared_only_with_people_who_are_shown() {
         page.first[0].entries[0].same_name
     };
     assert!(!shares(("other", "Thanks To")));
-    assert!(!shares(("pressing", "Lacquer Cut By")));
     assert!(!shares(("weather", "Barometer")));
+    assert!(shares(("pressing", "Lacquer Cut By")));
     assert!(shares(("artwork", "Design")));
 }
 
@@ -523,6 +532,7 @@ fn headings_of_less_interest_come_later() {
 fn album_without_credits_has_an_empty_page() {
     let empty = Page {
         tracks: 4,
+        lead: Vec::new(),
         first: Vec::new(),
         later: Vec::new(),
     };
@@ -983,7 +993,15 @@ fn performers(printed: &[Said], recorded: &[Said], is_group: bool) -> Vec<String
     let tape = release(TAPE, "9", &TITLES, recorded);
     let credits = merge(&TITLES, &editions, Some(&tape), &[known]);
     let words = Words::read(&FILES).unwrap();
-    let page = arrange(&credits, &TITLES, &editions, Some(&tape), &words);
+    let page = arrange(
+        &credits,
+        &TITLES,
+        &editions,
+        Some(&tape),
+        &words,
+        &BandLineup::default(),
+        &BTreeMap::new(),
+    );
     let performers = page
         .first
         .iter()
@@ -1283,7 +1301,15 @@ fn edition_and_person_order_do_not_change_the_page() {
                 of.credits.rotate_left(by);
             }
         }
-        let page = arrange(&credits, &TITLES, &editions, Some(&recorded), &words);
+        let page = arrange(
+            &credits,
+            &TITLES,
+            &editions,
+            Some(&recorded),
+            &words,
+            &BandLineup::default(),
+            &BTreeMap::new(),
+        );
         assert_eq!(page, expected, "{turn}");
     }
 }
@@ -1422,7 +1448,15 @@ fn album_without_tracks_has_an_empty_page() {
         )];
         let words = Words::read(&FILES).unwrap();
         let credits = merge(&[], &printed, None, &[]);
-        let page = arrange(&credits, &[], &printed, None, &words);
+        let page = arrange(
+            &credits,
+            &[],
+            &printed,
+            None,
+            &words,
+            &BandLineup::default(),
+            &BTreeMap::new(),
+        );
         assert_eq!((page.tracks, page.first, page.later), (0, vec![], vec![]));
     }
 }
@@ -1432,7 +1466,15 @@ fn whole_album_of_one_track_is_that_track() {
     let printed = [release(PRINT, "1", &TITLES[..1], &plays(&["Cello"]))];
     let words = Words::read(&FILES).unwrap();
     let credits = merge(&TITLES[..1], &printed, None, &[]);
-    let page = arrange(&credits, &TITLES[..1], &printed, None, &words);
+    let page = arrange(
+        &credits,
+        &TITLES[..1],
+        &printed,
+        None,
+        &words,
+        &BandLineup::default(),
+        &BTreeMap::new(),
+    );
     assert_eq!(only(&page).tracks, at(&[0]));
     assert_eq!(only(&page).roles[0].tracks, at(&[0]));
 }
@@ -1614,4 +1656,257 @@ fn company_of_which_editions_disagree_gets_no_portrait() {
     let printed = printed.map(|role| [("recording", "Fern Rooms#1", role, WHOLE)]);
     let found = may_have_portraits(&[&printed[0], &printed[1], &printed[2]]);
     assert_eq!(found, [("Fern Rooms".to_owned(), false)]);
+}
+
+fn artist(number: &str) -> Identifier {
+    Identifier {
+        scheme: "tin:artist".to_owned(),
+        value: number.to_owned(),
+    }
+}
+
+/// A member from one year to another, who has left where the second is known.
+fn member(number: &str, begin_year: Option<i32>, end_year: Option<i32>) -> BandMember {
+    BandMember {
+        id: artist(number),
+        begin_year,
+        end_year,
+        ended: end_year.is_some(),
+        guest_or_touring: false,
+    }
+}
+
+/// The page of an album of 1987 with one edition, by the band of these members.
+fn page_by(credits: &[Said], members: Vec<BandMember>) -> Page {
+    let lineup = BandLineup {
+        members,
+        release_year: Some(1987),
+        ..BandLineup::default()
+    };
+    page_with(credits, &lineup, &BTreeMap::new())
+}
+
+fn page_with(
+    credits: &[Said],
+    lineup: &BandLineup,
+    signals: &BTreeMap<Vec<Key>, PersonSignals>,
+) -> Page {
+    let words = Words::read(&FILES).unwrap();
+    let editions = editions(&[credits]);
+    let credits = merge(&TITLES, &editions, None, &[]);
+    arrange(&credits, &TITLES, &editions, None, &words, lineup, signals)
+}
+
+fn led_by(page: &Page) -> Vec<&str> {
+    page.lead.iter().map(|of| of.name.as_str()).collect()
+}
+
+#[test]
+fn lead_has_one_entry_for_all_first_headings() {
+    let page = page_by(
+        &[
+            ("player", "Ida#1", "Cello", on(&[0, 1])),
+            ("writer", "Ida#1", "Written-By", on(&[1, 2])),
+            ("producer", "Ida#1", "Producer", on(&[3])),
+            ("mixing", "Ida#1", "Programmed By", on(&[0])),
+            ("player", "Ida#1", "Programmed By", on(&[2])),
+            ("artwork", "Ida#1", "Design", WHOLE),
+            ("player", "Bo#2", "Gong", WHOLE),
+        ],
+        vec![member("1", Some(1980), None)],
+    );
+    assert_eq!(led_by(&page), ["Ida"]);
+    let ida = &page.lead[0];
+    assert_eq!(texts(ida), ["Cello", "Programming", "Writer", "Producer"]);
+    // A role under two headings is on the tracks of both.
+    assert_eq!(ida.roles[1].tracks, at(&[0, 2]));
+    assert_eq!(ida.tracks, at(&[0, 1, 2, 3]));
+    assert!(ida.band_member);
+    let expected = [
+        (Heading::Performers, vec!["Bo"]),
+        (Heading::Artwork, vec!["Ida"]),
+    ];
+    assert_eq!(names(&page), expected);
+    assert!(page.later[0].entries[0].band_member);
+    assert!(!page.first[0].entries[0].band_member);
+}
+
+#[test]
+fn dates_decide_whether_a_member_leads() {
+    let guest = |of: BandMember| BandMember {
+        guest_or_touring: true,
+        ..of
+    };
+    let gone = |of: BandMember| BandMember { ended: true, ..of };
+    // Whether they lead, and whether they are marked as a member.
+    for (of, leads, is_member) in [
+        (member("1", Some(1980), None), true, true),
+        (member("1", Some(1987), Some(1987)), true, true),
+        (member("1", None, Some(1990)), true, true),
+        (member("1", Some(1988), None), false, false),
+        (member("1", Some(1980), Some(1986)), false, false),
+        (member("1", None, None), false, true),
+        (gone(member("1", None, None)), false, true),
+        // They left at a time that nobody gives.
+        (gone(member("1", Some(1980), None)), false, false),
+        (guest(member("1", Some(1980), None)), false, false),
+        (guest(member("1", None, None)), false, false),
+        (member("2", Some(1980), None), false, false),
+    ] {
+        let page = page_by(&[("player", "Ida#1", "Cello", WHOLE)], vec![of.clone()]);
+        assert_eq!(!page.lead.is_empty(), leads, "{of:?}");
+        assert_eq!(page.first.is_empty(), leads, "{of:?}");
+        let entry = page.lead.first().or_else(|| page.first[0].entries.first());
+        assert_eq!(entry.unwrap().band_member, is_member, "{of:?}");
+    }
+    // Any of their times is enough.
+    let times = vec![
+        member("1", Some(1970), Some(1975)),
+        member("1", Some(1985), None),
+    ];
+    let page = page_by(&[("player", "Ida#1", "Cello", WHOLE)], times);
+    assert_eq!(led_by(&page), ["Ida"]);
+}
+
+#[test]
+fn member_without_a_known_release_year_does_not_lead() {
+    let left = member("3", Some(1980), Some(1985));
+    let lineup = BandLineup {
+        members: vec![member("1", Some(1980), None), member("2", None, None), left],
+        ..BandLineup::default()
+    };
+    let credits = ["Ida#1", "Una#2", "Wim#3"].map(|who| ("player", who, "Cello", WHOLE));
+    let page = page_with(&credits, &lineup, &BTreeMap::new());
+    assert_eq!(page.lead, []);
+    // Whoever may have been in it is marked, with dates or without.
+    let marks = page.first[0].entries.iter();
+    let marks: Vec<_> = marks.map(|of| (&*of.name, of.band_member)).collect();
+    assert_eq!(marks, [("Ida", true), ("Una", true), ("Wim", false)]);
+}
+
+#[test]
+fn member_with_secondary_credits_alone_does_not_lead() {
+    let page = page_by(
+        &[
+            ("artwork", "Ida#1", "Design", WHOLE),
+            ("recording", "Ida#1", "Engineer [Assistant]", WHOLE),
+        ],
+        vec![member("1", Some(1980), None)],
+    );
+    assert_eq!((page.lead.len(), page.later.len()), (0, 2));
+}
+
+#[test]
+fn solo_artist_leads_and_is_no_member() {
+    let lineup = BandLineup {
+        solo_artists: [artist("1"), artist("3")].into(),
+        ..BandLineup::default()
+    };
+    let credits = [
+        ("writer", "Ida#1", "Written-By", on(&[0])),
+        ("player", "Bo#2", "Gong", WHOLE),
+        ("player", "[unknown]#3", "Lute", WHOLE),
+    ];
+    let page = page_with(&credits, &lineup, &BTreeMap::new());
+    assert_eq!(
+        (led_by(&page), page.lead[0].band_member),
+        (vec!["Ida"], false)
+    );
+}
+
+#[test]
+fn band_never_leads_its_own_album() {
+    let mut editions = editions(&[&[
+        ("player", "Moss Arcade#5", "Choir", WHOLE),
+        ("player", "Ida#1", "Cello", WHOLE),
+    ]]);
+    let act = editions[0].credits[0].person.clone();
+    editions[0].acts.push(act);
+    let known = Verified {
+        id: artist("5"),
+        links: Vec::new(),
+        is_group: true,
+    };
+    let lineup = BandLineup {
+        solo_artists: [artist("5")].into(),
+        members: ["1", "5"].map(|of| member(of, Some(1980), None)).into(),
+        release_year: Some(1987),
+    };
+    let credits = merge(&TITLES, &editions, None, &[known]);
+    let words = Words::read(&FILES).unwrap();
+    let signals = BTreeMap::new();
+    let page = arrange(
+        &credits, &TITLES, &editions, None, &words, &lineup, &signals,
+    );
+    assert_eq!(led_by(&page), ["Ida"]);
+    let band = &page.first[0].entries[0];
+    assert_eq!(
+        (band.name.as_str(), band.band_member),
+        ("Moss Arcade", false)
+    );
+}
+
+#[test]
+fn lead_goes_by_tracks_then_name() {
+    let credits = [
+        ("player", "Una#1", "Cello", on(&[0, 1])),
+        ("player", "Åse#2", "Lute", on(&[2, 3])),
+        ("player", "Wim#3", "Gong", on(&[0])),
+        ("writer", "Wim#3", "Written-By", on(&[1, 2])),
+    ];
+    let members = ["1", "2", "3"].map(|of| member(of, Some(1980), None));
+    assert_eq!(
+        led_by(&page_by(&credits, members.into())),
+        ["Wim", "Åse", "Una"]
+    );
+}
+
+#[test]
+fn performers_go_by_what_they_did_before_tracks() {
+    let page = page(&[
+        ("player", "A#1", "Performer", WHOLE),
+        ("player", "B#2", "Arranged By", WHOLE),
+        ("player", "C#3", "Conductor", WHOLE),
+        ("player", "D#4", "Programmed By", WHOLE),
+        ("player", "E#5", "Orchestrated By", on(&[0, 1, 2])),
+        ("player", "F#6", "Cello", on(&[0])),
+        ("player", "G#7", "Arranged By", WHOLE),
+        ("player", "G#7", "Lute", on(&[1])),
+        ("player", "H#8", "Musician", WHOLE),
+    ]);
+    let expected = vec!["G", "F", "B", "C", "D", "E", "A", "H"];
+    assert_eq!(names(&page), [(Heading::Performers, expected)]);
+}
+
+#[test]
+fn ties_go_by_the_library_then_a_portrait_then_the_name() {
+    let known = |number: &str, artist_albums, credited_albums, has_portrait| {
+        let signals = PersonSignals {
+            artist_albums,
+            credited_albums,
+            has_portrait,
+        };
+        (vec![Key::Id(artist(number))], signals)
+    };
+    let signals = BTreeMap::from([
+        known("2", 0, 0, true),
+        known("3", 0, 4, false),
+        known("4", 1, 0, false),
+        known("5", 9, 9, true),
+    ]);
+    let people = ["A#1", "B#2", "C#3", "D#4"];
+    let expected = ["D", "C", "B", "A"];
+    for (class, role, heading) in [
+        ("player", "Cello", Heading::Performers),
+        ("writer", "Written-By", Heading::Writing),
+        ("producer", "Producer", Heading::ProductionAndSound),
+        ("artwork", "Design", Heading::Artwork),
+    ] {
+        let mut credits: Vec<Said> = people.map(|who| (class, who, role, WHOLE)).into();
+        // More tracks go before all of that.
+        credits.push((class, "E#5", role, on(&[0])));
+        let page = page_with(&credits, &BandLineup::default(), &signals);
+        let expected = expected.iter().copied().chain(["E"]).collect();
+        assert_eq!(names(&page), [(heading, expected)]);
+    }
 }

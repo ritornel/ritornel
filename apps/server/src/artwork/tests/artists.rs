@@ -57,6 +57,10 @@ fn square(side: u32, colour: [u8; 3]) -> Vec<u8> {
     png_of(RgbImage::from_pixel(side, side, Rgb(colour)))
 }
 
+const OLD_CREDIT: &str =
+    "User:Wren (talk) at https://wren.example/a_(b) — CC BY 4.0 (Wikimedia Commons)";
+const CLEANED: &str = "Wren — CC BY 4.0 (Wikimedia Commons)";
+
 /// An album whose files name this artist, with this ID if there is one.
 fn write_by(music: &Path, album: &str, artist: &str, mbid: Option<&str>) {
     let folder = music.join(album);
@@ -206,6 +210,31 @@ impl Rig {
                 .get_pixel(portrait.width() / 2, portrait.height() / 2)
                 .0,
         )
+    }
+
+    /// Has every picture be from Wikimedia Commons, credited as it was stored once.
+    fn has_old_commons_credits(&self) {
+        let request = ritornel_engine::WriteRequest {
+            method: "test.old_credits",
+            command: None,
+            client: None,
+        };
+        let request = request.scoped(
+            ritornel_engine::WriteScope::NonCatalog,
+            ritornel_engine::InvalidationSet::NONE,
+        );
+        let write = |library: &LibraryStore| {
+            library.write(request, |write| {
+                for table in ["artwork_offer", "artwork_display"] {
+                    let sql =
+                        format!("UPDATE {table} SET credit_line = ?1 WHERE source = 'wikimedia'");
+                    assert!(write.connection().execute(&sql, [OLD_CREDIT])? > 0);
+                }
+                Ok(String::new())
+            })
+        };
+        let written = self.core.with_library(|_, library| write(library));
+        written.unwrap().unwrap();
     }
 
     fn artist_offers(&self, kind: &str) -> Value {
@@ -809,6 +838,23 @@ mod order {
     }
 
     #[tokio::test]
+    async fn stored_commons_credit_is_cleaned() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Group"), Some("Q42"), None);
+        fakes.has_commons((1300, 900), &drawn(1300, 900, &[]));
+        let mut rig = started(fakes).await;
+        rig.has_old_commons_credits();
+        let id = rig.artist().artist.artist_id;
+        let page = rig.call("artists.get", json!({ "artistId": id }));
+        let offers = rig.artist_offers("artist_portrait");
+        let offered = &offers["tiles"][0]["sources"][0];
+        for source in [&page["portraitSource"], &page["headerSource"], offered] {
+            assert_eq!(source["credit"], CLEANED);
+        }
+        rig.stop().await;
+    }
+
+    #[tokio::test]
     async fn discogs_comes_last_and_has_portraits_alone() {
         let fakes = Fakes::start();
         fakes.is_a(json!("Group"), None, Some(72));
@@ -959,6 +1005,37 @@ mod asking {
         assert_eq!(rig.fakes.asked_about_artists()[0], 2);
         assert!(is_near(rig.middle().await, GREEN));
         rig.stop().await;
+    }
+
+    /// What a version before stored of a group has no members. It stands until MusicBrainz
+    /// has said more, and nobody else is asked about again.
+    #[tokio::test]
+    async fn only_groups_are_asked_for_their_members() {
+        for (kind, asked) in [("Group", 2), ("Person", 1)] {
+            let fakes = Fakes::start();
+            fakes.is_a(json!(kind), None, None);
+            fakes.has_fanart(&[face()], &[square(900, RED)]);
+            let mut rig = started(fakes).await;
+            let before = rig.portrait(64).await;
+            assert!(before.is_some(), "{kind}");
+            rig.stop().await;
+            let db = rig.scratch.path().join("data/library.db");
+            let db = rusqlite::Connection::open(db).unwrap();
+            let older = format!(r#"{{"format":1,"kind":"{}"}}"#, kind.to_lowercase());
+            ritornel_store::cold::register(&db).unwrap();
+            let sql = "UPDATE credit_document SET document_zstd = zstd_compress(?1),
+                         reader_version = 1, asked_version = 1
+                       WHERE scheme = 'musicbrainz:artist'";
+            assert_eq!(db.execute(sql, [older]).unwrap(), 1);
+            drop(db);
+            rig.reopen(ON, "").await;
+            assert_eq!(rig.portrait(64).await, before, "{kind}");
+            rig.start();
+            rig.settled().await;
+            assert_eq!(rig.fakes.asked_about_artists()[0], asked, "{kind}");
+            assert_eq!(rig.portrait(64).await, before, "{kind}");
+            rig.stop().await;
+        }
     }
 
     /// What the others have is known, and may be another once it is.

@@ -10,7 +10,9 @@ mod titles;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use self::page::{Entry, EntryRole, Heading, Page, Section, Words, arrange};
+pub use self::page::{
+    BandLineup, BandMember, Entry, EntryRole, Heading, Page, PersonSignals, Section, Words, arrange,
+};
 use self::people::{Identities, Mentions};
 use self::rule::{Album, Decided, Edition, On, PACKAGE, STUDIO, Sheet, add, class_credits};
 use self::titles::{distinct, match_titles, name_form, normalise};
@@ -153,7 +155,7 @@ pub struct Credited {
 pub enum Basis {
     /// The editions with the album's track list.
     Compatible,
-    /// All of the editions, as those had nobody.
+    /// All of the editions, as those had nobody, or as it is work on a pressing.
     Editions,
     /// The evidence of recordings.
     Recordings,
@@ -196,7 +198,10 @@ impl Person {
 /// `editions` are evidence of what was printed, and they vote. `recordings`
 /// is a release that is evidence of who made the recordings, whatever an
 /// edition prints. A credit of its for a recording is on every track that
-/// holds it. `verified` is what is known of the artists in either. What is of
+/// holds it. Work on a pressing counts whatever tracks its edition has, so the caller
+/// leaves it out of editions that are neither the album's own nor have its tracks. The
+/// release of `recordings` may be an edition for that work alone, and is no other.
+/// `verified` is what is known of the artists in either. What is of
 /// nobody here changes nothing.
 ///
 /// The order of the editions, and of credits and artists in any release,
@@ -208,6 +213,10 @@ pub fn merge(
     verified: &[Verified],
 ) -> Credits {
     let sources = Sources::new(titles, editions, recordings);
+    // That release may be among the editions too, for its work on a pressing alone.
+    let printed = sources.editions.iter();
+    let printed = printed.filter(|(of, _)| recordings.is_none_or(|own| own.id != of.id));
+    let matching: Vec<bool> = printed.map(|(_, lines)| lines.all).collect();
     let editions: Vec<&Release> = sources.editions.iter().map(|(of, _)| *of).collect();
     let recordings = sources.recordings.as_ref().map(|(of, _)| *of);
     let identities = Identities::new(&editions, recordings, verified);
@@ -235,6 +244,7 @@ pub fn merge(
         bands: acts.intersection(&groups).cloned().collect(),
         placeholders: identities.placeholders(&editions, recordings),
         tracks: titles.len(),
+        is_unmatched: !matching.is_empty() && !matching.contains(&true),
     };
     let mut merged: BTreeMap<String, Decided> = BTreeMap::new();
     for class in classes {
@@ -271,6 +281,12 @@ pub fn merge(
         (class, people.collect())
     });
     classes.collect()
+}
+
+/// Whether a release has the tracks of an album with these titles, and no others.
+pub fn is_compatible(titles: &[&str], release: &Release) -> bool {
+    let titles: Vec<String> = titles.iter().map(|title| normalise(title)).collect();
+    Lines::new(release, &titles).all
 }
 
 /// What sources say about an album, on its own tracks.

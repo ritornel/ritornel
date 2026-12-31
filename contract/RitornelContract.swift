@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 27
+public let CONTRACT_VERSION = 28
 public let MIN_CONTRACT_VERSION = 25
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -4353,7 +4353,9 @@ public struct AlbumCandidates: Codable, Hashable, Sendable {
 }
 
 public struct AlbumCredits: Codable, Hashable, Sendable {
+    public var details: AlbumDetails?
     public var identification: Identification
+    public var lead: [CreditEntry]?
     public var libraryRevision: Int64
     public var moreEntries: Int64
     public var portraitSources: [ArtworkSource]?
@@ -4361,8 +4363,10 @@ public struct AlbumCredits: Codable, Hashable, Sendable {
     public var releaseId: RitornelID<IDKinds.release>
     public var sections: [CreditSection]
     public var trackIds: [RitornelID<IDKinds.track>]
-    public init(identification: Identification, libraryRevision: Int64, moreEntries: Int64, portraitSources: [ArtworkSource]? = nil, providers: [CreditProvider], releaseId: RitornelID<IDKinds.release>, sections: [CreditSection], trackIds: [RitornelID<IDKinds.track>]) {
+    public init(details: AlbumDetails? = nil, identification: Identification, lead: [CreditEntry]? = nil, libraryRevision: Int64, moreEntries: Int64, portraitSources: [ArtworkSource]? = nil, providers: [CreditProvider], releaseId: RitornelID<IDKinds.release>, sections: [CreditSection], trackIds: [RitornelID<IDKinds.track>]) {
+        self.details = details
         self.identification = identification
+        self.lead = lead
         self.libraryRevision = libraryRevision
         self.moreEntries = moreEntries
         self.portraitSources = portraitSources
@@ -4373,12 +4377,32 @@ public struct AlbumCredits: Codable, Hashable, Sendable {
     }
 }
 
+public struct AlbumDetails: Codable, Hashable, Sendable {
+    public var genres: [String]
+    public var labels: [AlbumLabel]
+    public var styles: [String]
+    public init(genres: [String], labels: [AlbumLabel], styles: [String]) {
+        self.genres = genres
+        self.labels = labels
+        self.styles = styles
+    }
+}
+
 public struct AlbumDisc: Codable, Hashable, Sendable {
     public var disc: Int64
     public var title: String?
     public init(disc: Int64, title: String? = nil) {
         self.disc = disc
         self.title = title
+    }
+}
+
+public struct AlbumLabel: Codable, Hashable, Sendable {
+    public var catalogueNumber: String?
+    public var name: String
+    public init(catalogueNumber: String? = nil, name: String) {
+        self.catalogueNumber = catalogueNumber
+        self.name = name
     }
 }
 
@@ -5286,16 +5310,22 @@ public struct Credit: Codable, Hashable, Sendable {
 }
 
 public struct CreditEntry: Codable, Hashable, Sendable {
+    public var bandMember: Bool?
     public var imageId: RitornelID<IDKinds.image>?
     public var moreRoles: Int64
     public var name: String
+    public var portraitSource: ArtworkSource?
     public var roles: [CreditRole]
+    public var sameName: Bool?
     public var tracks: [TrackSpan]
-    public init(imageId: RitornelID<IDKinds.image>? = nil, moreRoles: Int64, name: String, roles: [CreditRole], tracks: [TrackSpan]) {
+    public init(bandMember: Bool? = nil, imageId: RitornelID<IDKinds.image>? = nil, moreRoles: Int64, name: String, portraitSource: ArtworkSource? = nil, roles: [CreditRole], sameName: Bool? = nil, tracks: [TrackSpan]) {
+        self.bandMember = bandMember
         self.imageId = imageId
         self.moreRoles = moreRoles
         self.name = name
+        self.portraitSource = portraitSource
         self.roles = roles
+        self.sameName = sameName
         self.tracks = tracks
     }
 }
@@ -5307,6 +5337,7 @@ public enum CreditHeading: RawRepresentable, Codable, Hashable, Sendable {
     case assistants
     case artwork
     case business
+    case pressing
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
@@ -5316,6 +5347,7 @@ public enum CreditHeading: RawRepresentable, Codable, Hashable, Sendable {
         case "assistants": self = .assistants
         case "artwork": self = .artwork
         case "business": self = .business
+        case "pressing": self = .pressing
         default: self = .unrecognized(rawValue)
         }
     }
@@ -5327,6 +5359,7 @@ public enum CreditHeading: RawRepresentable, Codable, Hashable, Sendable {
         case .assistants: return "assistants"
         case .artwork: return "artwork"
         case .business: return "business"
+        case .pressing: return "pressing"
         case let .unrecognized(s): return s
         }
     }

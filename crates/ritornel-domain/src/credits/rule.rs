@@ -9,6 +9,10 @@ use super::{Basis, Key};
 
 const WRITER: &str = "writer";
 
+/// Work on one pressing. The editions given name it only where they are that pressing, or
+/// have the album's tracks, so each has a say whatever its track list.
+const PRESSING: &str = "pressing";
+
 /// The classes of work on the music itself. Only these are filled from
 /// editions that do not match the album, and added to by evidence of recordings,
 /// whatever the editions are. Every other class, known here or not, is about one
@@ -64,6 +68,8 @@ pub(super) struct Album {
     pub(super) placeholders: BTreeSet<Key>,
     /// How many tracks it has.
     pub(super) tracks: usize,
+    /// Whether there are editions and none of them has its tracks.
+    pub(super) is_unmatched: bool,
 }
 
 impl Album {
@@ -100,6 +106,9 @@ pub(super) fn class_credits(
     recorded: People,
     album: &Album,
 ) -> Decided {
+    if class == PRESSING {
+        return decided(vote(editions.iter(), class, 1), Basis::Editions);
+    }
     let is_writer = class == WRITER;
     let is_recorded = is_writer && album.names_somebody(&recorded);
     let compatible = editions.iter().filter(|edition| edition.compatible);
@@ -108,8 +117,7 @@ pub(super) fn class_credits(
         narrow_bands(&mut voted, &recorded, album);
     }
     let mut people = decided(voted, Basis::Compatible);
-    let is_unmatched = !editions.is_empty() && !editions.iter().any(|of| of.compatible);
-    if !STUDIO.contains(&class) && !(is_unmatched && PACKAGE.contains(&class)) {
+    if !STUDIO.contains(&class) && !(album.is_unmatched && PACKAGE.contains(&class)) {
         return people;
     }
     // Writers of the recordings go before those of editions with other tracks.
