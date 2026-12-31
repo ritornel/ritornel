@@ -1102,6 +1102,56 @@ mod tests {
         assert_eq!(names(&counted), ["Ada"]);
     }
 
+    /// The matched release is among the editions for its pressing alone.
+    #[test]
+    fn matched_pressing_does_not_decide_whether_an_edition_matches() {
+        let credited = |id: &str, name: &str, classes: &[&str]| {
+            let mut release = labelled(id, "Low Sun", &[], "");
+            let credit = |class: &&str| ritornel_source::Credit {
+                contributor: ritornel_source::Contributor {
+                    name: name.to_owned(),
+                    own_name: None,
+                    ids: Vec::new(),
+                    placeholder: false,
+                },
+                class: (*class).to_owned(),
+                role: ritornel_source::Role {
+                    name: "Work".to_owned(),
+                    qualifiers: Vec::new(),
+                },
+                scope: ritornel_source::Scope::Album,
+            };
+            release.credits = classes.iter().map(credit).collect();
+            release
+        };
+        let mastered = |counted: &Counted, titles: &[&str]| -> Vec<String> {
+            let credits = counted.merged(titles, &[]).credits;
+            let people = credits.get(class::MASTERING).into_iter().flatten();
+            people.map(|of| of.name.clone()).collect()
+        };
+        let bonus = |id: &str| {
+            let mut release = credited(id, "Ada", &[class::MASTERING]);
+            release.tracks.extend(labelled(id, "Relay", &[], "").tracks);
+            release
+        };
+        let mut matched = credited("9", "Cy", &[class::PRESSING]);
+        matched.edition.scheme = "musicbrainz:release".to_owned();
+        let mut counted = Counted {
+            release: Some(matched),
+            editions: vec![bonus("1"), bonus("2")],
+            ..Counted::default()
+        };
+        // It has the tracks of the album, and no edition does.
+        assert_eq!(mastered(&counted, &["Low Sun"]), ["Ada"]);
+        // It is no edition where there are none, whatever its tracks are.
+        counted.editions.clear();
+        let release = counted.release.as_mut().unwrap();
+        let mastering = credited("9", "Cy", &[class::MASTERING]).credits;
+        release.credits.extend(mastering);
+        assert_eq!(mastered(&counted, &["Low Sun"]), [""; 0]);
+        assert_eq!(mastered(&counted, &["Low Sun", "Relay"]), [""; 0]);
+    }
+
     #[test]
     fn album_is_of_the_first_year_that_anybody_gives() {
         let of = |year| {

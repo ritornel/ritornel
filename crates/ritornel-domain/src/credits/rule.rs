@@ -68,6 +68,8 @@ pub(super) struct Album {
     pub(super) placeholders: BTreeSet<Key>,
     /// How many tracks it has.
     pub(super) tracks: usize,
+    /// Whether there are editions and none of them has its tracks.
+    pub(super) is_unmatched: bool,
 }
 
 impl Album {
@@ -115,8 +117,7 @@ pub(super) fn class_credits(
         narrow_bands(&mut voted, &recorded, album);
     }
     let mut people = decided(voted, Basis::Compatible);
-    let is_unmatched = !editions.is_empty() && !editions.iter().any(|of| of.compatible);
-    if !STUDIO.contains(&class) && !(is_unmatched && PACKAGE.contains(&class)) {
+    if !STUDIO.contains(&class) && !(album.is_unmatched && PACKAGE.contains(&class)) {
         return people;
     }
     // Writers of the recordings go before those of editions with other tracks.

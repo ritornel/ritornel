@@ -199,7 +199,8 @@ impl Person {
 /// is a release that is evidence of who made the recordings, whatever an
 /// edition prints. A credit of its for a recording is on every track that
 /// holds it. Work on a pressing counts whatever tracks its edition has, so the caller
-/// leaves it out of editions that are neither the album's own nor have its tracks.
+/// leaves it out of editions that are neither the album's own nor have its tracks. The
+/// release of `recordings` may be an edition for that work alone, and is no other.
 /// `verified` is what is known of the artists in either. What is of
 /// nobody here changes nothing.
 ///
@@ -212,6 +213,10 @@ pub fn merge(
     verified: &[Verified],
 ) -> Credits {
     let sources = Sources::new(titles, editions, recordings);
+    // That release may be among the editions too, for its work on a pressing alone.
+    let printed = sources.editions.iter();
+    let printed = printed.filter(|(of, _)| recordings.is_none_or(|own| own.id != of.id));
+    let matching: Vec<bool> = printed.map(|(_, lines)| lines.all).collect();
     let editions: Vec<&Release> = sources.editions.iter().map(|(of, _)| *of).collect();
     let recordings = sources.recordings.as_ref().map(|(of, _)| *of);
     let identities = Identities::new(&editions, recordings, verified);
@@ -239,6 +244,7 @@ pub fn merge(
         bands: acts.intersection(&groups).cloned().collect(),
         placeholders: identities.placeholders(&editions, recordings),
         tracks: titles.len(),
+        is_unmatched: !matching.is_empty() && !matching.contains(&true),
     };
     let mut merged: BTreeMap<String, Decided> = BTreeMap::new();
     for class in classes {
