@@ -20,6 +20,7 @@ use super::pages::not_found;
 use super::playback::refused;
 use super::{Core, Stores, command_write, revision};
 use crate::artwork::{Chooser, chooser, start_look};
+use crate::reconciler::Stage;
 use crate::session::Session;
 
 /// The picture that shows without a choice, after the `seen` that it goes by.
@@ -192,6 +193,7 @@ impl Core {
             let written = written.map_err(unreadable)?;
             written.ok_or_else(|| choice_refused(ritornel_engine::Error::PlanStale))
         })?;
+        self.reconciler().wake(Stage::Artwork);
         stored(ArtworkChoose::NAME, &written.result_json)
     }
 
@@ -229,6 +231,7 @@ impl Core {
             }
             Ok(undone)
         })?;
+        self.reconciler().wake(Stage::Artwork);
         stored(ArtworkUndo::NAME, &written.result_json)
     }
 

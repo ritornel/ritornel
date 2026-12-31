@@ -328,6 +328,16 @@ pub(crate) fn reopened(
     scratch: &Scratch,
     services: CoreServices,
 ) -> (Arc<Core>, Arc<Session>) {
+    reopened_by(core, scratch, services, Arc::new(SystemClock))
+}
+
+/// The same with this clock.
+pub(crate) fn reopened_by(
+    core: &Core,
+    scratch: &Scratch,
+    services: CoreServices,
+    clock: Arc<dyn ritornel_engine::Clock>,
+) -> (Arc<Core>, Arc<Session>) {
     let path = scratch.path().join("data");
     let dir = DataDir::prepare(path).unwrap();
     let server = core.with_stores(|stores| stores.server_handle()).unwrap();
@@ -335,7 +345,7 @@ pub(crate) fn reopened(
     let library = ritornel_engine::LibraryStore::open(
         &dir.library_db(),
         identity.server_id,
-        Arc::new(SystemClock),
+        Arc::clone(&clock),
         Arc::new(OsEntropy),
     );
     let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), None).unwrap();
@@ -344,7 +354,7 @@ pub(crate) fn reopened(
         &identity,
         &dir,
         verifier,
-        Arc::new(SystemClock),
+        clock,
         Arc::new(OsEntropy),
         services,
     )
@@ -364,7 +374,7 @@ async fn wait_for_plan(core: &Core, require_idle: bool) {
     let mut waiting = core.reconciler().waiting.subscribe();
     let ready = waiting.wait_for(|plan| {
         plan.as_ref().is_some_and(|plan| {
-            (!require_idle || plan.idle)
+            (!require_idle || plan.idle && !core.reconciler().is_any_late())
                 && !plan.wakes.has_changed().unwrap()
                 && !plan.looks.has_changed().unwrap()
                 && plan.again.is_none_or(|at| at > Instant::now())

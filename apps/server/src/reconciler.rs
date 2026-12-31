@@ -9,7 +9,7 @@
 //! once more whether its need still stands before it asks, and before it stores what
 //! came of it.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -23,7 +23,7 @@ use tracing::{error, warn};
 
 use crate::artwork::{self, Artwork};
 use crate::crediting::{self, Crediting};
-use crate::dispatch::{Core, stopped};
+use crate::dispatch::{Core, lock, stopped};
 use crate::identifying::{self, Identifying};
 pub(crate) use attempts::Attempts;
 pub(crate) use availability::Availability;
@@ -59,6 +59,8 @@ pub(crate) struct Reconciler {
     wakes: watch::Sender<BTreeMap<Stage, u64>>,
     #[cfg(all(test, feature = "musicbrainz"))]
     pub(crate) waiting: watch::Sender<Option<Waiting>>,
+    /// The stages that something has changed for that nobody waits for.
+    late: Mutex<BTreeSet<Stage>>,
     /// The last catalog that a commit showed.
     catalog: AtomicI64,
     /// Who may be asked now.
@@ -89,6 +91,23 @@ impl Reconciler {
             .send_modify(|wakes| *wakes.entry(stage).or_default() += 1);
     }
 
+    /// The same for what nobody waits for. Unless something that somebody waits for is
+    /// planned, it may take a while ([`PLANS_REST`]).
+    pub(crate) fn wake_later(&self, stage: Stage) {
+        lock(&self.late).insert(stage);
+        self.wakes.send_modify(|_| {});
+    }
+
+    fn is_late(&self, stage: Stage) -> bool {
+        lock(&self.late).contains(&stage)
+    }
+
+    /// Whether a plan is owed that may take a while.
+    #[cfg(all(test, feature = "musicbrainz"))]
+    pub(crate) fn is_any_late(&self) -> bool {
+        !lock(&self.late).is_empty()
+    }
+
     pub(crate) fn wake_all(&self) {
         Stage::ALL.into_iter().for_each(|stage| self.wake(stage));
     }
@@ -105,6 +124,20 @@ impl Reconciler {
         self.wakes.subscribe()
     }
 }
+
+/// How long a stage goes by what was planned, in times of what planning it took. So a look
+/// at a whole library for each thing that is found takes a small part of the time at most,
+/// and a small library waits for milliseconds.
+const PLANS_REST: u32 = 20;
+
+/// How much a lane holds at most. A service that is through with it sooner has nothing to do
+/// until the next plan, which has what is left.
+const MOST_AHEAD: usize = 64;
+
+/// After how long pictures are planned again at the latest once a search had nothing to do.
+/// Mostly whatever changed has them planned sooner. But an answer that is too old by now
+/// tells nobody.
+const NOTHING_DONE: Duration = Duration::from_secs(60);
 
 fn in_an_hour() -> Instant {
     Instant::now() + RETRY_AFTER
@@ -127,6 +160,10 @@ pub(crate) struct Plan {
     pub(crate) asks_at: Option<Instant>,
     /// When to look again besides, though nothing changes.
     pub(crate) looks_at: Option<Instant>,
+    /// Whether any of it is for what somebody has on screen or picked.
+    pub(crate) is_awaited: bool,
+    /// Until when it stands though something has changed that nobody waits for.
+    stands_until: Option<Instant>,
 }
 
 impl Plan {
@@ -135,10 +172,9 @@ impl Plan {
         lane.push_back(task);
     }
 
-    /// The same for a stage that is planned again after each task, so that no more than the
-    /// first of a lane is ever carried out.
+    /// The same for no more than a lane holds ([`MOST_AHEAD`]). The next plan has the rest.
     pub(crate) fn push_first(&mut self, service: &str, task: impl FnOnce() -> Task) {
-        if !self.ready.contains_key(service) {
+        if self.ready.get(service).map_or(0, VecDeque::len) < MOST_AHEAD {
             self.push(service, task());
         }
     }
@@ -155,6 +191,7 @@ impl Plan {
     fn held_until(at: Instant) -> Self {
         Self {
             asks_at: Some(at),
+            stands_until: Some(at),
             ..Self::default()
         }
     }
@@ -163,8 +200,13 @@ impl Plan {
         self.ready.values().all(VecDeque::is_empty)
     }
 
-    fn again(&self) -> Option<Instant> {
-        self.asks_at.into_iter().chain(self.looks_at).min()
+    fn again(&self, is_late: bool) -> Option<Instant> {
+        let late = is_late.then(|| self.stands_until.unwrap_or_else(Instant::now));
+        self.asks_at
+            .into_iter()
+            .chain(self.looks_at)
+            .chain(late)
+            .min()
     }
 }
 
@@ -181,6 +223,7 @@ pub(crate) async fn on_library<T: Send + 'static>(
 /// Works out what there is to do for a stage.
 async fn plan(core: &Arc<Core>, policy: &Arc<Policy>, stage: Stage) -> Plan {
     let policy = Arc::clone(policy);
+    let began = Instant::now();
     let planned = core.run_in_flight(move |core| {
         let focuses = &core.reconciler().focuses;
         let resolved = core.with_library(|_, library| focuses.resolve(library));
@@ -192,7 +235,10 @@ async fn plan(core: &Arc<Core>, policy: &Arc<Policy>, stage: Stage) -> Plan {
         }
     });
     match planned.await {
-        Some(Ok(plan)) => plan,
+        Some(Ok(plan)) => Plan {
+            stands_until: (!plan.is_awaited).then(|| Instant::now() + began.elapsed() * PLANS_REST),
+            ..plan
+        },
         Some(Err(error)) => {
             warn!(?stage, %error, "what is to be looked up cannot be told now");
             Plan::on_hold()
@@ -258,9 +304,11 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
         let woken = wakes.borrow_and_update().clone();
         for stage in Stage::ALL {
             let is_planned = seen.get(&stage) == Some(&woken.get(&stage).copied());
-            let again = plans.get(&stage).and_then(Plan::again);
+            let is_late = reconciler.is_late(stage);
+            let again = plans.get(&stage).and_then(|plan| plan.again(is_late));
             if !is_planned || again.is_some_and(|at| at <= Instant::now()) {
                 seen.insert(stage, woken.get(&stage).copied());
+                lock(&reconciler.late).remove(&stage);
                 let mut plan = plan(&core, &policy, stage).await;
                 if stage == Stage::Identification
                     && let Some(at) = core.identifying().held_until()
@@ -305,7 +353,8 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             join(&core, &policy).await;
             joins_at = Instant::now() + JOIN_EVERY;
         }
-        let again = plans.values().filter_map(Plan::again);
+        let again = plans.iter();
+        let again = again.filter_map(|(stage, plan)| plan.again(reconciler.is_late(*stage)));
         let again = again.chain(core.identifying().stores_at(false));
         let again = again.chain(is_matching.then_some(joins_at)).min();
         // Tests can advance time once the deadline is fixed. Even if select! yields
@@ -321,21 +370,34 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             biased;
             () = stopped(&mut stop) => break,
             Some(ended) = running.join_next_with_id() => {
-                let (id, done) = match ended {
-                    Ok((id, done)) => (id, done.map_err(|error| error.to_string())),
-                    Err(panicked) => (panicked.id(), Err(panicked.to_string())),
-                };
-                let Some((stage, service)) = lanes.remove(&id) else { continue };
-                match done {
-                    Ok(true) => reconciler.wake(stage),
-                    Ok(false) => {}
-                    Err(why) => {
-                        error!(?stage, service, error = %why, "a lookup could not be carried out");
-                        let at = match stage {
-                            Stage::Identification => core.identifying().hold().0,
-                            Stage::Credits | Stage::Artwork => in_an_hour(),
-                        };
-                        plans.insert(stage, Plan::held_until(at));
+                // All that ended while a plan was made, so that no lane waits for another plan.
+                let others = std::iter::from_fn(|| running.try_join_next_with_id());
+                for ended in std::iter::once(ended).chain(others) {
+                    let (id, done) = match ended {
+                        Ok((id, done)) => (id, done.map_err(|error| error.to_string())),
+                        Err(panicked) => (panicked.id(), Err(panicked.to_string())),
+                    };
+                    let Some((stage, service)) = lanes.remove(&id) else { continue };
+                    match done {
+                        // The lanes go on with what is planned.
+                        Ok(true) if stage == Stage::Artwork => reconciler.wake_later(stage),
+                        Ok(true) => reconciler.wake(stage),
+                        Ok(false) if stage == Stage::Artwork => {
+                            let plan = plans.entry(stage).or_default();
+                            plan.waits_until(Instant::now() + NOTHING_DONE);
+                        }
+                        Ok(false) => {}
+                        Err(why) => {
+                            error!(
+                                ?stage, service, error = %why,
+                                "a lookup could not be carried out"
+                            );
+                            let at = match stage {
+                                Stage::Identification => core.identifying().hold().0,
+                                Stage::Credits | Stage::Artwork => in_an_hour(),
+                            };
+                            plans.insert(stage, Plan::held_until(at));
+                        }
                     }
                 }
             }
@@ -355,6 +417,19 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn plan_stands_for_a_while_unless_somebody_waits() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(10);
+        let plan = |stands_until| Plan {
+            stands_until,
+            ..Plan::default()
+        };
+        assert_eq!(plan(Some(later)).again(false), None);
+        assert_eq!(plan(Some(later)).again(true), Some(later));
+        assert_eq!(plan(None).again(true), Some(now));
+    }
 
     #[test]
     fn shutdown_leaves_a_look_to_the_next_start() {

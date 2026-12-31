@@ -1135,7 +1135,11 @@ impl Fetching<'_> {
                 damaged.remove(&of);
                 // A release can identify an artist before the next credits event is due.
                 if of.is_musicbrainz_release() {
-                    core.reconciler().wake(Stage::Artwork);
+                    if lock(&crediting.in_view).matches.contains(&of.id) {
+                        core.reconciler().wake(Stage::Artwork);
+                    } else {
+                        core.reconciler().wake_later(Stage::Artwork);
+                    }
                     core.provider_hints().changed();
                 }
                 let was_found = there.asked.get(&of).is_some_and(|of| of.is_found);

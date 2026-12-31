@@ -689,8 +689,8 @@ mod asking {
             done.send(plan.ready.values().flatten().count())
         });
         let planned = planned.recv_timeout(Duration::from_secs(60));
-        // The portrait, and the header after it.
-        assert_eq!(planned.expect("never planned"), 1);
+        // The portrait, and the header, for which the links are known once it comes.
+        assert_eq!(planned.expect("never planned"), 2);
         rig.start();
         rig.settled().await;
         assert_eq!(rig.fakes.asked_about_artists()[0], 2);

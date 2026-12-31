@@ -196,3 +196,63 @@ async fn chooser_has_what_the_archive_has_of_a_suggestion() {
     assert_eq!(sources.collect::<Vec<_>>(), expected);
     rig.stop().await;
 }
+
+/// What is known of the suggested release puts the archive's cover of a cassette last, so
+/// iTunes goes first, and does so too when its turn comes.
+#[tokio::test]
+async fn suggested_cassette_comes_after_what_has_its_names() {
+    for is_open in [false, true] {
+        let mut rig = suggested(true, &[("1", RED)], &[]);
+        rig.fakes.describes(1, "Cassette");
+        rig.reopen(ON, "coverartarchive.release_group.on = false")
+            .await;
+        if is_open {
+            rig.focus(1);
+        }
+        rig.start();
+        rig.settled().await;
+        assert_eq!(rig.fakes.asked_itunes(), ["/search"]);
+        assert_eq!(rig.fakes.asked_archive(), [""; 0]);
+        assert_eq!(rig.shows(), Some(("itunes".to_owned(), true)));
+        rig.stop().await;
+    }
+}
+
+/// An album is planned by a look at all of them, and asked about by one at it alone. If one
+/// had anything that the other lacks, they could differ about who is next.
+#[tokio::test]
+async fn album_is_read_alone_as_it_is_with_all_others() {
+    let mut suggestion = suggested(true, &[], &[]);
+    suggestion.start();
+    suggestion.settled().await;
+    suggestion.stop().await;
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    // The second is found nowhere.
+    let matches = matched(2, fakes).await;
+    // How many of the releases they are matched to and of those that link to are known.
+    for (rig, known) in [(suggestion, (1, 0)), (matches, (1, 1))] {
+        let known_of = |core: &Core, library: &LibraryStore| {
+            let (releases, wanted) = Releases::read(core, library).unwrap();
+            let mut known = (0, 0);
+            for record in wanted {
+                let with_all = releases.album(record).unwrap();
+                let record = library.artwork_record(with_all.of()).unwrap().unwrap();
+                let alone = one(core, library, record).unwrap().unwrap();
+                let is_unidentified = with_all.is_unidentified;
+                let alone = Wanted {
+                    is_unidentified,
+                    ..alone
+                };
+                assert_eq!(format!("{alone:?}"), format!("{with_all:?}"));
+                known.0 += usize::from(with_all.release.is_some());
+                known.1 += with_all.linked.len();
+            }
+            known
+        };
+        let read = rig
+            .core
+            .with_library(|_, library| known_of(&rig.core, library));
+        assert_eq!(read, Some(known));
+    }
+}

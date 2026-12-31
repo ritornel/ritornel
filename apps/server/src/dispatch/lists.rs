@@ -99,23 +99,26 @@ impl Fanout {
         if touches(InvalidationSet::IDENTIFICATION) {
             self.reconciler.wake(Stage::Credits);
         }
-        // An album came, went or got its own art, its names or its match are others,
-        // the cache has lost a picture, or a picture folder has other portraits.
+        // An album came, went or got its own art, its names or its match are others, or a
+        // picture folder has other portraits.
         let of_pictures = [
             InvalidationSet::MEMBERSHIP,
             InvalidationSet::METADATA,
             InvalidationSet::IDENTIFICATION,
-            InvalidationSet::ARTWORK,
             InvalidationSet::PORTRAITS,
         ];
+        let shows_another = touches(InvalidationSet::ARTWORK);
         if of_pictures.into_iter().any(touches) {
             self.reconciler.wake(Stage::Artwork);
+        } else if shows_another || touches(InvalidationSet::CREDITS) {
+            // Mostly what the stage found itself.
+            self.reconciler.wake_later(Stage::Artwork);
+        }
+        if shows_another || of_pictures.into_iter().any(touches) {
             // Also while lookups are off, when nothing else looks at the library.
             self.provider_hints.changed();
-        } else if touches(InvalidationSet::CREDITS) {
-            self.reconciler.wake(Stage::Artwork);
         }
-        if touches(InvalidationSet::ARTWORK) {
+        if shows_another {
             self.reconciler.artwork.shows_another();
         }
         let changed = committed.touched.library_changes();
@@ -453,7 +456,8 @@ mod tests {
                 changed: vec![LibraryChange::Credits],
             }]
         );
-        assert_eq!(woken.borrow_and_update().get(&Stage::Artwork), Some(&1));
+        assert!(woken.has_changed().unwrap());
+        woken.borrow_and_update();
         assert!(!fanout.provider_hints.take_owed());
 
         fanout.changed(commit("library.artwork", InvalidationSet::ARTWORK));
@@ -465,7 +469,8 @@ mod tests {
                 changed: vec![LibraryChange::Artwork],
             }]
         );
-        assert_eq!(woken.borrow_and_update().get(&Stage::Artwork), Some(&2));
+        assert!(woken.has_changed().unwrap());
+        woken.borrow_and_update();
         assert!(fanout.provider_hints.take_owed());
     }
 

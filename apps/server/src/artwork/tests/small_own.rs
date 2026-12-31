@@ -17,6 +17,8 @@ async fn with_own(own: (u32, u32), fronts: &[(&str, [u8; 3], (u32, u32))]) -> Ri
     });
     rig.start();
     rig.settled().await;
+    // Nobody is asked in the place of a service whose reply never came.
+    assert_eq!(rig.failures(), 0);
     rig
 }
 

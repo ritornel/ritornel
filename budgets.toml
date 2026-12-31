@@ -474,7 +474,9 @@ shipped = true
 # one at a time and with a bound on how many wait, adds 55.
 # Checking after a scan what a start did not read, to repair it, adds 17 net of the
 # startup pass over unread gain that goes.
-max_loc = 50562
+# A queue for each service that pictures come from, so that the whole library is not gone
+# through after each answer, adds 12 that did not fit.
+max_loc = 50574
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0

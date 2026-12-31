@@ -709,18 +709,32 @@ fn one(
     let Some(evidence) = library.credit_evidence(album, lookups, &sources, links_in)? else {
         return Ok(None);
     };
+    let mut sources: BTreeSet<_> = sources.into_iter().map(str::to_owned).collect();
     let (mut asked, mut albums) = (BTreeMap::new(), BTreeMap::new());
     if let Some(matched) = evidence.matched {
+        sources.extend(matched.sources);
         let documents = matched.documents.into_iter();
         asked.extend(documents.map(|(of, (_, asked))| (of, asked)));
         albums.insert(matched.album.to.clone(), matched.album);
+    }
+    // That has nothing of a release that is only suggested.
+    if let Some(id) = record.of.matched() {
+        for source in &sources {
+            let of = Subject {
+                source: source.clone(),
+                id: id.clone(),
+            };
+            if let Some((_, said)) = library.credit_document_as_asked(&of)? {
+                asked.insert(of, said);
+            }
+        }
     }
     let releases = Releases {
         core,
         library,
         stored: known(core, asked),
         albums,
-        sources: sources.into_iter().map(str::to_owned).collect(),
+        sources,
         unidentified: Some(BTreeSet::new()),
     };
     releases.album(record).map(Some)
@@ -767,6 +781,7 @@ impl<'a> Releases<'a> {
         let id = record.of.of.library_id();
         let is_unidentified = left.is_none_or(|left| id.is_some_and(|id| left.contains(&id)));
         let matched = record.of.matched().cloned();
+        let is_suggested = record.of.is_suggested();
         let mut album = Wanted {
             is_unidentified,
             ..Wanted::new(record)
@@ -780,7 +795,8 @@ impl<'a> Releases<'a> {
                 id: to.clone(),
             };
             album.release = album.release.or(self.release(&of)?);
-            let matched = self.albums.get(to);
+            // Another album may be matched to what is only suggested for this one.
+            let matched = self.albums.get(to).filter(|_| !is_suggested);
             let choice = matched.and_then(|matched| self.stored.usable(matched, source));
             let Some((choice, link)) = choice.and_then(|of| Some((of, of.linked.clone()?))) else {
                 continue;
@@ -1054,6 +1070,8 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
             Next::Paused | Next::Identify | Next::Nothing(_) => {}
         }
     }
+    // So far these are what a listener picked, what is in view and the people of that.
+    plan.is_awaited = !plan.ready.is_empty();
     for (_, step, wanted) in others {
         push(&mut plan, &step, wanted, Vec::new());
     }
@@ -1122,14 +1140,17 @@ pub(crate) fn superseded(core: &Core) -> bool {
     GROUNDS.try_with(is_over).unwrap_or(false)
 }
 
-/// Looks for one picture, for as long as its service is the one to ask.
+/// Looks for one picture, for as long as its service is the one to ask. Says whether the rest
+/// is to be planned again. Not at once if there was nothing to do, as it could be planned the
+/// same again, without end.
 pub(crate) async fn carry(core: &Arc<Core>, search: Search) -> Result<bool, Error> {
     let providers = core.providers();
     let Some(services) = &providers.artwork else {
         return Ok(false);
     };
     let looks = core.artwork().looks();
-    if *looks.borrow() > 0 {
+    // Either may have begun since this was planned.
+    if *looks.borrow() > 0 || core.is_scanning() {
         return Ok(true);
     }
     let because_of = match &search {
@@ -1146,7 +1167,7 @@ pub(crate) async fn carry(core: &Arc<Core>, search: Search) -> Result<bool, Erro
     };
     let done = async {
         match search {
-            Search::Pick(pick) => asking.fetch_pick(pick).await,
+            Search::Pick(pick) => asking.fetch_pick(pick).await.map(|()| true),
             Search::For(service, wanted, _) => {
                 // What is set otherwise meanwhile is planned again with who is asked then.
                 let is_current = || Arc::ptr_eq(&providers, &core.providers());
@@ -1154,8 +1175,7 @@ pub(crate) async fn carry(core: &Arc<Core>, search: Search) -> Result<bool, Erro
             }
         }
     };
-    GROUNDS.scope(Grounds { looks, because_of }, done).await?;
-    Ok(true)
+    GROUNDS.scope(Grounds { looks, because_of }, done).await
 }
 
 /// Asks the services for pictures, and stores what comes of it.
@@ -1167,23 +1187,26 @@ struct Asking<'a> {
 }
 
 impl Asking<'_> {
+    /// Says whether anything was done.
     async fn look_for(
         &self,
         service: &str,
         mut wanted: Wanted,
         is_current: impl Fn() -> bool,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        let mut is_done = false;
         let Self { core, services, .. } = *self;
         // The other picture of the artist may have come with an answer for this one, and
         // what they link to with one for whoever is credited by the same ID.
         while self.read_again(&mut wanted).await? {
             let step = match wanted.next(core, services) {
                 Next::Do(step) if ["", service].contains(&step.service()) => step,
-                _ => return Ok(()),
+                _ => break,
             };
             if core.is_stopping() || superseded(core) || !is_current() {
-                return Ok(());
+                break;
             }
+            is_done = true;
             let mut asking = *self;
             if core.reconciler().focuses.view().has(wanted.of()) {
                 asking.priority = Priority::InView;
@@ -1191,24 +1214,33 @@ impl Asking<'_> {
             let may_go_on = asking.take(&wanted, *step).await?;
             core.provider_hints().changed();
             if !may_go_on {
-                return Ok(());
+                break;
             }
         }
-        Ok(())
+        Ok(is_done)
     }
 
-    /// Reads what is stored again. Says whether it still is what it was planned as: if
-    /// not, it is worked out again what it is looked for by, if it is.
+    /// Reads all again that it is looked for by, as any of it may have come in since it was
+    /// planned. Says whether it still is what it was planned as: if not, it is worked out
+    /// again what it is looked for by, if it is.
     async fn read_again(&self, wanted: &mut Wanted) -> Result<bool, Error> {
         let of = wanted.of();
-        let record = move |_: &Core, _: &_, library: &LibraryStore| library.artwork_record(of);
-        let record = self.library(record).await?.flatten();
-        let is_same = |record: &ArtworkRecord| record.of == wanted.record.of && !record.is_chosen;
-        let Some(record) = record.filter(is_same) else {
+        let read = move |core: &Core, _: &_, library: &LibraryStore| {
+            let again = library.artwork_record(of)?;
+            let again = again.map(|record| one(core, library, record));
+            again.transpose().map(Option::flatten)
+        };
+        let again = self.library(read).await?.flatten();
+        let is_same =
+            |again: &Wanted| again.record.of == wanted.record.of && !again.record.is_chosen;
+        let Some(again) = again.filter(is_same) else {
             return Ok(false);
         };
-        wanted.links = record.links.as_ref().and_then(artist_links_in);
-        wanted.record = record;
+        *wanted = Wanted {
+            is_unidentified: wanted.is_unidentified,
+            primary_face_only: wanted.primary_face_only,
+            ..again
+        };
         Ok(true)
     }
 
