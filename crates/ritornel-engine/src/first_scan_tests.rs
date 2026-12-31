@@ -69,7 +69,7 @@ type Tree = BTreeMap<String, Vec<u8>>;
 /// Albums of every layout, in a tree the dice choose: by artists whose ID only
 /// some files give, in one folder, on discs in folders of their own, of various
 /// artists, as a second edition or a copy elsewhere, with a file that is not
-/// audio, and files on none.
+/// audio or another album in a folder inside, and files on none.
 fn tree(dice: &mut Dice) -> Tree {
     let mut tree = Tree::new();
     let mut audio = 0_u16;
@@ -114,6 +114,14 @@ fn tree(dice: &mut Dice) -> Tree {
         }
         if dice.below(4) == 0 {
             tree.insert(format!("{folder}/scratched.flac"), b"not audio".to_vec());
+        }
+        // An album in a folder that sorts among the files of this one.
+        if dice.below(4) == 0 {
+            audio += 1;
+            let inner = format!("{title} at home");
+            let tags = [("TIT2", "Demo"), ("TPE1", &*artist), ("TALB", &*inner)];
+            tree.insert(format!("{folder}/1 home/1.wav"), wav(audio, &tags));
+            tree.insert(format!("{folder}/2 home/1.wav"), wav(audio, &tags));
         }
         // Another edition, under its own title, or a copy under the same.
         if dice.below(3) == 0 {
@@ -607,6 +615,77 @@ fn only_whole_albums_are_shown_and_keep_their_ids() {
     let last = tracks(&rig);
     for (count, tracks) in seen {
         assert!(tracks.is_subset(&last), "{count} albums");
+    }
+}
+
+/// Every batch ends between two albums, whether or not it is shown.
+#[test]
+fn only_whole_albums_are_recorded() {
+    for show_files in [1, usize::MAX] {
+        let mut rig = rig_of(&five_albums());
+        let settings = ScanSettings {
+            show_files,
+            ..settings(6)
+        };
+        let (run, row) = rig.start(settings);
+        carry_on(&mut rig, run, row, |rig| {
+            let files = rig.one("SELECT count(*) FROM source_item");
+            assert_eq!(files.parse::<usize>().unwrap() % 4, 0, "{files} files");
+        });
+    }
+}
+
+/// Two albums of one name share songs, and the second has a folder that sorts among
+/// its files by name. Wherever a first scan is cancelled, a correction of the first is
+/// not on the second when the next scan has read it.
+#[test]
+fn correction_after_a_cancelled_scan_stays_on_its_album() {
+    let id = |n: u16| format!("{n}f1c2d4e-5a6b-4c7d-8e9f-000000000001");
+    let hits = "Greatest Hits";
+    let first: Vec<u16> = (1..=10).collect();
+    let second = [1, 2, 3, 31, 32, 33, 34, 35, 36, 37];
+    let named = |song: u16| format!("{} {song}", if song < 33 { "Dawn" } else { "Rain" });
+    let by_number = |song: u16| song.to_string();
+    let layouts: [(&str, &dyn Fn(u16) -> String); 2] = [("32kHz", &by_number), ("Live", &named)];
+    for (inner, name) in layouts {
+        let mut tree = Tree::new();
+        album(&mut tree, "A", hits, &id(9), &first);
+        album(&mut tree, "B", hits, &id(1), &second);
+        for song in second {
+            let file = tree.remove(&format!("B/{song}.wav")).unwrap();
+            tree.insert(format!("B/{}.wav", name(song)), file);
+        }
+        let inner = format!("B/{inner}");
+        album(&mut tree, &inner, "Bonus", &id(3), &[41]);
+        album(&mut tree, "C", "Filler", &id(2), &[21, 22, 23]);
+        for (cut, show_files) in [(2, 1), (2, usize::MAX), (3, 1), (3, usize::MAX)] {
+            let mut rig = rig_of(&tree);
+            let settings = ScanSettings {
+                show_files,
+                ..settings(15)
+            };
+            let (mut run, row) = rig.start(settings);
+            for _ in 0..cut {
+                run.prepare(&AtomicBool::new(false), &mut |_| {}).unwrap();
+                run.commit(&rig.library).unwrap();
+                run.save_progress(&rig.server).unwrap();
+            }
+            let ended = rig.server.finish_job(row, JobState::Canceled, None);
+            ended.unwrap();
+            rig.library.catch_up_catalog_unbounded().unwrap();
+            correct(&rig, "A/5.wav");
+            scan(&mut rig, settings);
+            let years = |of: &str| {
+                rig.rows(&format!(
+                    "SELECT DISTINCT g.display_first_year FROM placement p
+                     JOIN source_item si ON si.id = p.source_item_id
+                     JOIN release_group g ON g.id = p.release_group_id
+                     WHERE si.provider_key LIKE '{of}/%'"
+                ))
+            };
+            assert_eq!(years("A"), ["1971"], "{inner}, cut {cut}");
+            assert!(!years("B").contains(&"1971".to_owned()), "{inner}, {cut}");
+        }
     }
 }
 

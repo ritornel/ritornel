@@ -12,7 +12,7 @@ use ritornel_domain::Policy;
 use super::evidence::{EvidenceCache, build_evidence_cache, evidence_key};
 use super::plan::Plan;
 use super::resident::{Check, ResidentCatalog};
-use super::{CATALOG_PROJECT_METHOD, ProjectionWait, Resolved, unsigned, versions, watermarks};
+use super::{PROJECT_REQUEST, ProjectionWait, Resolved, unsigned, versions, watermarks};
 use crate::artist_ids::ArtistReader;
 use crate::{Error, WriteRequest, Written};
 
@@ -583,11 +583,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
             None => (
                 None,
                 CycleJob {
-                    request: WriteRequest {
-                        method: CATALOG_PROJECT_METHOD,
-                        command: None,
-                        client: None,
-                    },
+                    request: PROJECT_REQUEST,
                     cancel: None,
                     wipe_display: false,
                     explicit: false,

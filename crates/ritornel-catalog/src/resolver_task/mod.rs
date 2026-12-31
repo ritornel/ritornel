@@ -50,6 +50,13 @@ use worker::{ExplicitMode, INTERACTIVE_WAIT_TIMEOUT};
 /// Method name recorded in `library_revision` for background catalog projection commits.
 pub const CATALOG_PROJECT_METHOD: &str = "catalog.project";
 
+/// What a resolve that nobody asked for is recorded as.
+pub(crate) const PROJECT_REQUEST: WriteRequest = WriteRequest {
+    method: CATALOG_PROJECT_METHOD,
+    command: None,
+    client: None,
+};
+
 type Text = Option<String>;
 
 /// Which files are read.

@@ -1911,8 +1911,10 @@ fn a_scan_cut_off_after_any_step_converges_to_what_an_uninterrupted_scan_makes()
     let steps = whole
         .rows("SELECT rev FROM library_revision WHERE method = 'scan.step'")
         .len() as i64;
-    // Five batches of two files, and the resolution.
-    assert_eq!(steps, 6);
+    // How many files are recorded after each batch: two more, or one where only that
+    // ends a folder. Then the resolution.
+    let recorded = [2, 3, 5, 7, 9, 10];
+    assert_eq!(steps, recorded.len() as i64 + 1);
     assert_eq!(uninterrupted.new, 10);
 
     for cut in 1..=steps {
@@ -1954,11 +1956,7 @@ fn a_scan_cut_off_after_any_step_converges_to_what_an_uninterrupted_scan_makes()
         assert_eq!(rig.shape(), whole.shape(), "{cut}");
         // No step was done twice: the files of a step that had committed
         // were found unchanged, and its command ID was found.
-        let unchanged = if cut == steps {
-            0
-        } else {
-            (2 * cut as u64).min(10)
-        };
+        let unchanged = recorded.get(cut as usize - 1).copied().unwrap_or(0);
         assert_eq!(resumed.unchanged, unchanged, "{cut}");
         // And what it counted was not lost with its checkpoint.
         assert_eq!(

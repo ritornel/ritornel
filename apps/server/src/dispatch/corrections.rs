@@ -475,7 +475,8 @@ impl Core {
         let field = params.field.as_stored();
         let is_first_scan = stores.server.is_first_scan_running().map_err(refused)?;
         let projected = self.library(stores, |library| {
-            // It would resolve half an album, and could then stay with another.
+            // Which folders are one album can still change until the first scan ends,
+            // and the edit could then stay with another album.
             let replayed = library.replayed_curation_now(&request).map_err(refused)?;
             if is_first_scan && replayed.is_none() {
                 return Err(scan_is_running());

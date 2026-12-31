@@ -633,8 +633,8 @@ shipped = true
 # looking for a file to review before reading the library for it, adds 20.
 # Library artist portrait reuse, three-state portrait suppression, and indexed MBID/untagged checks add 224 lines (net +158 over cap, #1153).
 # Showing albums on the way in a library's first scan, between albums and only while
-# nobody has chosen anything, adds 94.
-max_loc = 22239
+# nobody has chosen anything, adds 93.
+max_loc = 22238
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

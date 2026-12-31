@@ -52,7 +52,7 @@ use crate::media::{
     FolderImageRead, MAX_SCAN_COLOR_DECODES, ScanColors, UNAVAILABLE, read_file_with_colors,
     read_folder_image_with_color,
 };
-use crate::resolver_task::CATALOG_PROJECT_METHOD;
+use crate::resolver_task::PROJECT_REQUEST;
 use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarOp, Source};
 use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
 use crate::{Catalog, Command, Error, Fingerprint, Resolved, ServerStore, WriteRequest};
@@ -297,7 +297,8 @@ impl Linked {
 /// plays were imported, which only the end of a scan matches.
 #[derive(Debug, Default)]
 struct FirstScan {
-    /// The files that the catalog showed when it was last looked at.
+    /// The files that the catalog showed when it was last looked at, or
+    /// `usize::MAX` once nothing more is to be shown before the end.
     shown: usize,
     /// How far the queue had been read then.
     read: usize,
@@ -1010,20 +1011,21 @@ impl ScanRun {
 
     /// How many more files a first scan is to read before it may show them. No
     /// other scan ever does.
-    fn still_due(&self) -> usize {
-        self.first.as_ref().map_or(usize::MAX, |first| {
-            let enough = first.shown.max(self.settings.show_files).max(1);
-            enough.saturating_sub(self.cursor - first.read)
-        })
+    fn due(&self) -> Option<usize> {
+        let first = self.first.as_ref()?;
+        let enough = first.shown.max(self.settings.show_files).max(1);
+        Some(enough.saturating_sub(self.cursor - first.read))
     }
 
-    /// Where the batch to read now ends in the queue: in a first scan, between
-    /// two albums once what was read is to be shown.
+    /// Where the batch to read now ends in the queue. In a first scan that is
+    /// between two albums, unless one alone is larger than a batch, so that no
+    /// album is recorded in part when it is cut off or somebody corrects one.
     fn batch_end(&self) -> usize {
         let end = (self.cursor + self.settings.batch_files.max(1)).min(self.queue.len());
-        (self.cursor.saturating_add(self.still_due().max(1))..=end)
-            .find(|at| self.is_between_albums(*at))
-            .unwrap_or(end)
+        let Some(due) = self.due() else { return end };
+        let mut borders = (self.cursor + 1..=end).filter(|at| self.is_between_albums(*at));
+        let shown = borders.clone().find(|at| at - self.cursor >= due);
+        shown.or_else(|| borders.next_back()).unwrap_or(end)
     }
 
     /// Whether the files of the queue before `at` and from it on are of
@@ -1037,11 +1039,13 @@ impl ScanRun {
     /// files as are shown. The end shows it all again, so nothing more is
     /// shown early when less than that is still to be read, or if it fails.
     fn show(&mut self, library: &Catalog) -> Result<(), Error> {
-        if self.still_due() > 0 || !self.is_between_albums(self.cursor) {
+        if self.due() != Some(0) || !self.is_between_albums(self.cursor) {
             return Ok(());
         }
         let left = self.queue.len() - self.cursor;
-        self.first = None;
+        let read = self.cursor;
+        let first = |shown| Some(FirstScan { shown, read });
+        self.first = first(usize::MAX);
         let files = library.first_files()?;
         let Some((mut shown, waiting)) = files.filter(|(shown, waiting)| left >= shown + waiting)
         else {
@@ -1049,12 +1053,7 @@ impl ScanRun {
         };
         // A few files without audio among them are no reason to wait.
         if 2 * waiting >= shown.max(1) {
-            let request = WriteRequest {
-                method: CATALOG_PROJECT_METHOD,
-                command: None,
-                client: None,
-            };
-            match library.resolve_with(request, self.cancel.clone()) {
+            match library.resolve_with(PROJECT_REQUEST, self.cancel.clone()) {
                 Ok(done) => self.count(done.map(|(_, done)| done).unwrap_or_default()),
                 Err(error) => {
                     tracing::warn!(%error, "the albums read so far are not shown yet");
@@ -1063,8 +1062,7 @@ impl ScanRun {
             }
             shown += waiting;
         }
-        let read = self.cursor;
-        self.first = Some(FirstScan { shown, read });
+        self.first = first(shown);
         Ok(())
     }
 
@@ -1305,10 +1303,14 @@ impl ScanRun {
         }
         self.gone.sort_unstable();
         // Known paths are read first, so that by the time a new path is
-        // placed, every item whose path now holds other audio is known.
-        let known = &self.known;
-        self.queue
-            .sort_by_key(|file| !known.contains_key(&file.path));
+        // placed, every item whose path now holds other audio is known. A first scan
+        // reads each album's files together, before those of the folders in it. The
+        // slash keeps folders side by side in the order of their paths.
+        let (known, is_first) = (&self.known, self.first.is_some());
+        self.queue.sort_by_cached_key(|file| {
+            let album = is_first.then(|| format!("{}/", album_folder(&file.path)));
+            (!known.contains_key(&file.path), album)
+        });
         for (path, why) in &walked.skipped {
             self.failed
                 .push((path.clone(), "skipped", format!("{{\"reason\":\"{why}\"}}")));
