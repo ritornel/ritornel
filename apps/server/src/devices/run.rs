@@ -1360,14 +1360,16 @@ impl<'r, 'a> Copying<'r, 'a> {
         Ok(window)
     }
 
-    /// What keeps a file from being removed now, if anything does: the state
-    /// and the reason its action ends with.
+    /// What keeps a file from being removed or replaced now, if anything
+    /// does: the state and the reason its action ends with.
     fn keeps(&self, action: &Action) -> Result<Option<(&'static str, SyncActionErrorCode)>, Ended> {
         let Some(appearance) = action.appearance_id else {
             return Ok(Some(("failed", SyncActionErrorCode::NoTrack)));
         };
         let (server_id, roots) = (self.run.core.server_id(), &self.roots);
-        let check_counters = self.play_source.is_counters() && !self.counters_read;
+        // A replace carries over the counters of the file it takes the place of.
+        let check_counters =
+            action.kind == Kind::Remove && self.play_source.is_counters() && !self.counters_read;
         let device_id = self.run.device.id;
         let (master, read_plays_enabled) = self.run.library(|_, library| {
             let read_plays_enabled = check_counters
@@ -1383,7 +1385,7 @@ impl<'r, 'a> Copying<'r, 'a> {
                 Some("play reading was enabled before unread tracks were removed".to_owned()),
             ));
         }
-        let chosen = matches!(action.reason, Reason::MasterGone | Reason::ChangedOnDevice);
+        let chosen = action.reason == Reason::MasterGone;
         Ok(match master {
             Master::Here => None,
             Master::Gone if chosen => None,
@@ -1833,8 +1835,10 @@ impl<'r, 'a> Copying<'r, 'a> {
         } = asked;
         #[cfg(any(test, feature = "test-hooks"))]
         self.run.at(RunPoint::BeforeAction(todo.ordinal))?;
-        // A master may have gone since its window was made.
-        if todo.action.kind == Kind::Remove
+        // A master may have gone since its window was made. What was prepared
+        // of it is a whole copy, but goes if its write is cut short, which may
+        // be after the old file went to make room.
+        if matches!(todo.action.kind, Kind::Remove | Kind::Replace)
             && let Some((state, code)) = self.keeps(&todo.action)?
         {
             self.copied.in_part = true;

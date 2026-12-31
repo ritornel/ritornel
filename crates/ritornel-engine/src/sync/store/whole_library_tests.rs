@@ -73,15 +73,28 @@ fn request() -> WriteRequest {
 
 impl Rig {
     fn new(seed: u64) -> Self {
+        Self::made(seed, false)
+    }
+
+    fn on_disk(seed: u64) -> Self {
+        Self::made(seed, true)
+    }
+
+    fn made(seed: u64, on_disk: bool) -> Self {
         let clock = Arc::new(FixedClock::at(1_794_776_400_000));
         let entropy = Arc::new(CountingEntropy::default());
         let servers = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
         let (server, _) = servers.ensure_identity("desk").unwrap();
-        let (library, _) =
-            LibraryStore::create_in_memory(&server, request(), |_| String::new(), clock, entropy)
-                .unwrap();
+        let (scratch, receipt) = (Scratch::new(), |_: &_| String::new());
+        let made = if on_disk {
+            let path = scratch.path().join("library.db");
+            LibraryStore::create(&path, &server, request(), receipt, clock, entropy)
+        } else {
+            LibraryStore::create_in_memory(&server, request(), receipt, clock, entropy)
+        };
+        let (library, _) = made.unwrap();
         let rig = Self {
-            scratch: Scratch::new(),
+            scratch,
             library,
             server: server.server_id,
             dice: Dice(seed),
@@ -145,7 +158,7 @@ impl Rig {
         let (album, onto) = (self.dice.album(), self.dice.album());
         let file = self.dice.below(FILES);
         let item = 4_000 + file;
-        match self.dice.below(15) {
+        match self.dice.below(16) {
             0 => {
                 self.merge("track", song, other);
                 // Its own row leaves the lists, as a rule at the same time.
@@ -224,12 +237,22 @@ impl Rig {
             12 => {
                 let group = 200 + self.dice.below(12);
                 self.sql(&format!(
-                    "UPDATE release SET listed = 1 - listed,
-                       tile_key = CASE WHEN tile_key IS NULL THEN {group} END
-                     WHERE release_group_id = {group} AND (tile_key IS NULL OR tile_key > 0)
+                    "UPDATE release SET listed = 1 - listed
+                     WHERE release_group_id = {group} AND tile_key > 0
                        AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = id)"
                 ));
             }
+            // A scan can read its file no more: there is no audio to be a copy.
+            14 => self.sql(&format!(
+                "INSERT INTO source_item_revision
+                   (source_item_id, revision_number, payload_hash, payload_zstd,
+                    observed_at_ms, rev)
+                 SELECT id, 2, randomblob(32), x'00', 0, 1 FROM source_item
+                 WHERE id = {item} AND current_revision_id = {item} + 1000;
+                 UPDATE source_item SET current_revision_id =
+                   (SELECT max(id) FROM source_item_revision WHERE source_item_id = {item})
+                 WHERE id = {item}"
+            )),
             // The device has one more album, or loses the record of some songs.
             13 => {
                 self.objects += 1;
@@ -443,6 +466,7 @@ impl Rig {
                 .query_map([], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
             let mut copies = whole_copies(connection, server)?;
+            let mut shown = whole_shown(connection)?;
             let revision = "SELECT rev FROM library_meta";
             Ok(Read {
                 revision: connection.query_row(revision, [], |row| row.get(0))?,
@@ -454,17 +478,24 @@ impl Rig {
                     .iter()
                     .map(|song| (*song, copies.remove(song).unwrap_or_default()))
                     .collect(),
-                shown: whole_shown(connection)?,
+                shown: every
+                    .iter()
+                    .map(|song| (*song, shown.remove(song)))
+                    .collect(),
                 units,
             })
         });
         read.unwrap()
     }
 
-    /// What is recorded as on the device.
-    fn recorded(&self) -> Vec<Baseline> {
-        let recorded = self.library.sync_recorded(TARGET, ObjectKeyKind::Path);
-        recorded.unwrap().0
+    /// Asks the rules again of what `read` would remove, as every plan does.
+    fn check(&self, read: &Read) -> Result<(), ListError> {
+        let now_ms = self.library.clock_now_ms();
+        let answer = self.library.read_snapshot(|connection| {
+            let row = target_row(connection, TARGET)?;
+            Ok(check_read(connection, row, now_ms, read))
+        });
+        answer.unwrap()
     }
 
     fn snapshot(&self, read: Read) -> SyncSnapshot {
@@ -611,7 +642,7 @@ fn plans_are_those_made_from_the_whole_library() {
             let read = rig.whole();
             let format = read.settings.format;
             let mut on_album: HashMap<Id, u64> = HashMap::new();
-            for album in read.shown.values().filter_map(|one| one.album) {
+            for album in read.shown.values().flatten().filter_map(|one| one.album) {
                 *on_album.entry(album).or_default() += 1;
             }
             let old = rig.snapshot(read);
@@ -631,7 +662,8 @@ fn plans_are_those_made_from_the_whole_library() {
                 .actions
                 .iter()
                 .filter_map(|action| {
-                    let signature = action.conflict.as_ref()?.signature?;
+                    let conflict = action.conflict.as_ref()?;
+                    let signature = conflict.signature?;
                     let choice = match rig.dice.below(3) {
                         0 => DeviceChoice::KeepLibrary,
                         1 => DeviceChoice::KeepDevice,
@@ -641,6 +673,7 @@ fn plans_are_those_made_from_the_whole_library() {
                         action: action.id,
                         signature: signature_text(&signature),
                         choice,
+                        offered: conflict.library_bytes.is_some(),
                     })
                 })
                 .collect();
@@ -655,7 +688,7 @@ fn plans_are_those_made_from_the_whole_library() {
             let labels: HashMap<i64, SyncLabel> = songs
                 .iter()
                 .filter_map(|song| {
-                    let one = old.read.shown.get(song)?;
+                    let one = old.read.shown[song].as_ref()?;
                     let label = SyncLabel {
                         title: one.title.clone(),
                         artist: one.artist.clone(),
@@ -695,11 +728,11 @@ fn plans_are_those_made_from_the_whole_library() {
     assert!(cut >= 10, "a device was full {cut} times");
 }
 
-/// A fault in what a plan reads that leaves out songs the rules want: the
-/// device keeps every one of them, whatever a person chose for its file before.
+/// A fault in what a plan reads that leaves out songs the rules want: there is
+/// no plan, so nothing goes from the device, nor is written to it.
 #[test]
-fn wanted_song_that_a_fault_leaves_out_is_not_removed() {
-    let mut without_the_check = 0;
+fn plan_that_leaves_out_wanted_songs_is_refused() {
+    let (mut refused, mut would_go) = (0, 0);
     for seed in 1..=4 {
         let mut rig = Rig::new(seed);
         for round in 0..40 {
@@ -707,85 +740,309 @@ fn wanted_song_that_a_fault_leaves_out_is_not_removed() {
                 rig.change();
             }
             rig.rule();
-            let right = rig.whole();
-            let format = right.settings.format;
-            let held: HashSet<i64> = right.baselines.iter().map(|one| one.appearance).collect();
-            let mut left_out: HashSet<i64> = right.shown.keys().copied().collect();
-            left_out.retain(|song| held.contains(song) && (song + round) % 2 == 0);
-            left_out.retain(|song| right.units.iter().any(|unit| unit.tracks.contains(song)));
-            let seen = rig.seen(&right.baselines);
-            let right = rig
-                .snapshot(right)
-                .inputs_for(&PLAYS, format, known)
-                .unwrap();
-            // Of every conflict there is, the library's file is to be kept.
-            let choices: Vec<Choice> = plan(&right, &seen, &[], 9_000)
-                .actions
-                .iter()
-                .filter_map(|action| {
-                    Some(Choice {
-                        action: action.id,
-                        signature: signature_text(&action.conflict.as_ref()?.signature?),
-                        choice: DeviceChoice::KeepLibrary,
-                    })
-                })
-                .collect();
-            let right = plan(&right, &seen, &choices, 9_000);
-            let removed = |checked: bool| {
-                let (server, now_ms) = (rig.server, rig.library.clock_now_ms());
-                let read = rig.library.read_snapshot(|connection| {
-                    let row = target_row(connection, TARGET)?;
-                    let read = read_inputs(connection, TARGET, server, ObjectKeyKind::Path, now_ms);
-                    let mut read = read.unwrap();
-                    for unit in &mut read.units {
-                        unit.tracks.retain(|song| !left_out.contains(song));
-                    }
-                    read.shown.retain(|song, _| !left_out.contains(song));
-                    if checked {
-                        keep_asked_for(connection, row, now_ms, &mut read).unwrap();
-                    }
-                    Ok(read)
-                });
-                let snapshot = rig.snapshot(read.unwrap());
-                let inputs = snapshot.inputs_for(&PLAYS, format, known).unwrap();
-                let plan = plan(&inputs, &seen, &choices, 9_000);
-                let removes = plan
-                    .actions
-                    .into_iter()
-                    .filter(|one| one.kind == Kind::Remove);
-                removes.filter_map(|one| one.old).collect::<HashMap<_, _>>()
-            };
-            let of_left_out = |removed: &HashMap<i64, ObjectKey>| {
-                let left_out = |one: &&Baseline| left_out.contains(&one.appearance);
-                let lost = rig.recorded().into_iter().filter(|one| left_out(&one));
-                lost.filter(|one| removed.contains_key(&one.object)).count()
-            };
             let at = format!("seed {seed}, round {round}");
-            let kept = removed(true);
-            assert_eq!(of_left_out(&kept), 0, "{at}");
-            without_the_check += of_left_out(&removed(false));
-            // Nor does it cost another song its place, but where room is short.
-            if right.fits {
-                for object in kept.keys() {
-                    let as_well = |one: &Action| {
-                        one.kind == Kind::Remove
-                            && one.old.as_ref().is_some_and(|(old, _)| old == object)
-                    };
-                    assert!(right.actions.iter().any(as_well), "{at}: {object}");
-                }
+            let mut read = rig.whole();
+            rig.check(&read).expect(&at);
+            let held: HashSet<i64> = read.baselines.iter().map(|one| one.appearance).collect();
+            let mut left_out = HashSet::new();
+            for unit in &mut read.units {
+                unit.tracks.retain(|song| {
+                    let lost = held.contains(song) && (song + round) % 2 == 0;
+                    if lost {
+                        left_out.insert(*song);
+                    }
+                    !lost
+                });
+            }
+            let answer = rig.check(&read);
+            if left_out.is_empty() {
+                answer.expect(&at);
+                continue;
+            }
+            assert!(matches!(answer, Err(ListError::Invalid(_))), "{at}");
+            refused += 1;
+            // What it would have come to.
+            let format = read.settings.format;
+            let seen = Seen::as_recorded(&read.baselines, Vec::new());
+            let inputs = rig.snapshot(read).inputs_for(&PLAYS, format, known);
+            let faulty = plan(&inputs.unwrap(), &seen, &[], 90_000);
+            let goes = |one: &&Action| one.kind == Kind::Remove;
+            let songs = faulty.actions.iter().filter(goes);
+            would_go += songs
+                .filter(|one| left_out.contains(&one.appearance.unwrap()))
+                .count();
+        }
+    }
+    assert!(refused >= 40, "{refused} plans were refused");
+    assert!(would_go >= 40, "{would_go} songs would have gone");
+}
+
+/// A fault that leaves out the copies of a song, whose file would then stay as it
+/// is on a device that may be full: there is no plan either. A song that has no
+/// copy, as its files are retired or no scan could read them, holds up none.
+#[test]
+fn plan_that_leaves_out_copies_is_refused() {
+    let (mut refused, mut without) = (0, 0);
+    for seed in 1..=4 {
+        let mut rig = Rig::new(seed);
+        for round in 0..40 {
+            for _ in 0..6 {
+                rig.change();
+            }
+            let at = format!("seed {seed}, round {round}");
+            let mut read = rig.whole();
+            rig.check(&read).expect(&at);
+            without += read
+                .copies
+                .values()
+                .filter(|copies| copies.is_empty())
+                .count();
+            let lost = read.copies.get_mut(&rig.dice.song()).unwrap();
+            if !std::mem::take(lost).is_empty() {
+                assert!(
+                    matches!(rig.check(&read), Err(ListError::Invalid(_))),
+                    "{at}"
+                );
+                refused += 1;
             }
         }
     }
-    assert!(
-        without_the_check >= 100,
-        "{without_the_check} would have been removed"
+    assert!(refused >= 80, "{refused} plans were refused");
+    assert!(without >= 80, "{without} songs had no copy");
+}
+
+/// Everything on the device was changed there, and a person chose the library's
+/// file for each song that the rules want and the library has a file of.
+fn overruled(inputs: &SyncInputs) -> (Seen, Vec<Choice>) {
+    let mut seen = Seen::as_recorded(&inputs.baselines, Vec::new());
+    for object in &mut seen.objects {
+        object.bytes += 1;
+        let found = signature(object.bytes.try_into().unwrap(), [7; 32]);
+        seen.signed.insert(object.key.clone(), Some(found));
+    }
+    let shown = plan(inputs, &seen, &[], 90_000);
+    let choices = shown.actions.iter().filter_map(|action| {
+        let conflict = action.conflict.as_ref()?;
+        conflict.library_bytes?;
+        Some(Choice {
+            action: action.id,
+            signature: signature_text(&conflict.signature?),
+            choice: DeviceChoice::KeepLibrary,
+            offered: true,
+        })
+    });
+    let choices = choices.collect();
+    (seen, choices)
+}
+
+/// A fault that no question catches: of a song with two copies, the reading
+/// misses the one that is on the device, so that a longer file is to take its
+/// place. The device is full, and what comes last has to give way: there it is
+/// the last copy, since its master went after the library's file was chosen.
+#[test]
+fn last_copy_stays_when_a_faulty_plan_cuts_it() {
+    let rig = Rig::new(1);
+    let (first, second, last) = (1_004, 1_007, 1_008);
+    for (file, bytes) in [(88, 500), (7, 900)] {
+        rig.write_file(file, bytes);
+    }
+    rig.sql("UPDATE device SET when_full = 'fill'");
+    let read = || {
+        let mut read = rig.whole();
+        let unit = |song| Unit {
+            rule: id(1),
+            tracks: vec![song],
+        };
+        read.units = [first, second, last].map(unit).into();
+        read
+    };
+    let made = |read: Read| {
+        let format = read.settings.format;
+        rig.snapshot(read)
+            .inputs_for(&PLAYS, format, known)
+            .unwrap()
+    };
+    let told = |plan: &Plan| {
+        let told = plan.actions.iter();
+        let mut told: Vec<_> = told
+            .map(|one| (one.appearance.unwrap(), one.kind, one.reason.clone()))
+            .collect();
+        told.sort_by_key(|one| one.0);
+        told
+    };
+    rig.carry_out(&plan(&made(read()), &Seen::default(), &[], 90_000));
+    let inputs = made(read());
+    let (changed, choices) = overruled(&inputs);
+    let mut seen = Seen::as_recorded(&inputs.baselines, Vec::new());
+    assert_eq!(choices.len(), 3);
+    // Only the last was changed.
+    let mut held = inputs.baselines.iter();
+    let at = held.position(|one| one.appearance == last).unwrap();
+    let key = &inputs.baselines[at].object_key;
+    seen.objects[at] = changed.objects[at].clone();
+    seen.signed
+        .insert(key.clone(), changed.signed.get(key).copied().unwrap());
+    for file in [8, 92] {
+        std::fs::remove_file(rig.root().join(format!("{file}.flac"))).unwrap();
+    }
+    // Read as it is, everything fits, and nothing is done.
+    let right = plan(&made(read()), &seen, &choices, 0);
+    assert!(right.fits);
+    assert_eq!(told(&right), [(last, Kind::Blocked, Reason::NoMaster)]);
+
+    let mut faulty = read();
+    let copies = faulty.copies.get_mut(&first).unwrap();
+    copies.retain(|copy| copy.place.rel_path != "4.flac");
+    assert_eq!(copies.len(), 1);
+    rig.check(&faulty).unwrap();
+    let faulty = plan(&made(faulty), &seen, &choices, 0);
+    assert_eq!(
+        told(&faulty),
+        [
+            (first, Kind::Replace, Reason::Audio),
+            (second, Kind::Remove, Reason::NotWanted),
+            (last, Kind::Conflict, Reason::MasterGone),
+        ]
     );
 }
 
-/// The same, of a song that is really left out: its recording was merged into
-/// one that has no row, so there is nothing to show of it.
+/// Whatever the reading leaves out, and with no question asked, a plan removes
+/// only what the library has a file of on disk at that moment.
 #[test]
-fn wanted_song_with_nothing_to_show_stays_on_the_device() {
+fn last_copy_stays_whatever_a_plan_leaves_out() {
+    let (mut asked, mut removed) = (0, 0);
+    for seed in 1..=4 {
+        let mut rig = Rig::new(seed);
+        for round in 0..40 {
+            for _ in 0..4 {
+                rig.change();
+            }
+            rig.rule();
+            let at = format!("seed {seed}, round {round}");
+            let read = rig.whole();
+            let format = read.settings.format;
+            let made = |rig: &Rig, read| {
+                let inputs = rig.snapshot(read).inputs_for(&PLAYS, format, known);
+                inputs.unwrap()
+            };
+            let (seen, choices) = overruled(&made(&rig, read));
+            // Half of the masters go after the choice.
+            let mut lost = Vec::new();
+            for file in 0..FILES {
+                let path = rig.root().join(format!("{file}.flac"));
+                if rig.dice.one_in(2) && std::fs::remove_file(path).is_ok() {
+                    lost.push(file);
+                }
+            }
+            let mut read = rig.whole();
+            for unit in &mut read.units {
+                unit.tracks.retain(|_| !rig.dice.one_in(3));
+            }
+            // By their numbers: a map is walked in another order each time.
+            for song in 1_000..1_000 + SONGS {
+                let copies = read.copies.get_mut(&song).unwrap();
+                copies.retain(|_| !rig.dice.one_in(3));
+            }
+            let faulty = plan(&made(&rig, read), &seen, &choices, 0);
+            for action in &faulty.actions {
+                asked += usize::from(
+                    (action.kind, &action.reason) == (Kind::Conflict, &Reason::MasterGone),
+                );
+                if action.kind == Kind::Remove {
+                    let song = action.appearance_id.unwrap();
+                    let master = rig.library.sync_master(song, rig.server, &rig.roots());
+                    assert_eq!(master.unwrap(), Master::Here, "{at}");
+                    removed += 1;
+                }
+            }
+            for file in lost {
+                rig.write_file(file, 10 + usize::try_from(file).unwrap());
+            }
+        }
+    }
+    assert!(asked >= 20, "{asked} last copies were asked about");
+    assert!(removed >= 20, "{removed} songs were removed");
+}
+
+/// The question is asked of every plan: here of one that really leaves out a
+/// song, as two editions of an album are listed, which no scan leaves behind.
+#[test]
+fn plan_of_a_library_that_answers_twice_is_refused() {
+    let rig = Rig::new(1);
+    let saved = r#"{"list":"albums","query":{}}"#;
+    rig.sql(&format!(
+        "INSERT INTO sync_rule (public_uuid, device_id, role, position, query_json, unit, rev)
+         VALUES (randomblob(16), 1, 'in_order', 0, '{saved}', 'albums', 1);
+         INSERT INTO device_object
+           (device_id, epoch_id, track_id, source_item_id, source_revision_id, object_key,
+            projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+         SELECT 1, 1, id, id + 3000, id + 4000, id || '.flac', randomblob(32), 1, randomblob(32),
+                randomblob(32), 1, 1
+         FROM track WHERE release_id IN (300, 312);"
+    ));
+    let planned = || {
+        let device = FolderDriver::new(PLAYS.to_vec(), None).description();
+        rig.library
+            .sync_inputs_in(TARGET, rig.server, &rig.roots(), &device, None, known)
+    };
+    // The edition that is not listed is not wanted.
+    planned().unwrap();
+    rig.sql("UPDATE release SET listed = 1 WHERE id = 312");
+    assert!(matches!(planned(), Err(ListError::Invalid(_))));
+}
+
+/// Nothing that happens to a library while a plan is made has it refused: both
+/// answers are of one moment.
+#[test]
+fn no_plan_is_refused_while_the_library_changes() {
+    let rig = Rig::on_disk(1);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let order = std::sync::atomic::Ordering::SeqCst;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 0..150 {
+                let (song, other, album) = (1_000 + n % 84, 1_000 + (n + 9) % 84, 300 + n % 12);
+                let (list, limit) = (["albums", "tracks"][n as usize % 2], 1 + n % 9);
+                rig.sql(&format!(
+                    "DELETE FROM sync_rule;
+                     INSERT INTO sync_rule
+                       (public_uuid, device_id, role, position, query_json, unit, row_limit, rev)
+                     VALUES (randomblob(16), 1, 'in_order', 0,
+                             '{{\"list\":\"{list}\",\"query\":{{}}}}', '{list}', {limit}, 1);
+                     DELETE FROM entity_successor;
+                     UPDATE track SET listed = 1, filed_title = display_title;
+                     INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES ({song}, 'track', {other}, 1);
+                     UPDATE track SET listed = 0, filed_title = NULL WHERE id = {song};
+                     UPDATE track SET release_id = {album} WHERE id = {other};
+                     UPDATE device_object SET ended_at_ms = 9, end_reason = 'removed'
+                     WHERE ended_at_ms IS NULL AND id % 5 = {n} % 5;
+                     INSERT INTO device_object
+                       (device_id, epoch_id, track_id, source_item_id, source_revision_id,
+                        object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                        written_at_ms, rev)
+                     SELECT 1, 1, id, id + 3000, id + 4000, '{n}/' || id || '.flac',
+                            randomblob(32), 1, randomblob(32), randomblob(32), 1, 1
+                     FROM track WHERE id % 7 = {n} % 7;"
+                ));
+            }
+            done.store(true, order);
+        });
+        let device = FolderDriver::new(PLAYS.to_vec(), None).description();
+        let mut last = false;
+        while !last {
+            last = done.load(order);
+            rig.library
+                .sync_inputs_in(TARGET, rig.server, &rig.roots(), &device, None, known)
+                .unwrap();
+        }
+    });
+}
+
+/// A wanted song that was not asked for stops the plan, and one that is only on
+/// the device stays there.
+#[test]
+fn song_that_was_not_asked_for_is_not_removed() {
     let rig = Rig::new(1);
     let saved = r#"{"list":"tracks","query":{}}"#;
     rig.sql(&format!(
@@ -795,44 +1052,20 @@ fn wanted_song_with_nothing_to_show_stays_on_the_device() {
            (device_id, epoch_id, track_id, source_item_id, source_revision_id, object_key,
             projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
          VALUES (1, 1, 1001, 4001, 5001, 'a.flac', randomblob(32), 1, randomblob(32),
-                 randomblob(32), 1, 1);
-         INSERT INTO entity (id, kind, public_uuid, rev)
-         VALUES (9000, 'recording', randomblob(16), 1);
-         INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
-         VALUES (2001, 'recording', 9000, 1);"
+                 randomblob(32), 1, 1);"
     ));
-    let device = FolderDriver::new(PLAYS.to_vec(), None).description();
-    let inputs = rig
-        .library
-        .sync_inputs_in(TARGET, rig.server, &rig.roots(), &device, None, known)
-        .unwrap();
-    assert!(!inputs.tracks.contains_key(&1_001));
-    let seen = Seen::as_recorded(&rig.recorded(), Vec::new());
-    let plan = plan(&inputs, &seen, &[], 9_000);
-    assert_eq!((plan.counts.remove.tracks, plan.unmanaged.len()), (0, 1));
-}
-
-/// A song whose copies were not asked for is never taken for one that is gone.
-#[test]
-fn song_that_was_not_asked_for_is_not_removed() {
-    let rig = Rig::new(1);
-    rig.sql(
-        "INSERT INTO device_object
-           (device_id, epoch_id, track_id, source_item_id, source_revision_id, object_key,
-            projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
-         VALUES (1, 1, 1001, 4001, 5001, 'a.flac', randomblob(32), 1, randomblob(32),
-                 randomblob(32), 1, 1);",
-    );
-    let told = |asked_for: bool| {
+    let made = |spoil: fn(&mut Read)| {
         let mut read = rig.whole();
         let format = read.settings.format;
-        if !asked_for {
-            read.copies.remove(&1_001);
-        }
-        let inputs = rig
-            .snapshot(read)
-            .inputs_for(&PLAYS, format, known)
-            .unwrap();
+        spoil(&mut read);
+        rig.snapshot(read).inputs_for(&PLAYS, format, known)
+    };
+    // One that is wanted stops the plan, by its copies or by what it shows.
+    let stopped = |made| matches!(made, Err(ListError::Invalid(_)));
+    assert!(stopped(made(|read| drop(read.copies.remove(&1_001)))));
+    assert!(stopped(made(|read| drop(read.shown.remove(&1_001)))));
+    // One that is only on the device stays there.
+    let told = |inputs: SyncInputs| {
         let seen = Seen::as_recorded(&inputs.baselines, Vec::new());
         let plan = plan(&inputs, &seen, &[], 9_000);
         let told = plan
@@ -841,8 +1074,45 @@ fn song_that_was_not_asked_for_is_not_removed() {
             .map(|one| (one.kind, one.reason.clone()));
         told.collect::<Vec<_>>()
     };
-    assert_eq!(told(true), [(Kind::Remove, Reason::NotWanted)]);
-    assert_eq!(told(false), [(Kind::Blocked, Reason::MasterUnavailable)]);
+    let unwanted = made(|read| read.units.clear()).unwrap();
+    assert_eq!(told(unwanted), [(Kind::Remove, Reason::NotWanted)]);
+    let not_asked_for = made(|read| {
+        read.units.clear();
+        read.copies.remove(&1_001);
+    });
+    assert_eq!(
+        told(not_asked_for.unwrap()),
+        [(Kind::Blocked, Reason::MasterUnavailable)]
+    );
+}
+
+/// A song that is asked for and of which there is nothing is passed over, and
+/// holds up no plan.
+#[test]
+fn song_with_nothing_to_show_is_passed_over() {
+    let rig = Rig::new(1);
+    let server = rig.server;
+    let read = rig.library.read(move |connection| {
+        Ok((
+            shown(connection, &[9_999])?,
+            copies(connection, server, &[9_999])?,
+        ))
+    });
+    let (shown, copies) = read.unwrap();
+    assert!(matches!(shown.get(&9_999), Some(None)));
+    assert!(copies[&9_999].is_empty());
+    let mut read = rig.whole();
+    let format = read.settings.format;
+    read.units = vec![Unit {
+        rule: id(1),
+        tracks: vec![1_001, 1_002],
+    }];
+    read.shown.insert(1_001, None);
+    let inputs = rig
+        .snapshot(read)
+        .inputs_for(&PLAYS, format, known)
+        .unwrap();
+    assert_eq!(inputs.tracks.keys().collect::<Vec<_>>(), [&1_002]);
 }
 
 /// Four artists, twelve albums of which four have another edition and two show
@@ -865,12 +1135,12 @@ SELECT id, public_uuid, 1 FROM entity WHERE kind = 'release_group';
 INSERT INTO release (id, public_uuid, release_group_id, display_title, display_artist_credit_id,
   display_year, tile_key, listed, filed_artist, filed_title, plain_title, sort_year, rev)
 SELECT id, public_uuid, 200 + (id - 300) % 12, 'Album ' || id, 100 + id % 4, 1970 + id % 9,
-  CASE WHEN (id - 300) % 12 IN (2, 3) THEN -id WHEN id < 312 THEN id - 100 END,
+  CASE WHEN (id - 300) % 12 IN (2, 3) THEN -id ELSE 200 + (id - 300) % 12 END,
   id < 312 OR (id - 300) % 12 IN (2, 3), 'artist ' || id % 4, 'album ' || id, 'album ' || id,
   1970 + id % 9, 1 FROM entity WHERE kind = 'release';
 INSERT INTO artist_tile_shelf (artist_id, shelf, filed_title, tile_key, rev)
 SELECT display_artist_credit_id, 0, filed_title, tile_key, 1
-FROM release WHERE tile_key IS NOT NULL;
+FROM release WHERE listed = 1;
 INSERT INTO recording (id, public_uuid, display_title, display_artist_credit_id, rev)
 SELECT id, public_uuid, 'Song ' || id, 100 + id % 4, 1 FROM entity WHERE kind = 'recording';
 INSERT INTO track (id, public_uuid, recording_id, release_id, display_title,
@@ -898,7 +1168,8 @@ SELECT id + 1000, randomblob(16), CASE WHEN id % 13 = 0 THEN 94 ELSE 92 END, 'fi
   (id - 3000) || '.flac', 0, 1 FROM audio_asset;
 INSERT INTO source_item_revision (id, source_item_id, revision_number, payload_hash, payload_zstd,
   container, audio_asset_id, observed_at_ms, rev)
-SELECT id + 2000, id + 1000, 1, randomblob(32), x'00', 'flac', id, 0, 1 FROM audio_asset;
+SELECT id + 2000, id + 1000, 1, randomblob(32), x'00',
+  CASE codec WHEN 'aac' THEN 'mp4' ELSE codec END, id, 0, 1 FROM audio_asset;
 UPDATE source_item SET current_revision_id = id + 1000;
 INSERT INTO source_item_facts (revision_id, extractor_version, claims_json, has_mbid,
   has_original_date_year, rev, gain_read, track_gain_db)

@@ -2915,3 +2915,91 @@ fn archive_read_again_after_a_rename_keeps_its_spelling_folding_its_repeats() {
         0
     );
 }
+
+/// Takes in a scrobble of "Low Water" with a song retitled so between what the
+/// import reads first and its write: by another write that waits before it,
+/// or with no write, and so no revision to tell it by. Returns what the
+/// scrobble is bound to.
+fn bound_when_retitled_before_the_write(by_a_write: bool) -> Vec<String> {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    fn retitle(connection: &rusqlite::Connection) -> Result<(), Error> {
+        for table in ["recording", "track"] {
+            connection.execute(
+                &format!(
+                    "UPDATE {table} SET display_title = 'Low Water'
+                     WHERE display_title = 'Interlude'"
+                ),
+                [],
+            )?;
+        }
+        Ok(())
+    }
+    let rig = rig();
+    let library = &rig.library;
+    let queued = || {
+        let (queued_tx, queued_rx) = std::sync::mpsc::sync_channel(1);
+        library.notify_next_enqueue_for_test(queued_tx);
+        queued_rx
+    };
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let hold = move |connection: &mut rusqlite::Connection| {
+                let _ = held_tx.send(());
+                release_rx.recv_timeout(WAIT).expect("never let go");
+                if by_a_write {
+                    return Ok(());
+                }
+                retitle(connection)
+            };
+            library.run_on_writer_for_test(hold).unwrap();
+        });
+        held_rx.recv_timeout(WAIT).expect("the writer never held");
+        if by_a_write {
+            let retitling = queued();
+            scope.spawn(|| {
+                let request = WriteRequest {
+                    method: "test.retitle",
+                    command: None,
+                    client: None,
+                }
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+                let written = library.write(request, |write| {
+                    retitle(write.connection())?;
+                    Ok(String::new())
+                });
+                written.unwrap();
+            });
+            let waits = retitling.recv_timeout(WAIT);
+            waits.expect("the retitling never queued its write");
+        }
+        let importing = queued();
+        scope.spawn(|| {
+            let records = vec![record(T0 - HOUR, "Moss Arcade", "Low Water", 0)];
+            rig.ingest(&batch(records, T0 - 2 * HOUR, T0));
+        });
+        let waits = importing.recv_timeout(WAIT);
+        waits.expect("the import never queued its write");
+        release_tx.send(()).unwrap();
+    });
+    rig.bound()
+}
+
+#[test]
+fn import_matches_a_library_written_since_its_read_as_the_write_finds_it() {
+    assert_eq!(
+        bound_when_retitled_before_the_write(true),
+        ["Low Water -> Low Water"]
+    );
+}
+
+/// Unlike every write the server makes, this retitling takes no revision, so
+/// the matcher made before it is used, and leaves the scrobble unbound.
+#[test]
+fn import_reads_the_library_for_its_matcher_before_its_write() {
+    assert_eq!(
+        bound_when_retitled_before_the_write(false),
+        ["Low Water -> -"]
+    );
+}

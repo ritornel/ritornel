@@ -12572,7 +12572,8 @@ export type ResolveDeviceParams = {
    */
   choices?: Array<DeviceResolution>,
   /**
-   * One choice for every conflict.
+   * One choice for every conflict. `keep_library` leaves out those that the
+   * library has no file for, where it would remove the device's.
    */
   all?: DeviceChoice,
 };

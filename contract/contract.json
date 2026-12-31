@@ -3479,7 +3479,7 @@
                 },
                 {
                   "const": "bad_rule",
-                  "description": "A rule's query is invalid or unsupported.",
+                  "description": "What the device's rules want cannot be worked out.",
                   "type": "string"
                 },
                 {
@@ -18114,7 +18114,7 @@
                 },
                 {
                   "const": "bad_rule",
-                  "description": "A sync rule query is invalid.",
+                  "description": "What the device's rules want cannot be worked out.",
                   "type": "string"
                 },
                 {
@@ -26306,7 +26306,7 @@
                   "type": "null"
                 }
               ],
-              "description": "One choice for every conflict."
+              "description": "One choice for every conflict. `keep_library` leaves out those that the library has no file for, where it would remove the device's."
             },
             "choices": {
               "default": [],

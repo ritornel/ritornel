@@ -388,7 +388,7 @@ fn attention_state(reason: &DeviceAttentionCode) -> &'static str {
         Code::SyncFailedInPart => "Some files failed",
         Code::SyncCutOff => "Last sync was cut off",
         Code::ReadFailed => "Couldn’t be read",
-        Code::BadRule => "A rule can’t be read",
+        Code::BadRule => "Rules can’t be worked out",
         Code::LoggingOff => "Plays are being lost",
         Code::Unrecognized(_) => "Needs a look",
     }
@@ -468,8 +468,8 @@ pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static
             "Unplug it and plug it in again. If it keeps failing, its storage may need to be repaired.",
         ),
         Code::BadRule => (
-            "One of its rules can’t be read by this version.",
-            "Remove or change it under Rules. Nothing is synced until then.",
+            "Its rules can’t be worked out, so nothing is synced.",
+            "Nothing on the device has changed. Update Ritornel, or change a rule.",
         ),
         Code::LoggingOff => (
             "Plays on it are being lost.",

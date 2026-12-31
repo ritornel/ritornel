@@ -772,6 +772,7 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
     };
     assert_eq!(choices(live_object).len(), 1);
     assert_eq!(choices(live_object)[0].choice, DeviceChoice::KeepDevice);
+    assert!(choices(live_object)[0].offered);
     assert!(choices(live_object + 1).is_empty());
     at.servers.choices_carried_out(at.target);
     assert!(choices(live_object).is_empty());

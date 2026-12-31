@@ -210,7 +210,7 @@ open_enum! {
         SyncCutOff = "sync_cut_off",
         /// Reading the device failed.
         ReadFailed = "read_failed",
-        /// A rule's query is invalid or unsupported.
+        /// What the device's rules want cannot be worked out.
         BadRule = "bad_rule",
         /// Play logging is turned off on the device while `readPlays` is enabled.
         LoggingOff = "logging_off",
@@ -945,7 +945,7 @@ open_enum! {
         BeginAgain = "begin_again",
         /// What is wanted does not fit and `acceptCut` was not set.
         DoesNotFit = "does_not_fit",
-        /// A sync rule query is invalid.
+        /// What the device's rules want cannot be worked out.
         BadRule = "bad_rule",
         /// Some of the device's songs have volume levels that have not been read.
         ReplayGainUnread = "replay_gain_unread",
@@ -1932,7 +1932,8 @@ pub struct ResolveDeviceParams {
     #[serde(default)]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<DeviceResolution>>"))]
     pub choices: Vec<DeviceResolution>,
-    /// One choice for every conflict.
+    /// One choice for every conflict. `keep_library` leaves out those that the
+    /// library has no file for, where it would remove the device's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub all: Option<DeviceChoice>,

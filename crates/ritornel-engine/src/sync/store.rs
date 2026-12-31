@@ -371,11 +371,13 @@ pub(super) struct Shown {
     pub(super) art: Option<(Id, blake3::Hash)>,
 }
 
-/// What each of these appearances shows, but for one merged into another.
+/// What each of these appearances shows. One that was merged into another, or
+/// whose recording has no row, shows nothing, and one with no entry was not
+/// asked for.
 pub(super) fn shown(
     connection: &Connection,
     appearances: &[i64],
-) -> Result<HashMap<i64, Shown>, Error> {
+) -> Result<HashMap<i64, Option<Shown>>, Error> {
     let mut statement = connection.prepare(
         "SELECT ta.id, ta.public_uuid, rel.public_uuid,
                 coalesce(ta.display_title, rec.display_title),
@@ -430,7 +432,13 @@ pub(super) fn shown(
             },
         ))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut found: HashMap<i64, Option<Shown>> =
+        appearances.iter().map(|one| (*one, None)).collect();
+    for row in rows {
+        let (appearance, shown) = row?;
+        found.insert(appearance, Some(shown));
+    }
+    Ok(found)
 }
 
 fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error> {
@@ -484,13 +492,11 @@ fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error>
     })
 }
 
-/// Every rule of a target as it is stored, each made into what `of` makes of
-/// its ID, its role, its unit, its query and its limit.
-fn each_rule<T>(
-    connection: &Connection,
-    target: i64,
-    mut of: impl FnMut(Id, DeviceRole, DeviceUnit, SavedQuery, Option<usize>) -> Result<T, ListError>,
-) -> Result<Vec<T>, ListError> {
+type StoredRule = (Id, DeviceRole, DeviceUnit, SavedQuery, Option<usize>);
+
+/// A target's rules as they are stored: the ID of each, its role, its unit, its
+/// query, and how many rows it takes.
+fn stored_rules(connection: &Connection, target: i64) -> Result<Vec<StoredRule>, Error> {
     type Stored = (Id, String, String, String, Option<i64>);
     let mut statement = connection.prepare(
         "SELECT public_uuid, role, unit, query_json, row_limit FROM sync_rule
@@ -510,8 +516,6 @@ fn each_rule<T>(
     stored
         .into_iter()
         .map(|(id, role, unit, query, limit)| {
-            let saved = serde_json::from_str::<SavedQuery>(&query).map_err(Error::from)?;
-            let limit = limit.and_then(|limit| usize::try_from(limit).ok());
             let role = match role.as_str() {
                 "always" => DeviceRole::Always,
                 "exclude" => DeviceRole::Exclude,
@@ -522,21 +526,24 @@ fn each_rule<T>(
             } else {
                 DeviceUnit::Tracks
             };
-            of(id, role, unit, saved, limit)
+            let limit = limit.and_then(|limit| usize::try_from(limit).ok());
+            Ok((id, role, unit, serde_json::from_str(&query)?, limit))
         })
         .collect()
 }
 
 fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>, ListError> {
-    each_rule(connection, target, |id, role, unit, saved, limit| {
+    let mut rules = Vec::new();
+    for (id, role, unit, saved, limit) in stored_rules(connection, target)? {
         let rows = row_tracks(connection, saved.list, &saved.query, limit, now_ms)?;
-        Ok(Rule {
+        rules.push(Rule {
             id,
             role,
             unit,
             rows,
-        })
-    })
+        });
+    }
+    Ok(rules)
 }
 
 /// Which of these songs a target's rules want, asked of each song by its own
@@ -555,26 +562,26 @@ fn asked_for(
          WHERE ta.id = ?1 AND ta.filed_title IS NOT NULL AND r.listed = 1",
     )?;
     let (mut wanted, mut excluded) = (HashSet::new(), HashSet::new());
-    each_rule(connection, target, |_, role, _, saved, limit| {
+    for (_, role, _, saved, limit) in stored_rules(connection, target)? {
         let rows = row_keys(connection, &saved.list, &saved.query, limit, now_ms)?;
         let rows: HashSet<i64> = rows.into_iter().collect();
-        for song in songs.iter().copied() {
-            let key = match saved.list {
-                ListKind::Tracks => Some(song),
+        let named = match role {
+            DeviceRole::Exclude => &mut excluded,
+            _ => &mut wanted,
+        };
+        for song in songs {
+            let key: Option<i64> = match saved.list {
+                ListKind::Tracks => Some(*song),
                 _ => album
                     .query_row([song], |row| row.get(0))
                     .optional()?
                     .flatten(),
             };
             if key.is_some_and(|key| rows.contains(&key)) {
-                match role {
-                    DeviceRole::Exclude => excluded.insert(song),
-                    _ => wanted.insert(song),
-                };
+                named.insert(*song);
             }
         }
-        Ok(())
-    })?;
+    }
     Ok(&wanted - &excluded)
 }
 
@@ -838,6 +845,13 @@ fn names(shown: &Shown) -> Names {
     }
 }
 
+/// Why there is no plan where what was read for one cannot be trusted to have
+/// every song the rules want: a song left out may be removed.
+fn not_certain() -> ListError {
+    tracing::warn!("no sync is planned: what was read may leave out songs the rules want");
+    ListError::Invalid("it is not certain which songs its rules want: nothing is synced".to_owned())
+}
+
 struct BuiltTracks {
     tracks: HashMap<i64, Track>,
     recipes: HashMap<i64, Recipe>,
@@ -873,7 +887,7 @@ fn build_tracks(
     let mut tracks = HashMap::new();
     let mut recipes = HashMap::new();
     for appearance in read.units.iter().flat_map(|unit| &unit.tracks).copied() {
-        let Some(shown) = read.shown.get(&appearance) else {
+        let Some(shown) = read.shown.get(&appearance).ok_or_else(not_certain)? else {
             continue;
         };
         let track = |file| Track {
@@ -883,11 +897,7 @@ fn build_tracks(
             names: names(shown),
             file,
         };
-        let rows = read
-            .copies
-            .get(&appearance)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let rows = read.copies.get(&appearance).ok_or_else(not_certain)?;
         let offered: Vec<SourceCopy<'_>> = rows
             .iter()
             .map(|copy| SourceCopy {
@@ -1192,6 +1202,8 @@ impl LibraryStore {
                  LEFT JOIN entity_successor sa ON sa.entity_id = a.track_id
                  JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
                                     AND si.retired_at_ms IS NULL
+                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                                             AND sr.audio_asset_id IS NOT NULL
                  JOIN source src ON src.id = si.source_id
                  JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
                  JOIN server s ON s.id = lr.server_id
@@ -2007,7 +2019,7 @@ struct Read {
     baselines: Vec<Baseline>,
     doubted: BTreeSet<ObjectKey>,
     copies: HashMap<i64, Vec<CopyRow>>,
-    shown: HashMap<i64, Shown>,
+    shown: HashMap<i64, Option<Shown>>,
 }
 
 fn read_inputs(
@@ -2033,7 +2045,7 @@ fn read_inputs(
     // master is there, so its copies are read as well.
     let held = baselines.iter().map(|baseline| baseline.appearance);
     let placed: Vec<i64> = wanted.iter().copied().chain(held).collect();
-    let mut read = Read {
+    let read = Read {
         revision,
         settings: settings(connection, row)?,
         epoch: epoch(connection, row)?.map(|(_, number, root)| (number, root)),
@@ -2043,32 +2055,49 @@ fn read_inputs(
         units,
         baselines,
     };
-    keep_asked_for(connection, row, now_ms, &mut read)?;
+    check_read(connection, row, now_ms, &read)?;
     Ok(read)
 }
 
-/// Leaves the device's copy of a song alone where `read` has the song wanted no
-/// more and the rules, asked of it by itself, want it. A plan does nothing to a
-/// file it has no record of, so none can remove it.
-fn keep_asked_for(
+/// Refuses a plan where a song asked about by itself says other than `read`: one
+/// on the device that no rule claims, which would be removed, and that the rules
+/// want, or one with no copy, whose file on the device would stay and take the
+/// room of another, and of which the library has a file.
+fn check_read(
     connection: &Connection,
     target: i64,
     now_ms: i64,
-    read: &mut Read,
+    read: &Read,
 ) -> Result<(), ListError> {
+    let claimed: HashSet<i64> = read
+        .units
+        .iter()
+        .flat_map(|unit| &unit.tracks)
+        .copied()
+        .collect();
     let held = read.baselines.iter().map(|baseline| baseline.appearance);
-    let unwanted: Vec<i64> = held.filter(|song| !read.shown.contains_key(song)).collect();
-    if unwanted.is_empty() {
-        return Ok(());
+    let unclaimed: Vec<i64> = held.filter(|song| !claimed.contains(song)).collect();
+    if !unclaimed.is_empty() && !asked_for(connection, target, now_ms, &unclaimed)?.is_empty() {
+        return Err(not_certain());
     }
-    let kept = asked_for(connection, target, now_ms, &unwanted)?;
-    if !kept.is_empty() {
-        let songs = kept.len();
-        tracing::warn!(
-            songs,
-            "a sync plan left out songs its rules want: they stay on the device"
-        );
-        read.baselines.retain(|one| !kept.contains(&one.appearance));
+    // A copy is what it is for `copies`: a file that is not retired and whose
+    // last scan could read it, whether or not it can be reached now.
+    let mut file = connection.prepare(
+        "SELECT 1 FROM placement a
+         JOIN source_item si ON si.id = a.source_item_id
+         JOIN source_item_revision sr ON sr.id = si.current_revision_id
+         JOIN source src ON src.id = si.source_id
+         JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
+         WHERE (a.track_id = ?1 OR a.track_id IN
+                 (SELECT entity_id FROM entity_successor WHERE successor_id = ?1))
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ?1)
+           AND si.item_kind = 'file' AND si.retired_at_ms IS NULL
+           AND sr.audio_asset_id IS NOT NULL",
+    )?;
+    for (song, copies) in &read.copies {
+        if copies.is_empty() && file.exists([song])? {
+            return Err(not_certain());
+        }
     }
     Ok(())
 }

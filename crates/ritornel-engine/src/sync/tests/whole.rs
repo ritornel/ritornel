@@ -995,6 +995,37 @@ fn a_file_is_removed_only_if_its_master_is_on_disk_at_that_moment() {
 }
 
 #[test]
+fn file_that_no_scan_could_read_is_no_master() {
+    let mut at = rig();
+    at.want_everything();
+    let mut first = at.look();
+    at.cut_off(1, &mut first, 4);
+    at.look();
+    at.sql("DELETE FROM sync_rule");
+    // It was damaged since, and a scan has recorded its length and time as
+    // they are now, with no audio.
+    let file = ALBUM[0].file;
+    fs::write(at.master(file), b"no audio").unwrap();
+    at.scan(file);
+    at.sql(&format!(
+        "INSERT INTO source_item_revision
+           (source_item_id, revision_number, payload_hash, payload_zstd, observed_at_ms, rev)
+         SELECT id, 2, randomblob(32), x'00', 0, 1 FROM source_item WHERE provider_key = '{file}';
+         UPDATE source_item SET current_revision_id =
+           (SELECT max(id) FROM source_item_revision WHERE source_item_id = source_item.id)
+         WHERE provider_key = '{file}'"
+    ));
+    let master = at
+        .library
+        .sync_master(at.appearances[0], at.server, &at.roots());
+    assert_eq!(master.unwrap(), Master::Gone);
+    // As the plan has it.
+    let told = at.told();
+    let conflicts = told.iter().filter(|(kind, _)| *kind == Kind::Conflict);
+    assert_eq!((conflicts.count(), told.len()), (1, 4));
+}
+
+#[test]
 fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
     let at = rig();
     let by = |key| Query {
