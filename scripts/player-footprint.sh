@@ -24,44 +24,14 @@ fi
 
 kib() { echo "$(($1 / 1024)) KiB"; }
 
+# The cap in MiB. Off CI, says nothing without budgets.toml or Python.
 budget_mib() {
-  local key=$1 file val
+  local file
   file="$(cd "$(dirname "$0")/.." && pwd)/budgets.toml"
-  if [[ ! -f "$file" ]]; then
-    if [[ -n "${CI:-}" ]]; then
-      echo "error: missing $file in CI" >&2
-      return 1
-    fi
+  if [[ -z "${CI:-}" ]] && ! { [[ -f "$file" ]] && command -v python3 >/dev/null; }; then
     return 0
   fi
-  if command -v python3 >/dev/null; then
-    val=$(python3 - "$file" "$key" <<'PY'
-import sys, tomllib
-data = tomllib.loads(open(sys.argv[1], encoding="utf-8").read())
-v = data.get("binaries", {}).get(sys.argv[2])
-if v is not None:
-    if isinstance(v, bool) or not isinstance(v, int):
-        sys.stderr.write(f"error: [binaries].{sys.argv[2]} must be an integer MiB value, got {v!r}\n")
-        sys.exit(1)
-    print(v)
-PY
-    ) || return 1
-  else
-    val=$(awk -F= -v k="$key" '
-      /^[[:space:]]*\[binaries\][[:space:]]*(#.*)?$/ { in_bin=1; next }
-      /^[[:space:]]*\[/ { in_bin=0 }
-      in_bin && $1 ~ "^[[:space:]]*" k "[[:space:]]*$" {
-        sub(/#.*$/, "", $2)
-        gsub(/[[:space:]]/, "", $2)
-        if ($2 ~ /^[0-9]+$/) { print $2; exit }
-      }
-    ' "$file")
-  fi
-  if [[ -z "$val" && -n "${CI:-}" ]]; then
-    echo "error: missing [binaries].$key in $file" >&2
-    return 1
-  fi
-  [[ -z "$val" ]] || echo "$val"
+  python3 -c 'import sys, tomllib; print(int(tomllib.load(open(sys.argv[1], "rb"))["binaries"][sys.argv[2]]))' "$file" "$1"
 }
 
 work=$(mktemp -d)
@@ -86,7 +56,6 @@ for program in ritornel-server ritornelctl; do
     case $program in
       ritornel-server) cap_mib=$(budget_mib max_player_server_mib) || budget_failed=1 ;;
       ritornelctl) cap_mib=$(budget_mib max_ritornelctl_mib) || budget_failed=1 ;;
-      *) cap_mib="" ;;
     esac
     if [[ -n "${cap_mib:-}" ]] && (( stripped_bytes > cap_mib * 1024 * 1024 )); then
       echo "error: stripped $program ($(kib "$stripped_bytes")) exceeds budgets.toml cap (${cap_mib} MiB)" >&2
