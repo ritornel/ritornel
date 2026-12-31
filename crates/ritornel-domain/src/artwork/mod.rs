@@ -175,15 +175,20 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// How many pixels its first picture has that was not dropped, where that is
+    /// How many pixels its first usable picture has, where that is
     /// known. It only counts between rules that are
     /// [tried together](ArtworkPolicy::next_step).
-    fn pixels(&self) -> Option<u64> {
+    fn pixels(&self, role: ArtworkRole) -> Option<u64> {
         let Answer::There(offers) = &self.answer else {
             return None;
         };
         let mut offers = offers.iter();
-        let first = offers.find(|of| of.picture != Picture::Dropped)?;
+        let first = offers.find(|of| {
+            of.picture != Picture::Dropped
+                && (role == ArtworkRole::Cover
+                    || of.picture != Picture::Stored
+                    || may_show(role, of.size, OwnArt::None))
+        })?;
         let (width, height) = first.size?;
         Some(u64::from(width) * u64::from(height))
     }
@@ -402,7 +407,7 @@ impl ArtworkPolicy {
         });
         let mut ranked: Vec<_> = ranked.collect();
         // Stable, so that rules without a larger picture stay in their order.
-        ranked.sort_by_key(|of| (of.rank, Reverse(of.asked.pixels())));
+        ranked.sort_by_key(|of| (of.rank, Reverse(of.asked.pixels(self.role()))));
         ranked
     }
 }

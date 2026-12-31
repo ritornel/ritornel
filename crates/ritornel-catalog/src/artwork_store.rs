@@ -231,6 +231,8 @@ impl SubjectRow {
 pub struct PersonPortraits {
     /// Portraits to display, each with where it comes from.
     pub shown: BTreeMap<PersonId, (Id, ArtworkSource)>,
+    /// Portraits borrowed from a library artist or another verified credit.
+    pub reused: BTreeSet<PersonId>,
     /// People who must not show a portrait and must not be looked up: either a
     /// library artist whose portrait was explicitly hidden (`override_own = 1`
     /// with no image) or a subject whose verified MusicBrainz kind forbids one.
@@ -300,8 +302,7 @@ pub struct ArtworkOffer {
     pub reference: String,
     /// Where it is downloaded from, if that is known.
     pub address: Option<String>,
-    /// How many pixels wide and high it is, where that is known: as the source says, or as
-    /// what was downloaded was. The size of a crop is that of what it was cut from.
+    /// Stored dimensions after cropping, or the offer dimensions while pending.
     pub size: Option<(u32, u32)>,
     /// The line to show with it, where the source asks for one, and the page that
     /// it links to, if it has one. Neither is empty.
@@ -588,8 +589,8 @@ fn record_with_links(
     let mut answers: Vec<StoredAnswer> = Vec::new();
     let mut stored = connection.prepare_cached(
         "SELECT l.source, l.key_kind, l.lookup_key, l.asked_at_ms, o.reference, o.address,
-                coalesce(iif(l.subject_kind = 'album_cover', p.width, NULL), o.width) AS width,
-                coalesce(iif(l.subject_kind = 'album_cover', p.height, NULL), o.height) AS height,
+                coalesce(p.width, o.width) AS width,
+                coalesce(p.height, o.height) AS height,
                 o.credit_line, o.credit_url, o.status, p.public_uuid
          FROM artwork_lookup l
          LEFT JOIN artwork_offer o USING (subject_kind, subject_key, source, key_kind, lookup_key)
@@ -960,21 +961,26 @@ fn waiting_row(
 /// Whether the picture of the stored offer of this row [may show](may_show) by itself, by
 /// what its subject has of its own now.
 fn may_show_now(connection: &Connection, offer: i64) -> Result<bool, Error> {
-    let cover: Option<(i64, Option<_>, Option<_>)> = connection
+    let (kind, entity, width, height) = connection
         .prepare_cached(
-            "SELECT o.entity_id, p.width, p.height
+            "SELECT o.subject_kind, o.entity_id, p.width, p.height
              FROM artwork_offer o JOIN image p ON p.id = o.image_id
-             WHERE o.rowid = ?1 AND o.subject_kind = 'album_cover'",
+             WHERE o.rowid = ?1",
         )?
         .query_row([offer], |row| {
-            Ok((row.get("entity_id")?, row.get("width")?, row.get("height")?))
-        })
-        .optional()?;
-    let Some((release, width, height)) = cover else {
-        return Ok(true);
+            Ok((
+                row.get::<_, String>("subject_kind")?,
+                row.get::<_, Option<i64>>("entity_id")?,
+                row.get::<_, Option<u32>>("width")?,
+                row.get("height")?,
+            ))
+        })?;
+    let role = ArtworkRole::from_name(&kind).ok_or(Error::Corrupt("artwork role"))?;
+    let own = match (role, entity) {
+        (ArtworkRole::Cover, Some(id)) => SubjectRow::cover(id).own_art(connection)?,
+        _ => OwnArt::None,
     };
-    let own = SubjectRow::cover(release).own_art(connection)?;
-    Ok(may_show(ArtworkRole::Cover, width.zip(height), own))
+    Ok(may_show(role, width.zip(height), own))
 }
 
 /// Has the stored offer of this row show for its subject, unless a listener said
@@ -1388,6 +1394,7 @@ pub(crate) fn person_portraits(
                     continue;
                 }
                 ArtistPortrait::Shown(art, source) => {
+                    portraits.reused.insert(*person);
                     portraits.shown.insert(*person, (art, source));
                     continue;
                 }
@@ -1398,7 +1405,13 @@ pub(crate) fn person_portraits(
         let shown = match person_display(&own_key)? {
             Some(shown) => Some(shown),
             None => match (person, &verified_mbid) {
-                (PersonId::Discogs(_), Some(mbid)) => person_display(&format!("{ARTIST}:{mbid}"))?,
+                (PersonId::Discogs(_), Some(mbid)) => {
+                    let portrait = person_display(&format!("{ARTIST}:{mbid}"))?;
+                    if portrait.is_some() {
+                        portraits.reused.insert(*person);
+                    }
+                    portrait
+                }
                 _ => None,
             },
         };
@@ -1718,6 +1731,83 @@ impl Catalog {
                 |row| row.get("shows"),
             )?)
         })
+    }
+
+    /// Settle a refresh only after evaluating the original. The old picture
+    /// stays held until this write switches or rejects it. A listener who picked
+    /// the same picture while the download ran keeps the original bytes.
+    pub(crate) fn replace_crop(
+        &self,
+        state: SubjectState,
+        of: OfferId,
+        old: Id,
+        replacement: Option<&FetchedPicture>,
+    ) -> Result<Option<Id>, Error> {
+        let rules = self.artwork;
+        let replacement = replacement.map(|p| (p.facts().clone(), p.cut_from()));
+        let art = self.write_artwork(move |write| {
+            let db = write.connection();
+            if !is_still(db, &state, rules)? {
+                return Ok(None);
+            }
+            let Some(row) = offer_row(db, &of, "stored")? else {
+                return Ok(None);
+            };
+            let previous: Option<i64> = db
+                .query_row(
+                    "SELECT i.id FROM artwork_offer o JOIN image i ON i.id = o.image_id
+                     WHERE o.rowid = ?1 AND i.public_uuid = ?2",
+                    (row, old.as_bytes()),
+                    |r| r.get("id"),
+                )
+                .optional()?;
+            let Some(previous) = previous else {
+                return Ok(None);
+            };
+            let (image, size) = match replacement {
+                Some((picture, size)) => (Some(image_row(write, &picture)?), size),
+                None => (None, None),
+            };
+            let (width, height) = size.unzip();
+            db.execute(
+                "UPDATE artwork_offer SET image_id = ?3, updated_at_ms = ?4, rev = ?5,
+                    status = iif(?3 IS NULL, 'dropped', 'stored'),
+                    width = coalesce(?6, width), height = coalesce(?7, height)
+                 WHERE image_id = ?2 AND key_kind <> ?8
+                   AND (subject_kind, subject_key, source, reference, address) IN (
+                     SELECT subject_kind, subject_key, source, reference, address
+                     FROM artwork_offer WHERE rowid = ?1)",
+                (
+                    row,
+                    previous,
+                    image,
+                    write.now_ms(),
+                    write.rev(),
+                    width,
+                    height,
+                    PICKED,
+                ),
+            )?;
+            let shown = db.execute(
+                "DELETE FROM artwork_display WHERE override_own = 0 AND image_id = ?2
+                   AND (subject_kind, subject_key, source, reference) IN (
+                     SELECT subject_kind, subject_key, source, reference FROM artwork_offer
+                     WHERE rowid = ?1)",
+                (row, previous),
+            )?;
+            if shown > 0 {
+                write.touch(display_invalidation(of.of.role().name()));
+                if image.is_some() {
+                    show(write, row)?;
+                }
+            }
+            prune(db, &BTreeSet::from([previous]))?;
+            let id = image.map(|id| image_id(db, id)).transpose()?;
+            Ok(Some(id.map_or_else(String::new, |id| id.to_string())))
+        })?;
+        art.filter(|id| !id.is_empty())
+            .map(|id| id.parse().map_err(|_| Error::Corrupt("a picture's ID")))
+            .transpose()
     }
 
     /// Takes these pictures from every offer and subject that has them, in one

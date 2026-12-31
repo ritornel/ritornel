@@ -1017,7 +1017,7 @@ fn portrait_of_somebody_credited_is_kept_while_it_shows() {
             offers: offers.to_vec(),
         };
         assert!(rig.library.store_artwork_answer(answer).unwrap());
-        for (side, reference) in [(80, "shown"), (81, "spare")] {
+        for (side, reference) in [(112, "shown"), (111, "spare")] {
             let offer = OfferId {
                 of,
                 by: by.clone(),
@@ -1032,10 +1032,8 @@ fn portrait_of_somebody_credited_is_kept_while_it_shows() {
                 &picture,
             );
             assert!(stored.unwrap().is_some());
-            if reference == "shown" {
-                let shown = covers.show_fetched_picture(&rig.library, &rig.server, offer);
-                assert!(shown.unwrap());
-            }
+            let shown = covers.show_fetched_picture(&rig.library, &rig.server, offer);
+            assert_eq!(shown.unwrap(), reference == "shown");
         }
     }
     assert_eq!(portraits(), people);
@@ -1145,6 +1143,34 @@ fn person_portrait_display_mutations_touch_credits_not_artwork() {
         "p1",
         shared_bytes.clone(),
     );
+    assert_eq!(take(), [InvalidationSet::CREDITS]);
+
+    // Refreshing a displayed crop also changes only the credits.
+    let old = rig
+        .library
+        .artwork_record(person)
+        .unwrap()
+        .unwrap()
+        .shown
+        .unwrap();
+    let refresh = OfferId {
+        of: person,
+        by: person_by.clone(),
+        reference: "p1".to_owned(),
+    };
+    let replacement = FetchedPicture::decode(png(224, [80, 70, 60])).unwrap();
+    let new = covers
+        .replace_crop(
+            &rig.library,
+            &rig.server,
+            person_state.clone(),
+            refresh,
+            old.image,
+            Some(&replacement),
+        )
+        .unwrap()
+        .unwrap();
+    assert_ne!(old.image, new);
     assert_eq!(take(), [InvalidationSet::CREDITS]);
 
     // 2. Replacing the answer without "p1" clears display via settle_by -> CREDITS only.
@@ -1391,7 +1417,7 @@ fn person_portraits_reuse_folder_portrait_and_respect_override_and_may_have() {
                 offers: vec![ArtworkOffer {
                     reference: "https://pictures.invalid/88.png".to_owned(),
                     address: Some("https://pictures.invalid/88.png".to_owned()),
-                    size: Some((80, 80)),
+                    size: Some((224, 224)),
                     credit: None,
                 }],
             })
@@ -1408,7 +1434,7 @@ fn person_portraits_reuse_folder_portrait_and_respect_override_and_may_have() {
             &rig.server,
             &mb_state,
             cached_offer.clone(),
-            &FetchedPicture::decode(png(80, [200, 40, 40])).unwrap(),
+            &FetchedPicture::decode(png(224, [200, 40, 40])).unwrap(),
         )
         .unwrap()
         .unwrap();
@@ -1428,6 +1454,7 @@ fn person_portraits_reuse_folder_portrait_and_respect_override_and_may_have() {
     // Folder portrait is reused for both the MBID and verified Discogs ID without credit.
     let found = read();
     assert!(found.suppressed.is_empty());
+    assert_eq!(found.reused, people);
     for person in &people {
         let (art, source) = &found.shown[person];
         assert_eq!(*art, folder_art);
@@ -1469,10 +1496,11 @@ fn person_portraits_reuse_folder_portrait_and_respect_override_and_may_have() {
             Ok(String::new())
         })
         .unwrap();
-    let reused = read();
-    assert!(reused.suppressed.is_empty());
+    let cached = read();
+    assert!(cached.suppressed.is_empty());
+    assert_eq!(cached.reused, BTreeSet::from([PersonId::Discogs(88)]));
     for person in &people {
-        assert_eq!(reused.shown[person].0, cached_art);
+        assert_eq!(cached.shown[person].0, cached_art);
     }
 
     // Marking the entity as `Other` hides the stale MBID row and suppresses both IDs.

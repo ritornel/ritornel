@@ -61,7 +61,7 @@ fn check(rig: &Rig, expected: &[(&str, &str)]) {
 fn display(rig: &Rig) -> Vec<OfferId> {
     let library = &rig.library;
     let covers = covers(rig);
-    let picture = FetchedPicture::decode(png(80, [90, 20, 70])).unwrap();
+    let picture = FetchedPicture::decode(png(224, [90, 20, 70])).unwrap();
     let mut shown = Vec::new();
     for role in [ArtworkRole::Portrait, ArtworkRole::Header] {
         let state = library.artwork_wanted(role).unwrap().remove(0).of;

@@ -620,7 +620,7 @@ mod tests {
         };
         PersonPortraits {
             shown: people.map(portrait).collect(),
-            suppressed: BTreeSet::new(),
+            ..PersonPortraits::default()
         }
     }
 

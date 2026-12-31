@@ -189,7 +189,7 @@ pub(super) fn left(
         }
         let asked = Asked {
             key: key.key.clone(),
-            answer: wanted.answer(key, now_ms),
+            answer: wanted.answer(key, now_ms, |_| false),
         };
         // A listener sees what there is, whatever it has of its own.
         if let NextStep::Ask(_) = policy.next_step(&[asked], OwnArt::None, now_ms) {
