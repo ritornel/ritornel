@@ -1,6 +1,7 @@
 //! Audio packet hashes, raw tags and picture metadata from Symphonia.
 
 pub mod cover;
+mod covers;
 pub mod decode;
 pub mod facts;
 pub mod gain;

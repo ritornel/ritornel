@@ -2363,6 +2363,51 @@ fn a_track_plays_as_it_arrives_to_the_sample_from_any_place_in_it() {
 }
 
 #[test]
+fn cover_on_a_slow_link_is_not_waited_for_and_every_sample_is_the_same() {
+    const COVER: usize = 300_000;
+    // A FLAC's picture block after its first, and an ID3 picture before an MP3.
+    let size = (COVER as u32).to_be_bytes();
+    let block = [&[6][..], &size[1..], &[0; COVER]].concat();
+    let mut flac = std::fs::read(fixture("a.flac")).unwrap();
+    flac.splice(42..42, block);
+    let tag = [21, 14, 7, 0].map(|shift| ((COVER + 10) >> shift) as u8 & 127);
+    let frame = [&b"APIC"[..], &size, &[0; 2]].concat();
+    let mp3 = std::fs::read(fixture("a.retagged.mp3")).unwrap();
+    let mp3 = [&b"ID3\x03\0\0"[..], &tag, &frame, &[0; COVER], &mp3].concat();
+    for (name, bytes) in [("a.flac", flac), ("a.retagged.mp3", mp3)] {
+        for slow in [true, false] {
+            let (coming, bytes) = Coming::holding(name, bytes.clone(), 1);
+            if slow {
+                coming.arriving.slow();
+            }
+            // Played from its start, then sought in, ahead of what has come and back.
+            for start_ms in [0, 430, 120] {
+                let whole = decoded(name, start_ms, AS_IS);
+                let readied = coming.with_feeder(&bytes, 200, 1, || coming.ready(start_ms, 20));
+                assert_eq!(readied, super::Readied::Ready, "{name} at {start_ms}");
+                let came = coming.arriving.come();
+                if slow {
+                    assert!(came < COVER as u64 / 2, "{name} at {start_ms}: {came}");
+                }
+                // Opened where it plays, it waits for nothing more.
+                let source = coming.source(start_ms).unwrap();
+                assert_eq!(coming.arriving.come(), came, "{name} at {start_ms}");
+                let samples = coming.with_feeder(&bytes, 200, 1, || {
+                    source.wait.play(Default::default(), Default::default());
+                    decoded_source(source, AS_IS)
+                });
+                assert!(samples == whole, "{name} at {start_ms}");
+            }
+            // What was passed over comes after all the rest.
+            while coming.arriving.bring(&bytes, 4_000) {}
+            assert!(coming.arriving.is_whole());
+            let part = coming.path.with_file_name("master.part");
+            assert!(std::fs::read(part).unwrap() == bytes);
+        }
+    }
+}
+
+#[test]
 fn a_track_not_here_yet_is_refused_and_not_blamed() {
     for name in CONTAINERS {
         let (coming, bytes) = Coming::of(name, 1);

@@ -83,7 +83,8 @@ impl Opened {
             arriving: Arc::clone(&arriving),
             wait: Arc::clone(wait),
         });
-        let inner = ritornel_audio::decode::Opened::from_bytes(path, bytes, len)?;
+        let inner = ritornel_audio::decode::Opened::from_bytes(path, bytes, len)?
+            .passing_over(|cover| arriving.passes_over(cover))?;
         Ok(Self {
             path: path.to_owned(),
             inner,

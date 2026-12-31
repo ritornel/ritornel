@@ -5,6 +5,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +23,7 @@ use symphonia::core::packet::Packet;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 use crate::audio_end;
+use crate::covers::covers;
 use crate::facts::FileFacts;
 use crate::gain::{GainTags, ReplayGain, from_metadata};
 
@@ -220,6 +222,8 @@ pub struct Opened {
     len: u64,
     /// Where its audio ends: before any tag after the last frame.
     audio_end: u64,
+    /// The covers in it that are not waited for.
+    passed_over: Arc<[Range<u64>]>,
 }
 
 fn unreadable(error: &std::io::Error) -> DecodeError {
@@ -288,11 +292,24 @@ impl Opened {
                 bytes: Arc::clone(&bytes),
                 len,
                 audio_end: len,
+                passed_over: Arc::default(),
             };
             opened.audio_end = audio_end(&mut opened.reader(len)).map_err(|e| unreadable(&e))?;
             Ok(opened)
         })();
         arrived(bytes.as_ref(), read)
+    }
+
+    /// Reads on after a cover, and not through it, where `passes_over` says so of
+    /// its pixels. For a track still on its way.
+    pub fn passing_over(
+        mut self,
+        passes_over: impl Fn(Range<u64>) -> bool,
+    ) -> Result<Self, DecodeError> {
+        let covers = covers(&mut self.reader(self.len), passes_over);
+        let covers = arrived(self.bytes.as_ref(), Ok(covers))?;
+        self.passed_over = covers.unwrap_or_default().into();
+        Ok(self)
     }
 
     /// Returns a view of this opened source backed by `bytes` for a subsequent read.
@@ -302,6 +319,7 @@ impl Opened {
             bytes,
             len: self.len,
             audio_end: self.audio_end,
+            passed_over: Arc::clone(&self.passed_over),
         }
     }
 
@@ -316,6 +334,7 @@ impl Opened {
             bytes: Arc::clone(&self.bytes),
             at: 0,
             len,
+            passed_over: Arc::clone(&self.passed_over),
         }
     }
 }
@@ -326,18 +345,31 @@ struct Held {
     bytes: Arc<dyn ByteSource>,
     at: u64,
     len: u64,
+    passed_over: Arc<[Range<u64>]>,
 }
 
 impl Read for Held {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let left = usize::try_from(self.len.saturating_sub(self.at)).unwrap_or(usize::MAX);
+        // Up to the end of a cover passed over, or to the start of the next.
+        let cover = self.passed_over.iter().find(|cover| self.at < cover.end);
+        let blank = cover.is_some_and(|cover| cover.start <= self.at);
+        let end = cover.map_or(
+            self.len,
+            |cover| if blank { cover.end } else { cover.start },
+        );
+        let left = usize::try_from(end.saturating_sub(self.at)).unwrap_or(usize::MAX);
         let Some(buffer) = buffer.get_mut(..buffer.len().min(left)) else {
             return Ok(0);
         };
         if buffer.is_empty() {
             return Ok(0);
         }
-        let read = self.bytes.read_at(buffer, self.at)?;
+        let read = if blank {
+            buffer.fill(0);
+            buffer.len()
+        } else {
+            self.bytes.read_at(buffer, self.at)?
+        };
         self.at += read as u64;
         Ok(read)
     }

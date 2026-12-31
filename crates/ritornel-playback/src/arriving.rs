@@ -15,7 +15,7 @@ use std::io::{Error, ErrorKind};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -35,6 +35,10 @@ const NEAR: u64 = 256 * 1024;
 
 /// How often a wait looks again at whether it is still wanted.
 const LOOK: Duration = Duration::from_millis(50);
+
+/// What leaving out bytes costs, in the time a request takes to be answered:
+/// a new connection in place of the one that is dropped, and what is asked on it.
+const ANSWERS: f64 = 4.0;
 
 /// A master still on its way.
 #[derive(Debug)]
@@ -70,8 +74,44 @@ struct State {
     read_to: u64,
     /// Why no more is coming for now.
     cut_off: Option<String>,
+    link: Link,
+    /// Where a reader goes on past what it does not need: no search.
+    goes_on_at: Option<u64>,
     /// The file's facts, once it is whole.
     whole: Option<FileFacts>,
+}
+
+/// What the requests so far show of the link.
+#[derive(Debug, Default)]
+struct Link {
+    /// When the newest request was made, or bytes last came for it.
+    since: Option<Instant>,
+    answered: bool,
+    /// How long a request took to be answered.
+    answer: Duration,
+    /// How many bytes came after the first of each, and how long they took.
+    bytes: u64,
+    spent: Duration,
+}
+
+impl Link {
+    fn arrived(&mut self, bytes: u64, now: Instant) {
+        let Some(since) = self.since.replace(now) else {
+            return;
+        };
+        if std::mem::replace(&mut self.answered, true) {
+            self.bytes += bytes;
+            self.spent += now - since;
+        } else {
+            self.answer = now - since;
+        }
+    }
+
+    /// Whether `bytes` more take longer to come than it does to leave them out.
+    fn is_slow_for(&self, bytes: u64) -> bool {
+        self.spent.as_secs_f64() * bytes as f64
+            > ANSWERS * self.answer.as_secs_f64() * self.bytes as f64
+    }
 }
 
 impl State {
@@ -184,6 +224,7 @@ impl Arriving {
     /// `range` has been written to the file.
     pub fn arrived(&self, range: Range<u64>) {
         self.update(|s| {
+            s.link.arrived(range.end - range.start, Instant::now());
             s.add(range.start..range.end.min(self.len));
             s.cut_off = None;
         });
@@ -225,15 +266,18 @@ impl Arriving {
     /// [`TAIL`] at a time. Returns an error if the internal mutex is poisoned
     /// so a failure never masquerades as completion.
     pub fn next(&self) -> std::io::Result<Option<Range<u64>>> {
-        let state = self.lock()?;
+        let mut state = self.lock()?;
+        (state.link.since, state.link.answered) = (Some(Instant::now()), false);
+        let state = &*state;
         let gap = |from: u64| {
             let start = state.missing_from(from);
             let end = state.here_after(start).unwrap_or(self.len);
             (start < self.len).then_some(start..end)
         };
         if let Some(wanted) = state.prioritized_missing(self.len).and_then(&gap) {
-            let follows =
-                wanted.start == 0 || state.missing_from(wanted.start - 1) > wanted.start - 1;
+            let follows = wanted.start == 0
+                || state.goes_on_at == Some(wanted.start)
+                || state.missing_from(wanted.start - 1) > wanted.start - 1;
             if follows {
                 return Ok(Some(wanted));
             }
@@ -260,6 +304,21 @@ impl Arriving {
             return Ok(Some(range.start..range.end.min(range.start + self.block)));
         }
         Ok(Some(range))
+    }
+
+    /// Whether a reader that needs none of `unneeded` goes on after it: where
+    /// what follows is here, or comes sooner if asked for now. Opened again, it
+    /// goes on wherever it did before.
+    pub(crate) fn passes_over(&self, unneeded: Range<u64>) -> bool {
+        let Ok(mut state) = self.lock() else {
+            return false;
+        };
+        let missing = unneeded.end - state.missing_from(unneeded.start).min(unneeded.end);
+        let here = unneeded.end >= self.len || state.missing_from(unneeded.end) > unneeded.end;
+        if !here && state.link.is_slow_for(missing) {
+            state.goes_on_at = Some(unneeded.end);
+        }
+        here || state.goes_on_at == Some(unneeded.end)
     }
 
     /// Whether a fetch that has reached `at` on its way to `end` is to be left
@@ -547,6 +606,11 @@ impl Arriving {
         true
     }
 
+    /// Makes the link as slow as asking on it is quick, whatever comes next.
+    pub(crate) fn slow(&self) {
+        self.state.lock().unwrap().link.spent = Duration::from_secs(1 << 30);
+    }
+
     /// How much of it has come.
     pub(crate) fn come(&self) -> u64 {
         let Ok(state) = self.state.lock() else {
@@ -661,6 +725,53 @@ mod tests {
         assert_eq!(arriving.next().unwrap(), Some(1000..far));
         arriving.arrived(1000..far);
         assert_eq!(arriving.next().unwrap(), None);
+    }
+
+    #[test]
+    fn link_is_slow_where_bytes_take_longer_than_four_answers() {
+        let mut link = Link::default();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // Nothing is known, not even that anything was asked.
+        link.arrived(1, at(0));
+        assert!(!link.is_slow_for(u64::MAX));
+        // An answer in 100 ms, then 1,000 bytes a millisecond.
+        for asked in [1_000, 5_000] {
+            (link.since, link.answered) = (Some(at(asked)), false);
+            link.arrived(7, at(asked + 100));
+            // Never judged by the first bytes alone.
+            assert_eq!(link.is_slow_for(u64::MAX), asked > 1_000);
+            link.arrived(20_000, at(asked + 120));
+            link.arrived(30_000, at(asked + 150));
+        }
+        assert!(!link.is_slow_for(400_000));
+        assert!(link.is_slow_for(400_100));
+    }
+
+    #[test]
+    fn what_is_not_needed_is_passed_over_once_for_every_reader() {
+        let len = 4 << 20;
+        let (arriving, _scratch) = arriving(len);
+        let cover = 1000..2 << 20;
+        arriving.arrived(0..2000);
+        // Not where waiting is as quick, or nothing is known.
+        assert!(!arriving.passes_over(cover.clone()));
+        arriving.next().unwrap();
+        arriving.arrived(2000..3000);
+        arriving.arrived(3000..4000);
+        arriving.slow();
+        assert!(arriving.passes_over(cover.clone()));
+        // What follows is no search: all of it is asked for at once.
+        assert_eq!(asked_at(&arriving, cover.end), Some(cover.end..len));
+        // Opened again it goes the same way, however quick the link is now.
+        arriving.state.lock().unwrap().link = Link::default();
+        assert!(arriving.passes_over(cover.clone()));
+        arriving.state.lock().unwrap().goes_on_at = None;
+        assert!(!arriving.passes_over(cover.clone()));
+        arriving.arrived(cover.end..cover.end + 1);
+        assert!(arriving.passes_over(cover));
+        // Nothing follows the end.
+        assert!(arriving.passes_over(5000..len));
     }
 
     #[test]

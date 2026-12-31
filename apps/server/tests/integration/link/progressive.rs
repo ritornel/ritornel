@@ -273,6 +273,153 @@ async fn a_hub_that_goes_as_a_master_comes_pauses_it_where_it_got_to() {
     .await;
 }
 
+/// The wire between a satellite and its hub: slow until it is mended, and dead
+/// while it is cut.
+struct Wire {
+    address: std::net::SocketAddr,
+    slow: Arc<std::sync::atomic::AtomicBool>,
+    cut: tokio::sync::watch::Sender<bool>,
+    /// How many connections died of the cut with a master on them.
+    dropped: tokio::sync::watch::Receiver<usize>,
+}
+
+impl Wire {
+    async fn to(hub: std::net::SocketAddr) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let slow = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cut = tokio::sync::watch::Sender::new(false);
+        let (drops, dropped) = tokio::sync::watch::channel(0);
+        let drops = Arc::new(drops);
+        let (slowly, dies) = (Arc::clone(&slow), cut.subscribe());
+        tokio::spawn(async move {
+            while let Ok((mut satellite, _)) = listener.accept().await {
+                let (slowly, mut dies) = (Arc::clone(&slowly), dies.clone());
+                let drops = Arc::clone(&drops);
+                tokio::spawn(async move {
+                    let sent = std::sync::atomic::AtomicUsize::new(0);
+                    let passes = async {
+                        let mut hub = tokio::net::TcpStream::connect(hub).await.unwrap();
+                        let (mut from_hub, mut to_hub) = hub.split();
+                        let (mut from_satellite, mut to_satellite) = satellite.split();
+                        let up = tokio::io::copy(&mut from_satellite, &mut to_hub);
+                        let down = async {
+                            let mut chunk = vec![0; 16 * 1024];
+                            while let Ok(read @ 1..) = from_hub.read(&mut chunk).await {
+                                if to_satellite.write_all(&chunk[..read]).await.is_err() {
+                                    break;
+                                }
+                                sent.fetch_add(read, Ordering::SeqCst);
+                                // An answer's first bytes come at once. By the byte,
+                                // so that the size of a read makes no difference.
+                                if slowly.load(Ordering::SeqCst) {
+                                    let pace = Duration::from_nanos(12_207 * read as u64);
+                                    // sleep: a slow wire is one that takes time.
+                                    tokio::time::sleep(pace).await;
+                                }
+                            }
+                        };
+                        tokio::select! { _ = up => (), () = down => () }
+                    };
+                    tokio::select! { () = passes => (), _ = dies.wait_for(|cut| *cut) => {
+                        // More than any other answer here is long.
+                        if sent.load(Ordering::SeqCst) > 256 * 1024 {
+                            drops.send_modify(|dropped| *dropped += 1);
+                        }
+                    } }
+                });
+            }
+        });
+        Self {
+            address,
+            slow,
+            cut,
+            dropped,
+        }
+    }
+}
+
+/// A song heard before its cover has come plays on when the link is lost, and
+/// what is kept once it is back is the hub's file, with the cover.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_lost_before_the_cover_comes_leaves_the_song_playing_and_the_master_whole() {
+    // At 80 KiB a second the cover takes 100 s, or longer. It is passed over as
+    // long as the hub answers in a quarter of that.
+    const COVER: usize = 8 << 20;
+    bounded(async {
+        let scratch = Scratch::new();
+        // Two minutes of silence at 32 kbit/s, after a tag that is all cover.
+        let frame = [&[0xff, 0xfb, 0x10, 0xc0][..], &[0; 100]].concat();
+        let pixels = (0..COVER)
+            .map(|at| (at % 251) as u8 + 1)
+            .collect::<Vec<_>>();
+        let tag = [21, 14, 7, 0].map(|shift| ((COVER + 10) >> shift) as u8 & 127);
+        let size = u32::try_from(COVER).unwrap().to_be_bytes();
+        let head = [&b"ID3\x03\0\0"[..], &tag, b"APIC", &size, &[0; 2]].concat();
+        let sent = [head.clone(), pixels, frame.repeat(4_600)].concat();
+        let song = head.len() + COVER;
+        let (hub, hub_client, _desk, desk_client) = hub_of(&scratch, None, 1, |music| {
+            std::fs::create_dir_all(music).unwrap();
+            std::fs::write(music.join("a.mp3"), &sent).unwrap();
+        })
+        .await;
+        let mut wire = Wire::to(hub.endpoint()).await;
+        let routes = vec![wire.address.to_string()];
+        let invited = LinkInviteParams {
+            routes,
+            ..Default::default()
+        };
+        let link = hub_client.call::<LinkInvite>(&invited).await.unwrap().link;
+        join(&desk_client, link.expose()).await.unwrap();
+        let id = track(&desk_client).await;
+        play(&desk_client, &[id.into()]).await;
+        heard(&desk_client, id.into()).await;
+        // All of the song comes first.
+        let came = loop {
+            let came = std::fs::read(
+                partial(&scratch)
+                    .first()
+                    .expect("the cover came with the song"),
+            )
+            .unwrap();
+            if came[song..] == sent[song..] {
+                break came;
+            }
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            came[song - 1] == 0,
+            "the cover came before the link was lost"
+        );
+
+        // The cover is on its way as the link goes.
+        wire.cut.send_replace(true);
+        wire.dropped.wait_for(|dropped| *dropped > 0).await.unwrap();
+        let lost_at = state(&desk_client).await.position_ms;
+        until(&desk_client, |state| {
+            assert_eq!(state.status, PlaybackStatus::Playing, "{state:?}");
+            state.position_ms > lost_at + 2_000
+        })
+        .await;
+        assert_eq!(kept(&scratch), []);
+
+        wire.slow.store(false, Ordering::SeqCst);
+        wire.cut.send_replace(false);
+        while kept(&scratch).is_empty() {
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(kept(&scratch)[0].1 == sent);
+        assert_eq!(partial(&scratch), Vec::<PathBuf>::new());
+        let state = state(&desk_client).await;
+        assert_eq!(state.status, PlaybackStatus::Playing, "{state:?}");
+        assert_eq!(failed_reason(&desk_client).await, None);
+    })
+    .await;
+}
+
 /// A track left for one already kept, or stopped, is no longer pulled, and is
 /// not kept.
 #[tokio::test(flavor = "multi_thread")]
