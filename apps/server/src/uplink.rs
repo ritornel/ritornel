@@ -859,8 +859,11 @@ impl Uplink {
     /// Makes one call on a connection and waits for its answer up to
     /// [`wait_for`] (unbounded for `history.rebuild`, which relies on the
     /// uplink WebSocket heartbeat), and never past a stop's deadline. Also
-    /// says whether the call may be sent again at once on a new connection:
-    /// not after a wait that ran out, which would double it.
+    /// says whether the call may be sent again at once on a new connection.
+    /// After a wait that ran out only a pause or a stop may, as it may have gone
+    /// ahead of a read on a connection that had died. A command's ID keeps the
+    /// hub from carrying it out twice, but one that never reached it would be
+    /// carried out late: a volume, say, over a mute set there since.
     async fn ask_async(
         &self,
         client: &Client,
@@ -868,6 +871,7 @@ impl Uplink {
         params: Value,
     ) -> (Result<Value, ritornel_client::Error>, bool) {
         let wait = wait_for(method, self.call_wait);
+        let again = matches!(method, "playback.pause" | "playback.stop");
         match self.wait_async(wait, client.call_raw(method, params)).await {
             Some(answer) => (answer, true),
             None => (
@@ -877,7 +881,7 @@ impl Uplink {
                     }
                     _ => self.why_stopped().to_owned(),
                 })),
-                false,
+                again,
             ),
         }
     }
