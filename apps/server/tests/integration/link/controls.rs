@@ -21,7 +21,7 @@ struct Desk {
 impl Desk {
     /// One that waits `hub_call_wait` for each answer of its hub.
     async fn new(scratch: &Scratch, hub_call_wait: Duration) -> Self {
-        let hub = start(scratch, "hub").await;
+        let hub = start_playing_with(scratch, "hub", 1, None).await;
         let mut hub_client = client(scratch, "hub", &hub).await;
         let create = LibraryCreateParams {
             command_id: key().into(),
@@ -175,6 +175,11 @@ fn command() -> CommandId {
     key().into()
 }
 
+fn with_id(mut params: Value) -> Value {
+    params["commandId"] = json!(command());
+    params
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn own_player_obeys_while_its_hub_never_answers() {
     bounded(async {
@@ -283,10 +288,6 @@ async fn playback_goes_on_after(control: &'static str, params: Value, then: &'st
     desk.relay.stall(ON_OWN);
 
     let up_next = desk.send("queue.window", json!({})).await;
-    let with_id = |mut params: Value| {
-        params["commandId"] = json!(command());
-        params
-    };
     desk.ask(control, with_id(params)).await;
     assert!(!up_next.is_finished(), "{control} waited for the read");
     let (params, on) = match then {
@@ -383,6 +384,79 @@ async fn play_of_a_query_outlives_the_sessions_connection() {
 #[tokio::test(flavor = "multi_thread")]
 async fn play_of_a_release_outlives_the_satellites_connection() {
     bounded(play_outlives_a_dead_connection(ON_OWN, Read::Queue, false)).await;
+}
+
+/// The session's connection dies without closing while a read waits on it: what the
+/// satellite sends still arrives, and no answer comes back. A pause of the hub's
+/// player goes ahead of the read and is carried out. Its answer is lost, so it is
+/// sent again on a new connection, and does not undo what the hub was told meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_of_the_hubs_player_is_sent_again_and_carried_out_once() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let desk = Desk::new(&scratch, Bounds::default().hub_call_wait).await;
+        let at_hub = client(&scratch, "hub", &desk.servers[0]).await;
+        let becomes = async |status: &str| loop {
+            let state = at_hub.call_raw("playback.get", json!({})).await.unwrap();
+            if state["status"] == status {
+                break;
+            }
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let play = json!({ "commandId": command(), "source": desk.tracks(1), "start": 0 });
+        at_hub.call_raw("playback.play", play).await.unwrap();
+        becomes("playing").await;
+        desk.ask("history.span", json!({ "by": "year" })).await;
+        desk.relay.stall(ON_SESSIONS);
+
+        let read = desk.send("history.songs", json!({ "limit": 6 })).await;
+        let hubs = PlayerId::from(desk.servers[0].server_id());
+        let pause = json!({ "commandId": command(), "playerId": hubs });
+        let pause = desk.send("playback.pause", pause).await;
+        becomes("paused").await;
+        assert!(!read.is_finished(), "the pause waited for the read");
+        let resume = json!({ "commandId": command() });
+        at_hub.call_raw("playback.resume", resume).await.unwrap();
+
+        read.await.unwrap().unwrap_err();
+        pause.await.unwrap().unwrap();
+        let state = at_hub.call_raw("playback.get", json!({})).await.unwrap();
+        assert_eq!(
+            state["status"], "playing",
+            "the pause was carried out twice"
+        );
+    })
+    .await;
+}
+
+/// The same connection dies both ways, so a volume for the hub's player never
+/// arrives. It fails, and is not sent again: that would bring back the sound that was
+/// muted at the hub meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn volume_of_the_hubs_player_is_not_sent_again() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let desk = Desk::new(&scratch, Bounds::default().hub_call_wait).await;
+        let at_hub = client(&scratch, "hub", &desk.servers[0]).await;
+        desk.ask("history.span", json!({ "by": "year" })).await;
+        desk.relay.stall(ON_SESSIONS);
+        desk.relay.losing.store(true, Ordering::SeqCst);
+
+        let read = desk.send("history.songs", json!({ "limit": 6 })).await;
+        let hubs = PlayerId::from(desk.servers[0].server_id());
+        let louder = json!({ "volume": 0.9, "muted": false, "playerId": hubs });
+        let louder = desk.send("playback.set", with_id(louder)).await;
+        let mute = with_id(json!({ "muted": true }));
+        at_hub.call_raw("playback.set", mute).await.unwrap();
+
+        read.await.unwrap().unwrap_err();
+        let failed = louder.await.unwrap().unwrap_err();
+        assert_eq!(code(&failed), Some(ErrorCode::Unavailable), "{failed}");
+        let state = at_hub.call_raw("playback.get", json!({})).await.unwrap();
+        assert_eq!(state["muted"], true);
+    })
+    .await;
 }
 
 /// Numbers that look random and are the same for one seed (SplitMix64).

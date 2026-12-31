@@ -244,10 +244,12 @@ fn waits_for_reads(method: &str) -> bool {
     })
 }
 
-/// Whether a command to a satellite's own player only pauses or stops it, or sets
-/// its volume or muting. No other passes the reads before it: it may ask the hub,
-/// or have a song fetched, over a connection that has died with a read on it.
-fn needs_no_hub(request: &Request) -> bool {
+/// Whether a command only pauses or stops a player, or sets its volume or muting.
+/// On a satellite no other passes the reads before it: another may ask the hub, or
+/// have a song fetched, over a connection that has died with a read on it. One for
+/// another player may be sent on a dead connection, so `Uplink::ask_async` sends a
+/// pause or a stop again if its answer does not come.
+fn passes_reads(request: &Request) -> bool {
     let method = request.method.as_str();
     let params = request.params.as_ref().and_then(Value::as_object);
     let known = |name: &String| matches!(&**name, "commandId" | "playerId" | "volume" | "muted");
@@ -1851,14 +1853,12 @@ impl Core {
     }
 
     /// Whether a call waits for the reads beside it that were sent before it. On a
-    /// satellite every call does but the few of its own player that need no hub.
+    /// satellite every call does but the few that start no song (`passes_reads`).
     pub(crate) fn follows_reads(&self, request: &Request) -> bool {
         if self.uplink().is_none() {
             return waits_for_reads(&request.method);
         }
-        let player = request.params.as_ref().and_then(|p| p.get("playerId"));
-        let own = serde_json::json!(ritornel_contract::PlayerId::from(self.server_id));
-        !needs_no_hub(request) || player.is_some_and(|id| !id.is_null() && *id != own)
+        !passes_reads(request)
     }
 
     /// Answers one decoded request on a blocking thread and returns its
