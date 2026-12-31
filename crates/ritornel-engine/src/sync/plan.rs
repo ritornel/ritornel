@@ -246,6 +246,9 @@ pub struct Choice {
     /// What the device's file was told by.
     pub signature: String,
     pub choice: DeviceChoice,
+    /// Whether the library had a file to put in its place as it was made. If
+    /// so, to keep the library's was no word to remove the last copy.
+    pub offered: bool,
 }
 
 /// The settings a plan is made by.
@@ -617,6 +620,16 @@ enum Standing {
     Unknown,
 }
 
+impl Standing {
+    /// What the file is that is there, of one that is the same or overruled.
+    fn held(&self, baseline: &Baseline) -> Signature {
+        match self {
+            Self::Overruled(found) => *found,
+            _ => baseline.signature,
+        }
+    }
+}
+
 /// What is done of a wanted track, when its unit is taken.
 #[derive(Debug, Clone)]
 enum Wanted {
@@ -709,7 +722,7 @@ impl<'a> Making<'a> {
     }
 
     /// The choice on a conflict, where it is of the file there is now.
-    fn choice(&self, path: &str, signature: Option<Signature>) -> Option<DeviceChoice> {
+    fn choice(&self, path: &str, signature: Option<Signature>) -> Option<&'a Choice> {
         let id = self.action_id(Kind::Conflict, path);
         let signature = signature_text(&signature?);
         self.inputs
@@ -717,7 +730,6 @@ impl<'a> Making<'a> {
             .iter()
             .rev()
             .find(|choice| choice.action == id && choice.signature == signature)
-            .map(|choice| choice.choice)
     }
 
     /// How each file the library recorded stands.
@@ -755,7 +767,8 @@ impl<'a> Making<'a> {
                     let signature = self.inputs.seen.signed.get(key).copied().flatten();
                     let same = self.inputs.seen.matches(baseline, object);
                     let key_text = key.to_storage();
-                    match (self.choice(&key_text, signature), signature) {
+                    let choice = self.choice(&key_text, signature);
+                    match (choice.map(|choice| choice.choice), signature) {
                         _ if same => Standing::Same,
                         (Some(DeviceChoice::KeepDevice), _) => Standing::Dropped,
                         (Some(DeviceChoice::KeepLibrary), Some(found)) => {
@@ -1007,30 +1020,35 @@ impl<'a> Making<'a> {
         let blocked = matches!(wanted, Some(Wanted::Blocked(_) | Wanted::Conflict));
         let bytes = match standing {
             Standing::Changed(conflict) => conflict.device_bytes,
-            Standing::Overruled(found) if blocked => found.bytes,
-            Standing::Same if blocked => baseline.signature.bytes,
-            Standing::Same if wanted.is_none() => match self.unwanted(baseline) {
-                Unwanted::Remove => 0,
-                _ => baseline.signature.bytes,
-            },
+            Standing::Same | Standing::Overruled(_) if blocked => standing.held(baseline).bytes,
+            Standing::Same | Standing::Overruled(_) if wanted.is_none() => {
+                let held = standing.held(baseline);
+                match self.unwanted(baseline, held) {
+                    Unwanted::Remove => 0,
+                    _ => held.bytes,
+                }
+            }
             Standing::Unknown if wanted.is_none() => baseline.signature.bytes,
             _ => 0,
         };
         takes(bytes, self.cluster())
     }
 
-    /// What is done of a file that is there as it was written and is not
-    /// wanted.
-    fn unwanted(&self, baseline: &Baseline) -> Unwanted {
+    /// What is done of a file that is not wanted, and is there as it was
+    /// written, or was changed and is to give way to the library's.
+    fn unwanted(&self, baseline: &Baseline, held: Signature) -> Unwanted {
         match self.master(baseline.appearance) {
             Master::Here => Unwanted::Remove,
             Master::Unreachable => Unwanted::Keep,
-            // Only a person says that the last copy goes.
+            // Only a person says that the last copy goes. One who chose the
+            // library's file in its place did not, and is asked again.
             Master::Gone => {
-                match self.choice(&baseline.object_key.to_storage(), Some(baseline.signature)) {
-                    Some(DeviceChoice::KeepLibrary) => Unwanted::Remove,
-                    Some(DeviceChoice::KeepDevice) => Unwanted::Drop,
-                    choice => Unwanted::Conflict(choice),
+                let choice = self.choice(&baseline.object_key.to_storage(), Some(held));
+                match choice.map(|one| (one.choice, one.offered)) {
+                    Some((DeviceChoice::KeepLibrary, false)) => Unwanted::Remove,
+                    Some((DeviceChoice::KeepLibrary, true)) => Unwanted::Conflict(None),
+                    Some((DeviceChoice::KeepDevice, _)) => Unwanted::Drop,
+                    skipped => Unwanted::Conflict(skipped.map(|(choice, _)| choice)),
                 }
             }
         }
@@ -1191,26 +1209,23 @@ impl Making<'_> {
                         None,
                     ));
                 }
-                Standing::Overruled(found) => {
-                    actions.push(self.remove(baseline, Reason::ChangedOnDevice, *found));
-                }
-                Standing::Same => {
-                    missing_or_unwanted += 1;
-                    match self.unwanted(baseline) {
+                Standing::Same | Standing::Overruled(_) => {
+                    let held = standing.held(baseline);
+                    let changed = matches!(standing, Standing::Overruled(_));
+                    missing_or_unwanted += u64::from(!changed);
+                    match self.unwanted(baseline, held) {
                         Unwanted::Remove => {
                             let reason = if self.master(baseline.appearance) == Master::Gone {
                                 Reason::MasterGone
+                            } else if changed {
+                                Reason::ChangedOnDevice
                             } else {
                                 Reason::NotWanted
                             };
-                            actions.push(self.remove(baseline, reason, baseline.signature));
+                            actions.push(self.remove(baseline, reason, held));
                         }
                         Unwanted::Keep => {
-                            let mut kept = self.remove(
-                                baseline,
-                                Reason::MasterUnavailable,
-                                baseline.signature,
-                            );
+                            let mut kept = self.remove(baseline, Reason::MasterUnavailable, held);
                             kept.kind = Kind::Blocked;
                             kept.id =
                                 self.action_id(Kind::Blocked, &baseline.object_key.to_storage());
@@ -1218,7 +1233,7 @@ impl Making<'_> {
                             actions.push(kept);
                         }
                         Unwanted::Drop => {
-                            given_up += takes(baseline.signature.bytes, self.cluster());
+                            given_up += takes(held.bytes, self.cluster());
                             close.push(end(EndReason::Unmanaged));
                         }
                         Unwanted::Conflict(choice) => actions.push(self.conflict(
@@ -1226,9 +1241,9 @@ impl Making<'_> {
                             Reason::MasterGone,
                             Conflict {
                                 library_bytes: None,
-                                device_bytes: baseline.signature.bytes,
+                                device_bytes: held.bytes,
                                 device_ms: None,
-                                signature: Some(baseline.signature),
+                                signature: Some(held),
                                 choice,
                             },
                             None,

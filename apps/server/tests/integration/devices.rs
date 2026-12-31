@@ -22,13 +22,13 @@ use ritornel_client::contract::{
     DeviceCommandParams, DeviceDelivery, DeviceDetail, DeviceFamily, DeviceGroupBy, DeviceKind,
     DeviceLogClock, DeviceMode, DeviceMusicParams, DeviceMusicRow, DeviceNotSent, DeviceOnConnect,
     DeviceOnLibraryChange, DeviceOutcome, DevicePageParams, DeviceParams, DevicePendingChange,
-    DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRow, DeviceSetup, DeviceSpeed,
-    DeviceStarted, DeviceSyncParams, DeviceTrackRow, DeviceUnit, DeviceWhenFull, ErrorCode, Event,
-    HelloParams, Id, JobCancelParams, JobGetParams, JobState, LibraryChange, LibraryCreateParams,
-    ListKind, NoParams, Patch, Permission, PermissionSet, Query, ResolveDeviceParams,
-    ScanStartParams, SetDeviceParams, Sort, SortKey, SourcesAddParams, SyncActionErrorCode,
-    SyncActionKind, SyncActionReason, SyncActionState, SyncActionsParams, SyncRuleSpec,
-    SyncRunErrorCode, SyncStepName, SyncStepState, TokenRole, Topic,
+    DeviceProblemReason, DevicePurpose, DeviceResolution, DeviceRole, DeviceRow, DeviceSetup,
+    DeviceSpeed, DeviceStarted, DeviceSyncParams, DeviceTrackRow, DeviceUnit, DeviceWhenFull,
+    ErrorCode, Event, HelloParams, Id, JobCancelParams, JobGetParams, JobState, LibraryChange,
+    LibraryCreateParams, ListKind, NoParams, Patch, Permission, PermissionSet, Query,
+    ResolveDeviceParams, ScanStartParams, SetDeviceParams, Sort, SortKey, SourcesAddParams,
+    SyncActionErrorCode, SyncActionKind, SyncActionReason, SyncActionState, SyncActionsParams,
+    SyncRuleSpec, SyncRunErrorCode, SyncStepName, SyncStepState, TokenRole, Topic,
 };
 use ritornel_engine::{OsEntropy, SystemClock};
 use ritornel_server::{
@@ -1074,7 +1074,6 @@ async fn a_changed_file_waits_for_a_choice_and_a_choice_reaches_that_file_alone(
 #[cfg(unix)]
 #[tokio::test]
 async fn a_folder_can_keep_a_symlink_that_replaced_a_managed_file() {
-    use ritornel_client::contract::DeviceResolution;
     use std::os::unix::fs::symlink;
 
     bounded(async {
@@ -1149,14 +1148,180 @@ async fn a_file_whose_master_is_gone_stays_until_a_person_lets_it_go() {
         let (_, skipped) = rig.synced(device, |_| {}).await;
         assert_eq!(files(&path), left);
         assert!(!reasons(&skipped.device).contains(&DeviceAttentionCode::Conflict));
+        // To use the library's file for all removes none that it has none of.
         let revision = skipped.plan.unwrap().plan_revision;
         rig.client
             .call::<DevicesResolve>(&all(DeviceChoice::KeepLibrary, revision))
             .await
             .unwrap();
+        rig.synced(device, |_| {}).await;
+        assert_eq!(files(&path), left);
+        keep_the_librarys(&rig, device).await;
         let (outcome, _) = rig.synced(device, |_| {}).await;
         assert_eq!(outcome, DeviceOutcome::Complete);
         assert!(files(&path).is_empty());
+    })
+    .await;
+}
+
+/// Chooses the library's side of each conflict there is, one by one.
+async fn keep_the_librarys(rig: &Rig, device: Id) {
+    let plan = rig.ready(device).await.plan.unwrap();
+    let rows = rig.rows(device, Of::Plan(plan.plan_revision)).await;
+    let choices = rows.into_iter().filter_map(|row| {
+        Some(DeviceResolution {
+            sync_action_id: row.sync_action_id,
+            signature: row.conflict?.signature,
+            choice: DeviceChoice::KeepLibrary,
+        })
+    });
+    rig.client
+        .call::<DevicesResolve>(&ResolveDeviceParams {
+            command_id: key().into(),
+            device_id: device.into(),
+            plan_revision: plan.plan_revision,
+            choices: choices.collect(),
+            all: None,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn librarys_file_for_all_leaves_what_the_library_has_no_file_of() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, path) = rig.set_up("car").await;
+        let first = files(&path);
+        let (changed, last) = (path_of(1, "Moss Arcade"), path_of(3, "Moss Arcade"));
+        std::fs::write(path.join(&changed), b"another file").unwrap();
+        std::fs::remove_file(rig.music().join("Tin Weather/03.mp3")).unwrap();
+        rig.read_again(device).await;
+        // The rules want the first two songs, and the last no more.
+        let mut two = everything();
+        two.limit = Some(2);
+        rig.set(device, |set| set.rules = Some(vec![two])).await;
+        let found = rig
+            .until(device, "in conflict", |found| {
+                let plan = found.plan.as_ref();
+                plan.is_some_and(|plan| plan.counts.conflict.tracks == 2)
+            })
+            .await;
+        rig.client
+            .call::<DevicesResolve>(&ResolveDeviceParams {
+                command_id: key().into(),
+                device_id: device.into(),
+                plan_revision: found.plan.unwrap().plan_revision,
+                choices: Vec::new(),
+                all: Some(DeviceChoice::KeepLibrary),
+            })
+            .await
+            .unwrap();
+        let (_, done) = rig.synced(device, |_| {}).await;
+        // The one was replaced, and the other is still to be answered.
+        assert_eq!(files(&path), first);
+        assert_eq!(done.plan.unwrap().counts.conflict.tracks, 1);
+        keep_the_librarys(&rig, device).await;
+        rig.synced(device, |_| {}).await;
+        let mut left = first;
+        left.remove(&last);
+        assert_eq!(files(&path), left);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn last_copy_outlives_a_choice_of_the_librarys_file_and_goes_when_it_is_removed() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, path) = rig.set_up("car").await;
+        let mine = path_of(3, "Moss Arcade");
+        std::fs::write(path.join(&mine), b"another file").unwrap();
+        rig.read_again(device).await;
+        keep_the_librarys(&rig, device).await;
+        // Before a sync puts it there, the library's file is lost, and the
+        // rules want the song no more.
+        std::fs::remove_file(rig.music().join("Tin Weather/03.mp3")).unwrap();
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
+        let found = rig
+            .until(device, "asked again", |found| {
+                let counts = found.plan.as_ref().map(|plan| plan.counts);
+                counts.is_some_and(|counts| counts.remove.tracks == 2)
+            })
+            .await;
+        let plan = found.plan.unwrap();
+        let rows = rig.rows(device, Of::Plan(plan.plan_revision)).await;
+        let asked = rows
+            .iter()
+            .find(|row| row.kind == SyncActionKind::Conflict)
+            .unwrap();
+        assert_eq!(asked.reason, SyncActionReason::MasterGone);
+        assert_eq!(asked.conflict.as_ref().unwrap().library, None);
+        // The sync does what the plan said.
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, DeviceOutcome::Complete);
+        let left = files(&path);
+        assert_eq!(left.keys().collect::<Vec<_>>(), [&mine]);
+        assert_eq!(left[&mine], b"another file");
+        // Now there is nothing to put in its place, and a person says so.
+        keep_the_librarys(&rig, device).await;
+        let (outcome, done) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, DeviceOutcome::Complete);
+        assert!(files(&path).is_empty());
+        assert_eq!(done.plan.unwrap().counts, Default::default());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn changed_file_stays_if_its_master_goes_as_it_is_about_to_be_removed() {
+    master_goes_before_a_changed_file_does(false).await;
+}
+
+#[tokio::test]
+async fn changed_file_stays_if_its_master_goes_as_it_is_about_to_be_replaced() {
+    master_goes_before_a_changed_file_does(true).await;
+}
+
+/// The library's file is chosen for one that was changed, and is lost as the
+/// sync gets to it.
+async fn master_goes_before_a_changed_file_does(wanted: bool) {
+    bounded(async {
+        let (armed, music) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(PathBuf::new())),
+        );
+        let (on, at) = (Arc::clone(&armed), Arc::clone(&music));
+        let hook = once_at(
+            move |point| matches!(point, RunPoint::BeforeAction(_)) && on.load(Ordering::SeqCst),
+            move || {
+                std::fs::remove_file(at.lock().unwrap().join("Tin Weather/03.mp3")).unwrap();
+                true
+            },
+        );
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        *music.lock().unwrap() = rig.music();
+        let (device, path) = rig.set_up("car").await;
+        let mine = path_of(3, "Moss Arcade");
+        std::fs::write(path.join(&mine), b"another file").unwrap();
+        rig.read_again(device).await;
+        keep_the_librarys(&rig, device).await;
+        if !wanted {
+            rig.set(device, |set| set.rules = Some(Vec::new())).await;
+        }
+        armed.store(true, Ordering::SeqCst);
+        let started = rig.sync(device, |_| {}).await.unwrap();
+        rig.ended(started.job.job_id.into()).await;
+        assert_eq!(files(&path)[&mine], b"another file");
+        let rows = rig.rows(device, Of::Run(started.sync_run_id.into())).await;
+        let codes: Vec<_> = rows.iter().filter_map(|row| row.error.as_ref()).collect();
+        assert_eq!(codes.len(), 1);
+        assert_eq!(codes[0].code, SyncActionErrorCode::MasterGone);
+        // The next plan asks about it, or says that there is nothing to send.
+        let counts = rig.ready(device).await.plan.unwrap().counts;
+        let stays = [counts.conflict.tracks, counts.blocked.tracks];
+        assert_eq!(stays, if wanted { [0, 1] } else { [1, 0] });
+        assert_eq!(counts.remove.tracks + counts.replace.audio.tracks, 0);
     })
     .await;
 }

@@ -214,7 +214,8 @@ pub(crate) struct ResolveArgs {
     /// The conflicts, by their IDs. With none, every one needs `--all`.
     #[arg(value_name = "conflict")]
     pub(crate) conflicts: Vec<SyncActionId>,
-    /// Apply the choice to every conflict.
+    /// Apply the choice to every conflict. With keep-library, one that the
+    /// library has no file for is left, and is named by its ID.
     #[arg(long)]
     pub(crate) all: bool,
     #[command(flatten)]

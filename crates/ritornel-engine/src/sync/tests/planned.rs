@@ -234,10 +234,12 @@ impl States {
             .into_iter()
             .find(|action| action.kind == Kind::Conflict)
             .unwrap();
+        let shown = conflict.conflict.unwrap();
         self.choices.push(Choice {
             action: conflict.id,
-            signature: signature_text(&conflict.conflict.unwrap().signature.unwrap()),
+            signature: signature_text(&shown.signature.unwrap()),
             choice,
+            offered: shown.library_bytes.is_some(),
         });
     }
 }
@@ -534,6 +536,136 @@ fn a_conflict_over_a_file_that_is_not_wanted_is_settled_by_its_choice() {
         let skipped = of(gone, DeviceChoice::Skip);
         assert_eq!(told(&skipped), [(Kind::Conflict, reason, 1)]);
         assert!(skipped.close.is_empty());
+    }
+}
+
+/// Track 1 was changed on the device, and a person chose the library's file
+/// for it while the rules wanted it.
+fn overruled() -> States {
+    let mut states = States::new();
+    states
+        .want(1, Ok(made(1, 4_500)))
+        .wrote(1, 4_500)
+        .see(&path(1), 9_000);
+    let found = Some(sig(9_000, 50));
+    states.seen.signed.insert(keyed(&path(1)), found);
+    states.choose(DeviceChoice::KeepLibrary);
+    assert_eq!(states.told(), [(Kind::Replace, Reason::ChangedOnDevice, 1)]);
+    states
+}
+
+#[test]
+fn last_copy_is_not_cut_for_want_of_room_after_the_librarys_file_was_chosen() {
+    let mut states = overruled();
+    // Two others come before it, and the second does not fit.
+    states
+        .want(2, Ok(made(2, 4_500)))
+        .want(3, Ok(made(3, 9_000)));
+    states.units.rotate_left(1);
+    states.storage.free_bytes = 0;
+    states.settings.when_full = DeviceWhenFull::Fill;
+    // With its master there it gives way, and can be made again.
+    assert_eq!(
+        states.told(),
+        [
+            (Kind::Remove, Reason::ChangedOnDevice, 1),
+            (Kind::Add, Reason::Rule, 2)
+        ]
+    );
+    // Without, it stays, and nothing is given the room it takes.
+    states.masters.insert(1, Master::Gone);
+    let plan = states.plan();
+    assert_eq!(told(&plan), [(Kind::Conflict, Reason::MasterGone, 1)]);
+    assert_eq!(plan.to_do(false).count(), 0);
+    assert!(!plan.fits && plan.close.is_empty());
+    // Nor where no rule wants it any more.
+    states.units.retain(|unit| unit.tracks != [1]);
+    assert_eq!(states.told(), [(Kind::Conflict, Reason::MasterGone, 1)]);
+}
+
+#[test]
+fn choice_of_the_librarys_file_removes_nothing_once_its_master_is_gone() {
+    for (master, kind, reason) in [
+        (Master::Here, Kind::Remove, Reason::ChangedOnDevice),
+        (
+            Master::Unreachable,
+            Kind::Blocked,
+            Reason::MasterUnavailable,
+        ),
+        (Master::Gone, Kind::Conflict, Reason::MasterGone),
+    ] {
+        let mut states = overruled();
+        states.masters.insert(1, master);
+        // Wanted still, it is replaced or it stays.
+        let replaced = states.plan().to_do(false).count();
+        assert_eq!(replaced, usize::from(master == Master::Here));
+        states.units.clear();
+        let plan = states.plan();
+        assert_eq!(told(&plan), [(kind, reason, 1)]);
+        assert_eq!(plan.actions[0].size.bytes, 9_000);
+        let after = plan.room.after.unwrap().free_bytes;
+        assert_eq!(after > 500_000, master == Master::Here, "{master:?}");
+    }
+}
+
+#[test]
+fn person_who_is_asked_again_about_a_last_copy_is_asked_once() {
+    let asked = || {
+        let mut states = overruled();
+        states.units.clear();
+        states.masters.insert(1, Master::Gone);
+        let conflict = states.plan().actions[0].conflict.clone().unwrap();
+        assert_eq!((conflict.library_bytes, conflict.choice), (None, None));
+        assert_eq!(conflict.signature, Some(sig(9_000, 50)));
+        assert_eq!(
+            breakers(&states.plan(), &states.settings),
+            [Breaker::Conflict]
+        );
+        states
+    };
+    for (choice, done, closed) in [
+        (
+            DeviceChoice::KeepLibrary,
+            Some((Kind::Remove, Reason::MasterGone, 1)),
+            0,
+        ),
+        (DeviceChoice::KeepDevice, None, 1),
+        (
+            DeviceChoice::Skip,
+            Some((Kind::Conflict, Reason::ChangedOnDevice, 1)),
+            0,
+        ),
+    ] {
+        let mut states = asked();
+        states.choose(choice);
+        let plan = states.plan();
+        assert_eq!(told(&plan), Vec::from_iter(done), "{choice:?}");
+        assert_eq!(plan.close.len(), closed, "{choice:?}");
+        assert!(breakers(&plan, &states.settings).is_empty(), "{choice:?}");
+    }
+}
+
+#[test]
+fn changed_file_that_no_rule_wants_goes_when_a_person_removes_it() {
+    for (master, reason) in [
+        (Master::Here, Reason::ChangedOnDevice),
+        (Master::Gone, Reason::MasterGone),
+    ] {
+        // Whether its master went before the choice or after it.
+        for before in [true, false] {
+            let mut states = States::new();
+            states.wrote(1, 4_500).see(&path(1), 9_000);
+            let found = Some(sig(9_000, 50));
+            states.seen.signed.insert(keyed(&path(1)), found);
+            if before {
+                states.masters.insert(1, master);
+            }
+            states.choose(DeviceChoice::KeepLibrary);
+            states.masters.insert(1, master);
+            let plan = states.plan();
+            assert_eq!(told(&plan), [(Kind::Remove, reason.clone(), 1)]);
+            assert_eq!(plan.actions[0].expect_old, found);
+        }
     }
 }
 
@@ -1258,6 +1390,7 @@ fn persistent_key_conflicts_resolve_by_key_and_drop_without_path_taken() {
         action: conflict.id,
         signature: signature_text(&conflict.conflict.as_ref().unwrap().signature.unwrap()),
         choice,
+        offered: true,
     };
 
     // KeepLibrary -> Replace with Assigned destination + old persistent key.

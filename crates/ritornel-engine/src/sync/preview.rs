@@ -238,8 +238,7 @@ struct MemoryPlan {
 #[derive(Debug, Clone)]
 struct EphemeralChoice {
     object: i64,
-    signature: String,
-    choice: DeviceChoice,
+    choice: Choice,
     updated_at_ms: i64,
 }
 
@@ -561,17 +560,7 @@ impl ServerStore {
             .ephemeral_choices
             .iter()
             .filter(|((t, _), item)| *t == target && open.contains(&item.object))
-            .map(|((_, action), item)| {
-                (
-                    item.updated_at_ms,
-                    *action,
-                    Choice {
-                        action: *action,
-                        signature: item.signature.clone(),
-                        choice: item.choice,
-                    },
-                )
-            })
+            .map(|((_, action), item)| (item.updated_at_ms, *action, item.choice.clone()))
             .collect();
         ephemeral.sort_by_key(|(at_ms, action, _)| (*at_ms, *action));
         for (_, action, choice) in ephemeral {
@@ -675,19 +664,29 @@ impl ServerStore {
             let file = |detail: &RowDetail| {
                 let conflict = detail.conflict.as_ref()?;
                 let signature = Some(conflict.signature.clone()).filter(|one| !one.is_empty())?;
-                Some((conflict.object?, signature))
+                Some((
+                    conflict.object?,
+                    signature,
+                    conflict.library_bytes.is_some(),
+                ))
             };
             let made = match all {
                 Some(choice) => conflict_rows
                     .iter()
                     .filter_map(|(id, detail)| {
-                        let (object, signature) = file(detail)?;
+                        let (object, signature, offered) = file(detail)?;
+                        // Where the library has no file, its side is to remove
+                        // the device's. No one says that of all at once.
+                        if choice == DeviceChoice::KeepLibrary && !offered {
+                            return None;
+                        }
                         Some((
                             object,
                             Choice {
                                 action: *id,
                                 signature,
                                 choice,
+                                offered,
                             },
                         ))
                     })
@@ -704,8 +703,8 @@ impl ServerStore {
                         else {
                             return Err(ChooseSyncError::NotFound);
                         };
-                        let Some((object, _)) =
-                            file(detail).filter(|(_, signature)| *signature == one.signature)
+                        let Some((object, _, offered)) =
+                            file(detail).filter(|(_, signature, _)| *signature == one.signature)
                         else {
                             return Err(ChooseSyncError::Signature(one.sync_action_id.into()));
                         };
@@ -717,6 +716,7 @@ impl ServerStore {
                                 action,
                                 signature: one.signature.clone(),
                                 choice: one.choice,
+                                offered,
                             },
                         ));
                     }
@@ -797,8 +797,7 @@ impl ServerStore {
                     (target, choice.action),
                     EphemeralChoice {
                         object,
-                        signature: choice.signature,
-                        choice: choice.choice,
+                        choice,
                         updated_at_ms: now,
                     },
                 );
