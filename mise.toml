@@ -189,6 +189,10 @@ description = "Build the desktop app in release"
 run = "scripts/desktop.sh release"
 run_windows = "pwsh -NoProfile -File scripts/desktop.ps1 release"
 
+[tasks.statistics]
+description = "Make the statistics every library is given again, after a table or an index was added"
+run = "python scripts/make-statistics.py"
+
 [tasks."desktop:run"]
 description = "Run the desktop app against an invented library, never a real one"
 run = "scripts/desktop.sh run"

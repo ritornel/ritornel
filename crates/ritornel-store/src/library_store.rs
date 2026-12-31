@@ -1162,6 +1162,7 @@ impl LibraryStore {
                     return Err(Error::LibraryExists);
                 }
                 let migrated = migrate::run(connection, migrate::LIBRARY, &*clock)?;
+                sqlite::set_statistics(connection, sqlite::LIBRARY_STATISTICS);
                 let now_ms = clock.now_ms();
                 let library_id = new_id(now_ms, &*entropy)?;
                 let tx = ImmediateTx::begin(connection)?;
@@ -1273,7 +1274,7 @@ impl LibraryStore {
                 }
                 let revs =
                     SearchMetaRevs::query_one(connection, "FROM library_meta WHERE id = 1", [])?;
-                sqlite::optimize_on_open(connection);
+                sqlite::set_statistics(connection, sqlite::LIBRARY_STATISTICS);
                 Ok((
                     migrated,
                     meta.library_id,
@@ -4409,38 +4410,114 @@ mod tests {
             assert!(!pending);
         }
 
+        /// The rows of `sqlite_stat1` as a line each, as the set has them.
+        fn held(conn: &Connection) -> String {
+            let lines: Vec<String> = conn
+                .prepare(
+                    "SELECT tbl || char(9) || ifnull(idx, '') || char(9) || stat || char(10) AS line
+                     FROM sqlite_stat1 ORDER BY line",
+                )
+                .unwrap()
+                .query_map([], sql_row::scalar)
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            lines.concat()
+        }
+
         #[test]
-        fn opening_a_library_on_disk_populates_sqlite_stat1() {
+        fn library_always_has_the_statistics_of_an_ordinary_one() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("library.db");
             let (store, _) = create_on_disk(&path).unwrap();
+            let read = |store: &LibraryStore| store.read(|conn| Ok(held(conn))).unwrap();
+            assert_eq!(read(&store), sqlite::LIBRARY_STATISTICS);
             store.close().unwrap();
 
-            // Clear any sqlite_stat1 entries written on close so we prove
-            // `LibraryStore::open` itself populates planner statistics.
-            let raw = Connection::open(&path).unwrap();
-            let _ = raw.execute("DELETE FROM sqlite_stat1", []);
-            drop(raw);
-
-            let reopened = open_on_disk(&path, id(0x11)).unwrap();
-            let stat_rows: i64 = reopened
-                .read(|conn| {
-                    Ok(conn.query_row("SELECT count(*) FROM sqlite_stat1", [], sql_row::scalar)?)
-                })
-                .unwrap();
+            // What an older server does when it stops, and a library that never had any.
+            for sql in [
+                "PRAGMA optimize = 0x10012",
+                "DELETE FROM sqlite_stat1; ANALYZE",
+                "DROP TABLE sqlite_stat1; DROP TABLE sqlite_stat4",
+            ] {
+                Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+                let store = open_on_disk(&path, id(0x11)).unwrap();
+                assert_eq!(read(&store), sqlite::LIBRARY_STATISTICS, "after {sql}");
+                store.close().unwrap();
+            }
+            let changes = || std::fs::read(&path).unwrap();
+            let before = changes();
+            open_on_disk(&path, id(0x11)).unwrap().close().unwrap();
             assert!(
-                stat_rows > 0,
-                "LibraryStore::open should populate sqlite_stat1 via PRAGMA optimize = 0x10012"
+                changes() == before,
+                "a start with nothing to set wrote to the library"
             );
-            let writer_cache_size: i64 = reopened
-                .writer
-                .call(|conn| Ok(conn.pragma_query_value(None, "cache_size", sql_row::scalar)?))
+        }
+
+        #[test]
+        fn library_opens_on_a_full_disk_without_its_statistics() {
+            let mut conn = Connection::open_in_memory().unwrap();
+            migrate::run(&mut conn, migrate::LIBRARY, &FixedClock::at(T0)).unwrap();
+            let pages: i64 = conn
+                .query_row("PRAGMA page_count", [], sql_row::scalar)
                 .unwrap();
-            assert_eq!(
-                writer_cache_size, -65_536,
-                "writer cache_size should be restored after startup optimize"
+            conn.pragma_update(None, "max_page_count", pages).unwrap();
+            sqlite::set_statistics(&mut conn, sqlite::LIBRARY_STATISTICS);
+            assert!(conn.is_autocommit());
+            assert!(!conn.table_exists(None, "sqlite_stat1").unwrap());
+            conn.execute_batch("PRAGMA max_page_count = 100000")
+                .unwrap();
+            sqlite::set_statistics(&mut conn, sqlite::LIBRARY_STATISTICS);
+            assert_eq!(held(&conn), sqlite::LIBRARY_STATISTICS);
+        }
+
+        sql_row! {
+            struct Figures {
+                table_name: String,
+                index_name: String,
+                figures: i64,
+            }
+        }
+
+        /// Each index by its table, with how many figures it needs: the rows it holds,
+        /// and one for each of its columns. A table with no index over all its rows has
+        /// its number of rows alone. An index that has another column in the place of one
+        /// is not noticed.
+        #[test]
+        fn every_table_and_index_has_statistics() {
+            let mut conn = Connection::open_in_memory().unwrap();
+            migrate::run(&mut conn, migrate::LIBRARY, &FixedClock::at(T0)).unwrap();
+            let there: BTreeSet<(String, String, i64)> = conn
+                .prepare(
+                    "SELECT t.name AS table_name, i.name AS index_name,
+                            1 + (SELECT count(*) FROM pragma_index_info(i.name)) AS figures
+                     FROM pragma_table_list t JOIN pragma_index_list(t.name) i
+                     WHERE t.schema = 'main' AND t.name NOT LIKE 'search_text%'
+                     UNION ALL
+                     SELECT name, '', 1 FROM pragma_table_list t
+                     WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%'
+                       AND NOT EXISTS (SELECT 1 FROM pragma_index_list(t.name) WHERE NOT partial)",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Figures::decode(row).map(|of| (of.table_name, of.index_name, of.figures))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let set: BTreeSet<(String, String, i64)> = sqlite::LIBRARY_STATISTICS
+                .lines()
+                .map(|line| line.split('\t').collect::<Vec<_>>())
+                .filter(|of| !of[0].starts_with("search_text"))
+                .map(|of| (of[0].into(), of[1].into(), of[2].split(' ').count() as i64))
+                .collect();
+            let differ: Vec<_> = there.symmetric_difference(&set).collect();
+            assert!(
+                differ.is_empty(),
+                "the statistics are not of the tables and indexes that there are now: {differ:?}. \
+                 Run `mise run statistics`, which makes them again and says if a new table needs \
+                 an amount in scripts/make-statistics.py"
             );
-            reopened.close().unwrap();
         }
 
         sql_row! {

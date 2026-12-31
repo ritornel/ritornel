@@ -507,6 +507,8 @@ where
 }
 
 #[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
 mod tests {
     use ritornel_contract::{ListKind, Query, Sort, SortKey};
     use ritornel_store::{REPLICA_SCHEMA, SystemClock, migrate};

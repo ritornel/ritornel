@@ -379,6 +379,13 @@ pub fn receipt(connection: &Connection, command: &Command) -> Result<Option<Stri
     }
 }
 
+/// Whether a job of a kind is claimed and has not ended.
+const RUNNING: &str = "SELECT EXISTS (SELECT 1 FROM job
+    WHERE kind = ?1 AND state IN ('running', 'canceling'))";
+/// Whether one waits to run or is running.
+const ACTIVE: &str = "SELECT EXISTS (SELECT 1 FROM job
+    WHERE kind = ?1 AND state IN ('queued', 'running', 'canceling'))";
+
 /// How long a server-local command receipt stays before pruning (30 days).
 pub const RECEIPT_LIFE_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 const RECEIPT_SWEEP_INTERVAL: i64 = 256;
@@ -1028,26 +1035,12 @@ impl ServerStore {
 
     /// Whether a job of this kind is running: claimed and not yet ended.
     pub fn running(&self, kind: &str) -> Result<bool, Error> {
-        self.read(|connection| {
-            Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM job
-                                WHERE kind = ?1 AND state IN ('running', 'canceling'))",
-                [kind],
-                sql_row::scalar,
-            )?)
-        })
+        self.read(|connection| Ok(connection.query_row(RUNNING, [kind], sql_row::scalar)?))
     }
 
     /// Whether a job of this kind waits to run or is running.
     pub fn is_active(&self, kind: &str) -> Result<bool, Error> {
-        self.read(|connection| {
-            Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM job
-                                WHERE kind = ?1 AND state IN ('queued', 'running', 'canceling'))",
-                [kind],
-                sql_row::scalar,
-            )?)
-        })
+        self.read(|connection| Ok(connection.query_row(ACTIVE, [kind], sql_row::scalar)?))
     }
 
     /// The newest finished job of this kind and key. Jobs with the same key run
@@ -1565,6 +1558,34 @@ mod tests {
         );
         assert_eq!(last, succeeded);
         assert_eq!(store.last_ended_job("scan", "other").unwrap(), None);
+    }
+
+    #[test]
+    fn looking_for_a_job_that_runs_does_not_read_those_that_ended() {
+        let store = store(&Arc::new(FixedClock::at(T0)));
+        store
+            .writer
+            .call(|conn| {
+                conn.execute_batch(
+                    "WITH RECURSIVE n(id) AS
+                       (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 10000)
+                     INSERT INTO job (public_uuid, kind, params_json, state, created_at_ms)
+                     SELECT randomblob(16), 'scan', '{}',
+                            iif(id % 50, 'succeeded', iif(id % 100, 'failed', 'canceled')), id
+                     FROM n",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!store.running("scan").unwrap() && !store.is_active("scan").unwrap());
+        for sql in [RUNNING, ACTIVE] {
+            let steps = store.read(|conn| {
+                let mut statement = conn.prepare(sql)?;
+                statement.query_row(["scan"], |_| Ok(()))?;
+                Ok(statement.get_status(rusqlite::StatementStatus::VmStep))
+            });
+            assert!(steps.unwrap() < 200, "{sql}");
+        }
     }
 
     #[test]

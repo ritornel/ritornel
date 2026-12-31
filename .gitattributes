@@ -1,6 +1,8 @@
 # Migrations are hashed and schema snapshots are compared, both byte for byte.
 /crates/**/migrations/**/*.sql text eol=lf
 /crates/ritornel-store/tests/fixtures/*.sql text eol=lf
+# The statistics of a library are compared with these, line by line.
+/crates/ritornel-store/statistics/*.tsv text eol=lf linguist-generated
 /schema/*.sql text eol=lf
 # A saved database is compared with what its migration makes, statement by
 # statement.
