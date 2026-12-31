@@ -2613,12 +2613,13 @@ fn locate_follows_entity_successor_to_canonical_row() {
 }
 
 /// A server lets go of the catalog in memory between two corrections, or it does not:
-/// every row of every table is the same, and so is what is proposed. The order of rows
-/// is that of a hash map, which differs between any two runs.
+/// every row of every table is the same, and so is what is proposed and what a merge is
+/// said to do. The order of rows is that of a hash map, which differs between any two runs.
+/// SQLite's own tables behind `search_text` are left out; its rows are compared.
 #[test]
 fn corrections_are_the_same_after_the_catalog_was_let_go() {
     type Step = fn(&mut Rig, &mut Vec<Id>);
-    let steps: [Step; 15] = [
+    let steps: [Step; 14] = [
         |rig, answers| *answers = confirm(rig, 1, group(rig)).unwrap(),
         |rig, answers| undo(rig, 2, std::mem::take(answers)).unwrap(),
         |rig, _| retitle(rig, "album", Some("Fair Weather")),
@@ -2659,13 +2660,6 @@ fn corrections_are_the_same_after_the_catalog_was_let_go() {
             rig.scan();
         },
         |rig, answers| undo(rig, 6, std::mem::take(answers)).unwrap(),
-        |rig, _| {
-            drop(
-                rig.library
-                    .preview_merge(Kind::Release, &both(rig))
-                    .unwrap(),
-            )
-        },
         |rig, _| retitle(rig, "title", None),
         |rig, answers| *answers = confirm(rig, 7, group(rig)).unwrap(),
     ];
@@ -2692,6 +2686,12 @@ fn corrections_are_the_same_after_the_catalog_was_let_go() {
         assert_eq!(rows(&warm), rows(&cold), "step {at}");
         let proposed = |rig: &Rig| format!("{:?}", rig.library.curation_list(true).unwrap());
         assert_eq!(proposed(&warm), proposed(&cold), "step {at}");
+        cold.library.let_go_of_resident();
+        let previewed = |rig: &Rig| {
+            let shown = rig.library.preview_merge(Kind::Release, &both(rig));
+            format!("{shown:?}")
+        };
+        assert_eq!(previewed(&warm), previewed(&cold), "step {at}");
     }
 }
 

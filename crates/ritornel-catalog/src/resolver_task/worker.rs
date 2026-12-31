@@ -138,8 +138,8 @@ impl ResolverShared {
     /// Lets go of the resident catalog and the evidence, but for what is in use.
     fn let_go(&self) {
         // Dropped at the end, when neither lock is held.
-        let _resident = self.resident.try_lock().map(|mut it| it.take());
-        let _evidence = self.evidence_cache.try_write().map(|mut it| it.take());
+        let _resident = self.resident.try_lock().ok().map(|mut it| it.take());
+        let _evidence = self.evidence_cache.try_write().ok().map(|mut it| it.take());
     }
 
     fn resident(&self) -> Result<MutexGuard<'_, Option<ResidentCatalog>>, Error> {
