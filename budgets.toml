@@ -467,7 +467,8 @@ shipped = true
 # one at a time and with a bound on how many wait, adds 55.
 # Checking after a scan what a start did not read, to repair it, adds 17 net of the
 # startup pass over unread gain that goes.
-max_loc = 50562
+# Keeping eight of a satellite's reads on their way to its hub adds 73.
+max_loc = 50614
 
 [crates."crates/ritornel-audio"]
 shipped = true
