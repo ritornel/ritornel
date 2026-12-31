@@ -1368,6 +1368,173 @@ mod copies {
     }
 }
 
+/// Which picture shows joins nothing, so no look follows the choice of one.
+mod pictures {
+    use super::*;
+    use crate::artwork::NewChoice;
+
+    /// Two albums without a match, which were looked at.
+    fn looked_at() -> Rig {
+        let mut rig = Rig::on_disk();
+        rip(&mut rig, "One", "Tin Weather", &FIRST, 10);
+        rip(&mut rig, "Two", "Night Side", &SECOND, 20);
+        rig.scan();
+        assert!(!join(&rig));
+        assert!(!would_look(&rig));
+        rig
+    }
+
+    fn would_look(rig: &Rig) -> bool {
+        let note = rig.library.unreconciled(&attaching(""));
+        note.unwrap().is_some()
+    }
+
+    fn releases(rig: &Rig) -> Vec<Id> {
+        let pages = albums(rig).into_values();
+        pages.map(|page| page.release_id.into()).collect()
+    }
+
+    /// Has it show no picture, and gives the decision.
+    fn hide(rig: &Rig, of: ArtworkOf) -> Id {
+        let shown = rig.library.artwork_choices(of.target().unwrap().into());
+        let seen = shown.unwrap().unwrap().seen;
+        let finish = |_, id: Id| id.to_string();
+        let chosen =
+            rig.library
+                .choose_artwork(request(), (of, seen), NewChoice::Nothing, None, finish);
+        chosen.unwrap().result_json.parse().unwrap()
+    }
+
+    fn write(rig: &Rig, sql: &'static str) {
+        let scoped = request().scoped(
+            ritornel_store::WriteScope::Arbitrary,
+            ritornel_store::InvalidationSet::NONE,
+        );
+        let written = rig.library.write(scoped, move |write| {
+            Ok(write.connection().execute(sql, [])?.to_string())
+        });
+        assert_eq!(written.unwrap().result_json, "1");
+    }
+
+    #[test]
+    fn choice_has_nothing_that_a_look_would_change() {
+        let mut rig = looked_at();
+        let portrait = artist(&rig, "Moss Arcade").artist.artist_id.into();
+        let of = releases(&rig).into_iter().map(ArtworkOf::Cover);
+        let of = of.chain([ArtworkOf::Portrait(portrait), ArtworkOf::Header(portrait)]);
+        let chosen: Vec<Id> = of.map(|of| hide(&rig, of)).collect();
+        assert!(!would_look(&rig));
+        for decision in &chosen[1..3] {
+            let undone = rig
+                .library
+                .undo_artwork_choice(request(), *decision, Vec::new(), |_| String::new());
+            undone.unwrap();
+        }
+        assert!(!would_look(&rig));
+        rig.restart();
+        assert!(!would_look(&rig));
+
+        // One that is made all the same leaves every row but its note and its revision.
+        let noted = [
+            "library_meta|",
+            "library_revision|",
+            "library_setting|",
+            "sqlite_",
+        ];
+        let rows = |rig: &Rig| {
+            let mut rows = rig.dump();
+            rows.retain(|row| !noted.iter().any(|table| row.starts_with(table)));
+            rows
+        };
+        let before = (catalog(&rig), rows(&rig));
+        write(
+            &rig,
+            "DELETE FROM library_setting WHERE key = 'identity.reconciled'",
+        );
+        assert!(!join(&rig));
+        assert_eq!((catalog(&rig), rows(&rig)), before);
+    }
+
+    #[test]
+    fn decision_about_albums_after_a_choice_is_looked_at() {
+        let rig = looked_at();
+        let both = releases(&rig);
+        hide(&rig, ArtworkOf::Cover(both[0]));
+        let apart = rig
+            .library
+            .keep_apart(request(), both.clone(), answered)
+            .unwrap();
+        hide(&rig, ArtworkOf::Cover(both[1]));
+        assert!(would_look(&rig));
+        assert!(!join(&rig));
+        undo(&rig, &apart.written.result_json);
+        assert!(would_look(&rig));
+    }
+
+    #[test]
+    fn only_a_decision_about_albums_during_a_look_brings_another() {
+        for is_choice in [true, false] {
+            let rig = looked_at();
+            let both = releases(&rig);
+            rig.library
+                .keep_apart(request(), both.clone(), answered)
+                .unwrap();
+            let policy = attaching("");
+            let note = rig.library.unreconciled(&policy).unwrap().unwrap();
+            let found = found_sets(&rig.library, &policy).unwrap();
+            if is_choice {
+                hide(&rig, ArtworkOf::Cover(both[0]));
+            } else {
+                write(&rig, OF_A_LATER_VERSION);
+            }
+            assert!(!rig.library.reconcile(found, note).unwrap());
+            assert_eq!(would_look(&rig), !is_choice);
+        }
+    }
+
+    const OF_A_LATER_VERSION: &str = "INSERT INTO curation_decision
+        (public_uuid, kind, decision_origin, record, decided_at_ms, rev)
+        SELECT randomblob(16), 'of_a_later_version', 'rule', '{}', 1, rev FROM library_meta";
+
+    #[test]
+    fn decision_of_an_unknown_kind_and_its_withdrawal_are_looked_at() {
+        let rig = looked_at();
+        write(&rig, OF_A_LATER_VERSION);
+        assert!(would_look(&rig));
+        assert!(!join(&rig));
+        write(
+            &rig,
+            "INSERT INTO curation_decision
+             (public_uuid, kind, decision_origin, record, withdraws_id, decided_at_ms, rev)
+             SELECT randomblob(16), 'withdraw', 'rule', '{}', max(id), 1, 1
+             FROM curation_decision",
+        );
+        assert!(would_look(&rig));
+    }
+
+    /// Builds after v0.4.0 kept a note that counted every decision, of any kind.
+    #[test]
+    fn note_that_counts_choices_brings_one_look() {
+        let mut rig = looked_at();
+        let both = releases(&rig);
+        rig.library
+            .keep_apart(request(), both.clone(), answered)
+            .unwrap();
+        hide(&rig, ArtworkOf::Cover(both[0]));
+        assert!(!join(&rig));
+        write(
+            &rig,
+            "UPDATE library_setting SET value_json = json_set(value_json, '$.evidence[4]',
+               (SELECT max(id) FROM curation_decision))
+             WHERE key = 'identity.reconciled'",
+        );
+        rig.restart();
+        assert!(would_look(&rig));
+        assert!(!join(&rig));
+        assert!(!would_look(&rig));
+    }
+}
+
 mod artists {
     use super::*;
 
