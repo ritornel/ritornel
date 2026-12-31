@@ -403,6 +403,8 @@ struct Loaded {
     from_count: u64,
     /// The span's rendered audio, once it has ended.
     ended: Option<Played>,
+    /// The copy fetched for it, where it was prepared from one.
+    fetched: Option<(Fetch, Copy)>,
 }
 
 /// State of the entry following an active track for gapless transition.
@@ -1797,7 +1799,8 @@ impl Player {
                     self.clear_failed(server)?;
                     // Consume the one-shot fetched copy so subsequent opens
                     // (jumps, skips, repeats, resumes after output close)
-                    // always revalidate against the hub while online. When an
+                    // always revalidate against the hub while online, but for one
+                    // to the entry prepared from it (`keep_prepared`). When an
                     // immediately following distinct entry shares this exact
                     // appearance (e.g. the same track queued twice in a row),
                     // let the immediate `prepare_next` reuse the copy just
@@ -1955,6 +1958,7 @@ impl Player {
                             from_ms,
                             from_count: 0,
                             ended: None,
+                            fetched: None,
                             copy: TrackCopy {
                                 path,
                                 facts: copy.facts,
@@ -2589,7 +2593,11 @@ impl Player {
                         self.find_listener(server, library)?;
                     }
                     self.begin_run();
-                    self.fetched.clear();
+                    let lands_on = target.or_else(|| self.queue.first().filter(|_| wraps));
+                    match lands_on {
+                        Some(next) if self.status().wants_sound() => self.keep_prepared(next),
+                        _ => self.fetched.clear(),
+                    }
                     self.leave(server, EndReason::Next);
                     match target {
                         Some(next) => {
@@ -2935,6 +2943,7 @@ impl Player {
             from_ms,
             from_count: 0,
             ended: None,
+            fetched: None,
             copy: *copy,
         };
         let next = next_fetch.map_or(NextTrack::None, NextTrack::Fetching);
@@ -3422,7 +3431,15 @@ impl Player {
             };
             match queued {
                 Ok(Some(format)) => {
-                    self.take_fetched(copy);
+                    // Now that it has opened, it may be replaced again if it no
+                    // longer does.
+                    let fetched = self.take_fetched(copy).map(|fetch| {
+                        let fetch = Fetch {
+                            retry: false,
+                            ..fetch
+                        };
+                        (fetch, copy.clone())
+                    });
                     let duration_ms = duration_of(copy, &format);
                     let mut listen = Started {
                         track_duration_ms: duration_ms,
@@ -3434,6 +3451,7 @@ impl Player {
                         from_ms: 0,
                         from_count: 0,
                         ended: None,
+                        fetched,
                         copy: TrackCopy {
                             path,
                             facts: copy.facts,
@@ -3714,6 +3732,18 @@ impl Player {
     fn take_fetched(&mut self, copy: &Copy) -> Option<Fetch> {
         let at = self.fetched.iter().position(|(_, kept)| kept == copy)?;
         Some(self.fetched.remove(at).0)
+    }
+
+    /// Lets go of the copies fetched. If the entry at `index` is prepared to follow
+    /// the current track, the copy it was prepared from is kept, so that starting it
+    /// now plays the same file as letting the current track end would.
+    fn keep_prepared(&mut self, index: usize) {
+        let entry = self.queue.get(index).map(|entry| entry.entry_id);
+        let prepared = self.phase.active_mut().and_then(|a| match &mut a.next {
+            NextTrack::Loaded(next, loaded, _) if Some(*next) == entry => loaded.fetched.take(),
+            _ => None,
+        });
+        self.fetched = prepared.into_iter().collect();
     }
 
     /// Consumes any one-shot fetched copy kept for `appearance` once opened.

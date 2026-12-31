@@ -4632,6 +4632,144 @@ fn a_track_whose_master_is_elsewhere_buffers_and_plays_once_it_is_fetched() {
     );
 }
 
+impl Rig {
+    /// Plays the first of the album on a satellite, with the second fetched and
+    /// joined to it.
+    fn second_fetched_ahead() -> Self {
+        let mut rig = Self::new();
+        rig.fake.gapless();
+        rig.elsewhere(&[0, 1, 2]);
+        rig.play(0);
+        rig.hand_back(rig.player.wanted().unwrap(), Ok(()));
+        rig.pass(1_000);
+        let next = rig.player.wanted().unwrap();
+        assert_eq!(next.appearance, rig.tracks[1]);
+        rig.hand_back(next, Ok(()));
+        assert_eq!(rig.player.wanted(), None);
+        rig
+    }
+
+    fn waits_for(&self) -> Option<Id> {
+        self.player.wanted().map(|fetch| fetch.appearance)
+    }
+}
+
+#[test]
+fn skip_to_a_track_fetched_ahead_plays_it_unasked() {
+    let mut rig = Rig::second_fetched_ahead();
+    rig.skip(Direction::Next);
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(rig.entry(), rig.entry_at(1));
+    assert_eq!(rig.fake.loads().last(), Some(&(file(1), 0)));
+
+    // It is recorded as any skip, and what follows is fetched as ever.
+    rig.pass(1_000);
+    let [first, second] = rig.staged().try_into().unwrap();
+    assert_eq!(first.ended.unwrap().end_reason.as_str(), "next");
+    assert_eq!(first.heard.played_ms, 1_000);
+    assert_eq!(second.started.start_reason.as_str(), "user_pick");
+    assert_eq!(second.started.appearance, rig.tracks[1]);
+    assert_eq!(rig.waits_for(), Some(rig.tracks[2]));
+
+    // Only the once: gone back to, both are asked for.
+    rig.skip(Direction::Previous);
+    assert_eq!(rig.waits_for(), Some(rig.tracks[0]));
+    rig.skip(Direction::Next);
+    assert_eq!(rig.waits_for(), Some(rig.tracks[1]));
+}
+
+#[test]
+fn jump_plays_unasked_only_the_track_fetched_to_follow() {
+    let mut rig = Rig::second_fetched_ahead();
+    rig.jump(rig.entry_at(1));
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(rig.player.wanted(), None);
+
+    let mut rig = Rig::second_fetched_ahead();
+    rig.jump(rig.entry_at(2));
+    assert_eq!(rig.waits_for(), Some(rig.tracks[2]));
+    rig.jump(rig.entry_at(1));
+    assert_eq!(rig.waits_for(), Some(rig.tracks[1]));
+
+    // Nor is it kept to follow the first when that is started again.
+    let mut rig = Rig::second_fetched_ahead();
+    rig.jump(rig.entry_at(0));
+    rig.hand_back(rig.player.wanted().unwrap(), Ok(()));
+    rig.pass(1_000);
+    assert_eq!(rig.waits_for(), Some(rig.tracks[1]));
+}
+
+#[test]
+fn skip_round_to_the_first_track_plays_it_unasked_when_fetched_ahead() {
+    let mut rig = Rig::new();
+    rig.fake.gapless();
+    rig.elsewhere(&[0]);
+    rig.play(3);
+    rig.set(None, Some(super::Repeat::All));
+    rig.pass(1_000);
+    let first = rig.player.wanted().unwrap();
+    assert_eq!(first.appearance, rig.tracks[0]);
+    rig.hand_back(first, Ok(()));
+    rig.skip(Direction::Next);
+    assert_eq!(rig.player.state().status, Status::Playing);
+    assert_eq!(rig.entry(), rig.entry_at(0));
+}
+
+#[test]
+fn track_that_follows_since_the_queue_changed_is_asked_for() {
+    let mut rig = Rig::second_fetched_ahead();
+    let request = rig.request("queue.remove");
+    let second = [rig.entry_at(1)];
+    let catalog = Away::new(&rig.library, &rig.away);
+    rig.player
+        .remove(request, None, &second, &rig.server, Some(&catalog))
+        .unwrap();
+    rig.skip(Direction::Next);
+    assert_eq!(rig.waits_for(), Some(rig.tracks[2]));
+}
+
+#[test]
+fn track_skipped_to_while_paused_is_asked_for_when_it_plays() {
+    let mut rig = Rig::second_fetched_ahead();
+    rig.pause();
+    rig.skip(Direction::Next);
+    assert_eq!(rig.player.state().status, Status::Paused);
+    rig.resume();
+    assert_eq!(rig.waits_for(), Some(rig.tracks[1]));
+}
+
+#[test]
+fn track_fetched_ahead_that_no_longer_opens_is_asked_for_again() {
+    let mut rig = Rig::second_fetched_ahead();
+    rig.fake.broken(file(1), "unsupported_format");
+    rig.skip(Direction::Next);
+    assert_eq!(rig.entry(), rig.entry_at(1));
+    let again = rig.player.wanted().unwrap();
+    assert_eq!(again.appearance, rig.tracks[1]);
+    rig.fake.track(file(1), ALBUM[1].length_ms.unsigned_abs());
+    rig.hand_back(again, Ok(()));
+    assert_eq!(rig.player.state().status, Status::Playing);
+}
+
+#[test]
+fn replacement_that_opened_once_may_be_replaced_again() {
+    let mut rig = Rig::new();
+    rig.fake.gapless();
+    rig.elsewhere(&[1]);
+    rig.play(0);
+    rig.pass(1_000);
+    rig.fake.broken(file(1), "unsupported_format");
+    rig.hand_back(rig.player.wanted().unwrap(), Ok(()));
+    rig.fake.track(file(1), ALBUM[1].length_ms.unsigned_abs());
+    rig.hand_back(rig.player.wanted().unwrap(), Ok(()));
+    assert_eq!(rig.player.wanted(), None);
+
+    rig.fake.broken(file(1), "unsupported_format");
+    rig.skip(Direction::Next);
+    assert_eq!(rig.entry(), rig.entry_at(1));
+    assert_eq!(rig.waits_for(), Some(rig.tracks[1]));
+}
+
 /// A copy that opens and then cannot be decoded on, after some of it was
 /// heard, is named to the catalog, which offers another before it.
 #[test]

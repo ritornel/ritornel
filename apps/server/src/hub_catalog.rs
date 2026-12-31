@@ -113,8 +113,8 @@ pub(crate) struct PullMetrics {
 /// Offline fallback index of cached masters on disk and their track summaries,
 /// persisted beside `cache/audio/` as `cache/audio-index.json`.
 ///
-/// While the hub is online, playback always revalidates copies and metadata
-/// against the hub off the player lock (`HubCatalog::fetch`). When the hub is
+/// While the hub is online, a master is fetched only after its copies and metadata
+/// were revalidated against the hub off the player lock (`HubCatalog::fetch`). When the hub is
 /// unreachable, this index keeps already-cached masters and their titles
 /// playable without network calls.
 #[derive(Debug)]
