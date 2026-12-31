@@ -5725,7 +5725,8 @@ mod corrected_titles {
         entered.recv().unwrap();
         assert!(correct(&rig, Kind::Recording, songs[1], Some("Low Lantern")).projected);
         assert!(correct(&rig, Kind::Recording, songs[0], None).projected);
-        // As though that had shown a wrong one: the pass puts it right.
+        // As though that had shown a wrong one: the pass puts it right, or in a debug build
+        // fails, and the next one does. Whether the first wait sees that is up to chance.
         let scoped = req("test.wrong").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
         let write = rig.library.write(scoped, move |write| {
             let wrong = "UPDATE recording SET display_title = 'Wrong', rev = ?2
@@ -5736,6 +5737,7 @@ mod corrected_titles {
         });
         write.unwrap();
         release.send(()).unwrap();
+        rig.library.catch_up_catalog().unwrap();
         assert!(rig.library.catch_up_catalog().unwrap().projected);
         let (projected, catalog) = revisions(&rig.library);
         assert_eq!(projected, catalog);

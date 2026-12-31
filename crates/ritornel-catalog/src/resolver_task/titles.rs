@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use ritornel_domain::catalog::title_of;
 use ritornel_domain::key::{RecordingKey, TrackKey};
-use ritornel_domain::library::{Item, Kind, MetadataEdit};
+use ritornel_domain::library::{Item, Kind, MetadataEdit, Resolution};
 use ritornel_store::{CatalogDurableDelta, Id, InvalidationSet};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -168,6 +168,7 @@ pub(super) fn titles_since(connection: &Connection, rev: i64) -> Result<Titles, 
 
 impl Shown {
     pub(super) fn take_titles(&mut self, [songs, tracks]: Titles) {
+        self.ahead.extend(songs.iter().chain(&tracks).cloned());
         for (row, title) in songs {
             if let Some(shown) = self.recordings.get_mut(&RecordingKey::from_raw(row)) {
                 shown.0 = title;
@@ -180,6 +181,22 @@ impl Shown {
             }
             if let Some(shown) = self.appearances.get_mut(&track) {
                 shown.0 = title;
+            }
+        }
+    }
+
+    /// Tells where the resolver finds another title than was shown ahead of it, though
+    /// nothing but titles changed. It puts that right, and nobody would hear of the fault.
+    /// It knows of no title that was shown before the catalog was read into memory.
+    pub(super) fn check_titles(&self, found: &Resolution) {
+        let songs = found.recordings.iter().filter(|of| of.projected);
+        let songs = songs.filter_map(|of| Some((of.r.row()?.raw(), &of.title)));
+        let tracks = found.appearances.iter();
+        let tracks = tracks.filter_map(|of| Some((of.r.row()?.raw(), &of.title)));
+        for (row, title) in songs.chain(tracks) {
+            if self.ahead.get(&row).is_some_and(|shown| shown != title) {
+                tracing::warn!(row, "a title was shown that the resolver does not find");
+                debug_assert!(false, "row {row} was shown with another title");
             }
         }
     }

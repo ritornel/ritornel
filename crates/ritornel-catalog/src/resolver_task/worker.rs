@@ -803,6 +803,9 @@ fn run_projection_cycle(
         false => check(),
     };
     let resolution = ritornel_domain::resolve_unless(&state.library, policy, &check)?;
+    if job.follows == Some(target_cat_rev) {
+        state.shown.check_titles(&resolution);
+    }
     let plan = Plan::build(
         resolution,
         &state.library,
@@ -913,6 +916,14 @@ mod tests {
         written.unwrap();
     }
 
+    fn resolve_request() -> WriteRequest {
+        WriteRequest {
+            method: "test.resolve",
+            command: None,
+            client: None,
+        }
+    }
+
     fn no_artists() -> ArtistReader {
         ArtistReader {
             is_mbid: |_| true,
@@ -922,41 +933,100 @@ mod tests {
         }
     }
 
-    /// Nothing is written meanwhile, so nothing but being asked ends the pass.
+    /// What a pass comes to where this is asked for while it is under way. Nothing is
+    /// written meanwhile, so nothing but being asked can end it.
     #[cfg(feature = "test-helpers")]
-    #[test]
-    fn pass_ends_where_a_newer_catalog_is_asked_for() {
+    fn ends(follows: Option<i64>, ask: impl FnOnce(&ResolverHandle) + Send) -> bool {
         let (_dir, _db, store) = crate::resolver_task::evidence::tests::test_store();
         seed(&store, ritornel_store::WriteScope::Arbitrary, 0);
-        let resolver = ResolverHandle::start(Arc::clone(&store), no_artists());
-        let (shared, policy) = (&resolver.shared, Policy::current());
+        let resolver = &ResolverHandle::start(Arc::clone(&store), no_artists());
+        // The worker would take what is asked for.
+        resolver.shutdown();
+        let shared = &resolver.shared;
         let mut resident = shared.resident().unwrap();
         let job = CycleJob {
-            request: WriteRequest {
-                method: "test.resolve",
-                command: None,
-                client: None,
-            },
+            request: resolve_request(),
             cancel: None,
             wipe_display: false,
-            explicit: true,
-            follows: None,
+            explicit: follows.is_none(),
+            follows,
         };
         let (entered, held) = mpsc::sync_channel(1);
         let (release, resume) = mpsc::sync_channel(1);
         shared.ctrl().unwrap().test_hooks.post_sync_gate = Some((entered, resume));
-        let ended = std::thread::scope(|scope| {
-            let resolver = &resolver;
+        let passed = std::thread::scope(|scope| {
             scope.spawn(move || {
                 held.recv().unwrap();
-                resolver.follow_titles(1_000).unwrap();
+                ask(resolver);
                 release.send(()).unwrap();
             });
-            run_projection_cycle(shared, &mut resident, &policy, job.clone())
+            run_projection_cycle(shared, &mut resident, &Policy::current(), job)
         });
-        assert!(matches!(ended, Err(Error::PlanStale)));
-        let again = run_projection_cycle(shared, &mut resident, &policy, job);
-        assert!(again.unwrap().is_some());
+        match passed {
+            Err(Error::PlanStale) => true,
+            passed => {
+                assert!(passed.unwrap().is_some());
+                false
+            }
+        }
+    }
+
+    #[cfg(feature = "test-helpers")]
+    #[test]
+    fn pass_ends_where_a_newer_catalog_is_asked_for() {
+        let newer = |resolver: &ResolverHandle| resolver.follow_titles(i64::MAX).unwrap();
+        assert!(ends(None, newer));
+        assert!(!ends(None, |_| {}));
+    }
+
+    /// Any other one has its turn before that.
+    #[cfg(feature = "test-helpers")]
+    #[test]
+    fn pass_after_titles_gives_way_to_a_job() {
+        let job = |resolver: &ResolverHandle| {
+            let (reply, _) = mpsc::sync_channel(1);
+            let job = ExplicitJob {
+                request: resolve_request(),
+                cancel: None,
+                mode: ExplicitMode::Resolve,
+                reply,
+            };
+            resolver.shared.ctrl().unwrap().explicit.push_back(job);
+        };
+        assert!(ends(Some(i64::MAX), job));
+        assert!(!ends(None, job));
+    }
+
+    /// The pass runs here and not in the worker, which would catch the panic.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "was shown with another title")]
+    fn wrong_title_shown_ahead_fails_a_debug_build() {
+        use ritornel_store::{InvalidationSet, WriteScope};
+        let (_dir, _db, store) = crate::resolver_task::evidence::tests::test_store();
+        seed(&store, WriteScope::Arbitrary, 0);
+        let resolver = ResolverHandle::start(Arc::clone(&store), no_artists());
+        let mut resident = resolver.shared.resident().unwrap();
+        let pass = |resident: &mut Option<ResidentCatalog>, follows: Option<i64>| {
+            let job = CycleJob {
+                request: resolve_request(),
+                cancel: None,
+                wipe_display: false,
+                explicit: follows.is_none(),
+                follows,
+            };
+            run_projection_cycle(&resolver.shared, resident, &Policy::current(), job).unwrap()
+        };
+        assert!(pass(&mut resident, None).is_some());
+        let scoped = resolve_request().scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let written = store.write(scoped, |write| {
+            write.advance_catalog_revision();
+            Ok(String::new())
+        });
+        let shown = &mut resident.as_mut().unwrap().shown;
+        let song = shown.recordings.keys().next().unwrap().raw();
+        shown.take_titles([vec![(song, Some("Wrong".to_owned()))], Vec::new()]);
+        pass(&mut resident, Some(written.unwrap().catalog_revision));
     }
 
     /// Whoever asks for no more than titles waits for the pass that they have, which
@@ -1034,13 +1104,8 @@ mod tests {
     fn poisoned_resident_rehydrates_projection() {
         let resolver = resolver();
         poison_resident(&resolver);
-        let request = WriteRequest {
-            method: "test.resolve",
-            command: None,
-            client: None,
-        };
         resolver
-            .run_explicit(request, None, ExplicitMode::Resolve)
+            .run_explicit(resolve_request(), None, ExplicitMode::Resolve)
             .unwrap();
         poison_resident(&resolver);
         let projected = resolver
@@ -1057,14 +1122,7 @@ mod tests {
         let (entered, paused) = mpsc::sync_channel(1);
         let (release, resume) = mpsc::sync_channel(1);
         shared.ctrl().unwrap().test_hooks.pause_gate = Some((entered, resume));
-        let resolve = || {
-            let request = WriteRequest {
-                method: "test.resolve",
-                command: None,
-                client: None,
-            };
-            resolver.run_explicit(request, None, ExplicitMode::Resolve)
-        };
+        let resolve = || resolver.run_explicit(resolve_request(), None, ExplicitMode::Resolve);
         std::thread::scope(|scope| {
             let active = scope.spawn(resolve);
             paused.recv().unwrap();

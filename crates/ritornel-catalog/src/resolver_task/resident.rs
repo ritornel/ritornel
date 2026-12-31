@@ -141,6 +141,9 @@ test_helper! {
         pub(super) unrecorded_empties: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
         pub(super) disagreed_releases: HashSet<ReleaseKey>,
         pub(super) search: HashMap<TrackKey, (String, String, String)>,
+        /// The titles shown ahead since the last projection, by their rows. One that was
+        /// shown before this was read is not among them, such as the first after a start.
+        pub(super) ahead: HashMap<i64, Text>,
         pub(super) versions: Text,
         pub(super) derived_schema_version: i64,
         pub(super) normalizer_version: i64,
@@ -1402,6 +1405,7 @@ impl ResidentCatalog {
         }
 
         self.shown.live_members = patch.after_live;
+        self.shown.ahead.clear();
         self.shown.stale_projected.clear();
         self.shown.unrecorded_empties.clear();
         let push_unique = |vec: &mut Vec<SourceItemKey>, item: SourceItemKey| {
