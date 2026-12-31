@@ -6,14 +6,13 @@ import json
 import os
 import pathlib
 import re
-import subprocess
-import sys
 import tomllib
 import sqlite3
 from dataclasses import dataclass
 
 import contract_schema as schemas
 import contract_replica as replica
+from guardrails_lib import fail, git, trunk_base
 
 os.chdir(pathlib.Path(__file__).resolve().parent.parent)
 
@@ -21,31 +20,6 @@ META = "contract/version.toml"
 SCHEMA = "contract/contract.json"
 SQL = "schema/replica.sql"
 LEGACY = "contract/contract.version"
-TRUNK = "origin/main"
-
-
-def fail(message: str) -> None:
-    print(f"error: {message}", file=sys.stderr)
-    sys.exit(1)
-
-
-def git(*args: str) -> str | None:
-    """Git's output, or None if it fails."""
-    done = subprocess.run(
-        ["git", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8"
-    )
-    return done.stdout if done.returncode == 0 else None
-
-
-def resolve_trunk_base() -> str:
-    """Find the trunk merge-base against origin/main."""
-    mb = (git("merge-base", "HEAD", TRUNK) or "").strip()
-    if not mb:
-        fail(
-            f"cannot find where this leaves {TRUNK}: "
-            "fetch it, or set RITORNEL_CONTRACT_BASE"
-        )
-    return mb
 
 
 def source(path, ref=None):
@@ -129,11 +103,7 @@ def main():
     current = Contract.read()
     check_versions(current)
     pin = current.pin
-    ref = os.environ.get("RITORNEL_CONTRACT_BASE")
-    if ref is None:
-        ref = resolve_trunk_base()
-    if not ref.strip():
-        raise ValueError("empty RITORNEL_CONTRACT_BASE")
+    ref = trunk_base("RITORNEL_CONTRACT_BASE")
     old = Contract.read(ref)
     current.compare(old, ref, trunk=True)
     if old.pin and not pin:

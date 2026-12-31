@@ -546,7 +546,7 @@ class GitChecks(unittest.TestCase):
         (self.root / "crates/ritornel-contract/src").mkdir(parents=True)
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ("check-contract.py", "contract_schema.py", "contract_replica.py"):
+        for name in ("check-contract.py", "contract_schema.py", "contract_replica.py", "guardrails_lib.py"):
             shutil.copy(pathlib.Path(__file__).with_name(name), scripts)
         self.git("init", "--quiet")
         self.snapshot(12, 12)

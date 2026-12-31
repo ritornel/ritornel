@@ -15,7 +15,8 @@ failed = False
 
 def make_repo(scratch: pathlib.Path) -> None:
     (scratch / "scripts").mkdir(parents=True, exist_ok=True)
-    shutil.copy(script, scratch / "scripts")
+    for name in (script.name, "guardrails_lib.py"):
+        shutil.copy(script.with_name(name), scratch / "scripts")
 
 
 def git(scratch: pathlib.Path, *args: str) -> str:

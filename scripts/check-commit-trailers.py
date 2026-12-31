@@ -9,12 +9,11 @@
 import os
 import pathlib
 import re
-import subprocess
 import sys
 
-os.chdir(pathlib.Path(__file__).resolve().parent.parent)
+from guardrails_lib import fail, git, trunk_base
 
-TRUNK = "origin/main"
+os.chdir(pathlib.Path(__file__).resolve().parent.parent)
 
 AI_MAILBOXES: dict[str, set[str]] = {
     "anthropic.com": {"claude", "claude-code", "noreply"},
@@ -76,30 +75,6 @@ AI_NAME_RE = re.compile(
 )
 
 
-def fail(message: str) -> None:
-    print(f"error: {message}", file=sys.stderr)
-    sys.exit(1)
-
-
-def git(*args: str) -> str | None:
-    """Git's output, or None if it fails."""
-    done = subprocess.run(
-        ["git", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8"
-    )
-    return done.stdout if done.returncode == 0 else None
-
-
-def resolve_trunk_base() -> str:
-    """Find the trunk merge-base against origin/main."""
-    mb = (git("merge-base", "HEAD", TRUNK) or "").strip()
-    if not mb:
-        fail(
-            f"cannot find where this leaves {TRUNK}: "
-            "fetch it, or set RITORNEL_TRAILERS_BASE"
-        )
-    return mb
-
-
 def match_vendor_mailboxes(domain: str) -> set[str] | None:
     for vendor_domain, mailboxes in AI_MAILBOXES.items():
         if domain == vendor_domain or domain.endswith("." + vendor_domain):
@@ -132,29 +107,13 @@ def is_ai_email(email: str) -> bool:
 
 
 def is_ai_coauthor(value: str) -> bool:
-    m = re.search(r"<([^<>]+)>", value)
-    if m:
-        email = m.group(1).strip().lower()
-        name = (value[: m.start()] + " " + value[m.end() :]).strip()
-    else:
-        email = ""
-        name = value.strip()
-
-    if email and is_ai_email(email):
-        return True
-    if name and AI_NAME_RE.search(name):
-        return True
-    return False
+    email = re.search(r"<([^<>]+)>", value)
+    name = re.sub(r"<[^<>]+>", " ", value, count=1).strip()
+    return (email is not None and is_ai_email(email[1].strip().lower())) or AI_NAME_RE.search(name) is not None
 
 
 def main() -> None:
-    if "RITORNEL_TRAILERS_BASE" in os.environ:
-        base = os.environ["RITORNEL_TRAILERS_BASE"].strip()
-        if not base:
-            fail("RITORNEL_TRAILERS_BASE is set but empty")
-    else:
-        base = resolve_trunk_base()
-
+    base = trunk_base("RITORNEL_TRAILERS_BASE")
     if git("rev-parse", "--verify", f"{base}^{{commit}}") is None:
         fail(f"cannot resolve base commit {base!r}")
 
