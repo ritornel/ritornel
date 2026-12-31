@@ -213,6 +213,31 @@ impl SyncInputs {
     }
 }
 
+/// The files that the song ?1 is made from, by its own rows and those of what
+/// was merged into it. The last line would do alone, but by no index.
+/// Statistics of a library that was tiny or empty would have SQLite go through
+/// every file: `CROSS JOIN` keeps the order, and `NOT INDEXED` looks each file
+/// up by its row ID.
+const MASTERS_NOW: &str = "
+    SELECT s.public_uuid = ?2, lr.name, si.provider_key, si.size_bytes, si.mtime_ms
+    FROM track asked
+    LEFT JOIN entity_successor s_asked ON s_asked.entity_id = asked.id
+    JOIN placement a ON a.track_id IN (
+      SELECT coalesce(s_asked.successor_id, asked.id)
+      UNION ALL SELECT entity_id FROM entity_successor
+                WHERE successor_id = coalesce(s_asked.successor_id, asked.id))
+    LEFT JOIN entity_successor sa ON sa.entity_id = a.track_id
+    CROSS JOIN source_item si NOT INDEXED
+      ON si.id = a.source_item_id AND si.item_kind = 'file' AND si.retired_at_ms IS NULL
+    JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                                AND sr.audio_asset_id IS NOT NULL
+    JOIN source src ON src.id = si.source_id
+    JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
+    JOIN server s ON s.id = lr.server_id
+    WHERE asked.public_uuid = ?1
+      AND coalesce(sa.successor_id, a.track_id)
+        = coalesce(s_asked.successor_id, asked.id)";
+
 /// Whether any of these places has its file now, as it was scanned.
 fn state_of(places: &[Place], roots: &HashMap<String, PathBuf>) -> Master {
     let mut away = false;
@@ -1194,23 +1219,7 @@ impl LibraryStore {
         roots: &HashMap<String, PathBuf>,
     ) -> Result<Master, Error> {
         let places = self.read(move |connection| {
-            let mut statement = connection.prepare_cached(
-                "SELECT s.public_uuid = ?2, lr.name, si.provider_key, si.size_bytes, si.mtime_ms
-                 FROM track asked
-                 LEFT JOIN entity_successor s_asked ON s_asked.entity_id = asked.id
-                 JOIN placement a ON a.track_id IS NOT NULL
-                 LEFT JOIN entity_successor sa ON sa.entity_id = a.track_id
-                 JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
-                                    AND si.retired_at_ms IS NULL
-                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
-                                             AND sr.audio_asset_id IS NOT NULL
-                 JOIN source src ON src.id = si.source_id
-                 JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
-                 JOIN server s ON s.id = lr.server_id
-                 WHERE asked.public_uuid = ?1
-                   AND coalesce(sa.successor_id, a.track_id)
-                     = coalesce(s_asked.successor_id, asked.id)",
-            )?;
+            let mut statement = connection.prepare_cached(MASTERS_NOW)?;
             let rows = statement.query_map((appearance.as_bytes(), server.as_bytes()), |row| {
                 let ours: bool = row.get(0)?;
                 Ok(Place {

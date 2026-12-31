@@ -663,7 +663,8 @@ shipped = true
 # Planning a sync from the songs that the rules choose and those on the device, not from
 # the whole library, adds 51, with what is asked again of a song that would go, and of
 # one with no copy.
-max_loc = 14214
+# Finding a song's masters by index, right before its file goes, adds 3.
+max_loc = 14217
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
