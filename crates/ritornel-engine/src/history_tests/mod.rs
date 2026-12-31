@@ -19,6 +19,8 @@ mod history_stream_tests;
 pub(crate) mod import_store_tests;
 mod ratings_tests;
 mod search_invalidation_tests;
+#[cfg(feature = "portable-sync")]
+mod zone_tests;
 
 impl LibraryStore {
     /// The history endpoint a service account's plays are observations of.

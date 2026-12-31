@@ -974,7 +974,7 @@ fn plays(
          LEFT JOIN artist_credit credit ON credit.id = coalesce(
            ta.display_artist_credit_id, queued.display_artist_credit_id,
            rec.display_artist_credit_id)
-         ORDER BY p.event_at_ms IS NULL, p.event_at_ms, p.id",
+         ORDER BY p.event_at_ms IS NULL, p.event_at_ms, p.public_uuid",
     )?;
     let mut queued = connection.prepare_cached(
         "SELECT ac.display_text, ta.display_title, rel.display_title FROM track ta

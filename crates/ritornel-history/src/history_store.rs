@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_contract::{ArtistId, DominantColor, HistorySubject, ImageId, RecordingId};
 use ritornel_domain::history::{
-    self as derive, Binding, ContextKind, CopyKind, Correction, DeviceCounter, DeviceLine,
-    EndReason, Import, Inputs, Listen, Play, PlayRule, Received, RecordingOverride, StartReason,
-    TimeZonePeriod, Verb, Window,
+    self as derive, Binding, Calendar, ContextKind, CopyKind, Correction, DeviceCounter,
+    DeviceLine, EndReason, Import, Inputs, Listen, Play, PlayRule, Received, RecordingOverride,
+    StartReason, TimeZonePeriod, Verb, Window,
 };
 use ritornel_domain::key::{
     EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceItemKey, TrackKey,
@@ -1095,13 +1095,43 @@ fn keys(connection: &Connection, observation: i64) -> Result<([u8; 16], Vec<u8>)
         .query_row([observation], |row| Ok((row.get(0)?, row.get(1)?)))?)
 }
 
+/// The columns of `play_event` that a play's [`Calendar`] is written to.
+macro_rules! calendar_columns {
+    () => {
+        "zone_name, zone_basis, utc_offset_minutes, local_date_ymd, month_day, local_hour,
+         local_dow, calendar_basis"
+    };
+}
+
 /// The columns of `play_event` a play is written with, in order, but `rev`.
-pub(crate) const PLAY_COLUMNS: &str = "public_uuid, listener_id, recording_id, track_id,
-    source_item_id, event_at_ms, time_anchor, clock_basis, time_precision_ms, zone_name,
-    zone_basis, utc_offset_minutes, local_date_ymd, month_day, local_hour, local_dow,
-    calendar_basis, evidence_class, played_ms, track_duration_ms, outcome, counts, count_basis,
+pub(crate) const PLAY_COLUMNS: &str = concat!(
+    "public_uuid, listener_id, recording_id, track_id,
+    source_item_id, event_at_ms, time_anchor, clock_basis, time_precision_ms, ",
+    calendar_columns!(),
+    ", evidence_class, played_ms, track_duration_ms, outcome, counts, count_basis,
     play_rule_version, grouper_version, excluded, context_kind, context_uuid, shuffle,
-    not_before_ms, not_after_ms, is_ours";
+    not_before_ms, not_after_ms, is_ours"
+);
+
+/// What is written to `calendar_columns!`, in order.
+fn calendar_values(calendar: &Calendar) -> [Value; 8] {
+    let Calendar {
+        zone_name,
+        zone_basis,
+        local,
+        calendar_basis,
+    } = calendar;
+    [
+        Value::from(zone_name.clone()),
+        Value::from(zone_basis.as_str().to_owned()),
+        Value::from(local.map(|local| local.offset_minutes)),
+        Value::from(local.map(|local| local.date)),
+        Value::from(local.map(|local| local.month_day)),
+        Value::from(local.map(|local| local.hour)),
+        Value::from(local.map(|local| local.weekday)),
+        Value::from(calendar_basis.as_str().to_owned()),
+    ]
+}
 
 /// A play as its rows are written: [`PLAY_COLUMNS`] and its observations,
 /// the first first, each with its role and what joined it.
@@ -1125,8 +1155,8 @@ impl PlayRows {
 pub(crate) fn play_rows_of(connection: &Connection, play: &Play) -> Result<PlayRows, Error> {
     let head = play.observations.first().map_or(0, |&(head, _)| head.raw());
     let (endpoint, key) = keys(connection, head)?;
-    let (time, local) = (&play.time, play.time.local);
-    let values = vec![
+    let time = &play.time;
+    let mut values = vec![
         Value::Blob(play_id(&endpoint, &key).to_vec()),
         Value::from(play.listener.raw()),
         Value::from(play.recording.map(RecordingKey::raw)),
@@ -1136,14 +1166,9 @@ pub(crate) fn play_rows_of(connection: &Connection, play: &Play) -> Result<PlayR
         Value::from(time.anchor.as_str().to_owned()),
         Value::from(time.clock_basis.as_str().to_owned()),
         Value::from(time.precision_ms),
-        Value::from(time.zone_name.clone()),
-        Value::from(time.zone_basis.as_str().to_owned()),
-        Value::from(local.map(|local| local.offset_minutes)),
-        Value::from(local.map(|local| local.date)),
-        Value::from(local.map(|local| local.month_day)),
-        Value::from(local.map(|local| local.hour)),
-        Value::from(local.map(|local| local.weekday)),
-        Value::from(time.calendar_basis.as_str().to_owned()),
+    ];
+    values.extend(calendar_values(&time.calendar));
+    values.extend([
         Value::from("observed".to_owned()),
         Value::from(play.played_ms),
         Value::from(play.track_duration_ms),
@@ -1159,7 +1184,7 @@ pub(crate) fn play_rows_of(connection: &Connection, play: &Play) -> Result<PlayR
         Value::from(time.bounds_ms.map(|(from, _)| from)),
         Value::from(time.bounds_ms.map(|(_, to)| to)),
         Value::from(play.is_ours),
-    ];
+    ]);
     let joined: HashMap<ObservationKey, derive::Joined> = play.joined.iter().copied().collect();
     let observations = play
         .observations
@@ -1497,6 +1522,115 @@ pub(crate) fn derive_every_play_conn(
         return Ok(InvalidationSet::NONE);
     }
     crate::totals::sync_all(connection, rev)
+}
+
+/// Brings the plays of `listener` in line with their zones, which were `was` and are `now`,
+/// and gives how many changed. Of most a zone moves the [`Calendar`] alone, which is
+/// written over. A line of a player's log has its instant read in a zone, so those are
+/// derived again that can take their zone from where the two differ, or whose player's clock
+/// was checked there.
+fn rezone(
+    write: &Write<'_>,
+    listener: i64,
+    was: &[TimeZonePeriod],
+    now: &[TimeZonePeriod],
+) -> Result<i64, Error> {
+    // Outside the span of the periods that were added or removed, both sets agree.
+    let gone = was.iter().filter(|period| !now.contains(period));
+    let come = now.iter().filter(|period| !was.contains(period));
+    let Some((from, to)) = gone
+        .chain(come)
+        .map(|of| (of.from_ms.unwrap_or(i64::MIN), of.to_ms.unwrap_or(i64::MAX)))
+        .reduce(|one, other| (one.0.min(other.0), one.1.max(other.1)))
+    else {
+        return Ok(0);
+    };
+    inputs_changed(write)?;
+    let (connection, rev) = (write.connection(), write.rev());
+    // `played_at_ms` of a line is what the player's clock showed at its end, as if in UTC.
+    // A line of a clock on local time takes its zone from its end, which is within 14 hours of
+    // that. One of a clock on UTC takes it from its beginning, which is
+    // `MAX_DEVICE_ELAPSED_MS`, a day, before that at most. A check of the clock moves every
+    // line of its read, however far away, so it selects them by itself.
+    let lines: BTreeSet<i64> = connection
+        .prepare_cached(
+            "SELECT o.id FROM history_observation o JOIN device_read r ON r.id = o.device_read_id
+             WHERE o.kind = 'device_log' AND o.listener_id = ?1
+               AND (o.played_at_ms BETWEEN ?2 - ?4 AND ?3 + ?4
+                    OR r.host_clock_at_ms BETWEEN ?2 AND ?3)",
+        )?
+        .query_map((listener, from, to, derive::MAX_DEVICE_ELAPSED_MS), |row| {
+            row.get(0)
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut changed = rederive_counted(write, &lines)?;
+    // Read whole first: an index that this goes by may be of what is written.
+    let plays: Vec<(i64, i64, Option<i64>, Option<String>)> = connection
+        .prepare_cached(PLAYS_DATED_BY_ZONE)?
+        .query_map((listener, from, to), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut play = connection.prepare_cached(concat!(
+        "UPDATE play_event SET (",
+        calendar_columns!(),
+        ") = (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8), rev = ?9 WHERE id = ?10 AND (",
+        calendar_columns!(),
+        ") IS NOT (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+    ))?;
+    let mut artists = connection.prepare_cached(
+        "UPDATE play_event_artist SET local_date_ymd = ?2, rev = ?3 WHERE play_event_id = ?1",
+    )?;
+    let mut recordings = Vec::new();
+    for (id, at_ms, recording, captured) in plays {
+        let captured = captured.as_deref();
+        let calendar = Calendar::at(captured, ListenerKey::from_raw(listener), at_ms, now);
+        let row = [Value::from(rev), Value::from(id)];
+        let values = calendar_values(&calendar).into_iter().chain(row);
+        if play.execute(rusqlite::params_from_iter(values))? > 0 {
+            artists.execute((id, calendar.local.map(|local| local.date), rev))?;
+            recordings.extend(recording);
+            changed += 1;
+        }
+    }
+    crate::totals::sync_for_recordings(connection, rev, listener, &recordings)?;
+    Ok(changed)
+}
+
+/// The plays of a listener in a span of time of which a zone moves the [`Calendar`] alone,
+/// each with the zone that was captured. Every other kind of observation has to be derived
+/// again where a zone moves its play, as [`rezone`] does with `device_log`. A play of a
+/// `device_counter` has no instant, and an `adjustment` is no play.
+const PLAYS_DATED_BY_ZONE: &str = "
+    SELECT p.id, p.event_at_ms, p.recording_id, o.zone_name
+    FROM play_event p
+    JOIN play_event_observation head ON head.play_event_id = p.id AND head.role = 'primary'
+    JOIN history_observation o ON o.id = head.observation_id
+    WHERE p.listener_id = ?1 AND p.event_at_ms BETWEEN ?2 AND ?3
+      AND o.kind IN ('capture', 'scrobble_import', 'stream_import')";
+
+/// Derives again the plays of these observations and of what is chained to them, and gives
+/// how many changed.
+fn rederive_counted(write: &Write<'_>, observations: &BTreeSet<i64>) -> Result<i64, Error> {
+    let connection = write.connection();
+    let around = around(connection, observations)?;
+    let rows = || -> Result<Vec<String>, Error> {
+        let mut rows = Vec::new();
+        for observation in &around {
+            rows.extend(derived_where(
+                connection,
+                "WHERE pe.id = (SELECT play_event_id FROM play_event_observation
+                                WHERE observation_id = ?1 AND role = 'primary')",
+                &[observation],
+            )?);
+        }
+        Ok(rows)
+    };
+    let before = rows()?;
+    let rule = PlayRule::CURRENT;
+    let (touched, _) = rederive_around(connection, write.rev(), &around, rule, true)?;
+    write.touch(touched);
+    Ok(count_changed(&before, &rows()?))
 }
 
 /// The derived tables, one line per play with its observations and links,
@@ -2955,11 +3089,9 @@ impl crate::History<'_> {
     }
 
     /// Makes `periods` the zones `listener` was in, in place of what was
-    /// there, and derives every play again, in one transaction: a zone that
-    /// was assumed is worked out at derive time, so a corrected one moves
-    /// the local dates of the plays it covers. `receipt` makes the result
-    /// from how many plays changed. See "Local dates and zone periods" in
-    /// docs/internals/history.md.
+    /// there, and dates the plays that this moves again, in one transaction.
+    /// `receipt` makes the result from how many plays changed. See "Local
+    /// dates and zone periods" in docs/internals/history.md.
     ///
     /// Periods may overlap: where several hold, the one that began last
     /// does. A period that ends before it begins, or as it begins, is
@@ -3029,6 +3161,7 @@ impl crate::History<'_> {
                     .then(a.from_ms.cmp(&b.from_ms))
                     .then(a.zone_name.cmp(&b.zone_name))
             });
+            let was = zone_periods(connection)?;
             let json = serde_json::to_string(&stored)?;
             connection.execute(
                 "UPDATE listener
@@ -3036,9 +3169,8 @@ impl crate::History<'_> {
                  WHERE id = ?3",
                 (json, write.rev(), listener),
             )?;
-            let before = derived(connection)?;
-            derive_every_play(write)?;
-            Ok(receipt(count_changed(&before, &derived(connection)?)))
+            let now = zone_periods(connection)?;
+            Ok(receipt(rezone(write, listener, &was, &now)?))
         })?;
         Ok(written.result_json)
     }
@@ -3162,7 +3294,7 @@ impl crate::History<'_> {
                    AND pe.month_day = ?2 AND pe.counts = 1 AND pe.excluded = 0
                    AND pe.local_date_ymd IS NOT NULL
                    AND pe.event_at_ms IS NOT NULL AND pe.event_at_ms <= ?3
-                 ORDER BY pe.local_date_ymd DESC, pe.event_at_ms DESC",
+                 ORDER BY pe.local_date_ymd DESC, pe.event_at_ms DESC, pe.public_uuid DESC",
                 &[&listener.as_bytes().as_slice(), &month_day, &now_ms],
             )
         })
