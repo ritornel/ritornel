@@ -494,6 +494,7 @@ fn read_batch(
                     else {
                         break;
                     };
+                    let known = known.get(&file.path);
                     let mut payload = read_file_with_colors(
                         root,
                         &file.path,
@@ -501,8 +502,9 @@ fn read_batch(
                         file.mtime_ms,
                         Vec::new(),
                         shared_colors,
+                        known.and_then(|known| known.flac.as_deref()),
                     );
-                    images.apply(&mut payload, known.get(&file.path));
+                    images.apply(&mut payload, known);
                     if send.send((index, payload)).is_err() {
                         break;
                     }
@@ -1153,15 +1155,15 @@ impl ScanRun {
             return Err(Error::Corrupt("a scan with no walk"));
         };
         let colored = library.colored_image_hashes()?;
-        self.known = library.known_items(self.source.row, &colored)?;
+        let present: HashMap<&str, &Seen> =
+            (walked.files.iter().map(|file| (file.path.as_str(), file))).collect();
+        self.known = library.known_items(self.source.row, &colored, &present)?;
         self.picture_colors.seed_known(colored);
         Arc::make_mut(&mut self.images)
             .unreadable
             .clone_from(&walked.unreadable);
-        let mut present: HashSet<&str> = HashSet::with_capacity(walked.files.len());
         let mut unchanged = 0;
         for file in &walked.files {
-            present.insert(file.path.as_str());
             let walked_images = walked
                 .images
                 .get(folder_of(&file.path))
@@ -1197,7 +1199,7 @@ impl ScanRun {
             })
         };
         for (path, known) in &self.known {
-            if present.contains(path.as_str()) || unread(path) {
+            if present.contains_key(path.as_str()) || unread(path) {
                 continue;
             }
             if let Some(audio) = &known.audio {

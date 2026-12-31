@@ -687,6 +687,63 @@ fn a_retagged_file_keeps_its_item_and_asset_and_shows_its_new_tags() {
     );
 }
 
+/// Puts a copy of a fixture there with one byte in its audio changed, near its end.
+fn put_damaged(rig: &mut Rig, path: &str, fixture: &str) {
+    rig.put(path, fixture);
+    let to = rig.root().join(path);
+    let mut bytes = std::fs::read(&to).unwrap();
+    let at = bytes.len() - 1_500;
+    bytes[at] ^= 0xff;
+    std::fs::write(&to, bytes).unwrap();
+    rig.stamp(&to);
+}
+
+#[test]
+fn retagged_flac_is_known_without_reading_its_audio() {
+    let hash = "SELECT lower(hex(aa.audio_hash)) FROM source_item si
+                JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                JOIN audio_asset aa ON aa.id = sr.audio_asset_id WHERE si.retired_at_ms IS NULL";
+    let mut rig = Rig::new();
+    rig.put("Tin Weather/02.flac", "a.flac");
+    rig.scan();
+    let whole = rig.one(hash);
+    // Damage that only a whole read finds shows that there was none.
+    put_damaged(&mut rig, "Tin Weather/02.flac", "a.retagged.flac");
+    let summary = rig.scan();
+    assert_eq!((summary.changed, summary.retired), (1, 0));
+    assert_eq!(rig.one(hash), whole);
+
+    // A file first read when damaged is known as whole again once it is.
+    let mut rig = Rig::new();
+    put_damaged(&mut rig, "Tin Weather/02.flac", "a.flac");
+    rig.scan();
+    assert_ne!(rig.one(hash), whole);
+    rig.put("Tin Weather/02.flac", "a.flac");
+    rig.scan();
+    assert_eq!(rig.one(hash), whole);
+}
+
+#[test]
+fn touched_flac_keeps_the_error_its_last_read_had() {
+    let read = "SELECT sr.revision_number, sr.audio_asset_id, sr.scan_error_kind
+                FROM source_item si JOIN source_item_revision sr ON sr.id = si.current_revision_id";
+    let mut rig = Rig::new();
+    rig.put("Tin Weather/02.flac", "a.flac");
+    let path = rig.root().join("Tin Weather/02.flac");
+    // STREAMINFO promises 8,001 samples, and the frames hold 8,000: 500 ms both.
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes[24..26], [0x1f, 0x40]);
+    bytes[25] += 1;
+    std::fs::write(&path, bytes).unwrap();
+    rig.stamp(&path);
+    rig.scan();
+    assert_eq!(rig.one(read), "1|1|io");
+
+    rig.stamp(&path);
+    rig.scan();
+    assert_eq!(rig.one(read), "2|1|io");
+}
+
 #[test]
 fn the_same_song_encoded_again_keeps_its_item_with_a_new_asset() {
     let mut rig = Rig::new();

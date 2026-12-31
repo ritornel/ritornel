@@ -66,7 +66,9 @@ pub struct Audio {
     pub packets: u64,
     /// How many bytes those packets held.
     pub payload_bytes: u64,
-    /// The FLAC STREAMINFO MD5, when it is not zero. Evidence only.
+    /// The FLAC STREAMINFO MD5, when it is not zero. It identifies no audio by itself: beside
+    /// the format, the length and the count of bytes, it tells that a file at a known path
+    /// still holds the audio that was read from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flac_md5: Option<String>,
     /// OpusHead output gain in signed Q7.8 dB, applied before ReplayGain.

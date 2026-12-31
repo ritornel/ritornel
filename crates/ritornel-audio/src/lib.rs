@@ -20,12 +20,12 @@ use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S24LE, CODEC_ID_PCM_S32BE,
     CODEC_ID_PCM_S32LE, CODEC_ID_PCM_U8, CODEC_ID_VORBIS,
 };
-use symphonia::core::codecs::audio::{AudioCodecId, VerificationCheck};
+use symphonia::core::codecs::audio::{AudioCodecId, AudioCodecParameters, VerificationCheck};
 use symphonia::core::common::Limit;
 use symphonia::core::errors::Error as Symphonia;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
-use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions, ReadBytes};
 use symphonia::core::meta::{
     MetadataLog, MetadataOptions, RawValue, StandardTag, StandardVisualKey,
 };
@@ -466,6 +466,42 @@ pub fn embedded_picture(format: &mut dyn FormatReader, hash: &[u8]) -> Option<Ve
     }
 }
 
+/// How many channels the container says there are.
+fn channels(params: &AudioCodecParameters) -> Option<u32> {
+    let count = params.channels.as_ref()?.count();
+    Some(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// The STREAMINFO MD5 of a FLAC, unless it is zero, which says that it was left out.
+fn flac_md5(params: &AudioCodecParameters) -> Option<String> {
+    match params.verification_check {
+        Some(VerificationCheck::Md5(md5)) if md5 != [0; 16] => Some(hex(&md5)),
+        _ => None,
+    }
+}
+
+/// Whether a FLAC just probed holds the audio that `had` was read from, told without reading
+/// it: the MD5 of its samples, its format and its length are the same, and so is the number of
+/// bytes from its first frame to `end`, where its audio ends. Damage within the frames goes
+/// unseen.
+pub fn same_flac(format: Box<dyn FormatReader + '_>, end: u64, had: &Audio) -> bool {
+    let same = || {
+        let track = format.default_track(TrackType::Audio)?;
+        let params = track.codec_params.as_ref()?.audio()?;
+        let rate = params.sample_rate?;
+        let duration_ms = (u128::from(track.num_frames?) * 1000).checked_div(u128::from(rate))?;
+        Some(
+            had.hash_scheme == HASH_SCHEME
+                && flac_md5(params)? == *had.flac_md5.as_ref()?
+                && had.sample_rate == Some(rate)
+                && had.channels == channels(params)
+                && had.bits == params.bits_per_sample
+                && u128::from(had.duration_ms) == duration_ms,
+        )
+    };
+    same() == Some(true) && format.into_inner().pos().checked_add(had.payload_bytes) == Some(end)
+}
+
 /// Hash the selected audio track. A truncated stream can yield both audio and an error.
 pub fn read_packets(
     format: &mut dyn FormatReader,
@@ -480,10 +516,7 @@ pub fn read_packets(
         .and_then(|params| params.audio())
         .ok_or_else(|| failed("no_audio_track", "the audio track has no parameters"))?;
     let codec = codec_name(params.codec);
-    let channels = params
-        .channels
-        .as_ref()
-        .map(|channels| u32::try_from(channels.count()).unwrap_or(u32::MAX));
+    let channels = channels(params);
 
     // Only what the packets cannot be read without, and only from a source
     // that is the same in every container. PCM has nothing in its stream,
@@ -561,10 +594,6 @@ pub fn read_packets(
         (None, Some(rate)) if rate > 0 => u128::from(units) * 1000 / u128::from(rate),
         _ => 0,
     };
-    let flac_md5 = match params.verification_check {
-        Some(VerificationCheck::Md5(md5)) if md5 != [0; 16] => Some(hex(&md5)),
-        _ => None,
-    };
     Ok((
         Audio {
             opus_output_gain_q8: if params.codec == CODEC_ID_OPUS {
@@ -581,7 +610,7 @@ pub fn read_packets(
             duration_ms: u64::try_from(duration_ms).unwrap_or(u64::MAX),
             packets,
             payload_bytes,
-            flac_md5,
+            flac_md5: flac_md5(params),
         },
         error,
     ))

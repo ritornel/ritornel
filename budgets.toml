@@ -481,7 +481,9 @@ baseline_loc = 0
 shipped = true
 # Preserving track zero in MP4 tags adds 7. Lock the cap to the measured size.
 # Reading ID3 chunks in the shared WAV probe adds 71.
-max_loc = 2019
+# Reading only the head and the end of a FLAC that was retagged, to tell its audio
+# by the MD5 in it, adds 8 that did not fit.
+max_loc = 2027
 
 [crates."crates/ritornel-build"]
 baseline_loc = 127
@@ -632,7 +634,9 @@ shipped = true
 # Counting the library in one read of its files and one of what they are bound to, and
 # looking for a file to review before reading the library for it, adds 20.
 # Library artist portrait reuse, three-state portrait suppression, and indexed MBID/untagged checks add 224 lines (net +158 over cap, #1153).
-max_loc = 22145
+# Keeping the hash of a FLAC whose tags or dates alone changed, and not reading
+# all of it again, adds 29 that did not fit.
+max_loc = 22174
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

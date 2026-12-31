@@ -3,7 +3,7 @@ pub use ritornel_audio::audio_end;
 test_helper! { use ritornel_audio::{MAX_PICTURE_BYTES, UNAVAILABLE}; }
 use ritornel_audio::{failed, io_failed, picture, probe};
 use ritornel_contract::DominantColor;
-use ritornel_domain::payload::{FolderImage, PAYLOAD_VERSION, Payload, Picture, ReadError};
+use ritornel_domain::payload::{Audio, FolderImage, PAYLOAD_VERSION, Payload, Picture, ReadError};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -333,12 +333,14 @@ fn folder_image(
 /// not reached, so nothing is known of it. The file is opened once, and the
 /// tags and the hash are both read from that open file, so a file replaced
 /// while it is read cannot give one revision the tags of one file and the
-/// audio of another.
+/// audio of another. A FLAC that still holds the audio `had` was read from
+/// keeps its hash, and its audio is not read.
 fn read_audio(
     root: &Path,
     rel: &str,
     payload: &mut Payload,
     colors: &ScanColors,
+    had: Option<&Audio>,
 ) -> Result<(), ReadError> {
     let mut hint = Hint::new();
     if let Some(extension) = Path::new(rel)
@@ -371,7 +373,13 @@ fn read_audio(
             .try_clone()
             .and_then(|mut file| audio_end(&mut file))
             .map_err(|error| io_failed(&error))?;
-        if end < total {
+        if let Some(had) = had {
+            if ritornel_audio::same_flac(format, end, had) {
+                payload.audio = Some(had.clone());
+                return Ok(());
+            }
+            format = probe(Box::new(Bounded::of(&file, end)), &hint)?;
+        } else if end < total {
             format = probe(Box::new(Bounded::of(&file, end)), &hint)?;
         }
     }
@@ -403,11 +411,13 @@ pub fn read_file(
         mtime_ms,
         folder_images,
         &ScanColors::new(),
+        None,
     )
 }
 
 /// Reads one file under a root and returns its payload, recording dominant
 /// colours of unseen embedded pictures in `colors` keyed by hex BLAKE3 hash.
+/// `had` is what was last read of the audio at this path, if it was read whole.
 pub(crate) fn read_file_with_colors(
     root: &Path,
     rel_path: &str,
@@ -415,6 +425,7 @@ pub(crate) fn read_file_with_colors(
     mtime_ms: i64,
     folder_images: Vec<FolderImage>,
     colors: &ScanColors,
+    had: Option<&Audio>,
 ) -> Payload {
     let mut payload = Payload {
         v: PAYLOAD_VERSION,
@@ -429,7 +440,7 @@ pub(crate) fn read_file_with_colors(
         error: None,
     };
     payload.error = caught(&mut payload, |payload| {
-        read_audio(root, rel_path, payload, colors)
+        read_audio(root, rel_path, payload, colors, had)
     })
     .err();
     if payload
@@ -575,6 +586,182 @@ mod tests {
         );
     }
 
+    /// A FLAC taken apart: its metadata blocks, each a kind and a body, and its frames.
+    #[derive(Clone)]
+    struct Flac {
+        blocks: Vec<(u8, Vec<u8>)>,
+        frames: Vec<u8>,
+    }
+
+    impl Flac {
+        fn fixture(name: &str) -> Self {
+            let file = std::fs::read(crate::fixtures().join(name)).unwrap();
+            let (mut blocks, mut at, mut last) = (Vec::new(), 4, false);
+            while !last {
+                let size = u32::from_be_bytes([0, file[at + 1], file[at + 2], file[at + 3]]);
+                let end = at + 4 + size as usize;
+                blocks.push((file[at] & 0x7f, file[at + 4..end].to_vec()));
+                last = file[at] & 0x80 != 0;
+                at = end;
+            }
+            let frames = file[at..].to_vec();
+            Self { blocks, frames }
+        }
+
+        /// With the bytes of STREAMINFO from `at` on replaced.
+        fn info(mut self, at: usize, bytes: &[u8]) -> Self {
+            self.blocks[0].1[at..at + bytes.len()].copy_from_slice(bytes);
+            self
+        }
+
+        fn md5(self, md5: [u8; 16]) -> Self {
+            self.info(18, &md5)
+        }
+
+        fn block(mut self, kind: u8, body: Vec<u8>) -> Self {
+            self.blocks.push((kind, body));
+            self
+        }
+
+        /// With one byte in the middle of its frames changed: a file read whole has another
+        /// hash.
+        fn damaged(mut self) -> Self {
+            let middle = self.frames.len() / 2;
+            self.frames[middle] ^= 0xff;
+            self
+        }
+
+        fn file(&self) -> Vec<u8> {
+            let mut file = b"fLaC".to_vec();
+            for (index, (kind, body)) in self.blocks.iter().enumerate() {
+                let last = u8::from(index + 1 == self.blocks.len()) << 7;
+                file.push(kind | last);
+                file.extend(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
+                file.extend(body);
+            }
+            file.extend(&self.frames);
+            file
+        }
+    }
+
+    /// The audio read of a FLAC of these bytes, where `had` was read before. `None` if there
+    /// is none in it.
+    fn audio_read(file: &[u8], had: Option<&Audio>) -> Option<Audio> {
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::write(scratch.path().join("t.flac"), file).unwrap();
+        let colors = ScanColors::new();
+        let read = read_file_with_colors(scratch.path(), "t.flac", 0, 0, Vec::new(), &colors, had);
+        read.audio
+    }
+
+    /// The cue sheet of a CD of one track, by its lead-out alone.
+    fn cue_sheet() -> Vec<u8> {
+        let mut sheet = vec![0; 128 + 8 + 1 + 258];
+        sheet[136] = 0x80;
+        sheet.extend([1]);
+        sheet.extend([0; 8]);
+        sheet.push(170);
+        sheet.extend([0; 12 + 14 + 1]);
+        sheet
+    }
+
+    #[test]
+    fn retagged_flac_keeps_its_hash_unread() {
+        let flac = Flac::fixture("a.flac");
+        let had = audio_read(&flac.file(), None).unwrap();
+        let anew = Flac::fixture("a.retagged.flac");
+        let mut unpadded = flac.clone();
+        unpadded.blocks.retain(|(kind, _)| *kind != 1);
+        let around = |before: &[u8], file: Vec<u8>, after: &[u8]| [before, &file, after].concat();
+        let id3v2 = b"ID3\x04\0\0\0\0\0\x15TIT2\0\0\0\x0b\0\0\x03Tin Umbra\0";
+        let id3v1 = [b"TAG".as_slice(), &[b' '; 125]].concat();
+        type Save<'a> = &'a dyn Fn(Flac) -> Vec<u8>;
+        let same: Save<'_> = &|flac| flac.file();
+        let cases: [(&str, Flac, Save<'_>); 7] = [
+            ("only its date", flac.clone(), same),
+            ("written anew by another program", anew, same),
+            ("no padding", unpadded, same),
+            ("more padding", flac.clone().block(1, vec![0; 70_000]), same),
+            ("a cue sheet", flac.clone().block(5, cue_sheet()), same),
+            ("an ID3v2 tag before it", flac.clone(), &|flac| {
+                around(id3v2, flac.file(), b"")
+            }),
+            ("an ID3v1 tag after it", flac, &|flac| {
+                around(b"", flac.file(), &id3v1)
+            }),
+        ];
+        for (what, flac, save) in cases {
+            // Read whole, it is the same audio.
+            assert_eq!(
+                audio_read(&save(flac.clone()), None).unwrap(),
+                had,
+                "{what}"
+            );
+            // Damage that reading it whole would find shows that it was not.
+            let damaged = save(flac.damaged());
+            assert_ne!(audio_read(&damaged, None).unwrap().hash, had.hash, "{what}");
+            assert_eq!(
+                audio_read(&damaged, Some(&had)),
+                Some(had.clone()),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn flac_that_may_hold_other_audio_is_read_whole() {
+        let flac = Flac::fixture("a.flac");
+        let had = audio_read(&flac.file(), None).unwrap();
+        let mut short = flac.clone();
+        short.frames.pop();
+        let mut long = flac.clone();
+        long.frames.push(0);
+        let cases = [
+            (
+                "other audio of its size and length",
+                flac.clone().md5([7; 16]).damaged(),
+            ),
+            ("no MD5", flac.clone().md5([0; 16]).damaged()),
+            ("frames cut short", short),
+            ("bytes after its frames", long.damaged()),
+            // 97 samples more than its 8,000.
+            ("another length", flac.clone().info(17, &[0xa1]).damaged()),
+        ];
+        for (what, flac) in cases {
+            let whole = audio_read(&flac.file(), None);
+            assert_ne!(whole.as_ref(), Some(&had), "{what}");
+            assert_eq!(audio_read(&flac.file(), Some(&had)), whole, "{what}");
+        }
+        // An MD5 that was left out before says nothing now.
+        let unsigned = flac.clone().md5([0; 16]);
+        let had = audio_read(&unsigned.file(), None).unwrap();
+        let damaged = unsigned.damaged().file();
+        assert_eq!(audio_read(&damaged, Some(&had)), audio_read(&damaged, None));
+    }
+
+    #[test]
+    fn flac_with_a_wrong_md5_is_told_by_its_count_of_bytes() {
+        // An encoder that writes one wrong MD5 into every file.
+        let wrong = |name| Flac::fixture(name).md5([9; 16]);
+        let had = audio_read(&wrong("a.flac").file(), None).unwrap();
+        // A retag keeps the hash, and does not read the audio.
+        let retagged = wrong("a.retagged.flac").damaged().file();
+        assert_ne!(audio_read(&retagged, None).as_ref(), Some(&had));
+        assert_eq!(audio_read(&retagged, Some(&had)).as_ref(), Some(&had));
+        // Other audio of the same length and format differs in its count of bytes alone.
+        let other = wrong("square.flac").file();
+        let whole = audio_read(&other, None).unwrap();
+        assert_ne!(whole.payload_bytes, had.payload_bytes);
+        let alike = Audio {
+            hash: had.hash.clone(),
+            packets: had.packets,
+            payload_bytes: had.payload_bytes,
+            ..whole.clone()
+        };
+        assert_eq!(alike, had);
+        assert_eq!(audio_read(&other, Some(&had)), Some(whole));
+    }
+
     #[test]
     fn rereading_a_picture_prefers_its_header_to_seeded_tag_dimensions() {
         let mut png = std::io::Cursor::new(Vec::new());
@@ -625,6 +812,7 @@ mod tests {
                             0,
                             Vec::new(),
                             shared_colors,
+                            None,
                         );
                         assert!(payload.error.is_none(), "{:?}", payload.error);
                         assert_eq!(payload.pictures.len(), 1);
@@ -740,7 +928,7 @@ mod tests {
         assert_eq!(normal.pictures.len(), 1);
 
         let colors = ScanColors::panicking();
-        let first = read_file_with_colors(&fixtures, "a.flac", 0, 0, Vec::new(), &colors);
+        let first = read_file_with_colors(&fixtures, "a.flac", 0, 0, Vec::new(), &colors, None);
         assert!(first.error.is_none(), "{:?}", first.error);
         assert_eq!(first.audio, normal.audio);
         assert_eq!(first.tags, normal.tags);
@@ -752,7 +940,7 @@ mod tests {
         assert_eq!(colors.get(&first.pictures[0].hash), Some(None));
 
         // A second track sharing that picture skips the panicking decode too.
-        let second = read_file_with_colors(&fixtures, "a.flac", 0, 0, Vec::new(), &colors);
+        let second = read_file_with_colors(&fixtures, "a.flac", 0, 0, Vec::new(), &colors, None);
         assert!(second.error.is_none(), "{:?}", second.error);
         assert_eq!(second.audio, normal.audio);
         assert_eq!(second.pictures, first.pictures);

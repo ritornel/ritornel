@@ -6,13 +6,15 @@
 
 use std::collections::HashMap;
 
-use ritornel_domain::payload::{FolderImage, Payload, Picture};
+use ritornel_domain::payload::{Audio, FolderImage, Payload, Picture, ReadError};
 use ritornel_store::WriteScope;
+use ritornel_store::ops::unsigned;
 use rusqlite::OptionalExtension;
 
 use crate::covers::{NewImage, image_row, pack_color};
 use crate::library_store::Write;
 use crate::scan::BatchPictures;
+use crate::walk::Seen;
 use crate::{Catalog, Error, Id, InvalidationSet, WriteRequest, Written};
 
 /// The write that records a scan's sidecars. It changes nothing shown.
@@ -68,6 +70,8 @@ pub(crate) struct Known {
     /// The audio hash of its current revision, as hex. `None` if that
     /// read failed.
     pub(crate) audio: Option<String>,
+    /// What was read of that audio, if it is a FLAC read whole that has changed since.
+    pub(crate) flac: Option<Box<Audio>>,
     /// If its current revision has no audio, every audio hash, as hex, its
     /// revisions have had. A file at its path is the item's file read again
     /// only if this holds no audio but the file's: an item with no
@@ -491,11 +495,12 @@ impl Catalog {
         })
     }
 
-    /// Every live item of a source, by its path.
+    /// Every live item of a source, by its path. `present` is what the walk found.
     pub(crate) fn known_items(
         &self,
         source: i64,
         colored: &HashMap<String, (u32, u32)>,
+        present: &HashMap<&str, &Seen>,
     ) -> Result<HashMap<String, Known>, Error> {
         self.read(|connection| {
             // `hex(NULL)` is '', not NULL, so a revision with no audio is
@@ -522,6 +527,8 @@ impl Catalog {
                 #[serde(default)]
                 struct Images {
                     v: u32,
+                    audio: Option<Audio>,
+                    error: Option<ReadError>,
                     pictures: Vec<Picture>,
                     folder_images: Vec<FolderImage>,
                 }
@@ -534,14 +541,27 @@ impl Catalog {
                     .filter(|img| unchecked(&img.picture))
                     .map(|img| img.name.clone())
                     .collect();
+                let path: String = row.get(0)?;
+                let size = row.get::<_, Option<i64>>(2)?.unwrap_or(-1);
+                let mtime_ms = row.get::<_, Option<i64>>(3)?.unwrap_or(-1);
+                // Held of changed files alone: there may be hundreds of thousands.
+                let flac = images.audio.filter(|audio| {
+                    let file = present.get(path.as_str());
+                    images.error.is_none()
+                        && audio.flac_md5.is_some()
+                        && file.is_some_and(|file| {
+                            (unsigned(size), mtime_ms) != (file.size, file.mtime_ms)
+                        })
+                });
                 Ok((
-                    row.get(0)?,
+                    path,
                     Known {
                         id: row.get(1)?,
-                        size: row.get::<_, Option<i64>>(2)?.unwrap_or(-1),
-                        mtime_ms: row.get::<_, Option<i64>>(3)?.unwrap_or(-1),
+                        size,
+                        mtime_ms,
                         missing: row.get(4)?,
                         audio: row.get(5)?,
+                        flac: flac.map(Box::new),
                         earlier_audio: row
                             .get::<_, Option<String>>(6)?
                             .map(|hashes| hashes.split(',').map(str::to_owned).collect())
