@@ -1697,17 +1697,22 @@ pub(crate) mod tests {
             until(cx, "held reply sent", |_| {
                 self.sent.load(std::sync::atomic::Ordering::SeqCst)
             });
-            // A barrier call on the same client only returns after its FIFO
-            // reader loop has decoded and delivered the held reply.
-            crate::net::rt().block_on(async {
-                let _ = client.unsubscribe(&[]).await;
-            });
-            for _ in 0..8 {
-                let _ = crate::net::rt().block_on(crate::net::rt().spawn(async {
-                    tokio::task::yield_now().await;
-                }));
-                cx.run_until_parked();
-            }
+            flush(client, cx);
+        }
+    }
+
+    /// Lets every answer that was sent before this reach what waits for it: a
+    /// barrier call on the same client only returns after its FIFO reader loop has
+    /// decoded and delivered them.
+    pub(crate) fn flush(client: &ritornel_client::Client, cx: &mut TestAppContext) {
+        crate::net::rt().block_on(async {
+            let _ = client.unsubscribe(&[]).await;
+        });
+        for _ in 0..8 {
+            let _ = crate::net::rt().block_on(crate::net::rt().spawn(async {
+                tokio::task::yield_now().await;
+            }));
+            cx.run_until_parked();
         }
     }
 
@@ -1994,6 +1999,86 @@ pub(crate) mod tests {
                 .iter()
                 .any(|params| params["playerId"] == json!(PlayerId::from(LIVING_ROOM)))
         });
+    }
+
+    /// The hub here sends no event, as none comes of a place that is not followed yet.
+    #[gpui::test]
+    fn second_press_resumes_before_the_pause_is_reported(cx: &mut TestAppContext) {
+        let rig = rig(cx, None);
+        let (net, asked) = hub(places(), Answers::default());
+        connect(&rig, net, cx);
+        until(cx, "read the places and the player", |cx| listed(&rig, cx));
+        rig.player.update(cx, |player, cx| player.toggle(cx));
+        until(cx, "showed the pause", |cx| {
+            rig.player
+                .read_with(cx, |player, _| !player.playing() && !player.advancing())
+        });
+        rig.player.update(cx, |player, cx| player.toggle(cx));
+        until(cx, "resumed", |_| !asked.of("playback.resume").is_empty());
+        assert_eq!(asked.of("playback.pause").len(), 1);
+    }
+
+    #[gpui::test]
+    fn newer_state_stays_shown_when_a_pause_is_answered(cx: &mut TestAppContext) {
+        let rig = rig(cx, None);
+        let (net, asked) = hub(places(), Answers::default());
+        let client = Arc::clone(&net.client);
+        connect(&rig, net, cx);
+        until(cx, "read the places and the player", |cx| listed(&rig, cx));
+        rig.player.update(cx, |player, cx| player.toggle(cx));
+        // Somebody has played since.
+        let state = PlaybackState {
+            revision: 9,
+            ..state(0.4)
+        };
+        rig.link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state,
+                },
+            ))));
+        });
+        until(cx, "asked for the pause", |_| {
+            !asked.of("playback.pause").is_empty()
+        });
+        flush(&client, cx);
+        assert!(rig.player.read_with(cx, |player, _| player.playing()));
+    }
+
+    /// The events of the pause and of what came after it are lost.
+    #[gpui::test]
+    fn player_resumed_elsewhere_is_shown_after_a_pause(cx: &mut TestAppContext) {
+        let rig = rig(cx, None);
+        let answers = Answers::default();
+        let (net, asked) = hub(places(), Arc::clone(&answers));
+        let client = Arc::clone(&net.client);
+        connect(&rig, net, cx);
+        until(cx, "read the places and the player", |cx| listed(&rig, cx));
+        flush(&client, cx);
+        let resumed = PlaybackState {
+            revision: 3,
+            ..state(0.4)
+        };
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(("playback.get".to_owned(), Ok(json!(resumed))));
+        rig.player.update(cx, |player, cx| player.toggle(cx));
+        until(cx, "read what the player does now", |cx| {
+            rig.player.read_with(cx, |player, _| {
+                player.playing()
+                    && player
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.revision == 3)
+            })
+        });
+        rig.player.update(cx, |player, cx| player.toggle(cx));
+        until(cx, "paused again", |_| {
+            asked.of("playback.pause").len() == 2
+        });
+        assert!(asked.of("playback.resume").is_empty());
     }
 
     #[gpui::test]
