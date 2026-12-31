@@ -1838,18 +1838,16 @@ impl Core {
         }
     }
 
-    /// Whether a call is a read that runs beside its session's ordered calls. A
-    /// hub's are the heavy ones. On a satellite every read may wait for the hub,
-    /// so all of them are, but for those that are slow calls.
+    /// Whether a call is a read, or on a satellite a session call, that runs beside
+    /// its session's ordered calls. A hub's are the heavy reads. On a satellite any
+    /// read may wait for the hub, and so may a session call such as
+    /// `events.subscribe`: all of them are, but for slow calls.
     pub(crate) fn reads_beside(&self, method: &str) -> bool {
         if self.uplink().is_none() {
             return is_heavy_read(method);
         }
-        MethodId::from_name(method).is_some_and(|id| {
-            // `focus` changes nothing but what the hub knows is on screen, and is
-            // forwarded, so it may wait for the hub as well.
-            id == MethodId::Focus || (id.info().kind == MethodKind::Query && !is_slow_call(method))
-        })
+        MethodId::from_name(method)
+            .is_some_and(|id| id.info().kind != MethodKind::Command && !is_slow_call(method))
     }
 
     /// Whether a call waits for the reads beside it that were sent before it. On a
