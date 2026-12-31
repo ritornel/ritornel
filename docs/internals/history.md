@@ -238,7 +238,7 @@ The bounds of plays with no instant are read only when a tally met one (`UNDATED
 
 - **By ID or by key.** They are taken by the library's ID, or by a name's key (`HistoryArtistParams`, `HistoryAlbumParams`). A key that names exactly one of the library's artists a name can be, or one of their records, answers with it. Any other key answers with the plays heard under the name, and with no records ("History by artist and album").
 - **Bound plays only.** They count the bound, counted plays that are not excluded. An unbound capture linked by its queued track is therefore in `history.artists` and `history.albums` before it is bound, and in neither page until it is. An artist's plays are those of the credit of the appearance a song was heard from, or else of its recording, as the lists link them.
-- **Dates across zones.** A 26-hour window (`ZONES_APART_MS`) around the first and last instants keeps the first and last local dates right across time zones.
+- **Dates across zones.** The first and last local dates are read from the index of local dates (`counted_date`), and not taken from the first and last plays, which can have a later or an earlier date across time zones.
 - **Plays stamped after now.** A play whose UTC instant is after now, by a wrong clock, is counted as one with no instant. It is in no year and is never the first or last play, so the sentence never puts a future month in the past tense, and `firstPlayedDate` and `lastPlayedDate` are left out when no play is at or before now.
 - **Plays with no zone.** A play with an instant at or before now and no zone counts toward `lastYear` and can be the first or the last play, and is in no year's bucket.
 

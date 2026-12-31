@@ -1,6 +1,12 @@
-use ritornel_contract::Phrase;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::{Facts, Today, sentence};
+use ritornel_contract::Phrase;
+use ritornel_store::{SystemClock, migrate};
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use rusqlite::{Connection, StatementStatus};
+
+use super::{Facts, Today, began, sentence, span};
 
 const NOW: i64 = 1_794_744_000_000;
 const DAY: i64 = 86_400_000;
@@ -297,4 +303,54 @@ fn a_records_plays_count_its_undated_ones_and_only_dated_ones_have_a_year() {
     assert_eq!(seven.years, [(2024, 1)].into());
     let eight = &facts.records[&8];
     assert_eq!((eight.plays, eight.years.len()), (1, 0));
+}
+
+/// The years of a history of `undated` plays that were imported and then `dated` ones,
+/// a play an hour up to now with every fifth left out, and the steps SQLite takes to find
+/// them and its first play.
+fn span_of(undated: i64, dated: i64) -> (Option<(i32, i32)>, u32) {
+    let mut conn = Connection::open_in_memory().unwrap();
+    migrate::run(&mut conn, migrate::LIBRARY, &SystemClock).unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = OFF;
+         WITH RECURSIVE n(back) AS
+           (SELECT 1 UNION ALL SELECT back + 1 FROM n WHERE back < {undated} + {dated})
+         INSERT INTO play_event (public_uuid, listener_id, event_at_ms, local_date_ymd,
+                                 excluded, time_anchor, clock_basis, zone_basis, calendar_basis,
+                                 evidence_class, outcome, counts, count_basis, play_rule_version,
+                                 grouper_version, is_ours, rev)
+         SELECT randomblob(16), 1, {NOW} - back * 3600000, iif(back <= {dated}, 20251231, NULL),
+                back % 5 = 2, 'start', 'source_utc', 'none', 'none', 'observed', 'listened', 1,
+                'source_verdict', 2, 7, 0, 1
+         FROM n;
+         ANALYZE"
+    ))
+    .unwrap();
+    let steps = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&steps);
+    let profile = move |event: TraceEvent<'_>| {
+        if let TraceEvent::Profile(statement, _) = event {
+            let taken = statement.get_status(StatementStatus::VmStep);
+            counted.fetch_add(taken.cast_unsigned(), Ordering::Relaxed);
+        }
+    };
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile))
+        .unwrap();
+    let first = NOW - (undated + dated) * 3_600_000;
+    assert_eq!(began(&conn, 1).unwrap(), Some(first));
+    let years = span(&conn, 1, TODAY).unwrap();
+    let years = years.map(|years| (years.from_year, years.to_year));
+    (years, steps.load(Ordering::Relaxed))
+}
+
+#[test]
+fn first_and_last_day_are_found_without_going_through_the_plays() {
+    for (undated, dated) in [(20_000, 0), (20_000, 1), (20_000, 100), (200, 20_000)] {
+        let (years, steps) = span_of(undated, dated);
+        assert_eq!(years, (dated > 0).then_some((2025, 2026)));
+        assert!(
+            steps < 200,
+            "{undated} undated, {dated} dated: {steps} steps"
+        );
+    }
 }
