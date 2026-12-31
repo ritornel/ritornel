@@ -75,7 +75,7 @@ pub(crate) fn evidence_there(connection: &Connection, release: i64) -> Result<Ev
 impl Catalog {
     /// What the files of this release say that are there, and its match.
     pub fn evidence_about(&self, release: Id) -> Result<About, Error> {
-        let _ = self.catch_up_catalog()?;
+        self.wait_until_shown()?;
         self.read_snapshot(|connection| {
             let row = release_row(connection, release)?;
             let on = by_hand_about(connection, row)?;
@@ -97,7 +97,7 @@ impl Catalog {
     /// a tie, or else those that its files name and that do not fit. One that was
     /// refused is none.
     pub fn held_matches(&self, release: Id) -> Result<Held, Error> {
-        let _ = self.catch_up_catalog()?;
+        self.wait_until_shown()?;
         self.read_snapshot(|connection| {
             let row = release_row(connection, release)?;
             let evidence = evidence_there(connection, row)?;

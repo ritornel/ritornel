@@ -19,6 +19,7 @@ use ritornel_store::CatalogDurableDelta;
 use rusqlite::{Connection, OptionalExtension};
 
 use super::plan::CommittedPatch;
+use super::titles::{Titles, titles_since, unresolved_titles};
 use super::{Text, Which, rows, watermarks};
 use crate::Error;
 use crate::artist_ids::ArtistReader;
@@ -847,6 +848,7 @@ enum SyncDelta {
         item_updates: Vec<Item>,
         new_facts: Vec<FactsUpsert>,
         new_decisions: Option<Vec<(i64, String, String)>>,
+        titles: Option<Titles>,
     },
 }
 
@@ -1033,7 +1035,8 @@ impl ResidentCatalog {
             // so any commit visible in this snapshot is guaranteed to be
             // reflected in `check_*`.
             let wm = watermarks(conn)?;
-            if wm.projected_catalog_rev != self.projected_catalog_rev {
+            let is_moved = wm.projected_catalog_rev != self.projected_catalog_rev;
+            if is_moved && unresolved_titles(conn)?.is_none() {
                 return Ok(SyncDelta::Rehydrate);
             }
             if wm.rev == since {
@@ -1117,6 +1120,7 @@ impl ResidentCatalog {
                 item_updates,
                 new_facts,
                 new_decisions,
+                titles: is_moved.then(|| titles_since(conn, since)).transpose()?,
             })
         })?;
 
@@ -1137,7 +1141,11 @@ impl ResidentCatalog {
                 item_updates,
                 new_facts,
                 new_decisions,
+                titles,
             } => {
+                if let Some(titles) = titles {
+                    self.shown.take_titles(titles);
+                }
                 let items_changed = !item_updates.is_empty();
                 if items_changed {
                     let mut resorted = false;
@@ -1177,6 +1185,7 @@ impl ResidentCatalog {
                 }
 
                 self.hydrated_rev = rev;
+                self.projected_catalog_rev = proj_rev;
                 self.shown.revision = rev;
                 self.shown.catalog_revision = cat_rev;
                 self.shown.projected_catalog_revision = proj_rev;

@@ -168,6 +168,21 @@ fn revisions(rig: &Rig) -> (i64, i64, i64) {
     read.unwrap()
 }
 
+/// The library is still to be resolved after the title, which takes a match from nobody.
+#[tokio::test]
+async fn match_is_refused_right_after_a_title_was_corrected() {
+    let (rig, release) = attached_match().await;
+    let library = &rig.library;
+    library.stop_resolver();
+    let song = "SELECT hex(e.public_uuid) FROM recording r JOIN entity e ON e.id = r.id LIMIT 1";
+    let song = u128::from_str_radix(&rig.one(song), 16).unwrap();
+    let song = Id::from_bytes(song.to_be_bytes());
+    let kind = ritornel_domain::library::Kind::Recording;
+    let titled = library.set_metadata_edit(request(1), kind, song, "title", "Quiet Harbour");
+    assert!(titled.unwrap().projected);
+    assert!(refuse(library, 2, release, "1").is_ok());
+}
+
 /// The catalog is not made again for any of the three, and clients are told
 /// that a decision changed and nothing else.
 #[tokio::test]

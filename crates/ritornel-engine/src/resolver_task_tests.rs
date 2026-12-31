@@ -5419,3 +5419,330 @@ fn disagreed_retired_release_repair_updates_heard_album_id() {
     assert_eq!(heard_after, grp_y);
     reopened.close().unwrap();
 }
+
+/// Titles of songs and tracks, which are shown before the library is resolved. The resolver
+/// is stopped in these, so what a correction shows by itself is all there is.
+mod corrected_titles {
+    use super::*;
+    use crate::{LibraryStore, ProjectedWrite};
+
+    /// Two albums, the first with a second copy of its song, and the resolver stopped.
+    fn stopped() -> Rig {
+        let mut rig = Rig::on_disk();
+        rig.put("AlbumA/01.flac", "a.flac");
+        rig.put("AlbumB/01.flac", "b.no-artist.flac");
+        rig.put("Copy/01.flac", "a.flac");
+        rig.scan();
+        rig.library.stop_resolver();
+        rig
+    }
+
+    /// The entry of this kind that the album's file is on.
+    fn of_album(rig: &Rig, album: &str, column: &str) -> Id {
+        let sql = format!(
+            "SELECT e.public_uuid FROM placement p JOIN entity e ON e.id = p.{column}
+             JOIN source_item i ON i.id = p.source_item_id WHERE i.provider_key LIKE '{album}/%'"
+        );
+        let id = |c: &rusqlite::Connection| Ok(c.query_row(&sql, [], |r| r.get(0))?);
+        Id::from_bytes(rig.library.read(id).unwrap())
+    }
+
+    fn correct(rig: &Rig, kind: Kind, of: Id, title: Option<&str>) -> ProjectedWrite {
+        let (library, field) = (&rig.library, "title");
+        // The IDs of a rig repeat, but for the time in them.
+        rig.clock
+            .set(ritornel_store::Clock::now_ms(&*rig.clock) + 1);
+        match title {
+            Some(title) => library.set_metadata_edit(req("edit"), kind, of, field, title),
+            None => {
+                let withdrawn = library.withdraw_metadata_edit(req("edit"), kind, of, field);
+                withdrawn.map(Option::unwrap)
+            }
+        }
+        .unwrap()
+    }
+
+    fn revisions(library: &LibraryStore) -> (i64, i64) {
+        let of = library.read(crate::resolver_task::watermarks).unwrap();
+        (of.projected_catalog_rev, of.catalog_rev)
+    }
+
+    #[test]
+    fn shows_what_a_whole_pass_does() {
+        let rig = stopped();
+        let kinds = [
+            (Kind::Recording, "recording_id"),
+            (Kind::TrackAppearance, "track_id"),
+        ];
+        let titles = [Some("Quiet Harbour"), Some("The Quiet Harbour"), None];
+        for album in ["AlbumA", "AlbumB"] {
+            for (kind, column) in kinds {
+                for title in titles {
+                    let of = of_album(&rig, album, column);
+                    let edited = correct(&rig, kind, of, title);
+                    assert!(edited.projected, "{album} {kind:?} {title:?}");
+                    let (projected, catalog) = revisions(&rig.library);
+                    assert_eq!(projected, edited.written.catalog_revision);
+                    assert!(catalog > projected, "it is still to be resolved");
+                    let left = rig.library.plan().unwrap();
+                    assert!(left.is_none(), "{album} {kind:?} {title:?}: {left:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_and_search_order_follow() {
+        let rig = stopped();
+        let track = of_album(&rig, "AlbumA", "track_id");
+        correct(
+            &rig,
+            Kind::TrackAppearance,
+            track,
+            Some("The Quiet Harbour"),
+        );
+        let of = "FROM track JOIN search_text s ON s.rowid = track.id
+                  WHERE display_title = 'The Quiet Harbour'";
+        assert_eq!(
+            rig.one(&format!("SELECT filed_title {of}")),
+            "quiet harbour"
+        );
+        assert_eq!(
+            rig.one(&format!("SELECT s.title {of}")),
+            "the quiet harbour"
+        );
+    }
+
+    #[test]
+    fn next_start_resolves_and_that_alone_decides() {
+        let mut rig = stopped();
+        let track = of_album(&rig, "AlbumA", "track_id");
+        correct(&rig, Kind::TrackAppearance, track, Some("Quiet Harbour"));
+        // As though what was shown had been wrong.
+        let scoped = req("test.wrong").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
+        let wrong = "UPDATE track SET display_title = 'Wrong', filed_title = 'wrong'
+                     WHERE display_title = 'Quiet Harbour'";
+        let write = rig.library.write(scoped, move |write| {
+            assert_eq!(write.connection().execute(wrong, [])?, 1);
+            Ok(String::new())
+        });
+        write.unwrap();
+        rig.restart();
+        let again = &rig.library;
+        assert!(again.catalog_is_current().unwrap(), "a start need not wait");
+        let (projected, catalog) = revisions(again);
+        assert!(projected < catalog);
+        assert!(again.catch_up_catalog().unwrap().projected);
+        let (projected, catalog) = revisions(again);
+        assert_eq!(projected, catalog);
+        assert!(again.plan().unwrap().is_none());
+        let titles = "SELECT count(*) FROM track
+                      WHERE display_title = 'Quiet Harbour' AND filed_title = 'quiet harbour'";
+        let count: i64 = again
+            .read(|c| Ok(c.query_row(titles, [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn what_is_in_doubt_waits_for_the_resolver() {
+        // Something else is to be resolved first.
+        let rig = stopped();
+        let (release, song) = ("release_id", "recording_id");
+        let album = of_album(&rig, "AlbumB", release);
+        let library = &rig.library;
+        let edited = library.set_metadata_edit(req("edit"), Kind::Release, album, "album", "B");
+        assert!(!edited.unwrap().projected);
+        let of = of_album(&rig, "AlbumA", song);
+        assert!(!correct(&rig, Kind::Recording, of, Some("Quiet Harbour")).projected);
+
+        for doubt in [
+            // It leads to another, and another leads to it.
+            "INSERT INTO entity_successor SELECT a.recording_id, 'recording', b.recording_id, 1
+             FROM placement a, placement b WHERE a.recording_id < b.recording_id LIMIT 1",
+            // No file of it can be played, or is there.
+            "UPDATE source_item SET retired_at_ms = 1",
+        ] {
+            for album in ["AlbumA", "AlbumB"] {
+                let rig = stopped();
+                let of = of_album(&rig, album, song);
+                let scoped = req("test.doubt").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
+                let write = rig.library.write(scoped, move |write| {
+                    assert!(write.connection().execute(doubt, [])? > 0);
+                    Ok(String::new())
+                });
+                write.unwrap();
+                let edited = correct(&rig, Kind::Recording, of, Some("Quiet Harbour"));
+                assert!(!edited.projected, "{album}: {doubt}");
+            }
+        }
+    }
+
+    /// A pass that only follows a title leaves the files of a scan to that, which may have
+    /// read half of them.
+    #[test]
+    fn scan_resolves_its_own_files() {
+        let mut rig = Rig::on_disk();
+        rig.put("AlbumA/01.flac", "a.flac");
+        rig.scan();
+        let song = of_album(&rig, "AlbumA", "recording_id");
+        let (entered, go_on) = rig.library.install_post_sync_gate();
+        assert!(correct(&rig, Kind::Recording, song, Some("Quiet Harbour")).projected);
+        entered.recv().unwrap();
+        let (_, titled) = revisions(&rig.library);
+        rig.put("AlbumB/01.flac", "b.no-artist.flac");
+        // A comparison asked for now has all that it reads: it waits for no pass, nor asks for one.
+        let release = of_album(&rig, "AlbumA", "release_id");
+        rig.library.held_matches(release).unwrap();
+        let path = rig.scratch.path().join("library.db");
+        let scanned = std::thread::scope(|s| {
+            s.spawn(move || {
+                let reader = rusqlite::Connection::open(path).unwrap();
+                let sql = "SELECT catalog_revision FROM library_meta";
+                while reader.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() == titled {
+                    // sleep: another process's view of the file has no event.
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                go_on.send(()).unwrap();
+            });
+            rig.scan()
+        });
+        assert_eq!((scanned.new, scanned.recordings), (1, 1));
+        let (projected, catalog) = revisions(&rig.library);
+        assert_eq!(projected, catalog);
+        assert!(rig.library.plan().unwrap().is_none());
+    }
+
+    /// The scan is cut off between two of its steps, with a file recorded that it has yet
+    /// to resolve.
+    #[test]
+    fn pass_after_a_title_leaves_half_a_scan() {
+        let mut rig = Rig::new();
+        rig.put("AlbumA/01.flac", "a.flac");
+        rig.scan();
+        let song = of_album(&rig, "AlbumA", "recording_id");
+        let (entered, release) = rig.library.install_post_sync_gate();
+        assert!(correct(&rig, Kind::Recording, song, Some("Quiet Harbour")).projected);
+        entered.recv().unwrap();
+        rig.put("AlbumB/01.flac", "b.no-artist.flac");
+        let settings = ScanSettings {
+            fail_after_step: Some(1),
+            ..ScanSettings::default()
+        };
+        let main = rig.main.clone();
+        assert!(matches!(
+            rig.try_scan(&main, settings),
+            Err(Error::FailPoint)
+        ));
+        release.send(()).unwrap();
+        // Which waits for the pass to end.
+        rig.library.stop_resolver();
+        let (projected, catalog) = revisions(&rig.library);
+        assert!(projected < catalog);
+        let unplaced = "SELECT count(*) FROM source_item i
+                        LEFT JOIN placement p ON p.source_item_id = i.id
+                        WHERE p.source_item_id IS NULL";
+        assert_eq!(rig.one(unplaced), "1");
+    }
+
+    /// The resolver is stopped, so that a pass of the scan's own would fail it.
+    #[test]
+    fn scan_without_news_leaves_titles_to_their_pass() {
+        let mut rig = stopped();
+        let song = of_album(&rig, "AlbumA", "recording_id");
+        assert!(correct(&rig, Kind::Recording, song, Some("Quiet Harbour")).projected);
+        assert_eq!(rig.scan().new, 0);
+    }
+
+    #[test]
+    fn pass_that_somebody_waits_for_survives_titles_in_each_of_its_tries() {
+        let mut rig = Rig::new();
+        rig.put("AlbumA/01.flac", "a.flac");
+        rig.scan();
+        let song = of_album(&rig, "AlbumA", "recording_id");
+        let mut gate = rig.library.install_post_sync_gate();
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| rig.library.resolve(req("test.resolve")));
+            for at in 0..8 {
+                gate.0.recv().unwrap();
+                assert!(correct(&rig, Kind::Recording, song, Some(&format!("{at}"))).projected);
+                let next = rig.library.install_post_sync_gate();
+                std::mem::replace(&mut gate, next).1.send(()).unwrap();
+            }
+            gate.0.recv().unwrap();
+            gate.1.send(()).unwrap();
+            assert!(asked.join().unwrap().unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn backup_right_after_a_title_is_whole() {
+        use crate::backup::{OnlineLibraryBackup, copy_online_library};
+        let rig = stopped();
+        let track = of_album(&rig, "AlbumA", "track_id");
+        correct(&rig, Kind::TrackAppearance, track, Some("Quiet Harbour"));
+        let folder = rig.scratch.path();
+        let copy = folder.join("copy.db");
+        let copied = copy_online_library(&folder.join("library.db"), &copy, 0).unwrap();
+        assert!(matches!(copied, OnlineLibraryBackup::Copied(..)));
+        let (clock, entropy) = (rig.clock.clone(), std::sync::Arc::new(crate::OsEntropy));
+        let hub = Id::from_bytes([0x11; 16]);
+        let restored = LibraryStore::open(&copy, hub, clock, entropy).unwrap();
+        let titled = || {
+            let sql = "SELECT count(*) FROM track WHERE display_title = 'Quiet Harbour'";
+            restored
+                .read(|c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+                .unwrap()
+        };
+        assert_eq!(titled(), 1);
+        assert!(restored.catch_up_catalog().unwrap().projected);
+        assert!(restored.plan().unwrap().is_none());
+        assert_eq!(titled(), 1);
+    }
+
+    #[test]
+    fn hundred_in_a_row_wait_for_the_resolver() {
+        let rig = stopped();
+        let of = of_album(&rig, "AlbumA", "recording_id");
+        for at in 0..100 {
+            let edited = correct(&rig, Kind::Recording, of, Some(&format!("Harbour {at}")));
+            assert!(edited.projected, "{at}");
+        }
+        assert!(!correct(&rig, Kind::Recording, of, Some("Quiet Harbour")).projected);
+    }
+
+    /// While a pass is under way, and without reading the library anew for the next.
+    #[test]
+    fn resolver_takes_in_what_was_shown() {
+        let mut rig = Rig::new();
+        rig.put("AlbumA/01.flac", "a.flac");
+        rig.put("AlbumB/01.flac", "b.no-artist.flac");
+        rig.scan();
+        let songs = ["AlbumA", "AlbumB"].map(|album| of_album(&rig, album, "recording_id"));
+        let read = rig.library.resident_rehydrate_count();
+        let (entered, release) = rig.library.install_post_sync_gate();
+        assert!(correct(&rig, Kind::Recording, songs[0], Some("Quiet Harbour")).projected);
+        entered.recv().unwrap();
+        assert!(correct(&rig, Kind::Recording, songs[1], Some("Low Lantern")).projected);
+        assert!(correct(&rig, Kind::Recording, songs[0], None).projected);
+        // As though that had shown a wrong one: the pass puts it right.
+        let scoped = req("test.wrong").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
+        let write = rig.library.write(scoped, move |write| {
+            let wrong = "UPDATE recording SET display_title = 'Wrong', rev = ?2
+                         WHERE public_uuid = ?1";
+            let of = (songs[0].as_bytes(), write.rev());
+            assert_eq!(write.connection().execute(wrong, of)?, 1);
+            Ok(String::new())
+        });
+        write.unwrap();
+        release.send(()).unwrap();
+        assert!(rig.library.catch_up_catalog().unwrap().projected);
+        let (projected, catalog) = revisions(&rig.library);
+        assert_eq!(projected, catalog);
+        assert!(rig.library.plan().unwrap().is_none());
+        assert_eq!(rig.library.resident_rehydrate_count(), read);
+        let sql = "SELECT count(*) FROM recording
+                   WHERE display_title IN ('Quiet Harbour', 'Low Lantern')";
+        assert_eq!(rig.one(sql), "1");
+    }
+}

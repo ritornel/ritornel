@@ -632,7 +632,9 @@ shipped = true
 # Counting the library in one read of its files and one of what they are bound to, and
 # looking for a file to review before reading the library for it, adds 20.
 # Library artist portrait reuse, three-state portrait suppression, and indexed MBID/untagged checks add 224 lines (net +158 over cap, #1153).
-max_loc = 22145
+# Showing the corrected title of a song or a track with the answer, and resolving the
+# library once behind it for all that came meanwhile, adds 252.
+max_loc = 22397
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

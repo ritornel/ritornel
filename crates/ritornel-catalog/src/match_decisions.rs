@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{SubjectRow, forget_found_by, settle, settle_artists, settle_release};
 use crate::curation_store::{DecisionKind, files_of, insert_decision, release_row, withdraw};
-use crate::identification_store::{forget, mark};
+use crate::identification_store::forget;
 use crate::library_store::Write;
 use crate::match_row::{MatchRow, RowReader, found};
+use crate::resolver_task::is_all_shown;
 use crate::{ArtworkRules, Catalog, Error, Id, WriteRequest, Written};
 
 /// What a row of either kind records. No such row is ever written again, so
@@ -261,7 +262,7 @@ pub struct Undone {
 /// shown. While the catalog has yet to show the last change to the library,
 /// nothing is.
 pub(crate) fn as_seen(connection: &Connection, release: Id, seen: &str) -> Result<MatchRow, Error> {
-    if mark(connection)?.is_none() {
+    if !is_all_shown(connection)? {
         return Err(Error::PlanStale);
     }
     let release = release_row(connection, release)?;
@@ -462,7 +463,7 @@ impl Catalog {
         {
             return Ok(done);
         }
-        let _ = self.catch_up_catalog()?;
+        self.wait_until_shown()?;
         let scoped = request
             .scoped(WriteScope::CurationOnly, touches)
             .search_when_marked();

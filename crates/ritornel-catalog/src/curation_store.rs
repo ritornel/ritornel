@@ -949,7 +949,11 @@ fn find_active_metadata_edit(
     Ok(None)
 }
 
-fn entity_id_by_public(connection: &Connection, kind: Kind, entity: Id) -> Result<i64, Error> {
+pub(crate) fn entity_id_by_public(
+    connection: &Connection,
+    kind: Kind,
+    entity: Id,
+) -> Result<i64, Error> {
     connection
         .query_row(
             "SELECT id FROM entity WHERE public_uuid = ?1 AND kind = ?2",
@@ -1169,6 +1173,15 @@ impl Catalog {
             projected: wait.projected,
             projected_catalog_revision: wait.projected_catalog_revision,
         }
+    }
+
+    fn finish_edit(&self, written: Written, kind: Kind, entity: Id) -> ProjectedWrite {
+        // The edit is kept by now, so what fails here is left to the resolver.
+        let shown = self.show_title(&written, (kind, entity));
+        shown
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| self.finish_curation_write(written))
     }
 
     /// Says yes to proposals, each with its candidate and the fingerprint it
@@ -1570,7 +1583,7 @@ impl Catalog {
         {
             return Ok(replayed);
         }
-        let _ = self.catch_up_catalog()?;
+        self.wait_until_shown()?;
         let (_, cache) = self.resolver.evidence()?;
         let cache_key = cache.key;
         let cached = cache
@@ -2000,7 +2013,8 @@ impl Catalog {
 
     /// Records a metadata edit on the exact entity named, withdraws any prior
     /// active edit on that same `(kind, entity, field)`, releases the writer
-    /// lock, and waits for `ResolverTask` to project the catalog.
+    /// lock, and waits for the catalog to show it: a title of a song or a track at once,
+    /// and all else as `ResolverTask` projects it.
     pub fn set_metadata_edit(
         &self,
         request: WriteRequest,
@@ -2060,13 +2074,13 @@ impl Catalog {
             write.advance_catalog_revision();
             Ok(serde_json::to_string(&write.rev())?)
         })?;
-        Ok(self.finish_curation_write(written))
+        Ok(self.finish_edit(written, kind, entity))
     }
 
     /// Withdraws the active metadata edit on the exact entity named, releases
-    /// the writer lock, and waits for `ResolverTask` to project the catalog.
-    /// Returns `Ok(None)` without taking a revision when that named row has no
-    /// active edit on `field`.
+    /// the writer lock, and waits for the catalog to show it, as
+    /// [`set_metadata_edit`](Self::set_metadata_edit) does. Returns `Ok(None)`
+    /// without taking a revision when that named row has no active edit on `field`.
     pub fn withdraw_metadata_edit(
         &self,
         request: WriteRequest,
@@ -2092,7 +2106,7 @@ impl Catalog {
             write.advance_catalog_revision();
             Ok(serde_json::to_string(&write.rev())?)
         }) {
-            Ok(written) => Ok(Some(self.finish_curation_write(written))),
+            Ok(written) => Ok(Some(self.finish_edit(written, kind, entity))),
             Err(Error::Invalid(NO_ACTIVE_EDIT)) => Ok(None),
             Err(err) => Err(err),
         }

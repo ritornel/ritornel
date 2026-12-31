@@ -12,6 +12,7 @@ use ritornel_domain::Policy;
 use super::evidence::{EvidenceCache, build_evidence_cache, evidence_key};
 use super::plan::Plan;
 use super::resident::{Check, ResidentCatalog};
+use super::titles::{MOST, unresolved_titles};
 use super::{CATALOG_PROJECT_METHOD, ProjectionWait, Resolved, unsigned, versions, watermarks};
 use crate::artist_ids::ArtistReader;
 use crate::{Error, WriteRequest, Written};
@@ -79,10 +80,28 @@ struct Control {
     last_succeeded_cycle: u64,
     last_failed_cycle: u64,
     paused_for_failure: bool,
+    /// The titles shown since the last projection, the catalog revision that the last of
+    /// them left to be projected, and whether their pass is due.
+    titles: usize,
+    titled: i64,
+    is_due: bool,
     last_resolved: Resolved,
     progress: Option<ProgressSink>,
     #[cfg(feature = "test-helpers")]
     test_hooks: TestHooks,
+}
+
+impl Control {
+    /// The latest catalog revision that anything was asked for.
+    fn latest(&self) -> i64 {
+        self.requested_catalog_rev.max(self.titled)
+    }
+
+    /// Whether a pass is to end that began with all up to this revision: it could not be
+    /// committed any more, or it only `follows` titles and somebody waits for another.
+    fn has_passed(&self, revision: i64, follows: bool) -> bool {
+        self.latest() > revision || (follows && !self.explicit.is_empty())
+    }
 }
 
 struct ClearProgress<'a>(&'a ResolverShared);
@@ -160,6 +179,7 @@ impl std::fmt::Debug for ResolverHandle {
 impl ResolverHandle {
     pub(crate) fn start(store: Arc<ritornel_store::LibraryStore>, artists: ArtistReader) -> Self {
         let wm = store.read(watermarks).unwrap_or_default();
+        let titled = store.read(unresolved_titles).ok().flatten();
         let shared = Arc::new(ResolverShared {
             store,
             stopping: AtomicBool::new(false),
@@ -171,6 +191,7 @@ impl ResolverHandle {
                 // the server's catch-up at startup does.
                 requested_catalog_rev: wm.projected_catalog_rev,
                 projected_catalog_rev: wm.projected_catalog_rev,
+                titled: titled.unwrap_or_default(),
                 ..Control::default()
             }),
             wake_worker: Condvar::new(),
@@ -286,6 +307,22 @@ impl ResolverHandle {
         Err(Error::PlanStale)
     }
 
+    /// Counts one more title that is to be shown. Says whether it may be, before a pass.
+    pub(super) fn count_title(&self) -> Result<bool, Error> {
+        let mut ctrl = self.shared.ctrl()?;
+        ctrl.titles += 1;
+        Ok(ctrl.titles <= MOST)
+    }
+
+    /// Has the library resolved after titles that this catalog revision showed.
+    pub(crate) fn follow_titles(&self, catalog_rev: i64) -> Result<(), Error> {
+        let mut ctrl = self.shared.ctrl()?;
+        ctrl.titled = ctrl.titled.max(catalog_rev);
+        ctrl.is_due = true;
+        self.shared.wake_worker.notify_one();
+        Ok(())
+    }
+
     pub(crate) fn request_and_wait(
         &self,
         target_catalog_rev: i64,
@@ -298,7 +335,12 @@ impl ResolverHandle {
         if let Some(sink) = progress {
             ctrl.progress = Some(sink);
         }
-        ctrl.requested_catalog_rev = ctrl.requested_catalog_rev.max(target_catalog_rev);
+        // Who asks for no more than titles waits for the pass that they have.
+        if (ctrl.projected_catalog_rev + 1..=ctrl.titled).contains(&target_catalog_rev) {
+            ctrl.is_due = true;
+        } else {
+            ctrl.requested_catalog_rev = ctrl.requested_catalog_rev.max(target_catalog_rev);
+        }
         ctrl.force_pass |= force_pass;
         let start_cycle = ctrl.cycle;
         let projected = |c: &Control| {
@@ -499,18 +541,21 @@ fn sync_resident<'a>(
     }
 }
 
+#[derive(Clone)]
 struct CycleJob {
     request: WriteRequest,
     cancel: Option<crate::JobCancel>,
     wipe_display: bool,
     explicit: bool,
+    /// The catalog revision that showed titles, where that is all that this is for.
+    follows: Option<i64>,
 }
 
 fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
     let _alive = WorkerAliveGuard(Arc::clone(&shared));
     let policy = Policy::current();
     loop {
-        let (explicit, cycle_requested) = {
+        let (explicit, follows, cycle_requested) = {
             let mut ctrl = shared.ctrl()?;
             loop {
                 if ctrl.shutdown {
@@ -519,14 +564,18 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                 if let Some(job) = ctrl.explicit.pop_front() {
                     ctrl.force_pass = false;
                     ctrl.paused_for_failure = false;
-                    break (Some(job), ctrl.requested_catalog_rev);
+                    break (Some(job), None, ctrl.requested_catalog_rev);
                 }
                 if ctrl.force_pass
                     || (ctrl.requested_catalog_rev > ctrl.projected_catalog_rev
                         && !ctrl.paused_for_failure)
                 {
                     ctrl.force_pass = false;
-                    break (None, ctrl.requested_catalog_rev);
+                    break (None, None, ctrl.requested_catalog_rev);
+                }
+                if ctrl.is_due {
+                    ctrl.is_due = false;
+                    break (None, Some(ctrl.titled), ctrl.requested_catalog_rev);
                 }
                 ctrl = shared
                     .wake_worker
@@ -578,6 +627,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                     cancel: job.cancel,
                     wipe_display: matches!(job.mode, ExplicitMode::RebuildDisplay),
                     explicit: true,
+                    follows: None,
                 },
             ),
             None => (
@@ -591,40 +641,61 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                     cancel: None,
                     wipe_display: false,
                     explicit: false,
+                    follows,
                 },
             ),
         };
-        let (result, new_proj_rev) = {
-            let mut resident = match shared.resident() {
-                Ok(guard) => guard,
-                Err(err) => {
-                    if let Some(tx) = reply {
-                        let _ = tx.send(Err(err));
+        let mut tries = 0usize;
+        // What is in memory is let go between two passes, for whoever waits to read it.
+        let (result, new_proj_rev) = loop {
+            let asked = shared.ctrl()?.latest();
+            let passed = {
+                let mut resident = match shared.resident() {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Err(err));
+                        }
+                        return Err(Error::WriterPanicked);
                     }
-                    return Err(Error::WriterPanicked);
+                };
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    #[cfg(feature = "test-helpers")]
+                    let hook = shared.ctrl()?.test_hooks.before_projection.take();
+                    #[cfg(feature = "test-helpers")]
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                    run_projection_cycle(&shared, &mut resident, &policy, job.clone())
+                }));
+                match outcome {
+                    Ok(res) => {
+                        let proj = resident.as_ref().map(|r| r.projected_catalog_rev);
+                        (res, proj)
+                    }
+                    Err(_) => {
+                        *resident = None;
+                        tracing::error!(
+                            "catalog resolver worker panicked during projection; \
+                             reset resident state"
+                        );
+                        (Err(Error::WriterPanicked), None)
+                    }
                 }
             };
-            let outcome = catch_unwind(AssertUnwindSafe(|| {
-                #[cfg(feature = "test-helpers")]
-                let hook = shared.ctrl()?.test_hooks.before_projection.take();
-                #[cfg(feature = "test-helpers")]
-                if let Some(hook) = hook {
-                    hook();
-                }
-                run_projection_cycle(&shared, &mut resident, &policy, job)
-            }));
-            match outcome {
-                Ok(res) => {
-                    let proj = resident.as_ref().map(|r| r.projected_catalog_rev);
-                    (res, proj)
-                }
-                Err(_) => {
-                    *resident = None;
-                    tracing::error!(
-                        "catalog resolver worker panicked during projection; reset resident state"
-                    );
-                    (Err(Error::WriterPanicked), None)
-                }
+            if !matches!(passed.0, Err(Error::PlanStale)) {
+                break passed;
+            }
+            // To begin again as the catalog moved on is no failure, however often.
+            let mut ctrl = shared.ctrl()?;
+            let has_passed = ctrl.has_passed(asked, follows.is_some());
+            if has_passed && follows.is_some() {
+                ctrl.is_due = true;
+                break (Ok(None), passed.1);
+            }
+            tries += usize::from(!has_passed);
+            if tries > 5 {
+                break passed;
             }
         };
         {
@@ -634,6 +705,9 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                 Ok(outcome) => {
                     if let Some(proj) = new_proj_rev {
                         ctrl.projected_catalog_rev = proj;
+                        if outcome.is_some() {
+                            ctrl.titles = 0;
+                        }
                         if outcome.is_none()
                             && ctrl.requested_catalog_rev == cycle_requested
                             && ctrl.requested_catalog_rev > proj
@@ -675,92 +749,95 @@ fn run_projection_cycle(
         None if is_asked_for => Ok(()),
         None => shared.check(),
     };
-    let mut tries = 0usize;
-    loop {
-        check()?;
-        let state = sync_resident(shared, resident, &check)?;
-        let (target_cat_rev, db_proj_rev) = (
-            state.shown.catalog_revision,
-            state.shown.projected_catalog_revision,
-        );
-        let synced_rev = state.hydrated_rev;
-        #[cfg(feature = "test-helpers")]
-        {
-            let gate = shared.ctrl()?.test_hooks.post_sync_gate.take();
-            if let Some((entered, release)) = gate {
-                let _ = entered.send(());
-                let _ = release.recv();
-            }
-        }
-        let meta_stale = state.shown.derived_schema_version
-            != ritornel_store::DERIVED_SCHEMA_VERSION
-            || state.shown.normalizer_version != super::NORMALIZER_VERSION;
-        let versions_stale = meta_stale
-            || state
-                .shown
-                .versions
-                .as_ref()
-                .is_some_and(|v| *v != versions(policy.version));
-        let wipe_display = job.wipe_display
-            || state.shown.derived_schema_version != ritornel_store::DERIVED_SCHEMA_VERSION;
-        let behind = db_proj_rev < target_cat_rev;
-        let has_unbound = state
-            .library
-            .items
-            .iter()
-            .any(|it| !it.retired && it.audio.is_some() && it.current.is_none());
-        if !wipe_display
-            && !behind
-            && !versions_stale
-            && !has_unbound
-            && state.pending_facts.is_empty()
-            && !job.explicit
-        {
-            return Ok(None);
-        }
-
-        let resolution = ritornel_domain::resolve_unless(&state.library, policy, &check)?;
-        let plan = Plan::build(
-            resolution,
-            &state.library,
-            &state.shown,
-            policy.version,
-            state.pending_facts.clone(),
-            wipe_display,
-        );
-        if plan.is_empty() && !behind && !wipe_display {
-            return Ok(None);
-        }
-        let new_entities = plan.new_entities();
-        let progress = shared.ctrl().ok().and_then(|c| c.progress.clone());
-        match shared.store.commit_catalog_projection(
-            job.request,
-            target_cat_rev,
-            new_entities,
-            job.cancel.clone(),
-            move |projection, allocated| plan.project(projection, allocated, progress.as_deref()),
-        ) {
-            Ok(commit) => {
-                if let (Some(patch), Some(delta)) = (commit.output, commit.delta) {
-                    let done = patch.resolved;
-                    state.apply_committed(
-                        &shared.store,
-                        synced_rev,
-                        commit.written.revision,
-                        commit.projected_catalog_revision,
-                        patch,
-                        delta,
-                    );
-                    return Ok(Some((commit.written, done)));
-                }
-                *resident = None;
-                let done: Resolved = serde_json::from_str(&commit.written.result_json)?;
-                return Ok(Some((commit.written, done)));
-            }
-            Err(Error::PlanStale) if tries < 5 => tries += 1,
-            Err(err) => return Err(err),
+    check()?;
+    let asked = shared.ctrl()?.latest();
+    let state = sync_resident(shared, resident, &check)?;
+    let (target_cat_rev, db_proj_rev) = (
+        state.shown.catalog_revision,
+        state.shown.projected_catalog_revision,
+    );
+    let synced_rev = state.hydrated_rev;
+    // A scan resolves what it found itself, once it has it all.
+    let is_scanned = |due| target_cat_rev > due && shared.store.write_revs_since(due).1;
+    if job.follows.is_some_and(is_scanned) {
+        return Ok(None);
+    }
+    #[cfg(feature = "test-helpers")]
+    {
+        let gate = shared.ctrl()?.test_hooks.post_sync_gate.take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.recv();
         }
     }
+    let meta_stale = state.shown.derived_schema_version != ritornel_store::DERIVED_SCHEMA_VERSION
+        || state.shown.normalizer_version != super::NORMALIZER_VERSION;
+    let versions_stale = meta_stale
+        || state
+            .shown
+            .versions
+            .as_ref()
+            .is_some_and(|v| *v != versions(policy.version));
+    let wipe_display = job.wipe_display
+        || state.shown.derived_schema_version != ritornel_store::DERIVED_SCHEMA_VERSION;
+    let behind = db_proj_rev < target_cat_rev;
+    let has_unbound = state
+        .library
+        .items
+        .iter()
+        .any(|it| !it.retired && it.audio.is_some() && it.current.is_none());
+    if !wipe_display
+        && !behind
+        && !versions_stale
+        && !has_unbound
+        && state.pending_facts.is_empty()
+        && !job.explicit
+    {
+        return Ok(None);
+    }
+
+    // Where the catalog changed since, this projection could not be committed.
+    let latest = asked.max(target_cat_rev);
+    let check = || match shared.ctrl()?.has_passed(latest, job.follows.is_some()) {
+        true => Err(Error::PlanStale),
+        false => check(),
+    };
+    let resolution = ritornel_domain::resolve_unless(&state.library, policy, &check)?;
+    let plan = Plan::build(
+        resolution,
+        &state.library,
+        &state.shown,
+        policy.version,
+        state.pending_facts.clone(),
+        wipe_display,
+    );
+    if plan.is_empty() && !behind && !wipe_display {
+        return Ok(None);
+    }
+    let new_entities = plan.new_entities();
+    let progress = shared.ctrl().ok().and_then(|c| c.progress.clone());
+    let commit = shared.store.commit_catalog_projection(
+        job.request,
+        target_cat_rev,
+        new_entities,
+        job.cancel.clone(),
+        move |projection, allocated| plan.project(projection, allocated, progress.as_deref()),
+    )?;
+    if let (Some(patch), Some(delta)) = (commit.output, commit.delta) {
+        let done = patch.resolved;
+        state.apply_committed(
+            &shared.store,
+            synced_rev,
+            commit.written.revision,
+            commit.projected_catalog_revision,
+            patch,
+            delta,
+        );
+        return Ok(Some((commit.written, done)));
+    }
+    *resident = None;
+    let done: Resolved = serde_json::from_str(&commit.written.result_json)?;
+    Ok(Some((commit.written, done)))
 }
 
 #[cfg(test)]
@@ -809,45 +886,108 @@ mod tests {
         assert!(shared.resident.is_poisoned());
     }
 
-    /// A scan that found a large folder is cancelled while its files are read into the
-    /// catalog in memory, at each of them: that is as it was, and is whole the next time.
-    #[test]
-    fn load_that_is_cut_off_leaves_the_resident_as_it_was() {
-        use crate::resolver_task::evidence::tests::{seed_folder_with_audio, test_store};
-        use ritornel_store::{InvalidationSet, WriteScope};
-        let (_dir, _db, store) = test_store();
-        let seed = |scope, folder: i64| {
-            let request = WriteRequest {
-                method: "test.seed",
-                command: None,
-                client: None,
-            };
-            let scoped = request.scoped(scope, InvalidationSet::NONE);
-            let written = store.write(scoped, move |write| {
-                let (connection, rev) = (write.connection(), write.rev());
-                if folder == 0 {
-                    connection.execute_batch(
-                        "INSERT INTO source
-                             (id, role, public_uuid, server_id, kind, name, created_at_ms, rev)
-                         VALUES (10, 'root', randomblob(16), (SELECT id FROM server LIMIT 1),
-                                 'master', 'main', 1000, 1);
-                         INSERT INTO source
-                             (id, role, public_uuid, kind, name, root_id, created_at_ms, rev)
-                         VALUES (1, 'items', randomblob(16), 'folder', 'main', 10, 1000, 1);",
-                    )?;
-                }
-                seed_folder_with_audio(connection, 1, &folder.to_string(), folder * 10 + 1, rev);
-                Ok(String::new())
-            });
-            written.unwrap();
+    fn seed(store: &ritornel_store::LibraryStore, scope: ritornel_store::WriteScope, folder: i64) {
+        use crate::resolver_task::evidence::tests::seed_folder_with_audio;
+        let request = WriteRequest {
+            method: "test.seed",
+            command: None,
+            client: None,
         };
-        let artists = ArtistReader {
+        let scoped = request.scoped(scope, ritornel_store::InvalidationSet::NONE);
+        let written = store.write(scoped, move |write| {
+            let (connection, rev) = (write.connection(), write.rev());
+            if folder == 0 {
+                connection.execute_batch(
+                    "INSERT INTO source
+                         (id, role, public_uuid, server_id, kind, name, created_at_ms, rev)
+                     VALUES (10, 'root', randomblob(16), (SELECT id FROM server LIMIT 1),
+                             'master', 'main', 1000, 1);
+                     INSERT INTO source
+                         (id, role, public_uuid, kind, name, root_id, created_at_ms, rev)
+                     VALUES (1, 'items', randomblob(16), 'folder', 'main', 10, 1000, 1);",
+                )?;
+            }
+            seed_folder_with_audio(connection, 1, &folder.to_string(), folder * 10 + 1, rev);
+            Ok(String::new())
+        });
+        written.unwrap();
+    }
+
+    fn no_artists() -> ArtistReader {
+        ArtistReader {
             is_mbid: |_| true,
             is_placeholder: |_| false,
             read: |_| Vec::new(),
             read_discogs: |_| None,
+        }
+    }
+
+    /// Nothing is written meanwhile, so nothing but being asked ends the pass.
+    #[cfg(feature = "test-helpers")]
+    #[test]
+    fn pass_ends_where_a_newer_catalog_is_asked_for() {
+        let (_dir, _db, store) = crate::resolver_task::evidence::tests::test_store();
+        seed(&store, ritornel_store::WriteScope::Arbitrary, 0);
+        let resolver = ResolverHandle::start(Arc::clone(&store), no_artists());
+        let (shared, policy) = (&resolver.shared, Policy::current());
+        let mut resident = shared.resident().unwrap();
+        let job = CycleJob {
+            request: WriteRequest {
+                method: "test.resolve",
+                command: None,
+                client: None,
+            },
+            cancel: None,
+            wipe_display: false,
+            explicit: true,
+            follows: None,
         };
-        seed(WriteScope::Arbitrary, 0);
+        let (entered, held) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::sync_channel(1);
+        shared.ctrl().unwrap().test_hooks.post_sync_gate = Some((entered, resume));
+        let ended = std::thread::scope(|scope| {
+            let resolver = &resolver;
+            scope.spawn(move || {
+                held.recv().unwrap();
+                resolver.follow_titles(1_000).unwrap();
+                release.send(()).unwrap();
+            });
+            run_projection_cycle(shared, &mut resident, &policy, job.clone())
+        });
+        assert!(matches!(ended, Err(Error::PlanStale)));
+        let again = run_projection_cycle(shared, &mut resident, &policy, job);
+        assert!(again.unwrap().is_some());
+    }
+
+    /// Whoever asks for no more than titles waits for the pass that they have, which
+    /// leaves a scan's files alone. It is no pass of their own, which would not.
+    #[test]
+    fn asking_for_titles_is_asking_for_their_pass() {
+        let resolver = resolver();
+        let shared = &resolver.shared;
+        let resident = shared.resident().unwrap();
+        resolver.follow_titles(1_000).unwrap();
+        let wait = |revision| {
+            let limit = Some(Duration::ZERO);
+            let waited = resolver.request_and_wait(revision, false, limit, None);
+            assert!(!waited.unwrap().projected);
+            shared.ctrl().unwrap().requested_catalog_rev
+        };
+        let before = shared.ctrl().unwrap().requested_catalog_rev;
+        assert_eq!(wait(1_000), before);
+        assert_eq!(wait(1_001), 1_001);
+        drop(resident);
+    }
+
+    /// A scan that found a large folder is cancelled while its files are read into the
+    /// catalog in memory, at each of them: that is as it was, and is whole the next time.
+    #[test]
+    fn load_that_is_cut_off_leaves_the_resident_as_it_was() {
+        use crate::resolver_task::evidence::tests::test_store;
+        use ritornel_store::WriteScope;
+        let (_dir, _db, store) = test_store();
+        let artists = no_artists();
+        seed(&store, WriteScope::Arbitrary, 0);
         let resolver = ResolverHandle::start(Arc::clone(&store), artists);
         let shared = &resolver.shared;
         let mut resident = shared.resident().unwrap();
@@ -856,7 +996,7 @@ mod tests {
         assert_eq!(before.0, 3);
         // The new files alone, and the whole library, as a write of any scope has it.
         for (scope, folder) in [(WriteScope::ItemsOnly, 1), (WriteScope::Arbitrary, 2)] {
-            seed(scope, folder);
+            seed(&store, scope, folder);
             let mut asks = 0;
             loop {
                 let left = std::cell::Cell::new(asks);

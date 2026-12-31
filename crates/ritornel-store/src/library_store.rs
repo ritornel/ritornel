@@ -347,6 +347,10 @@ pub struct CatalogDurableDelta {
     pub history: HistoryInputs,
     /// Optional serialized result JSON (recorded when `request.command` is `Some`).
     pub result_json: String,
+    /// Whether this only shows what was changed, ahead of the projection that is by the
+    /// whole library: `catalog_revision` then moves on to this commit, which leaves it
+    /// to be projected.
+    pub is_unresolved: bool,
 }
 
 /// Reads `(library_revision, catalog_revision)` for stateless list and search
@@ -1623,9 +1627,14 @@ impl LibraryStore {
                 .source_items
                 .extend(delta.bindings.iter().map(|b| b.source_item_id));
             history.entities.extend(moved_recordings);
+            let catalog_revision = match delta.is_unresolved {
+                true => rev,
+                false => current_catalog_rev,
+            };
             tx.conn.execute(
-                "UPDATE library_meta SET projected_catalog_revision = ?1 WHERE id = 1",
-                [current_catalog_rev],
+                "UPDATE library_meta SET projected_catalog_revision = ?1, catalog_revision = ?2
+                 WHERE id = 1",
+                [current_catalog_rev, catalog_revision],
             )?;
             let touched = flush_history_input(
                 tx.conn,
@@ -1643,7 +1652,7 @@ impl LibraryStore {
             record_revision(
                 tx.conn,
                 rev,
-                current_catalog_rev,
+                catalog_revision,
                 now_ms,
                 &request,
                 &result_json,
@@ -1675,7 +1684,7 @@ impl LibraryStore {
 
             let written = Written {
                 revision: rev,
-                catalog_revision: current_catalog_rev,
+                catalog_revision,
                 result_json,
                 replayed: false,
                 touched,

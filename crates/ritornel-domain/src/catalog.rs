@@ -596,6 +596,13 @@ fn push_successors<K: Into<EntityKey>>(
     }));
 }
 
+/// What a song or a track with these files, in first-seen order, is called where no person
+/// said it.
+pub fn title_of<'a>(files: impl Iterator<Item = &'a Item> + Clone) -> Option<String> {
+    let tagged = files.clone().filter_map(|item| item.facts.title.clone());
+    pick(tagged).or_else(|| pick(files.filter_map(|item| item.facts.title_inferred.clone())))
+}
+
 /// One item the resolver may place: bound, and not held where it is.
 struct Active<'a> {
     seq: usize,
@@ -2240,21 +2247,6 @@ fn form(library: &Library, folded: Folded) -> Resolution {
         at
     };
 
-    let title_of = |facts: &Facts| facts.title.clone().or_else(|| facts.title_inferred.clone());
-    let from_tags = |members: &[&Active<'_>]| -> Vec<String> {
-        let tagged: Vec<String> = members
-            .iter()
-            .filter_map(|active| active.item.facts.title.clone())
-            .collect();
-        if tagged.is_empty() {
-            members
-                .iter()
-                .filter_map(|active| title_of(&active.item.facts))
-                .collect()
-        } else {
-            tagged
-        }
-    };
     let mut by_recording: BTreeMap<usize, Vec<&Active<'_>>> = BTreeMap::new();
     for active in &actives {
         by_recording.entry(active.rec).or_default().push(active);
@@ -2270,7 +2262,7 @@ fn form(library: &Library, folded: Folded) -> Resolution {
             recording.title = rec_edits
                 .get(&(recording.r, "title"))
                 .cloned()
-                .or_else(|| pick(from_tags(members)));
+                .or_else(|| title_of(members.iter().map(|active| active.item)));
             recording.credit = credit;
             recording.projected = true;
         }
@@ -2291,7 +2283,7 @@ fn form(library: &Library, folded: Folded) -> Resolution {
                 title: track_edits
                     .get(&(r, "title"))
                     .cloned()
-                    .or_else(|| pick(from_tags(members))),
+                    .or_else(|| title_of(members.iter().map(|active| active.item))),
                 credit,
                 disc: pick(members.iter().filter_map(|a| a.item.facts.disc)),
                 track: pick(members.iter().filter_map(|a| a.item.facts.track)),
@@ -2398,8 +2390,8 @@ fn form(library: &Library, folded: Folded) -> Resolution {
         let mut songs: BTreeMap<Option<usize>, CopiedTrack> = BTreeMap::new();
         for active in &members {
             let facts = &active.item.facts;
-            let title = title_of(facts)
-                .map(|title| core(&title))
+            let title = (facts.title.as_ref().or(facts.title_inferred.as_ref()))
+                .map(|title| core(title))
                 .unwrap_or_default();
             let song = songs.entry(active.appearance);
             song.or_insert((title, facts.duration_ms));

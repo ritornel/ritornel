@@ -524,7 +524,7 @@ impl Catalog {
     /// What the files of this release say that are there, to compare another
     /// with that a listener names for it, if it still is what they were shown.
     pub fn evidence_of(&self, release: Id, seen: &str) -> Result<Evidence, Error> {
-        let _ = self.catch_up_catalog()?;
+        self.wait_until_shown()?;
         self.read_snapshot(|connection| {
             let row = as_seen(connection, release, seen)?;
             evidence_there(connection, row.release)

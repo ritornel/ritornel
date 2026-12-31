@@ -15,6 +15,7 @@ mod evidence;
 mod list_columns;
 mod plan;
 mod resident;
+mod titles;
 mod worker;
 
 use std::collections::{BTreeSet, HashMap};
@@ -44,6 +45,8 @@ pub(crate) use resident::{
     ResidentCatalog, Shown, load_files, load_in, reset_answers_for_undo, without_sets_of,
 };
 pub use resident::{claims_for_revision, facts_upsert};
+pub use titles::is_all_shown;
+pub(crate) use titles::unresolved_titles;
 pub(crate) use worker::ResolverHandle;
 use worker::{ExplicitMode, INTERACTIVE_WAIT_TIMEOUT};
 
@@ -166,13 +169,15 @@ fn versions(resolver: i64) -> String {
     )
 }
 
-/// Whether nothing waits for a projection and the library's last one was by
+/// Whether nothing but titles waits for a projection and the library's last one was by
 /// this build's versions. `None` where it records no versions and nothing
 /// else says that it was not.
 fn projected_as_now(connection: &Connection) -> Result<Option<bool>, Error> {
+    if !is_all_shown(connection)? {
+        return Ok(Some(false));
+    }
     Ok(connection.query_row(
-        "SELECT projected_catalog_revision >= catalog_revision
-                AND derived_schema_version = ?1 AND normalizer_version = ?2
+        "SELECT derived_schema_version = ?1 AND normalizer_version = ?2
                 AND (SELECT value_json = ?3 FROM library_setting WHERE key = ?4)
          FROM library_meta WHERE id = 1",
         (
@@ -191,7 +196,7 @@ impl Catalog {
     /// `catalog_revision`, and the projection that catches up with it
     /// extracts again whatever has no facts or another extractor's, in the
     /// transaction that records its versions. Where none are recorded, the
-    /// files must be looked at.
+    /// files must be looked at. A title that a person corrected changes no file.
     pub fn catalog_is_current(&self) -> Result<bool, Error> {
         Ok(self.read(projected_as_now)? == Some(true))
     }
@@ -276,6 +281,15 @@ impl Catalog {
 
     pub fn catch_up_catalog(&self) -> Result<ProjectionWait, Error> {
         self.catch_up_catalog_with_timeout(Some(INTERACTIVE_WAIT_TIMEOUT), || {}, None)
+    }
+
+    /// Waits until all that was changed is shown, for who only reads that. Titles are,
+    /// while the library is still to be resolved after them.
+    pub(crate) fn wait_until_shown(&self) -> Result<(), Error> {
+        if self.read(unresolved_titles)?.is_none() {
+            self.catch_up_catalog()?;
+        }
+        Ok(())
     }
 
     /// Catches up any pending catalog projection without the interactive RPC

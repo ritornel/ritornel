@@ -2986,7 +2986,7 @@ fn a_title_edit_reaches_the_commit_hook_and_a_rebuild_advances_the_history_revis
     assert!(seen.iter().any(|c| c.method == "edit.set"));
     assert!(
         seen.iter()
-            .any(|c| c.method == "catalog.project" && c.touched.contains(InvalidationSet::METADATA))
+            .any(|c| c.method == "catalog.title" && c.touched.contains(InvalidationSet::METADATA))
     );
 }
 

@@ -22,7 +22,9 @@ use crate::identification::{Evidence, Releases, public_id};
 use crate::identification_store::{StoredDecision, decision_about};
 use crate::library_store::Write;
 use crate::match_decisions::by_hand;
-use crate::resolver_task::{Plan, ResidentCatalog, load_files, reset_answers_for_undo};
+use crate::resolver_task::{
+    Plan, ResidentCatalog, load_files, reset_answers_for_undo, unresolved_titles,
+};
 use crate::scan_store::VERSIONS_SETTING;
 use crate::{Catalog, Error, WriteRequest};
 
@@ -410,6 +412,11 @@ impl Catalog {
         if self.other_note(policy)?.is_none() {
             return Ok(None);
         }
+        // Nor is there anything to wait for: the projection that is due wakes the next look.
+        if let Some(due) = self.read(unresolved_titles)? {
+            self.resolver.follow_titles(due)?;
+            return Ok(None);
+        }
         let _ = self.catch_up_catalog()?;
         self.other_note(policy)
     }
@@ -447,7 +454,7 @@ impl Catalog {
     /// What was stored since then is left for the next time. So is all of it once
     /// [`Catalog::stop_resolving`] was called, with [`Error::WriterStopped`].
     pub fn reconcile(&self, found: Vec<StoredSet>, note: Note) -> Result<bool, Error> {
-        let _ = self.catch_up_catalog()?;
+        self.wait_until_shown()?;
         let policy = Policy::current();
         // A set that a person's word or edits leave without effect is not kept.
         let (found, parted, regroups, is_noted) =

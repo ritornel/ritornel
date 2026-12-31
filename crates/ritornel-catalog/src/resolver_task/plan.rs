@@ -1437,6 +1437,7 @@ impl Plan {
             touched,
             history,
             result_json: serde_json::to_string(&done)?,
+            is_unresolved: false,
         };
         let patch = CommittedPatch {
             resolved: done,

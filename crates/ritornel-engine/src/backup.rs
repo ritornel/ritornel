@@ -515,16 +515,18 @@ fn library_meta_state(conn: &Connection) -> Result<(bool, i64, i64), Error> {
     if !has_table(conn, "library_meta")? {
         return Err(Error::Corrupt("missing library_meta table"));
     }
-    conn.query_row(
-        "SELECT projected_catalog_revision != catalog_revision
-             OR derived_schema_version != ?1
-             OR history_rebuild_pending != 0,
+    let (is_stale, schema, normalizer): (bool, i64, i64) = conn
+        .query_row(
+            "SELECT derived_schema_version != ?1 OR history_rebuild_pending != 0,
          derived_schema_version, normalizer_version FROM library_meta WHERE id = 1",
-        [ritornel_store::DERIVED_SCHEMA_VERSION],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .optional()?
-    .ok_or(Error::Corrupt("missing library_meta row"))
+            [ritornel_store::DERIVED_SCHEMA_VERSION],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(Error::Corrupt("missing library_meta row"))?;
+    // Where only titles are to be resolved after, a server on the copy does that.
+    let is_unsettled = is_stale || !crate::resolver_task::is_all_shown(conn)?;
+    Ok((is_unsettled, schema, normalizer))
 }
 
 /// Result of attempting an online copy of `library.db`.
