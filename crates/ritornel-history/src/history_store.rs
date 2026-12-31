@@ -667,6 +667,10 @@ fn matches_delivery(
 /// import's own endpoint, which may have arrived, sent with the import's
 /// time to the second and naming the same track, as sent or as the service
 /// took it, ordered by listen observation.
+///
+/// An import runs this for each stored scrobble, and [`keys`] for each play.
+/// Their values are read by `+?`, as SQLite would compile a statement with a
+/// plain `?` there again each time it comes from the cache.
 pub(crate) fn echo_candidates(
     connection: &Connection,
     endpoint: i64,
@@ -680,7 +684,7 @@ pub(crate) fn echo_candidates(
     let mut sent = connection.prepare_cached(&format!(
         "SELECT observation_id, artist, title, accepted_artist, accepted_title
          FROM history_delivery
-         WHERE endpoint_id = ?1 AND sent_at_s = ?2 AND state IN {MAY_HAVE_ARRIVED}
+         WHERE endpoint_id = +?1 AND sent_at_s = +?2 AND state IN {MAY_HAVE_ARRIVED}
          ORDER BY observation_id"
     ))?;
     let rows = sent.query_map((endpoint, played_at_ms / 1000), |row| {
@@ -1090,7 +1094,7 @@ fn keys(connection: &Connection, observation: i64) -> Result<([u8; 16], Vec<u8>)
     Ok(connection
         .prepare_cached(
             "SELECT e.public_uuid, o.external_key FROM history_observation o
-             JOIN history_endpoint e ON e.id = o.endpoint_id WHERE o.id = ?1",
+             JOIN history_endpoint e ON e.id = o.endpoint_id WHERE o.id = +?1",
         )?
         .query_row([observation], |row| Ok((row.get(0)?, row.get(1)?)))?)
 }
