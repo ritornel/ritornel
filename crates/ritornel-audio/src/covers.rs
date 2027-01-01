@@ -8,10 +8,11 @@ use std::ops::Range;
 /// first that `passes_over` says to wait for. Every size around them stays, so a
 /// decoder shown nothing in their place reads the rest as it was.
 ///
-/// `None` where anything says that Symphonia might take a frame to end elsewhere:
-/// then all of the file is read.
+/// `None` where anything says that Symphonia might take a frame to end elsewhere,
+/// or past the `len` bytes there are: then all of the file is read.
 pub(crate) fn covers(
     file: &mut (impl Read + Seek),
+    len: u64,
     passes_over: impl Fn(Range<u64>) -> bool,
 ) -> Option<Vec<Range<u64>>> {
     let mut found = Vec::new();
@@ -58,7 +59,7 @@ pub(crate) fn covers(
                     pixels += 4 + number(read(file, pixels)?, 8)?;
                 }
                 pixels += 20;
-                if pixels > at {
+                if pixels > at || at > len {
                     return None;
                 }
                 if !passes_over(pixels..at) {
@@ -294,6 +295,30 @@ mod tests {
             assert_eq!(how.contains("-7.03"), gains, "{name}: {how}");
             assert_eq!(saved(name, &bytes), 0, "{name}");
         }
+    }
+
+    /// Nothing is read after the last block of a FLAC that would say that it ends past
+    /// the file. After a tag, the next four bytes are.
+    #[test]
+    fn cover_that_ends_past_the_file_is_not_passed_over() {
+        let found = |bytes: &[u8]| {
+            let file = &mut std::io::Cursor::new(bytes);
+            covers(file, bytes.len() as u64, |_| true)
+        };
+        let flac = flac_ending_in(block(true, PIXELS));
+        let covers = found(&flac).unwrap();
+        // Cut off right after it, and within it.
+        let end = covers.last().unwrap().end as usize;
+        assert_eq!(found(&flac[..end]), Some(covers));
+        assert_eq!(found(&flac[..end - 1]), None);
+        let mut long = flac;
+        long[43] = 0xff;
+        assert_eq!(found(&long), None);
+
+        let size = (1 << 24) + 18;
+        let frame = [&b"APIC"[..], &(size as u32).to_be_bytes(), &[0, 0]].concat();
+        let head = [&b"ID3\x03\0\0"[..], &syncsafe(size + 10), &frame].concat();
+        assert_eq!(found(&[head, vec![0xab; PIXELS]].concat()), None);
     }
 
     #[test]

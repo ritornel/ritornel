@@ -306,7 +306,7 @@ impl Opened {
         mut self,
         passes_over: impl Fn(Range<u64>) -> bool,
     ) -> Result<Self, DecodeError> {
-        let covers = covers(&mut self.reader(self.len), passes_over);
+        let covers = covers(&mut self.reader(self.len), self.len, passes_over);
         let covers = arrived(self.bytes.as_ref(), Ok(covers))?;
         self.passed_over = covers.unwrap_or_default().into();
         Ok(self)
@@ -357,6 +357,7 @@ impl Read for Held {
             self.len,
             |cover| if blank { cover.end } else { cover.start },
         );
+        let end = end.min(self.len);
         let left = usize::try_from(end.saturating_sub(self.at)).unwrap_or(usize::MAX);
         let Some(buffer) = buffer.get_mut(..buffer.len().min(left)) else {
             return Ok(0);
@@ -1189,5 +1190,44 @@ mod channel_discovery_tests {
         );
         assert_eq!(stereo, [0.2, 0.2, -0.4, -0.4]);
         assert!(!upmix.mapped.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Ones;
+
+    impl ByteSource for Ones {
+        fn read_at(&self, buffer: &mut [u8], _: u64) -> std::io::Result<usize> {
+            buffer.fill(1);
+            Ok(buffer.len())
+        }
+        fn unchanged(&self) -> Result<(), DecodeError> {
+            Ok(())
+        }
+    }
+
+    /// A reader of the audio alone ends before a tag at the end of the file, and so
+    /// may end inside or before a cover that the file has whole.
+    #[test]
+    fn a_reader_ends_where_it_is_told_whatever_is_passed_over() {
+        for (len, expected) in [
+            (3, vec![1; 3]),
+            (6, vec![1, 1, 1, 1, 0, 0]),
+            (10, vec![1, 1, 1, 1, 0, 0, 0, 0, 1, 1]),
+        ] {
+            let mut held = Held {
+                bytes: Arc::new(Ones),
+                at: 0,
+                len,
+                passed_over: Arc::from_iter(std::iter::once(4..8)),
+            };
+            let mut read = Vec::new();
+            held.read_to_end(&mut read).unwrap();
+            assert_eq!(read, expected, "{len}");
+        }
     }
 }
