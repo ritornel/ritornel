@@ -4057,11 +4057,6 @@ mod scrub_isolation_tests {
             });
             // The first cached draw after a reader has gone renders the page.
             cx.run_until_parked();
-            assert_eq!(
-                scrub.read_with(cx, |scrub, _| scrub.track_px() == Some(1.)),
-                reader,
-                "the fill asks for no frames of its own, reader {reader}"
-            );
 
             let before = renders(cx);
             cx.executor().advance_clock(Duration::from_millis(1_010));
@@ -4085,6 +4080,43 @@ mod scrub_isolation_tests {
                 (expected, expected),
                 "page and player bar when the cover chooser changes, reader {reader}"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn clock_alone_asks_for_frames_that_render_the_page(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                root, link, scrub, ..
+            },
+            cx,
+        ) = mount_main(cx);
+        // The middle of a track, where half its fill steps, and an unknown length.
+        for (revision, duration_ms) in [(1, Some(240_000)), (2, None)] {
+            // Paused, the position holds still while the test looks.
+            let mut state = playback_state(revision, "paused", Id::from_bytes([17; 16]), 119_505);
+            state.duration_ms = duration_ms;
+            link.update(cx, |_, cx| {
+                cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                    PlaybackEvent {
+                        player_id: None,
+                        state,
+                    },
+                ))));
+            });
+            for reader in [false, true, false] {
+                root.update(cx, |root, cx| {
+                    root.reader = reader;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let wait = scrub.read_with(cx, |scrub, cx| scrub.next_tick(cx));
+                assert_eq!(
+                    wait == Duration::from_secs(1),
+                    reader,
+                    "{wait:?} with length {duration_ms:?}, reader {reader}"
+                );
+            }
         }
     }
 
