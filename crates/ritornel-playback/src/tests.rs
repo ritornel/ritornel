@@ -3331,6 +3331,40 @@ fn repeat_one_plays_the_entry_again_as_a_new_listen_and_next_still_moves_on() {
     assert_eq!(rig.player.state().current.unwrap().index, 3);
 }
 
+/// The library has the first song as 240 s, from a guess, and it is 300 s.
+#[test]
+fn song_longer_than_the_library_has_it_shows_its_length_so_far() {
+    let mut rig = Rig::new();
+    rig.fake.track(file(0), 300_000);
+    rig.play(0);
+    let shown = |rig: &Rig| {
+        let state = rig.player.state();
+        (state.position_ms, state.duration_ms.unwrap())
+    };
+    rig.pass(239_000);
+    assert_eq!(shown(&rig), (239_000, 240_000));
+    rig.pass(1_000);
+    assert_eq!(shown(&rig), (240_000, 240_000));
+    for second in 241..300 {
+        let revision = rig.player.state().revision;
+        rig.pass(1_000);
+        assert_eq!(shown(&rig), (second * 1_000, second * 1_000));
+        // Whoever follows the player is told, or its clock would stop.
+        assert!(rig.player.state().revision > revision);
+    }
+    // Sought back in, it keeps the length that is known by now.
+    rig.seek(250_000);
+    assert_eq!(shown(&rig), (250_000, 299_000));
+    rig.pass(51_000);
+    assert_eq!(rig.player.state().current.unwrap().index, 1);
+    // One listen, of all that was heard, by the length the library had.
+    let staged = rig.staged();
+    let ended = staged[0].ended.as_ref().unwrap();
+    assert_eq!(ended.end_reason.as_str(), "finished");
+    assert_eq!(staged[0].started.track_duration_ms, 240_000);
+    assert_eq!(staged[0].heard.played_ms, 349_000);
+}
+
 #[test]
 fn repeat_all_starts_again_at_the_end_and_with_shuffle_in_a_new_order() {
     let mut rig = Rig::new();

@@ -547,6 +547,103 @@ fn a_gapless_pair_of_mp3s_has_the_encoders_delay_and_padding_trimmed_and_nothing
     assert!(worst < 1e-4, "the decoders differ by {worst}");
 }
 
+/// `fades.mp3` as an encoder leaves it that writes no header: without the first
+/// frame, which counts the others.
+fn bare() -> Vec<u8> {
+    std::fs::read(fixture("fades.mp3")).unwrap().split_off(180)
+}
+
+/// What the player makes of these bytes from `start_ms`, and how long it
+/// expected them to be.
+fn decoded_bytes(bytes: &[u8], start_ms: u64) -> (Vec<f32>, u64) {
+    let scratch = crate::testing::scratch();
+    let path = scratch.path().join("song.mp3");
+    std::fs::write(&path, bytes).unwrap();
+    let source = Source::open(&path, start_ms).unwrap();
+    let expected = source.info.duration_ms.unwrap();
+    (decoded_source(source, AS_IS), expected)
+}
+
+fn close(samples: &[f32], reference: &[f32]) {
+    assert_eq!(samples.len(), reference.len());
+    let pairs = samples.iter().zip(reference);
+    let worst = pairs.map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+    assert!(worst < 2e-4, "the decoders differ by {worst}");
+}
+
+#[test]
+fn mp3_with_no_header_plays_past_the_length_guessed_for_it() {
+    let reference = s16("fades.bare.mp3.s16le");
+    let ms = |samples: &[f32]| samples.len() as u64 / 16;
+    let (samples, guessed) = decoded_bytes(&bare(), 0);
+    assert_eq!((guessed, ms(&samples)), (1_368, 1_584));
+    close(&samples, &reference);
+    // Before the guess, just past it, near the end, and past that. The first two
+    // frames after a seek lack those before them, as in any MP3.
+    for start_ms in [300, guessed + 1, 1_500, 1_584, 60_000] {
+        let rest = &samples[samples.len().min(start_ms as usize * 16)..];
+        let (sought, _) = decoded_bytes(&bare(), start_ms);
+        assert_eq!(sought.len(), rest.len(), "from {start_ms}");
+        let settled = rest.len().min(2 * 576);
+        assert!(sought[settled..] == rest[settled..], "from {start_ms}");
+    }
+    // Whatever tag is at its end is none of the song.
+    let id3v1 = [&b"TAG"[..], &[b' '; 125]].concat();
+    let (tagged, _) = decoded_bytes(&[bare(), id3v1].concat(), 0);
+    assert!(tagged == samples);
+    // Cut in the middle, or from a header that was never filled in, it plays
+    // what there is.
+    let (cut, _) = decoded_bytes(&bare()[..6_000], 0);
+    assert!(!cut.is_empty() && samples.starts_with(&cut));
+    let mut unfilled = std::fs::read(fixture("fades.mp3")).unwrap();
+    let count = unfilled
+        .windows(4)
+        .position(|word| word == b"Xing")
+        .unwrap()
+        + 8;
+    unfilled[count..count + 4].fill(0);
+    let (unfilled, _) = decoded_bytes(&unfilled, 0);
+    assert!(ms(&unfilled) >= 1_500, "{}", ms(&unfilled));
+}
+
+#[test]
+fn mp3_whose_header_counts_its_frames_ends_where_that_says() {
+    let whole = std::fs::read(fixture("fades.mp3")).unwrap();
+    let (samples, expected) = decoded_bytes(&whole, 0);
+    assert_eq!((samples.len(), expected), (24_000, 1_500));
+    // Frames after those it counts are not its own, also where something stands
+    // before the header.
+    let more = &bare()[..3_000];
+    for before in [0, 100] {
+        let bytes = [&vec![0; before], &whole[..], more].concat();
+        assert!(
+            decoded_bytes(&bytes, 0).0 == samples,
+            "{before} bytes before"
+        );
+    }
+    // Nor where the count is all that can be read of it: LAME's part of a header
+    // has a checksum, which is wrong here.
+    let mut plain = whole;
+    let encoder = plain.windows(4).position(|word| word == b"Lavc").unwrap();
+    plain[encoder..encoder + 4].copy_from_slice(b"LAME");
+    let (samples, expected) = decoded_bytes(&plain, 0);
+    assert_eq!((samples.len(), expected), (25_344, 1_584));
+    assert!(decoded_bytes(&[&plain[..], more].concat(), 0).0 == samples);
+}
+
+#[test]
+fn mp3_with_no_header_joins_the_song_after_it_with_nothing_between() {
+    let scratch = crate::testing::scratch();
+    let path = scratch.path().join("bare.mp3");
+    std::fs::write(&path, bare()).unwrap();
+    let tracks = [path.to_str().unwrap(), "g1.flac"];
+    let (samples, counts) = played(AS_IS, ReplayGain::Off, &tracks);
+    assert_eq!(counts, [25_344, 7_001]);
+    let (song, next) = samples.split_at(25_344);
+    assert!(song == decoded_bytes(&bare(), 0).0);
+    assert_eq!(next, &s16("g.s16le")[..7_001]);
+}
+
 const OPUS_MONO: OutputSpec = OutputSpec {
     rate: 48_000,
     channels: 1,
@@ -2359,6 +2456,24 @@ fn a_track_plays_as_it_arrives_to_the_sample_from_any_place_in_it() {
                 assert!(samples == whole, "{name} at {start_ms}, a lead of {lead}");
             }
         }
+    }
+}
+
+#[test]
+fn mp3_with_no_header_plays_to_its_end_as_it_arrives() {
+    for start_ms in [0, 300, 1_400] {
+        let (coming, bytes) = Coming::holding("bare.mp3", bare(), 1);
+        let readied = coming.with_feeder(&bytes, 200, 1, || coming.ready(start_ms, 20));
+        assert_eq!(readied, super::Readied::Ready, "at {start_ms}");
+        let samples = coming.with_feeder(&bytes, 200, 1, || {
+            let source = coming.source(start_ms).unwrap();
+            source.wait.play(Default::default(), Default::default());
+            decoded_source(source, AS_IS)
+        });
+        assert!(
+            samples == decoded_bytes(&bare(), start_ms).0,
+            "at {start_ms}"
+        );
     }
 }
 

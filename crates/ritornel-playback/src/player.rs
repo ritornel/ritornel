@@ -82,6 +82,9 @@ pub const CLOSE_OUTPUT_AFTER_MS: i64 = 30_000;
 
 /// How often a progress event goes out while playing.
 const PROGRESS_EVERY_MS: i64 = 1_000;
+/// How far past its length a track plays before that is taken to be wrong, and
+/// not the rounding of its last frames.
+const OUTLASTS_MS: i64 = 500;
 
 /// Previous restarts the track when it is further in than this, and goes
 /// back an entry otherwise.
@@ -977,8 +980,17 @@ impl Player {
     }
 
     /// Where the current entry is, as far as the output had played when
-    /// last asked.
+    /// last asked, and no further than it is long.
     fn position(&self) -> i64 {
+        let end = |loaded: &Loaded| loaded.copy.duration_ms.max(loaded.from_ms);
+        let position = self.reached();
+        self.phase
+            .loaded()
+            .map_or(position, |loaded| position.min(end(loaded)))
+    }
+
+    /// Where the output has come to in the current entry.
+    fn reached(&self) -> i64 {
         let loaded = match &self.phase {
             Phase::Playing(a) | Phase::PausedLoaded(a, _) => &a.loaded,
             Phase::PausedHeld(_, pos, _) => return *pos,
@@ -990,10 +1002,7 @@ impl Player {
             None => Played::default(),
         };
         let heard = played.saturating_sub(loaded.from_count).to_ms();
-        loaded
-            .from_ms
-            .saturating_add(heard)
-            .min(loaded.copy.duration_ms.max(loaded.from_ms))
+        loaded.from_ms.saturating_add(heard)
     }
 
     /// The player this is: its queue, its session and its listens are kept
@@ -2763,6 +2772,17 @@ impl Player {
             && mono - self.last_progress_mono >= PROGRESS_EVERY_MS
             && let Some(entry) = self.entry().map(|entry| entry.entry_id)
         {
+            // An MP3 that does not say how long it is can be longer than the library
+            // has it. A client shows no position past the length it was told, so it
+            // is told the length so far. A listen keeps the one it began with.
+            let reached = self.reached();
+            if let Some(active) = self.phase.active_mut()
+                && reached > active.loaded.copy.duration_ms + OUTLASTS_MS
+            {
+                active.loaded.copy.duration_ms = reached;
+                self.changed();
+                return Ok(self.take_events());
+            }
             let position_ms = self.position();
             let playing = self.progress_playing();
             // Do not snap a client's carried playhead backward when a

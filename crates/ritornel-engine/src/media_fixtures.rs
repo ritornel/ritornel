@@ -21,7 +21,7 @@ fn read(name: &str) -> Payload {
 
 /// Each fixture that is audio: its codec, its duration in milliseconds and
 /// its audio hash.
-const PINNED: [(&str, &str, u64, &str); 28] = [
+const PINNED: [(&str, &str, u64, &str); 29] = [
     (
         "a.flac",
         "flac",
@@ -69,6 +69,12 @@ const PINNED: [(&str, &str, u64, &str); 28] = [
         "mp3",
         500,
         "1459d102a13cf68edec2de615d73cb254511c468e6f365f49ebb3c7c54d586c2",
+    ),
+    (
+        "fades.mp3",
+        "mp3",
+        1500,
+        "96df20937950b647af898a8a5400bcdd9cc194b39e3994d8fb8cfbe4f8c17f38",
     ),
     (
         "a.m4a",
@@ -245,9 +251,10 @@ fn retagging_never_changes_the_hash_and_other_audio_always_does() {
     }
     let all: std::collections::HashSet<&str> = PINNED.iter().map(|(.., hash)| *hash).collect();
     // Eight encodings of one tone, one of another, the two halves of a
-    // third in three encodings each, a square wave, and one Opus stream
-    // with a different output gain in its hashed decoder configuration.
-    assert_eq!(all.len(), 17);
+    // third in three encodings each, a square wave, noise before a tone, and
+    // one Opus stream with a different output gain in its hashed decoder
+    // configuration.
+    assert_eq!(all.len(), 18);
 }
 
 #[test]
