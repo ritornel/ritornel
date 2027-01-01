@@ -343,9 +343,16 @@ fn scan_with(
 ) {
     let (row, job_id) = (job.id, job.public_id);
     let _scanning = core.enter_scan();
+    #[cfg(feature = "portable-sync")]
+    let is_awaited = core.awaits_first_scan();
     info!(job_id = %job_id, kind = %job.kind, step = job.step, "a job is claimed");
     let finish = |state, failure| {
         finish(core, (row, job_id), state, failure);
+        // No device was synced by itself before.
+        #[cfg(feature = "portable-sync")]
+        if is_awaited && state == JobState::Succeeded {
+            core.synced().lines().library_changed();
+        }
         // Changes that waited for this scan to end may go now.
         core.wake_watch();
         core.wake_search_warm();

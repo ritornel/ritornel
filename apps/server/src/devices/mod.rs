@@ -462,6 +462,9 @@ pub(crate) struct State {
     pub(crate) stale: bool,
     /// Whether what it is set to changed then too.
     pub(crate) unplanned: bool,
+    /// Whether a sync that would have started by itself waits for the library's first scan
+    /// ([`Core::awaits_first_scan`]).
+    pub(crate) awaits_scan: bool,
     /// Counts what is said of it.
     revision: u64,
     changed: BTreeSet<DeviceChange>,
@@ -1706,6 +1709,140 @@ mod tests {
             })
             .unwrap();
         assert!(consumed);
+    }
+
+    /// What a first scan shows on the way is part of a root, as is what one shows that was
+    /// cancelled: a folder that is synced when the library changes, or that comes meanwhile,
+    /// waits until each root that was begun has been read to its end, also where another was.
+    /// The end is told also where it changed nothing.
+    #[tokio::test]
+    async fn no_sync_starts_by_itself_before_a_first_scan_has_ended() {
+        use ritornel_contract::{CommandId, Frame, JobState, Request, RequestId, SyncRuleId};
+        use serde_json::json;
+
+        let (core, session, scratch, device_id, device) = read_folder_device(None);
+        let dispatch = |command: u8, method: &str, mut params: serde_json::Value| {
+            params["commandId"] = json!(CommandId::from(Id::from_bytes([command; 16])));
+            let request = Frame::Request(Request {
+                id: RequestId::Number(1),
+                method: method.to_owned(),
+                params: Some(params),
+            });
+            let Some(Frame::Response(response)) = core.dispatch(&session, request) else {
+                panic!("request {method} gets a response");
+            };
+            response.outcome.unwrap_or_else(|e| panic!("{method}: {e}"))
+        };
+        let claim = |boot| {
+            let boot = Id::from_bytes([boot; 16]);
+            let claimed = core.with_stores(|stores| stores.server().claim_job(boot).unwrap());
+            claimed.flatten().unwrap()
+        };
+        let threads_end = || {
+            let threads = std::mem::take(&mut *lock(&core.synced().threads));
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        };
+        let music = scratch.path().join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let more = scratch.path().join("more");
+        std::fs::create_dir_all(&more).unwrap();
+        let add = |command, name: &str, path: &Path| {
+            let added = dispatch(
+                command,
+                "sources.add",
+                json!({ "name": name, "path": path }),
+            );
+            added["source"]["sourceId"].clone()
+        };
+        let (source, other) = (add(0x20, "music", &music), add(0x1f, "more", &more));
+        let ask = |command, source: &serde_json::Value| {
+            dispatch(command, "library.scan", json!({ "sourceId": source }));
+        };
+        let put = |file: &str, folder: &Path| {
+            let fixture = Path::new("../../fixtures/audio").join(file);
+            std::fs::copy(fixture, folder.join(file)).unwrap();
+        };
+        // Carries the scan that is next to where its job is to end, and gives back its row.
+        let scan = |boot| {
+            let (job, settings) = (claim(boot), ritornel_engine::ScanSettings::default());
+            let row = job.id;
+            let scanned = core.with_library(|server, library| {
+                ritornel_engine::run_scan(job, server, library, settings).unwrap()
+            });
+            scanned.unwrap();
+            row
+        };
+        let end = |row, state| {
+            let ended = core.with_stores(|stores| stores.server().finish_job(row, state, None));
+            ended.unwrap().unwrap();
+        };
+        // Whether a sync is asked for by now.
+        let starts = || {
+            threads_end();
+            let active = core.with_stores(|stores| stores.server().is_active(JOB).unwrap());
+            active.unwrap()
+        };
+
+        put("a.mp3", &music);
+        ask(0x21, &source);
+        end(scan(0x21), JobState::Canceled);
+        let rules = json!([{
+            "syncRuleId": SyncRuleId::from(Id::from_bytes([0x50; 16])),
+            "role": "in_order", "list": "tracks", "unit": "tracks", "query": {},
+        }]);
+        let settings = json!({ "deviceId": device_id, "rules": rules, "onLibraryChange": "sync" });
+        dispatch(0x22, "devices.set", settings);
+        assert!(device.claim(DeviceActivity::Reading));
+        let planned = read::read_and_plan(&core, &device).expect("a plan");
+        core.device_done(&device, None);
+        let sync = json!({
+            "deviceId": device_id, "planRevision": planned.revision, "beginAgain": true,
+        });
+        dispatch(0x23, "devices.sync", sync);
+        run::start_run(&core, claim(0x24), &Arc::new(AtomicBool::new(false)));
+        assert!(!starts(), "the first sync has ended");
+
+        let scanning = core.enter_scan();
+        put("g1.mp3", &music);
+        ask(0x25, &source);
+        let row = scan(0x25);
+        plan::library_changed(&core);
+        assert!(!starts(), "the library changed");
+        read::start(&core, &device, read::Trigger::Attached);
+        assert!(!starts(), "the folder came");
+        end(row, JobState::Canceled);
+        drop(scanning);
+        plan::library_changed(&core);
+        assert!(!starts(), "the scan was cancelled");
+
+        // Both are asked for before either has come to its end.
+        put("g2.mp3", &more);
+        ask(0x28, &source);
+        ask(0x29, &other);
+        end(scan(0x2a), JobState::Succeeded);
+        end(scan(0x2b), JobState::Canceled);
+        plan::library_changed(&core);
+        assert!(!starts(), "the other root was cancelled");
+        read::start(&core, &device, read::Trigger::Attached);
+        assert!(!starts(), "the folder came again");
+
+        lock(&core.synced().lines.heard).library = None;
+        ask(0x26, &other);
+        let settings = ritornel_engine::ScanSettings::default();
+        let boot = Id::from_bytes([0x27; 16]);
+        let worker = crate::jobs::Worker::start(Arc::clone(&core), boot, settings).unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        let heard = || core.synced().lines.wait(Duration::ZERO, until);
+        while !matches!(heard(), Some((_, true))) {
+            assert!(Instant::now() < until, "nobody was told of the end");
+        }
+        tokio::task::spawn_blocking(move || worker.stop())
+            .await
+            .unwrap();
+        plan::library_changed(&core);
+        assert!(starts(), "the scan has ended");
     }
 
     /// How a run ended whose writes of its end, and of its job's, are each refused once: the

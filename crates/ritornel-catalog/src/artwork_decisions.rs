@@ -101,7 +101,7 @@ enum About {
 }
 
 /// The scheme of the ID that the library itself has for an artist.
-const OURS: &str = "ritornel:artist";
+pub(crate) const OURS: &str = "ritornel:artist";
 
 /// A public ID follows a merge. A MusicBrainz ID applies to every alias.
 fn artist_rows(

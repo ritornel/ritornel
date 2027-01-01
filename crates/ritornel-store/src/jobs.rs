@@ -1065,6 +1065,38 @@ impl ServerStore {
         })
     }
 
+    /// Whether a first scan, as [`Self::is_first_scan_running`] has it, was begun of a root
+    /// that no scan has come to the end of yet, so that a part of the root may be shown.
+    pub fn is_root_read_in_part(&self) -> Result<bool, Error> {
+        self.read(|connection| {
+            Ok(connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM job this
+                   JOIN root ON root.kind = 'library' AND root.name = this.dedupe_key
+                   WHERE this.kind = 'scan' AND this.started_at_ms IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM job done
+                       WHERE done.kind = 'scan' AND done.state = 'succeeded'
+                         AND (done.dedupe_key = this.dedupe_key
+                           OR done.finished_at_ms <= this.created_at_ms)))",
+                [],
+                sql_row::scalar,
+            )?)
+        })
+    }
+
+    /// Whether the last scan that ended, if any, did not succeed. What it read may be shown
+    /// by now, and the imported plays not matched to it.
+    pub fn was_last_scan_cut_off(&self) -> Result<bool, Error> {
+        self.read(|connection| {
+            Ok(connection.query_row(
+                "SELECT coalesce((SELECT state <> 'succeeded' FROM job
+                   WHERE kind = 'scan' AND finished_at_ms IS NOT NULL
+                   ORDER BY id DESC LIMIT 1), FALSE)",
+                [],
+                sql_row::scalar,
+            )?)
+        })
+    }
+
     /// The newest finished job of this kind and key. Jobs with the same key run
     /// one at a time, so their row order survives a wall-clock correction.
     pub fn last_ended_job(&self, kind: &str, dedupe_key: &str) -> Result<Option<Job>, Error> {
@@ -1312,6 +1344,56 @@ mod tests {
         // One among the newest is listed once.
         assert_eq!(listed(11).len(), 11);
         assert_eq!(listed(20).len(), 12);
+    }
+
+    /// Whether another root was read whole does not matter, nor does a scan that was never
+    /// begun, nor one that was asked for once any had succeeded.
+    #[test]
+    fn root_that_a_first_scan_began_is_read_in_part_until_one_succeeds() {
+        use crate::Clock;
+
+        let clock = Arc::new(FixedClock::at(T0));
+        let store = store(&clock);
+        let (mut key, mut boot) = (0, 0x80);
+        let mut ask = |root: &str| {
+            store.add_root(root, &format!("/srv/{root}")).unwrap();
+            key += 1;
+            clock.set(clock.now_ms() + 1);
+            let started = store.start_job(command(key, root), "test", scan(root));
+            started.unwrap().0.id
+        };
+        let mut begin = || {
+            boot += 1;
+            store.claim_job(id(boot)).unwrap().unwrap().id
+        };
+        let end = |job, state| {
+            clock.set(clock.now_ms() + 1);
+            store.finish_job(job, state, None).unwrap();
+        };
+        let in_part = || store.is_root_read_in_part().unwrap();
+
+        let (small, large) = (ask("small"), ask("large"));
+        assert!(!in_part(), "nothing is begun");
+        assert_eq!(begin(), small);
+        assert!(in_part());
+        end(small, JobState::Succeeded);
+        assert!(!in_part(), "the other is not begun");
+        assert_eq!(begin(), large);
+        end(large, JobState::Canceled);
+        assert!(in_part());
+        let later = ask("later");
+        assert_eq!(begin(), later);
+        end(later, JobState::Succeeded);
+        assert!(in_part(), "a scan of another root");
+        let again = ask("large");
+        assert_eq!(begin(), again);
+        end(again, JobState::Succeeded);
+        assert!(!in_part());
+        let added = ask("added");
+        assert_eq!(begin(), added);
+        assert!(!in_part(), "its albums are not shown early");
+        end(added, JobState::Canceled);
+        assert!(!in_part());
     }
 
     #[test]

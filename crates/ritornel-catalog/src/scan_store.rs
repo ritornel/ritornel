@@ -491,30 +491,23 @@ impl Catalog {
         })
     }
 
-    /// The files with audio that have a recording, and those that wait for one:
-    /// what a first scan shows albums by. `None` once the library holds a track that
-    /// another service named, which the end of a scan matches, or anything that a
-    /// person chose. A play heard here or on a player names its file, and is neither.
-    pub(crate) fn first_files(&self) -> Result<Option<(usize, usize)>, Error> {
-        let count = |files: i64| usize::try_from(files).unwrap_or(usize::MAX);
+    /// Whether a person has chosen anything that is kept by the ID of an album or an
+    /// artist, which an early showing of a first scan can still give to another: all but
+    /// what goes by files (a cover, a match) or by an artist's MusicBrainz ID (most of
+    /// their pictures), and a rating, which goes by a song's.
+    pub(crate) fn is_chosen_by_id(&self) -> Result<bool, Error> {
+        let digits = "[0-9a-f]".repeat(32);
         self.read(|connection| {
             Ok(connection.query_row(
-                "SELECT count(si.current_recording_id) AS shown,
-                        count(*) - count(si.current_recording_id) AS waiting,
-                        EXISTS (SELECT 1 FROM curation_decision WHERE decision_origin = 'actor')
-                        OR EXISTS (SELECT 1 FROM source_item WHERE item_kind <> 'file')
-                        OR EXISTS (SELECT 1 FROM listener_rating)
-                        OR EXISTS (SELECT 1 FROM sync_rule) AS is_used
-                 FROM source_item si
-                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
-                 WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL
-                   AND sr.audio_asset_id IS NOT NULL",
-                [],
-                |row| {
-                    let (shown, waiting) = (count(row.get("shown")?), count(row.get("waiting")?));
-                    let is_used: bool = row.get("is_used")?;
-                    Ok((!is_used).then_some((shown, waiting)))
-                },
+                "SELECT EXISTS (SELECT 1 FROM curation_decision WHERE decision_origin = 'actor'
+                   AND kind NOT IN ('cover_choice', 'match_choice', 'match_refusal', 'withdraw')
+                   AND (kind <> 'picture_choice' OR record GLOB ?2))
+                 OR EXISTS (SELECT 1 FROM sync_rule WHERE query_json GLOB ?1)",
+                [
+                    format!("*_{digits}*"),
+                    format!("*\"{}\"*", crate::artwork_decisions::OURS),
+                ],
+                |row| row.get(0),
             )?)
         })
     }

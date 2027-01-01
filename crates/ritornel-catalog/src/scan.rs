@@ -22,11 +22,11 @@
 //!
 //! The resolver runs at the end, over the whole library, and only if
 //! the scan changed something. So a rescan that finds nothing changed
-//! writes nothing at all, and takes no library revision. A library's first
-//! scan also runs it on the way, each time it has read as many files as the
-//! catalog shows ([`FirstScan`]), so that the library fills from the start.
-//! That is no step: it takes no command ID, and a scan taken up again does not
-//! look for it.
+//! writes nothing at all, and takes no library revision. One after a scan
+//! that did not succeed runs it all the same, as imported plays may still be
+//! to be matched. A library's first scan also runs it on the way, again and
+//! again ([`FirstScan`]), so that the library fills from the start. That is no
+//! step: it takes no command ID, and a scan taken up again does not look for it.
 //!
 //! The sidecars found with the audio, such as rip logs and CUE sheets, are
 //! read after the audio and before the resolver, and recorded in steps of
@@ -57,6 +57,9 @@ use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarO
 use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
 use crate::{Catalog, Command, Error, Fingerprint, Resolved, ServerStore, WriteRequest};
 
+/// How many milliseconds showing albums is taken to last at least, for the rest after it.
+const LEAST_SHOWING_MS: i64 = 33;
+
 /// The most sidecar bytes one step reads and records.
 const SIDECAR_BATCH_BYTES: usize = 8 << 20;
 
@@ -67,9 +70,11 @@ pub struct ScanSettings {
     pub batch_files: usize,
     /// Threads that read and hash files.
     pub threads: usize,
-    /// The fewest files that a library's first scan reads before it shows
-    /// their albums ([`FirstScan`]).
+    /// The files that a library's first scan reads before it shows albums
+    /// ([`FirstScan`]).
     pub show_files: usize,
+    /// How many times as long as that took it then rests before it does again.
+    pub show_rest: u32,
     /// The most that is held of what was read of files that may have moved,
     /// in bytes, about. One read past it is held by its path and audio hash
     /// alone, and read again when its step is recorded.
@@ -86,6 +91,7 @@ impl Default for ScanSettings {
             batch_files: 500,
             threads: std::thread::available_parallelism().map_or(4, usize::from),
             show_files: 50,
+            show_rest: 30,
             staged_bytes: 64 << 20,
             fail_after_step: None,
         }
@@ -291,17 +297,17 @@ impl Linked {
     }
 }
 
-/// How much a library's first scan shows on the way. An early resolve sees part
-/// of what is added, and can give one album the ID of another. So nothing is
-/// shown early once a person has chosen anything, as they do by an ID, or once
-/// plays were imported, which only the end of a scan matches.
+/// How a library's first scan shows its albums on the way: again and again, each time
+/// after a rest that goes by how long the last one took. An early resolve sees part of
+/// what is added, and can give one album the ID of another. So nothing is shown early
+/// once a person has chosen anything that is kept by such an ID.
 #[derive(Debug, Default)]
 struct FirstScan {
-    /// The files that the catalog showed when it was last looked at, or
-    /// `usize::MAX` once nothing more is to be shown before the end.
-    shown: usize,
-    /// How far the queue had been read then.
-    read: usize,
+    /// When it began to read, in Unix milliseconds.
+    began_ms: Option<i64>,
+    /// When albums were shown last, and how many milliseconds it rests after that: without
+    /// end once nothing more is to be shown before the scan's end.
+    shown: Option<(i64, i64)>,
 }
 
 /// About how much memory a payload holds.
@@ -327,6 +333,8 @@ fn audio_of(payload: &Payload) -> Option<&str> {
 #[derive(Debug)]
 pub struct ScanRun {
     job: Job,
+    /// What a first scan's rests go by.
+    clock: Arc<dyn ritornel_store::Clock>,
     source: Source,
     root: PathBuf,
     settings: ScanSettings,
@@ -671,7 +679,7 @@ impl ScanRun {
         let (mut step, mut summary, mut dirty, mut matching) = (
             job.step,
             checkpoint.summary,
-            checkpoint.dirty,
+            checkpoint.dirty || server.was_last_scan_cut_off()?,
             checkpoint.matching,
         );
         while let Some(result) = library.command_result(step_command(job.public_id, step + 1))? {
@@ -725,6 +733,7 @@ impl ScanRun {
             queue: Vec::new(),
             cursor: 0,
             batch: Vec::new(),
+            clock: Arc::clone(library.clock()),
             first,
             cover_queue: Vec::new(),
             cover_cursor: 0,
@@ -784,6 +793,9 @@ impl ScanRun {
                 self.walked = Some(walk(&self.root, stop)?);
             }
             Phase::Read => {
+                if let Some(first) = &mut self.first {
+                    first.began_ms.get_or_insert(self.clock.now_ms());
+                }
                 let end = self.batch_end();
                 let folders = unseen_folders(
                     self.queue.get(self.cursor..end).unwrap_or(&[]),
@@ -1009,12 +1021,23 @@ impl ScanRun {
         Ok(())
     }
 
-    /// How many more files a first scan is to read before it may show them. No
-    /// other scan ever does.
+    /// How many more files a first scan is to read before it shows them, about.
+    /// No other scan ever does.
     fn due(&self) -> Option<usize> {
         let first = self.first.as_ref()?;
-        let enough = first.shown.max(self.settings.show_files).max(1);
-        Some(enough.saturating_sub(self.cursor - first.read))
+        let Some((at, rest)) = first.shown else {
+            return Some(self.settings.show_files.saturating_sub(self.cursor));
+        };
+        let now = self.clock.now_ms();
+        // A clock that was set back ends the rest.
+        let left = if now < at {
+            0
+        } else {
+            rest.saturating_sub(now - at).max(0)
+        };
+        let read = now.saturating_sub(first.began_ms.unwrap_or(at)).max(1);
+        let files = left as f64 * self.cursor as f64 / read as f64;
+        Some(files.ceil() as usize)
     }
 
     /// Where the batch to read now ends in the queue. In a first scan that is
@@ -1035,35 +1058,44 @@ impl ScanRun {
         at.checked_sub(1).and_then(album) != album(at)
     }
 
-    /// Shows the albums that a first scan has recorded, once it has read as many
-    /// files as are shown. The end shows it all again, so nothing more is
-    /// shown early when less than that is still to be read, or if it fails.
+    /// Shows the albums that a first scan has recorded. The end shows it all again.
     fn show(&mut self, library: &Catalog) -> Result<(), Error> {
-        if self.due() != Some(0) || !self.is_between_albums(self.cursor) {
+        let is_due = self.due() == Some(0) && self.cursor < self.queue.len();
+        if !is_due || !self.is_between_albums(self.cursor) {
             return Ok(());
         }
-        let left = self.queue.len() - self.cursor;
-        let read = self.cursor;
-        let first = |shown| Some(FirstScan { shown, read });
-        self.first = first(usize::MAX);
-        let files = library.first_files()?;
-        let Some((mut shown, waiting)) = files.filter(|(shown, waiting)| left >= shown + waiting)
-        else {
+        let began = self.clock.now_ms();
+        if library.is_chosen_by_id()? {
+            self.rest(i64::MAX);
             return Ok(());
-        };
-        // A few files without audio among them are no reason to wait.
-        if 2 * waiting >= shown.max(1) {
-            match library.resolve_with(PROJECT_REQUEST, self.cancel.clone()) {
-                Ok(done) => self.count(done.map(|(_, done)| done).unwrap_or_default()),
-                Err(error) => {
-                    tracing::warn!(%error, "the albums read so far are not shown yet");
-                    return Ok(());
-                }
+        }
+        let shown = library.resolve_with(PROJECT_REQUEST, self.cancel.clone());
+        // What is shown has the plays that were imported of it.
+        let matched = shown.and_then(|shown| {
+            (library.match_imports)(library, self.cancel.clone())?;
+            Ok(shown)
+        });
+        match matched {
+            Ok(done) => self.count(done.map(|(_, done)| done).unwrap_or_default()),
+            Err(error) => {
+                tracing::warn!(%error, "the albums read so far are not shown yet");
             }
-            shown += waiting;
         }
-        self.first = first(shown);
+        // One that fails at once rests as well.
+        let took = self
+            .clock
+            .now_ms()
+            .saturating_sub(began)
+            .max(LEAST_SHOWING_MS);
+        self.rest(took.saturating_mul(self.settings.show_rest.into()));
         Ok(())
+    }
+
+    /// Notes that albums were shown now, and for how many milliseconds to rest.
+    fn rest(&mut self, rest: i64) {
+        if let Some(first) = &mut self.first {
+            first.shown = Some((self.clock.now_ms(), rest));
+        }
     }
 
     /// Adds what a resolve wrote to the summary.
@@ -1333,7 +1365,8 @@ impl ScanRun {
 
     /// Records the batch that was read, in one library transaction.
     fn record(&mut self, library: &Catalog) -> Result<(), Error> {
-        let end = self.batch_end();
+        // What was read. Where a batch is to end goes by the time, and may be elsewhere now.
+        let end = self.cursor + self.batch.len();
         let batch = std::mem::take(&mut self.batch);
         let mut ops = Vec::with_capacity(batch.len());
         let mut counted = self.summary;

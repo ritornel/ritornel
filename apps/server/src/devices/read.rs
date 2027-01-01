@@ -135,7 +135,13 @@ pub(crate) fn start(core: &Arc<Core>, device: &Arc<Device>, trigger: Trigger) {
             if let Some(planned) = planned
                 && starts_itself(&planned, trigger)
             {
-                run::start_unattended(&core, &device, &planned);
+                // What it shows so far is part of the library. Albums would be taken off
+                // the device again, and others copied.
+                if core.awaits_first_scan() {
+                    device.state().awaits_scan = true;
+                } else {
+                    run::start_unattended(&core, &device, &planned);
+                }
             }
         })
     };

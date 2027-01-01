@@ -879,6 +879,14 @@ impl Core {
         self.active_scans.load(std::sync::atomic::Ordering::Acquire) > 0
     }
 
+    /// Whether a library's first scan is still to come to the end of a root, so that what is
+    /// shown may be a part of it.
+    #[cfg(feature = "portable-sync")]
+    pub(crate) fn awaits_first_scan(&self) -> bool {
+        let in_part = self.with_stores(|stores| stores.server().is_root_read_in_part());
+        !matches!(in_part, Some(Ok(false)))
+    }
+
     /// Marks a scan in progress until the returned guard drops, which wakes
     /// the background colour-fill pass once no scan remains active.
     pub(crate) fn enter_scan(&self) -> ScanGuard<'_> {

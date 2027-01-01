@@ -212,6 +212,15 @@ impl Rig {
         crate::ScanRun::open(job, &self.server, &self.library, settings).unwrap()
     }
 
+    /// Takes up the scan that a run of the server left.
+    pub(crate) fn take_up(&mut self, settings: ScanSettings) -> crate::ScanRun {
+        self.boot += 1;
+        let requeued = self.server.requeue_jobs_of_other_runs(id(self.boot));
+        requeued.unwrap();
+        let job = self.server.claim_job(id(self.boot)).unwrap().unwrap();
+        crate::ScanRun::open(job, &self.server, &self.library, settings).unwrap()
+    }
+
     /// Claims the queued job under a new run of the server and carries it
     /// on to its end.
     pub(crate) fn resume(&mut self, settings: ScanSettings) -> Result<ScanSummary, Error> {

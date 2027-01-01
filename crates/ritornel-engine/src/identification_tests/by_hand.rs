@@ -40,7 +40,7 @@ fn undone(_: i64, undo: Undone) -> String {
     undo.undoes.to_string()
 }
 
-pub(super) type Done = Result<Id, StoreError>;
+pub(crate) type Done = Result<Id, StoreError>;
 
 fn id_in(done: Result<Written, StoreError>) -> Done {
     Ok(done?.result_json.parse().unwrap())
@@ -83,7 +83,7 @@ pub(super) fn undo(library: &LibraryStore, number: u8, decision: Id) -> Done {
 }
 
 /// Chooses a release of this ID, as if it had been looked up.
-pub(super) fn choose(library: &LibraryStore, number: u8, of: Id, value: &str) -> Done {
+pub(crate) fn choose(library: &LibraryStore, number: u8, of: Id, value: &str) -> Done {
     choose_as(library, number, (of, seen(library, of)), value)
 }
 

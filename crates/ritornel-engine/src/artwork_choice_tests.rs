@@ -68,6 +68,36 @@ fn choose(rig: &Rig, release: Id, choice: NewChoice) -> Result<(), Error> {
     chosen.map(drop)
 }
 
+/// Has the album show no cover. Says whether it does now.
+pub(crate) fn hide_cover(rig: &Rig, release: Id) -> bool {
+    match choose(rig, release, NewChoice::Nothing) {
+        Ok(()) | Err(Error::AlreadyChosen) => true,
+        // Its files are others than were shown.
+        Err(Error::PlanStale) => false,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// Has the only artist show no portrait.
+pub(crate) fn hide_portrait(rig: &Rig) {
+    let artists = rig.library.list_artists(&Default::default()).unwrap().items;
+    let artist_id = artists[0].artist_id;
+    let of = ArtworkSubject::ArtistPortrait { artist_id };
+    let seen = rig.library.artwork_choices(of).unwrap().unwrap().seen;
+    let request = WriteRequest {
+        method: "test.choose",
+        command: None,
+        client: None,
+    };
+    let shown = (ArtworkOf::Portrait(artist_id.into()), seen);
+    let chosen = rig
+        .library
+        .choose_artwork(request, shown, NewChoice::Nothing, None, |_, _| {
+            String::new()
+        });
+    chosen.unwrap();
+}
+
 /// Has the album show the cover of its files.
 pub(crate) fn choose_own(rig: &Rig, release: Id) {
     choose(rig, release, NewChoice::Own).unwrap();

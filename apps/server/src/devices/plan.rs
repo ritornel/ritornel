@@ -661,8 +661,10 @@ pub(crate) fn replan(
 
 /// The library changed: what a sync of each device would do is worked out
 /// again, and a folder that is synced when it does is read first, so that
-/// the plan is of what is there now.
+/// the plan is of what is there now. While a library's first scan is to come to the end of a
+/// root, it waits.
 pub(super) fn library_changed(core: &Arc<Core>) {
+    let awaits_first_scan = core.awaits_first_scan();
     for device in core.synced().all() {
         if core.synced().stopping() {
             return;
@@ -683,12 +685,23 @@ pub(super) fn library_changed(core: &Arc<Core>) {
         if target.setup == DeviceSetup::Ignored {
             continue;
         }
-        let here = device.state().here.is_some();
-        if here
-            && target.settings.on_library_change == Some(DeviceOnLibraryChange::Sync)
+        let (here, awaits_scan) = {
+            let mut state = device.state();
+            let awaits_scan = !awaits_first_scan && std::mem::take(&mut state.awaits_scan);
+            (state.here.is_some(), awaits_scan)
+        };
+        let trigger = if awaits_scan {
+            Some(read::Trigger::Attached)
+        } else {
+            (target.settings.on_library_change == Some(DeviceOnLibraryChange::Sync))
+                .then_some(read::Trigger::Library)
+        };
+        if let Some(trigger) = trigger
+            && here
+            && !awaits_first_scan
             && target.setup == DeviceSetup::Ready
         {
-            read::start(core, &device, read::Trigger::Library);
+            read::start(core, &device, trigger);
             continue;
         }
         let _ = core.with_library(|server, library| {

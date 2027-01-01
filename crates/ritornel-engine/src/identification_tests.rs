@@ -24,7 +24,7 @@ use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
 
 mod artist_pictures;
-mod by_hand;
+pub(crate) mod by_hand;
 mod candidates;
 mod copies;
 mod credits;

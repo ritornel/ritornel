@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ritornel_domain::library::Kind;
 
+use crate::artwork_choice_tests::{hide_cover, hide_portrait};
 use crate::history_tests::search_invalidation_tests::listen_record;
 use crate::proposal_tests::id3;
 use crate::scan_tests::{Rig, scrobble};
@@ -18,24 +19,29 @@ use crate::{
 };
 
 /// Shown once, at the end.
-const AT_ONCE: ScanSettings = ScanSettings {
+pub(crate) const AT_ONCE: ScanSettings = ScanSettings {
     show_files: usize::MAX,
     ..settings(10_000)
 };
 
-const fn settings(batch_files: usize) -> ScanSettings {
+pub(crate) const fn settings(batch_files: usize) -> ScanSettings {
     ScanSettings {
         batch_files,
         threads: 2,
         show_files: 1,
+        show_rest: 0,
         staged_bytes: 64 << 20,
         fail_after_step: None,
     }
 }
 
 /// A short WAV of the audio `seed` makes, tagged after it.
-fn wav(seed: u16, tags: &[(&str, &str)]) -> Vec<u8> {
-    let samples: Vec<u8> = (0..400_u16)
+pub(crate) fn wav(seed: u16, tags: &[(&str, &str)]) -> Vec<u8> {
+    wav_of(400, seed, tags)
+}
+
+fn wav_of(samples: u16, seed: u16, tags: &[(&str, &str)]) -> Vec<u8> {
+    let samples: Vec<u8> = (0..samples)
         .flat_map(|at| (at.wrapping_mul(7) ^ seed).to_le_bytes())
         .collect();
     let size = |len: usize| u32::try_from(len).unwrap().to_le_bytes();
@@ -53,10 +59,10 @@ fn wav(seed: u16, tags: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// Invented numbers, the same for the same seed.
-struct Dice(u64);
+pub(crate) struct Dice(pub(crate) u64);
 
 impl Dice {
-    fn below(&mut self, sides: u64) -> u64 {
+    pub(crate) fn below(&mut self, sides: u64) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -64,13 +70,13 @@ impl Dice {
     }
 }
 
-type Tree = BTreeMap<String, Vec<u8>>;
+pub(crate) type Tree = BTreeMap<String, Vec<u8>>;
 
 /// Albums of every layout, in a tree the dice choose: by artists whose ID only
 /// some files give, in one folder, on discs in folders of their own, of various
 /// artists, as a second edition or a copy elsewhere, with a file that is not
 /// audio or another album in a folder inside, and files on none.
-fn tree(dice: &mut Dice) -> Tree {
+pub(crate) fn tree(dice: &mut Dice) -> Tree {
     let mut tree = Tree::new();
     let mut audio = 0_u16;
     let mut songs: Vec<(String, String, u16)> = Vec::new();
@@ -165,7 +171,7 @@ fn tree(dice: &mut Dice) -> Tree {
     tree
 }
 
-fn rig_of(tree: &Tree) -> Rig {
+pub(crate) fn rig_of(tree: &Tree) -> Rig {
     let mut rig = Rig::with_entropy(Arc::new(OsEntropy));
     write(&mut rig, tree);
     rig
@@ -184,7 +190,7 @@ fn write_in(root: &Path, tree: &Tree) {
 }
 
 /// Scans the main root, each step a second after the one before.
-fn scan(rig: &mut Rig, settings: ScanSettings) {
+pub(crate) fn scan(rig: &mut Rig, settings: ScanSettings) {
     let (run, row) = rig.start(settings);
     carry_on(rig, run, row, |_| {});
 }
@@ -216,7 +222,7 @@ fn shown_early(rig: &Rig) -> usize {
 /// The catalog without its own IDs and times: every column of every row, by the
 /// first of the files that are on it. An ID of another row is what that row is:
 /// the first file on it, who a credit names, or what a picture holds.
-fn catalog(rig: &Rig) -> Vec<String> {
+pub(crate) fn catalog(rig: &Rig) -> Vec<String> {
     let first_file = |of: &str, id: &str| {
         format!(
             "(SELECT min(o.provider_key) FROM placement s
@@ -344,7 +350,7 @@ fn library_ends_as_if_shown_once() {
 }
 
 /// An album of these songs, each with its number, sound and title.
-fn album(tree: &mut Tree, folder: &str, title: &str, id: &str, songs: &[u16]) {
+pub(crate) fn album(tree: &mut Tree, folder: &str, title: &str, id: &str, songs: &[u16]) {
     let id = format!("MusicBrainz Album Id\0{id}");
     for (at, &sound) in songs.iter().enumerate() {
         let (song, number) = (format!("Song {sound}"), (at + 1).to_string());
@@ -361,7 +367,7 @@ fn album(tree: &mut Tree, folder: &str, title: &str, id: &str, songs: &[u16]) {
 }
 
 /// Gives the album that this file is on another original date.
-fn correct(rig: &Rig, file: &str) {
+pub(crate) fn correct(rig: &Rig, file: &str) {
     let id = rig.library.read(|connection| {
         let sql = "SELECT e.public_uuid FROM placement p JOIN entity e ON e.id = p.release_group_id
                    JOIN source_item si ON si.id = p.source_item_id WHERE si.provider_key = ?1";
@@ -379,8 +385,9 @@ fn correct(rig: &Rig, file: &str) {
     assert!(edit.unwrap().projected);
 }
 
+/// A correction is kept by the ID of an album.
 #[test]
-fn choice_ends_showing_early() {
+fn choice_by_id_ends_showing_early() {
     let mut rig = rig_of(&five_albums());
     let (run, row) = rig.start(settings(4));
     let mut is_corrected = false;
@@ -392,6 +399,60 @@ fn choice_ends_showing_early() {
     });
     assert_eq!(shown_early(&rig), 2, "the first album and its correction");
     assert_eq!(albums(&rig).len(), 5);
+}
+
+/// A picture is kept by an artist's MusicBrainz ID, or else by the library's own.
+#[test]
+fn picture_of_an_artist_without_an_id_alone_ends_showing_early() {
+    let id = "9f1c2d4e-5a6b-4c7d-8e9f-000000000005";
+    for (artist, shown) in [(None, 1), (Some(id), 4)] {
+        let mut rig = rig_of(&five_albums_by(artist));
+        let (run, row) = rig.start(settings(4));
+        let mut is_chosen = false;
+        carry_on(&mut rig, run, row, |rig| {
+            if !is_chosen && shown_early(rig) == 1 {
+                hide_portrait(rig);
+                is_chosen = true;
+            }
+        });
+        assert!(is_chosen);
+        assert_eq!(shown_early(&rig), shown, "{artist:?}");
+    }
+}
+
+/// A star is kept by the ID of a song, and a cover by its files.
+#[test]
+fn star_and_chosen_cover_end_nothing() {
+    let mut rig = rig_of(&five_albums());
+    let (run, row) = rig.start(settings(4));
+    let mut is_done = false;
+    carry_on(&mut rig, run, row, |rig| {
+        if !is_done && shown_early(rig) == 1 {
+            let of = |column: &str| {
+                let sql = format!(
+                    "SELECT e.public_uuid FROM placement p
+                     JOIN entity e ON e.id = p.{column} LIMIT 1"
+                );
+                let id = rig.library.read(|connection| {
+                    Ok(connection.query_row(&sql, [], |row| row.get::<_, [u8; 16]>(0))?)
+                });
+                Id::from_bytes(id.unwrap())
+            };
+            let rate = WriteRequest {
+                method: "library.rate",
+                command: None,
+                client: None,
+            };
+            let history = rig.library.history();
+            let rated =
+                history.set_rating(rate, of("recording_id"), Some(80), |_, _| String::new());
+            rated.unwrap();
+            assert!(hide_cover(rig, of("release_id")));
+            is_done = true;
+        }
+    });
+    assert!(is_done);
+    assert_eq!(shown_early(&rig), 4, "every album but the last");
 }
 
 /// The album that a file is on, and that of the one play there is.
@@ -486,31 +547,84 @@ fn stop_after_a_batch_shows_nothing() {
 }
 
 #[test]
-fn failed_resolve_leaves_the_rest_to_the_end() {
+fn showing_that_failed_is_tried_again() {
     let mut rig = rig_of(&five_albums());
     rig.library.fail_next_catalog_projections(1);
     scan(&mut rig, settings(4));
-    assert_eq!(shown_early(&rig), 0);
+    assert_eq!(shown_early(&rig), 3, "the second album to the fourth");
     assert_eq!(albums(&rig).len(), 5);
 }
 
-/// After four files, eight and sixteen: what has no audio never adds to them.
-#[test]
-fn files_without_audio_show_nothing_again() {
-    let mut rig = rig_of(&five_albums());
-    for n in 0..200 {
-        let folder = rig.root().join(format!("Nothing/{n}"));
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("1.flac"), b"not audio").unwrap();
+/// Carries a scan on. Each batch is so many milliseconds in the reading, and as long again
+/// passes before the next.
+fn scan_taking(rig: &mut Rig, settings: ScanSettings, mut ms: impl FnMut() -> i64) {
+    let (mut run, row) = rig.start(settings);
+    let stop = AtomicBool::new(false);
+    let mut is_done = false;
+    while !is_done {
+        run.prepare(&stop, &mut |_| {}).unwrap();
+        rig.clock.set(rig.clock.now_ms() + ms());
+        is_done = run.commit(&rig.library).unwrap().is_some();
+        rig.clock.set(rig.clock.now_ms() + ms());
+        run.save_progress(&rig.server).unwrap();
     }
-    scan(&mut rig, settings(6));
-    assert_eq!(shown_early(&rig), 3);
+    let ended = rig.server.finish_job(row, JobState::Succeeded, None);
+    ended.unwrap();
 }
+
+/// A batch is made to end where the rest is to be over. Reading it takes longer than was
+/// foreseen, or less, and what is recorded is what was read.
+#[test]
+fn batch_that_took_another_time_than_foreseen_is_recorded_whole() {
+    let mut tree = Tree::new();
+    for at in 1..=12_u16 {
+        let songs: Vec<u16> = (1..=10).map(|song| at * 20 + song).collect();
+        let id = format!("9f1c2d4e-5a6b-4c7d-8e9f-0000000000{at:02}");
+        album(
+            &mut tree,
+            &format!("{at:02}"),
+            &format!("Album {at}"),
+            &id,
+            &songs,
+        );
+    }
+    let settings = ScanSettings {
+        show_files: 50,
+        show_rest: 30,
+        ..settings(500)
+    };
+    for seed in 1..=20 {
+        let mut rig = rig_of(&tree);
+        let mut dice = Dice(seed);
+        scan_taking(&mut rig, settings, || dice.below(2500) as i64);
+        assert_eq!((albums(&rig).len(), tracks(&rig).len()), (12, 120));
+        assert!(shown_early(&rig) > 0);
+    }
+}
+
+/// A showing takes no time here, and counts as 33 ms: thirty times that is 990.
+#[test]
+fn showings_are_about_a_second_apart() {
+    for (half_step, shown, fails) in [(500, 4, 0), (100, 1, 0), (500, 3, 1), (100, 0, 1)] {
+        let mut rig = rig_of(&five_albums());
+        rig.library.fail_next_catalog_projections(fails);
+        let settings = ScanSettings {
+            show_rest: 30,
+            ..settings(4)
+        };
+        scan_taking(&mut rig, settings, || half_step);
+        assert_eq!(shown_early(&rig), shown, "{half_step}, {fails} failed");
+    }
+}
+
+/// How many of the imported plays are matched.
+const BOUND: &str = "SELECT count(current_recording_id) FROM source_item
+                     WHERE item_kind = 'scrobble_subject'";
 
 /// A small folder and a large one are added after plays were imported. The scan
 /// of the large one is cancelled, and what it had not read goes.
 #[test]
-fn library_with_imported_plays_shows_nothing_early_and_matches_them() {
+fn library_with_imported_plays_matches_them_as_it_shows_albums() {
     let mut small = Tree::new();
     let id = "9f1c2d4e-5a6b-4c7d-8e9f-000000000001";
     album(&mut small, "A", "Single", id, &[71]);
@@ -534,10 +648,65 @@ fn library_with_imported_plays_shows_nothing_early_and_matches_them() {
         std::fs::remove_dir_all(root.join(format!("Moss Arcade/Album {album}"))).unwrap();
     }
     rig.try_scan(&large, settings(4)).unwrap();
-    assert_eq!(shown_early(&rig), 0);
-    let bound = "SELECT count(current_recording_id) FROM source_item
-                 WHERE item_kind = 'scrobble_subject'";
-    assert_eq!(rig.one(bound), "1");
+    assert!(shown_early(&rig) > 0);
+    assert_eq!(rig.one(BOUND), "1");
+}
+
+/// A first scan binds a play to the one song of its name that it has read. Then it reads
+/// another of that name and another length, and is cancelled before it takes that back.
+/// The next scan is not the first, and finds nothing.
+#[test]
+fn scan_after_a_cancelled_one_takes_back_what_it_matched_too_early() {
+    let mut small = Tree::new();
+    let id = "9f1c2d4e-5a6b-4c7d-8e9f-000000000001";
+    album(&mut small, "A", "Single", id, &[71]);
+    let mut rig = rig_of(&small);
+    scrobble(&rig, "Moss Arcade", "Song 1 1");
+    let large = rig.add_root("large");
+    let mut tree = five_albums();
+    let tags = [
+        ("TIT2", "Song 1 1"),
+        ("TPE1", "Moss Arcade"),
+        ("TALB", "Album 6"),
+        ("TRCK", "1"),
+    ];
+    tree.insert(
+        "Moss Arcade/Album 6/1.wav".to_owned(),
+        wav_of(20_000, 99, &tags),
+    );
+    write_in(&rig.scratch.path().join("large"), &tree);
+    let (run, row) = rig.start(settings(4));
+    let queued = rig.queue(&large);
+    carry_on(&mut rig, run, row, |_| {});
+    let mut run = rig.claim(settings(4));
+    while !run.in_match_phase() {
+        run.prepare(&AtomicBool::new(false), &mut |_| {}).unwrap();
+        run.commit(&rig.library).unwrap();
+        run.save_progress(&rig.server).unwrap();
+    }
+    assert_eq!(rig.one(BOUND), "1");
+    let ended = rig.server.finish_job(queued, JobState::Canceled, None);
+    ended.unwrap();
+    rig.try_scan(&large, settings(4)).unwrap();
+    assert_eq!(rig.one(BOUND), "0", "either song could be meant");
+}
+
+/// All is read and shown, and only the plays are still to be matched.
+#[test]
+fn scan_after_a_cancelled_one_matches_the_plays_it_left() {
+    let mut rig = rig_of(&five_albums());
+    scrobble(&rig, "Moss Arcade", "Song 1 1");
+    let (mut run, row) = rig.start(AT_ONCE);
+    while !run.in_match_phase() {
+        run.prepare(&AtomicBool::new(false), &mut |_| {}).unwrap();
+        run.commit(&rig.library).unwrap();
+        run.save_progress(&rig.server).unwrap();
+    }
+    let ended = rig.server.finish_job(row, JobState::Canceled, None);
+    ended.unwrap();
+    assert_eq!(rig.one(BOUND), "0");
+    scan(&mut rig, AT_ONCE);
+    assert_eq!(rig.one(BOUND), "1");
 }
 
 /// Every album shown, by its folder and the files it is shown with.
@@ -569,6 +738,12 @@ fn tracks(rig: &Rig) -> BTreeSet<String> {
 /// Five albums of four files, the first and every other on two discs in
 /// folders of their own.
 fn five_albums() -> Tree {
+    five_albums_by(None)
+}
+
+/// The same, whose files say that this is their artist's MusicBrainz ID.
+fn five_albums_by(artist: Option<&str>) -> Tree {
+    let artist = artist.map(|id| format!("MusicBrainz Artist Id\0{id}"));
     let mut tree = Tree::new();
     for album in 1..=5_u16 {
         for track in 1..=4_u16 {
@@ -579,12 +754,13 @@ fn five_albums() -> Tree {
             };
             let (title, song) = (format!("Album {album}"), format!("Song {album} {track}"));
             let number = track.to_string();
-            let tags = [
+            let mut tags = vec![
                 ("TIT2", song.as_str()),
                 ("TPE1", "Moss Arcade"),
                 ("TALB", title.as_str()),
                 ("TRCK", number.as_str()),
             ];
+            tags.extend(artist.as_ref().map(|id| ("TXXX", id.as_str())));
             let path = format!("Moss Arcade/{title}/{disc}{track}.wav");
             tree.insert(path, wav(album * 10 + track, &tags));
         }
@@ -610,8 +786,7 @@ fn only_whole_albums_are_shown_and_keep_their_ids() {
         }
     }
     let counts: Vec<usize> = seen.iter().map(|(count, _)| *count).collect();
-    // Not after four, as only one is still to come.
-    assert_eq!(counts, [0, 1, 2, 5]);
+    assert_eq!(counts, [0, 1, 2, 3, 4, 5]);
     let last = tracks(&rig);
     for (count, tracks) in seen {
         assert!(tracks.is_subset(&last), "{count} albums");
