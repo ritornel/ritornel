@@ -7,8 +7,10 @@
 //! docs/internals/identity.md.
 
 use std::io::{ErrorKind, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use ritornel_domain::layout;
 
@@ -229,13 +231,13 @@ fn list(
 /// What the walk asks of the system, which a test may answer instead.
 struct Seams<'a> {
     /// Which folder is at the root's path once the walk is done.
-    root_id: &'a dyn Fn(&Path) -> Option<FolderId>,
+    root_id: &'a (dyn Fn(&Path) -> Option<FolderId> + Sync),
     /// Which folder the one opened at `rel` under the root is: `""` for
     /// the root.
-    id: &'a dyn Fn(&str, &Folder) -> Option<FolderId>,
+    id: &'a (dyn Fn(&str, &Folder) -> Option<FolderId> + Sync),
     /// Told of each folder under the root, by its path relative to the
     /// root, before it is opened.
-    opening: &'a dyn Fn(&str),
+    opening: &'a (dyn Fn(&str) + Sync),
 }
 
 fn opened_id(_: &str, folder: &Folder) -> Option<FolderId> {
@@ -249,69 +251,120 @@ const SYSTEM: Seams<'static> = Seams {
     opening: &|_| {},
 };
 
-/// Lists the root and every folder under it, one at a time from a list of
-/// those still to go rather than by recursion, so that how deep a tree
-/// goes costs no stack. A folder that is one of the folders it is inside,
-/// as a bind mount can make, is passed over rather than gone round again.
-/// Every folder under the open root `top` is opened from it, a part at a
-/// time and none followed if it is a link: one on the way that has become
-/// a link since a folder was queued, or the folder itself, leads nowhere,
-/// as a link to a folder found in a listing does.
+/// How many folders are listed at once. On a network share nearly all of a walk is
+/// waiting, a round trip for each folder and file, and the share may be a small computer.
+const WALKERS: usize = 8;
+
+/// A folder to list, by its path relative to the root, with the identity of each folder
+/// that it is inside.
+type Listing = (String, Arc<[FolderId]>);
+
+/// Lists the root and every folder under it, from a list of those still to go rather than
+/// by recursion, so that how deep a tree goes costs no stack. The last found is taken
+/// first, so that what is in a folder is opened soon after it was listed, with little time
+/// to move meanwhile. A few are listed at once, each on a thread of its own, and end in no
+/// set order: the walk sorts what they found. Once it hears that one failed, no other is
+/// begun.
 fn walk_tree(
     top: &Folder,
     walked: &mut Walked,
     stop: &AtomicBool,
     seams: &Seams<'_>,
 ) -> Result<(), Error> {
-    // Each folder still to list, with how deep it is; and the identity of
-    // each folder on the way down to the one being listed.
-    let mut todo = vec![(String::new(), 0)];
-    let mut ancestors: Vec<Option<FolderId>> = Vec::new();
-    while let Some((rel, depth)) = todo.pop() {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        // The list is taken deepest first, so the folders on the way to
-        // this one are the first `depth` of those last gone down.
-        ancestors.truncate(depth);
-        if depth > 0 {
-            (seams.opening)(&rel);
-        }
-        let folder = match top.open_folder(&parts(&rel)) {
-            Ok(folder) => folder,
-            // A folder removed since its parent was listed is gone, with
-            // all that was in it, as it would be had the walk come a moment
-            // later.
-            Err(error) if depth > 0 && entry_missing(&error) => continue,
-            Err(error) if depth > 0 && met_a_link(&error) => continue,
-            Err(error) if depth > 0 && error.kind() == ErrorKind::PermissionDenied => {
-                unreadable(walked, &rel);
-                continue;
+    // The root's identity is the one captured before the walk. It is not asked for again,
+    // as a second answer might fail, and a loop back to the root would not be seen.
+    let mut todo: Vec<Listing> = vec![(String::new(), Arc::from([walked.root_id]))];
+    let mut listing = 0;
+    // Room for all that can be on their way, so that none waits to be heard.
+    let (done, ended) = mpsc::sync_channel(WALKERS);
+    std::thread::scope(|scope| {
+        loop {
+            while listing < WALKERS
+                && !stop.load(Ordering::Relaxed)
+                && let Some(folder) = todo.pop()
+            {
+                let done = &done;
+                scope.spawn(move || {
+                    let mut found = Walked::default();
+                    // A panic must not leave the walk waiting for this folder.
+                    let list = || walk_folder(top, &folder, &mut found, stop, seams);
+                    let listed = catch_unwind(AssertUnwindSafe(list));
+                    let _ = done.send(listed.map(|below| below.map(|below| (found, below))));
+                });
+                listing += 1;
             }
-            Err(error) => return Err(Error::Io(error)),
-        };
-        // Which folder was opened, asked of it rather than of a path. A
-        // zero file index is what some network or virtual filesystems
-        // return for every folder, so it proves no cycle. Both device and
-        // index must match an ancestor (`FolderId` is `(device, index)`).
-        let here = if depth == 0 {
-            Some(walked.root_id)
-        } else {
-            (seams.id)(&rel, &folder)
+            if listing == 0 {
+                return Ok(());
+            }
+            let listed = (ended.recv()).map_err(|gone| Error::Io(std::io::Error::other(gone)))?;
+            listing -= 1;
+            let (found, below) = listed.unwrap_or_else(|panic| resume_unwind(panic))?;
+            walked.files.extend(found.files);
+            walked.image_files.extend(found.image_files);
+            walked.sidecars.extend(found.sidecars);
+            walked.skipped.extend(found.skipped);
+            walked.unreadable.extend(found.unreadable);
+            todo.extend(below);
         }
-        .filter(|&(_, index)| index != 0);
-        // Not gone into, and what was known in it is kept, as in a folder
-        // that cannot be read: its files may well still be there.
-        if here.is_some() && ancestors.contains(&here) {
-            walked.unreadable.push(rel.clone());
-            walked.skipped.push((rel, "the folder is inside itself"));
-            continue;
-        }
-        ancestors.push(here);
-        let folders = list(&folder, &rel, walked, stop)?;
-        todo.extend(folders.into_iter().map(|rel| (rel, depth + 1)));
+    })
+}
+
+/// Lists one folder, and returns the folders in it. One that is one of the folders it is
+/// inside, as a bind mount can make, is passed over rather than gone round again. Every
+/// folder under the open root `top` is opened from it, a part at a time and none followed if
+/// it is a link: one on the way that has become a link since a folder was queued, or the
+/// folder itself, leads nowhere, as a link to a folder found in a listing does.
+fn walk_folder(
+    top: &Folder,
+    (rel, inside): &Listing,
+    walked: &mut Walked,
+    stop: &AtomicBool,
+    seams: &Seams<'_>,
+) -> Result<Vec<Listing>, Error> {
+    let is_root = rel.is_empty();
+    if !is_root {
+        (seams.opening)(rel);
     }
-    Ok(())
+    let folder = match top.open_folder(&parts(rel)) {
+        Ok(folder) => folder,
+        // A folder removed since its parent was listed is gone, with
+        // all that was in it, as it would be had the walk come a moment
+        // later.
+        Err(error) if !is_root && (entry_missing(&error) || met_a_link(&error)) => {
+            return Ok(Vec::new());
+        }
+        Err(error) if !is_root && error.kind() == ErrorKind::PermissionDenied => {
+            unreadable(walked, rel);
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(Error::Io(error)),
+    };
+    // Which folder was opened, asked of it rather than of a path. A
+    // zero file index is what some network or virtual filesystems
+    // return for every folder, so it proves no cycle. Both device and
+    // index must match an ancestor (`FolderId` is `(device, index)`).
+    let here = if is_root {
+        None
+    } else {
+        (seams.id)(rel, &folder)
+    }
+    .filter(|&(_, index)| index != 0);
+    // Not gone into, and what was known in it is kept, as in a folder
+    // that cannot be read: its files may well still be there.
+    if here.is_some_and(|here| inside.contains(&here)) {
+        walked.unreadable.push(rel.clone());
+        walked
+            .skipped
+            .push((rel.clone(), "the folder is inside itself"));
+        return Ok(Vec::new());
+    }
+    let folders = list(&folder, rel, walked, stop)?;
+    if folders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inside: Arc<[FolderId]> = inside.iter().copied().chain(here).collect();
+    let below = folders.into_iter().map(|rel| (rel, Arc::clone(&inside)));
+    Ok(below.collect())
 }
 
 /// The parts of `rel`, a path the walk made relative to the root with `/`
@@ -374,6 +427,10 @@ fn walk_by(root: &Path, stop: &AtomicBool, seams: &Seams<'_>) -> Result<Walked, 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex, Once};
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -621,6 +678,26 @@ mod tests {
     }
 
     #[test]
+    fn loop_to_the_root_is_seen_by_the_identity_captured_first() {
+        let scratch = tempfile::tempdir().unwrap();
+        flacs(scratch.path(), &["01.flac", "a/loop/02.flac"]);
+        let asked = AtomicBool::new(false);
+        // The system gives the root's identity once. `a/loop` is the root again.
+        let seams = Seams {
+            root_id: &|_| Some((1, 1)),
+            id: &|rel, _| match rel {
+                "" if asked.swap(true, Ordering::Relaxed) => None,
+                "" | "a/loop" => Some((1, 1)),
+                _ => Some((1, 2)),
+            },
+            ..SYSTEM
+        };
+        let walked = walk_by(scratch.path(), &AtomicBool::new(false), &seams).unwrap();
+        assert_eq!(walked.unreadable, ["a/loop"]);
+        assert_eq!(walked.files.len(), 1);
+    }
+
+    #[test]
     fn a_zero_file_index_is_not_taken_for_a_cycle() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path();
@@ -644,6 +721,276 @@ mod tests {
             assert!(walked.skipped.is_empty(), "{:?}", walked.skipped);
             assert!(walked.unreadable.is_empty(), "{:?}", walked.unreadable);
         }
+    }
+
+    /// The walk's outcome, whatever the order it was found in, and without the times, as
+    /// two trees are never made at once.
+    fn outcome(mut walked: Walked) -> String {
+        let images = std::mem::take(&mut walked.image_files);
+        let mut images: Vec<_> = (images.into_iter())
+            .map(|(seen, link)| (seen.path, seen.size, link))
+            .collect();
+        images.sort();
+        let names = |seen: Vec<Seen>| {
+            let mut names: Vec<_> = (seen.into_iter())
+                .map(|seen| (seen.path, seen.size))
+                .collect();
+            names.sort();
+            names
+        };
+        walked.skipped.sort();
+        walked.unreadable.sort();
+        format!(
+            "{:?}\n{:?}\n{images:?}\n{:?}\n{:?}",
+            names(walked.files),
+            names(walked.sidecars),
+            walked.skipped,
+            walked.unreadable
+        )
+    }
+
+    /// Makes the tree that `seed` stands for under `root`, and returns the folders in it
+    /// that may not be read.
+    fn random_tree(root: &Path, mut seed: u64) -> Vec<std::path::PathBuf> {
+        use crate::platform::{link_file, link_folder, set_listable};
+        let mut pick = |below: usize| {
+            // A linear congruential generator, by its high bits.
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            usize::try_from(seed >> 33).unwrap() % below
+        };
+        let folders = [
+            "a", "a b", "a-b", "a.b", "\u{e9}", "...x", ".hidden", "Artwork", "CD1", "gone",
+            "late", "01.flac",
+        ];
+        let files = [
+            "1.flac",
+            "10.mp3",
+            "2.ogg",
+            ".3.flac",
+            "cover.jpg",
+            "back.png",
+            "rip.log",
+            "x.cue",
+            "notes.md",
+        ];
+        flacs(root, &["top.flac"]);
+        let (mut made, mut refused) = (vec![root.to_owned()], Vec::new());
+        for turn in 0..60 {
+            let within = made[pick(made.len())].clone();
+            match pick(8) {
+                0..=2 => {
+                    let folder = within.join(folders[pick(folders.len())]);
+                    if std::fs::create_dir(&folder).is_ok() {
+                        made.push(folder);
+                    }
+                }
+                3 => link_folder(&made[pick(made.len())], &within.join(format!("to{turn}"))),
+                4 => {
+                    let to = root.join(["top.flac", "nowhere.flac"][pick(2)]);
+                    link_file(&to, &within.join(format!("link{turn}.flac")));
+                }
+                _ => std::fs::write(within.join(files[pick(files.len())]), b"12345").unwrap(),
+            }
+        }
+        for folder in made.iter().skip(1) {
+            // One that goes has nothing in it that would keep it.
+            if pick(12) == 0 && !folder.iter().any(|part| part == "gone") {
+                refused.push(folder.clone());
+            }
+        }
+        // The deepest first, as nothing in a folder that is shut can be shut.
+        for folder in refused.iter().rev() {
+            set_listable(folder, false);
+        }
+        refused
+    }
+
+    #[test]
+    fn random_trees_are_walked_as_in_turn() {
+        // By their names, folders that are one they are inside, some with no identity, one
+        // that goes and one that is filled just before they are opened.
+        let id = |rel: &str, _: &Folder| match file_name(rel) {
+            "a.b" => None,
+            "a-b" => Some((1, 0)),
+            name => Some((1, name.bytes().map(u64::from).sum::<u64>() % 9)),
+        };
+        for seed in 0..40 {
+            type Walk<'a> = &'a dyn Fn(&Folder, &mut Walked, &Seams<'_>) -> Result<(), Error>;
+            let walks: [Walk<'_>; 2] = [
+                &|top, walked, seams| walk_tree(top, walked, &AtomicBool::new(false), seams),
+                &|top, walked, seams| {
+                    let mut todo: Vec<Listing> = vec![(String::new(), Arc::from([(1, 1)]))];
+                    while let Some(next) = todo.pop() {
+                        let stop = AtomicBool::new(false);
+                        todo.extend(walk_folder(top, &next, walked, &stop, seams)?);
+                    }
+                    Ok(())
+                },
+            ];
+            let [found, in_turn] = walks.map(|walk| {
+                let scratch = tempfile::tempdir().unwrap();
+                let root = scratch.path();
+                let refused = random_tree(root, seed);
+                let opening = |rel: &str| {
+                    let path = under(root, rel);
+                    match file_name(rel) {
+                        "gone" => drop(std::fs::remove_dir_all(path)),
+                        "late" => drop(std::fs::write(path.join("late.flac"), b"12345")),
+                        _ => {}
+                    }
+                };
+                let seams = Seams {
+                    id: &id,
+                    opening: &opening,
+                    ..SYSTEM
+                };
+                let mut walked = Walked {
+                    root_id: (1, 1),
+                    ..Walked::default()
+                };
+                let ended = walk(&Folder::open_root(root).unwrap(), &mut walked, &seams);
+                for folder in refused.iter().filter(|folder| folder.exists()) {
+                    crate::platform::set_listable(folder, true);
+                }
+                // A link at the root into a folder that may not be read fails the walk, and a
+                // folder that goes never does.
+                let is_gone = |error: &Error| matches!(error, Error::Io(io) if entry_missing(io));
+                assert!(!ended.as_ref().is_err_and(is_gone), "{ended:?}");
+                ended.map_or_else(|error| format!("{error:?}"), |()| outcome(walked))
+            });
+            assert_eq!(found, in_turn, "the tree of {seed}");
+        }
+    }
+
+    /// Walks `files` beside a folder that hangs until the walk comes to `until`, before
+    /// which `change` happens. Returns the files found.
+    fn found_beside_one_that_hangs(
+        files: &[&str],
+        until: &str,
+        change: &(dyn Fn(&Path) + Sync),
+    ) -> Vec<String> {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        flacs(root, files);
+        std::fs::create_dir_all(under(root, until)).unwrap();
+        std::fs::create_dir(root.join("hangs")).unwrap();
+        let (opened, more) = (Mutex::new(false), Condvar::new());
+        let opening = |rel: &str| {
+            if rel == until {
+                change(root);
+                *opened.lock().unwrap() = true;
+                more.notify_all();
+            } else if rel == "hangs" {
+                let limit = Duration::from_secs(60);
+                let opened = opened.lock().unwrap();
+                let waited = more.wait_timeout_while(opened, limit, |opened| !*opened);
+                assert!(!waited.unwrap().1.timed_out(), "{until} was never opened");
+            }
+        };
+        let seams = Seams {
+            opening: &opening,
+            ..SYSTEM
+        };
+        let walked = walk_by(root, &AtomicBool::new(false), &seams).unwrap();
+        walked.files.into_iter().map(|seen| seen.path).collect()
+    }
+
+    #[test]
+    fn album_renamed_while_another_folder_hangs_is_found() {
+        let files = ["Artist/Old/01.flac"];
+        // `scans` is opened once `Old` was listed.
+        let found = found_beside_one_that_hangs(&files, "Artist/Old/scans", &|root| {
+            std::fs::rename(root.join("Artist/Old"), root.join("Artist/New")).unwrap();
+        });
+        assert_eq!(found, files);
+    }
+
+    #[test]
+    fn track_moved_down_while_another_folder_hangs_is_found_once() {
+        let files = ["A/01.flac"];
+        let found = found_beside_one_that_hangs(&files, "A/CD1/scans", &|root| {
+            std::fs::rename(root.join("A/01.flac"), root.join("A/CD1/01.flac")).unwrap();
+        });
+        assert_eq!(found, files);
+    }
+
+    #[test]
+    fn folders_found_last_are_opened_first() {
+        let scratch = tempfile::tempdir().unwrap();
+        for artist in 0..100 {
+            std::fs::create_dir_all(scratch.path().join(format!("{artist}/Album"))).unwrap();
+        }
+        flacs(scratch.path(), &["01.flac"]);
+        let (artists, before_an_album) = (AtomicUsize::new(0), Mutex::new(None));
+        let opening = |rel: &str| {
+            if rel.contains('/') {
+                let artists = artists.load(Ordering::Relaxed);
+                before_an_album.lock().unwrap().get_or_insert(artists);
+            } else {
+                artists.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let seams = Seams {
+            opening: &opening,
+            ..SYSTEM
+        };
+        walk_by(scratch.path(), &AtomicBool::new(false), &seams).unwrap();
+        // No other artist is begun until an album that was found is done.
+        let before = before_an_album.into_inner().unwrap().unwrap();
+        assert!((1..=WALKERS).contains(&before), "{before} artists were");
+    }
+
+    // A name that is too long for a link to lead to is not "not found" on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn failure_in_one_folder_of_many_fails_the_walk() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let files: Vec<String> = (0..50).map(|n| format!("{n}/CD1/01.flac")).collect();
+        flacs(root, &files.iter().map(String::as_str).collect::<Vec<_>>());
+        let link = root.join("25/CD1/02.flac");
+        crate::platform::link_file(Path::new(&"x".repeat(300)), &link);
+        let failed = walk(root, &AtomicBool::new(false));
+        assert!(matches!(failed, Err(Error::Io(_))), "{failed:?}");
+    }
+
+    /// Walks a hundred folders of a file with `opening`. Returns how many were opened, and
+    /// how the walk ended.
+    fn hundred(
+        stop: &AtomicBool,
+        opening: &(dyn Fn() + Sync),
+    ) -> (usize, std::thread::Result<Result<Walked, Error>>) {
+        let scratch = tempfile::tempdir().unwrap();
+        let files: Vec<String> = (0..100).map(|n| format!("{n}/01.flac")).collect();
+        flacs(
+            scratch.path(),
+            &files.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let opened = AtomicUsize::new(0);
+        let seams = Seams {
+            opening: &|_| {
+                opened.fetch_add(1, Ordering::Relaxed);
+                opening();
+            },
+            ..SYSTEM
+        };
+        let ended = catch_unwind(AssertUnwindSafe(|| walk_by(scratch.path(), stop, &seams)));
+        (opened.into_inner(), ended)
+    }
+
+    #[test]
+    fn stop_begins_no_other_folder() {
+        let stop = AtomicBool::new(false);
+        let (opened, ended) = hundred(&stop, &|| stop.store(true, Ordering::Relaxed));
+        assert!((1..=WALKERS).contains(&opened), "{opened} were opened");
+        assert!(ended.unwrap().is_ok());
+    }
+
+    #[test]
+    fn panic_in_one_folder_is_the_walks_and_begins_no_other() {
+        let (opened, ended) = hundred(&AtomicBool::new(false), &|| panic!("as asked"));
+        assert_eq!(ended.unwrap_err().downcast_ref(), Some(&"as asked"));
+        assert!((1..=WALKERS).contains(&opened), "{opened} were opened");
     }
 
     #[test]
@@ -714,13 +1061,15 @@ mod tests {
             &["top.flac", "Artist/Album/01.flac", "Artist/Other/02.flac"],
         );
         flacs(&outside, &["Album/escaped.flac", "Other/escaped.flac"]);
-        let swapped = AtomicBool::new(false);
+        let swapped = Once::new();
         // Once `Artist` is listed and both its folders are queued, and
         // before either is opened, `Artist` becomes a link to a folder
         // outside the root that holds folders of the same names.
         let opening = |rel: &str| {
-            if rel.starts_with("Artist/") && !swapped.swap(true, Ordering::Relaxed) {
-                replace_with_link(&root, "Artist", &outside, &scratch.path().join("moved"));
+            if rel.starts_with("Artist/") {
+                swapped.call_once(|| {
+                    replace_with_link(&root, "Artist", &outside, &scratch.path().join("moved"));
+                });
             }
         };
         let seams = Seams {
@@ -728,7 +1077,7 @@ mod tests {
             ..SYSTEM
         };
         let walked = walk_by(&root, &AtomicBool::new(false), &seams).unwrap();
-        assert!(swapped.load(Ordering::Relaxed));
+        assert!(swapped.is_completed());
         let paths: Vec<&str> = walked.files.iter().map(|seen| seen.path.as_str()).collect();
         assert_eq!(paths, ["top.flac"]);
         assert!(walked.skipped.is_empty(), "{:?}", walked.skipped);
@@ -739,23 +1088,23 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("root");
         flacs(&root, &["a/01.flac", "b/02.flac"]);
-        let swapped = AtomicBool::new(false);
-        // Once the walk opens one sibling, the other becomes a link to the
+        let swapped = Once::new();
+        // Before the walk opens either sibling, one becomes a link to the
         // root: it is passed over as a link is, and what was known in it
         // is not kept as if it were a folder inside itself.
         let opening = |rel: &str| {
-            if !swapped.swap(true, Ordering::Relaxed) {
+            swapped.call_once(|| {
                 let other = if rel == "a" { "b" } else { "a" };
                 let moved = scratch.path().join("moved");
                 replace_with_link(&root, other, &root, &moved);
-            }
+            });
         };
         let seams = Seams {
             opening: &opening,
             ..SYSTEM
         };
         let walked = walk_by(&root, &AtomicBool::new(false), &seams).unwrap();
-        assert!(swapped.load(Ordering::Relaxed));
+        assert!(swapped.is_completed());
         assert_eq!(walked.files.len(), 1);
         assert!(walked.skipped.is_empty(), "{:?}", walked.skipped);
         assert!(walked.unreadable.is_empty(), "{:?}", walked.unreadable);
