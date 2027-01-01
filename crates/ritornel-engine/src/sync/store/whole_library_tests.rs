@@ -1,7 +1,7 @@
 //! Plans made from the songs they need, against plans made from a read of the
 //! whole library, over a library, a device and rules that change at random.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ritornel_contract::{
@@ -9,6 +9,7 @@ use ritornel_contract::{
     Predicate, QueryCollection, Sort, SortKey, SyncActionKind as Kind, SyncActionReason as Reason,
 };
 use ritornel_device::{DeviceDriver, Storage};
+use rusqlite::StatementStatus::VmStep;
 
 use super::*;
 use crate::sync::{
@@ -486,6 +487,22 @@ impl Rig {
             })
         });
         read.unwrap()
+    }
+
+    /// What the look before a removal finds of a song, and the steps it takes:
+    /// whether each file is this server's, its path, length and time.
+    fn masters(&self, song: i64) -> (BTreeSet<(bool, String, u64, i64)>, i32) {
+        let server = self.server;
+        let found = self.library.read(move |connection| {
+            let mut statement = connection.prepare(MASTERS_NOW)?;
+            let rows = statement.query_map((id(song).as_bytes(), server.as_bytes()), |row| {
+                let facts = facts(row.get(3)?, row.get(4)?);
+                Ok((row.get(0)?, row.get(2)?, facts.size_bytes, facts.mtime_ms))
+            })?;
+            let rows = rows.collect::<Result<_, _>>()?;
+            Ok((rows, statement.get_status(VmStep)))
+        });
+        found.unwrap()
     }
 
     /// Asks the rules again of what `read` would remove, as every plan does.
@@ -1084,6 +1101,94 @@ fn song_that_was_not_asked_for_is_not_removed() {
         told(not_asked_for.unwrap()),
         [(Kind::Blocked, Reason::MasterUnavailable)]
     );
+}
+
+/// The look before a removal finds the files that a read of the whole library
+/// has of a song, those of what was merged into it among them.
+#[test]
+fn masters_looked_for_are_those_of_the_whole_library() {
+    let (mut found, mut of_merged, mut chains) = (0, 0, 0);
+    for seed in 1..=4 {
+        let mut rig = Rig::new(seed);
+        for round in 0..20 {
+            for _ in 0..4 {
+                rig.change();
+            }
+            // What one was merged into is merged itself: no hop is followed twice.
+            let (onto, merged) = (rig.dice.song(), &rig.merged);
+            let ends = |song: &&i64| (1_000..).contains(*song) && !merged.contains_key(song);
+            let next = merged.values().find(ends).copied();
+            if let Some(next) = next.filter(|next| *next != onto && ends(&&onto)) {
+                rig.merged.insert(next, onto);
+                rig.sql(&format!(
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     VALUES ({next}, 'track', {onto}, 1)"
+                ));
+                chains += 1;
+            }
+            let copies = rig.whole().copies;
+            for song in 1_000..1_000 + SONGS {
+                let now = *rig.merged.get(&song).unwrap_or(&song);
+                let whole = copies[&now].iter().map(|copy| {
+                    let (place, facts) = (&copy.place, copy.place.facts);
+                    let ours = place.root.is_some();
+                    (
+                        ours,
+                        place.rel_path.clone(),
+                        facts.size_bytes,
+                        facts.mtime_ms,
+                    )
+                });
+                let whole = BTreeSet::from_iter(whole);
+                let (rows, _) = rig.masters(song);
+                assert_eq!(rows, whole, "seed {seed}, round {round}, song {song}");
+                found += rows.len();
+                of_merged += usize::from(now != song && !rows.is_empty());
+            }
+        }
+    }
+    assert!(
+        found >= 1_000 && of_merged >= 100 && chains >= 20,
+        "{found}, {of_merged}, {chains}"
+    );
+}
+
+/// They are looked for once or twice for each file that goes, so what other
+/// songs have must not be read. SQLite may still plan by the statistics of the
+/// library as it was before: of a few files, or of none.
+#[test]
+fn masters_take_no_longer_to_look_for_in_a_library_that_has_grown() {
+    let few = "ANALYZE; CREATE TABLE seen_by_all (id);";
+    let none = "ANALYZE; CREATE TABLE seen_by_all (id);
+         DELETE FROM sqlite_stat4;
+         DELETE FROM sqlite_stat1 WHERE tbl NOT IN ('server', 'source');
+         INSERT INTO sqlite_stat1 (tbl, idx, stat)
+         VALUES ('source_item', 'source_item_live_key', '0 0 0 0'),
+                ('placement', 'placement_track', '0 0');";
+    for statistics in ["", few, none] {
+        grown(statistics);
+    }
+}
+
+fn grown(statistics: &str) {
+    let rig = Rig::new(1);
+    rig.sql(statistics);
+    let (rows, few) = rig.masters(1_001);
+    rig.sql(
+        "WITH RECURSIVE n(i) AS (SELECT 10000 UNION ALL SELECT i + 1 FROM n WHERE i < 14999)
+         INSERT INTO entity (id, kind, public_uuid, rev)
+         SELECT i, 'track', randomblob(16), 1 FROM n;
+         INSERT INTO track (id, public_uuid, recording_id, rev)
+         SELECT id, public_uuid, 2000, 1 FROM entity WHERE id >= 10000;
+         INSERT INTO source_item
+           (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
+         SELECT id, randomblob(16), 92, 'file', 'more/' || id, 0, 1 FROM track WHERE id >= 10000;
+         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
+         SELECT id, 2000, id, 'new', 1 FROM track WHERE id >= 10000;",
+    );
+    let (same, many) = rig.masters(1_001);
+    assert_eq!(same, rows);
+    assert!(few > 0 && many < few * 2, "{few} steps, then {many}");
 }
 
 /// A song that is asked for and of which there is nothing is passed over, and
