@@ -16,9 +16,7 @@
 #
 # "Code lines" are lines holding code or part of a literal, outside test files,
 # `#[cfg(test)]` modules (inline or in their own files) and `#[cfg(test)]`
-# items; blank and comment lines never count. `baseline_loc` figures are
-# scripts/check-budgets.py's measurements of v0.1 (10eebaf9), kept for
-# comparison.
+# items; blank and comment lines never count.
 
 [workspace]
 # Desktop Back and Forward with per-visit Library state (#860) raised the cap
@@ -312,7 +310,6 @@ max_library_views = 0
 # `picture_cache`, the index of the downloaded pictures, adds one server table.
 # Provider pauses, scoped waits and failed attempts add three server tables.
 max_server_tables = 18
-replica_schema_required = true
 # `artwork_display` adds one replica table, so that a replica shows the covers that
 # its hub does.
 max_replica_tables = 17
@@ -361,7 +358,6 @@ max_ritornelctl_mib = 8
 # or 50 lines, whichever is more, rounded up to a multiple of 50. Crates with
 # shipped = false are tools, tracked but not capped.
 [crates."apps/desktop"]
-baseline_loc = 41243
 shipped = true
 # Songs adds 528 lines for a paged list, song actions and collection counts.
 # Combined Library filters, counts and search add 337 desktop lines.
@@ -417,7 +413,6 @@ shipped = true
 max_loc = 65671
 
 [crates."apps/desktop/crates/ritornel-ui"]
-baseline_loc = 0
 shipped = true
 # The shared controls take 1,750 lines of the desktop allowance.
 # The shared overlay host, icon button and select primitives move into this crate during the feature-building period.
@@ -427,7 +422,6 @@ max_loc = 5000
 shipped = false
 
 [crates."apps/ritornelctl"]
-baseline_loc = 8152
 shipped = true
 # Commands for the contract-20 History reads.
 # Naming the releases that a job could not look up adds 3.
@@ -448,7 +442,6 @@ shipped = true
 max_loc = 10355
 
 [crates."apps/server"]
-baseline_loc = 37911
 shipped = true
 # Fetching covers adds 908 (46281 -> 47189), which takes the rest of the allowance.
 # Choosing a cover adds 918: the look, the states, picked covers and the calls.
@@ -477,28 +470,23 @@ shipped = true
 max_loc = 50562
 
 [crates."crates/ritornel-audio"]
-baseline_loc = 0
 shipped = true
 # Preserving track zero in MP4 tags adds 7. Lock the cap to the measured size.
 # Reading ID3 chunks in the shared WAV probe adds 71.
 max_loc = 2019
 
 [crates."crates/ritornel-build"]
-baseline_loc = 127
 shipped = true
 max_loc = 250
 
 [crates."crates/ritornel-client"]
-baseline_loc = 1701
 shipped = true
 max_loc = 2550
 
 [crates."crates/ritornel-conformance-server"]
-baseline_loc = 0
 shipped = false
 
 [crates."crates/ritornel-contract"]
-baseline_loc = 7641
 shipped = true
 # The types of the contract-20 History reads.
 # The types of the contract-21 identification calls bring it to 10,441.
@@ -517,29 +505,24 @@ shipped = true
 max_loc = 11432
 
 [crates."crates/ritornel-crop"]
-baseline_loc = 0
 shipped = true
 # Set to the count: the face detector (182), the rules for a crop (117) and what
 # the crate gives (4).
 max_loc = 303
 
 [crates."crates/ritornel-device"]
-baseline_loc = 1811
 shipped = true
 max_loc = 2100
 
 [crates."crates/ritornel-device-rockbox"]
-baseline_loc = 235
 shipped = true
 max_loc = 350
 
 [crates."crates/ritornel-device-zune"]
-baseline_loc = 3437
 shipped = true
 max_loc = 4200
 
 [crates."crates/ritornel-domain"]
-baseline_loc = 9709
 shipped = true
 # The merge of album credits adds 723 lines (11584 -> 12307).
 # Identifying an album by its discs adds 223 (12307 -> 12530).
@@ -588,7 +571,6 @@ shipped = true
 max_loc = 17128
 
 [crates."crates/ritornel-catalog"]
-baseline_loc = 0
 shipped = true
 # Deciding a match by hand brings it to 15,783.
 # What is stored of who made an album adds 350.
@@ -635,7 +617,6 @@ shipped = true
 max_loc = 22145
 
 [crates."crates/ritornel-engine"]
-baseline_loc = 52670
 shipped = true
 # What an album's covers are looked for by adds 124 (12290 -> 12414).
 # Handing on the types that covers are stored by adds 2.
@@ -663,7 +644,6 @@ shipped = true
 max_loc = 14163
 
 [crates."crates/ritornel-history"]
-baseline_loc = 0
 shipped = true
 # The contract-20 History reads and the search index.
 # Showing downloaded covers in seven reads adds 23.
@@ -675,12 +655,10 @@ shipped = true
 max_loc = 31486
 
 [crates."crates/ritornel-lastfm"]
-baseline_loc = 891
 shipped = true
 max_loc = 1050
 
 [crates."crates/ritornel-musicbrainz"]
-baseline_loc = 207
 shipped = true
 # Disc ID lookup pagination past MusicBrainz's 25-release page cap (paced
 # follow-up fetches, off-worker JSON merge, repeated-release check, and
@@ -718,7 +696,6 @@ shipped = true
 max_loc = 1590
 
 [crates."crates/ritornel-discogs"]
-baseline_loc = 0
 shipped = true
 # The token, two requests, their readers, and the tables and rules for roles
 # and track positions, 790 lines. The album title and version notes that it
@@ -746,7 +723,6 @@ shipped = true
 max_loc = 1020
 
 [crates."crates/ritornel-itunes"]
-baseline_loc = 0
 shipped = true
 # Two requests, the reader of their reply, and which names agree.
 # Its description and address, which `lookups.status` gives, add 2.
@@ -757,7 +733,6 @@ shipped = true
 max_loc = 302
 
 [crates."crates/ritornel-fanarttv"]
-baseline_loc = 0
 shipped = true
 # One request, the reader of its reply, and where its two keys are found.
 # Reading a key that a call has set adds 6.
@@ -765,7 +740,6 @@ shipped = true
 max_loc = 244
 
 [crates."crates/ritornel-theaudiodb"]
-baseline_loc = 0
 shipped = true
 # One request, the reader of its reply, and where its key is found.
 # Reading a key that a call has set adds 7.
@@ -773,7 +747,6 @@ shipped = true
 max_loc = 202
 
 [crates."crates/ritornel-wikimedia"]
-baseline_loc = 0
 shipped = true
 # The requests to Wikidata and Commons, the readers of their replies, and the
 # credit, whose author comes as HTML.
@@ -781,7 +754,6 @@ shipped = true
 max_loc = 534
 
 [crates."crates/ritornel-playback"]
-baseline_loc = 0
 shipped = true
 # Set to the count, 4 fewer now that one place reads the playing song again.
 # Set to the count: three reads that take the shared SQL for a shown cover add 5.
@@ -790,11 +762,9 @@ shipped = true
 max_loc = 11254
 
 [crates."crates/ritornel-playback-alloc-test"]
-baseline_loc = 0
 shipped = false
 
 [crates."crates/ritornel-source"]
-baseline_loc = 126
 shipped = true
 # The trait and types for release credits add 111 lines (162 -> 273).
 # What is kept of a release beside its credits adds 22.
@@ -828,7 +798,6 @@ shipped = true
 max_loc = 1714
 
 [crates."crates/ritornel-store"]
-baseline_loc = 0
 shipped = true
 # Set to the count: the replica's covers and the word for their change add 8.
 # The hook at the end of a catalog projection adds 25.
@@ -842,22 +811,18 @@ shipped = true
 max_loc = 7641
 
 [crates."crates/ritornel-sync"]
-baseline_loc = 0
 shipped = true
 max_loc = 150
 
 [crates."crates/ritornel-transcode"]
-baseline_loc = 0
 shipped = true
 max_loc = 3400
 
 [crates."crates/ritornel-windows"]
-baseline_loc = 1207
 shipped = true
 max_loc = 1600
 
 [crates."crates/ritornel-diff"]
-baseline_loc = 0
 shipped = false
 
 [crates."crates/workspace-hack"]

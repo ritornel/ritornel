@@ -1,7 +1,8 @@
 # Shared Rust lexical scanner, Cargo workspace discovery, and SQL schema helpers
 # used by scripts/check-budgets.py, scripts/check-clippy-config.py,
 # scripts/check-schema.py, scripts/check-docs.py, and scripts/pr-summary.py so
-# every guardrail uses identical parsing rules.
+# every guardrail uses identical parsing rules, and the trunk lookup of
+# scripts/check-commit-trailers.py and scripts/check-contract.py.
 
 import dataclasses
 import json
@@ -11,6 +12,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from typing import NoReturn
 
 # Legacy v0.1 crates pending rewrite; remove each crate from this list as it is
 # rewritten to adopt clippy.template.toml. Every newly created crate is strict
@@ -118,6 +120,32 @@ def _manifest_members(root: pathlib.Path, manifest_path: pathlib.Path) -> set[st
     return found
 
 
+def fail(message: str) -> NoReturn:
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def git(*args: str) -> str | None:
+    """Git's output, or None if it fails."""
+    done = subprocess.run(
+        ["git", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8"
+    )
+    return done.stdout if done.returncode == 0 else None
+
+
+def trunk_base(variable: str) -> str:
+    """The commit an environment variable names, or else where HEAD leaves origin/main."""
+    if variable in os.environ:
+        base = os.environ[variable].strip()
+        if not base:
+            fail(f"{variable} is set but empty")
+        return base
+    base = (git("merge-base", "HEAD", "origin/main") or "").strip()
+    if not base:
+        fail(f"cannot find where this leaves origin/main: fetch it, or set {variable}")
+    return base
+
+
 def crate_workspaces(root: pathlib.Path, use_cargo: bool = True) -> dict[str, str]:
     """Map each crate directory to the manifest that supplies its inherited settings."""
     root = root.resolve()
@@ -131,11 +159,6 @@ def crate_workspaces(root: pathlib.Path, use_cargo: bool = True) -> dict[str, st
             members = _manifest_members(root, root / manifest)
         owners.update(dict.fromkeys(members, manifest))
     return owners
-
-
-def discover_crates(root: pathlib.Path, use_cargo: bool = True) -> list[str]:
-    """Return sorted repo-relative crate paths across root and apps/desktop workspaces."""
-    return sorted(crate_workspaces(root, use_cargo))
 
 
 def _match_char_literal(s: str, j: int) -> int | None:
@@ -650,12 +673,6 @@ def scan_rust(lines: list[str]) -> RustScan:
     return RustScan(loc, "\n".join(kept_lines), literals, mods)
 
 
-def scan_non_test_rust(lines: list[str]) -> tuple[int, str, list[tuple[int, str]]]:
-    """Return `(code lines, code text, string literals)` outside `#[cfg(test)]` items; see `scan_rust`."""
-    scan = scan_rust(lines)
-    return scan.loc, scan.code_text, scan.literals
-
-
 def _is_target_root(rel: pathlib.Path) -> bool:
     """Whether Cargo builds this crate-relative file as a target by default (used without `cargo metadata`)."""
     parts = rel.parts
@@ -815,16 +832,6 @@ def is_ignore_attr(line: str) -> bool:
     return any(re.match(r"^ignore(?:\s*=|\s*\(|$)", item.strip()) for item in items[1:])
 
 
-def _count_lint_items_in_args(args_str: str) -> int:
-    """Count lint names inside `allow(...)` / `expect(...)`, ignoring `reason = ...`."""
-    count = 0
-    for item in split_top_level_commas(args_str):
-        if re.match(r"^reason\s*=", item):
-            continue
-        count += 1
-    return count
-
-
 def count_lint_exemptions(code_text: str) -> int:
     """Count non-test lint exemptions in comment/string-stripped Rust code.
 
@@ -833,35 +840,20 @@ def count_lint_exemptions(code_text: str) -> int:
     """
     total = 0
     i = 0
-    n = len(code_text)
-    while i < n:
-        if code_text[i] == "#":
-            j = i + 1
-            if j < n and code_text[j] == "!":
-                j += 1
-            while j < n and code_text[j].isspace():
-                j += 1
-            if j < n and code_text[j] == "[":
-                depth = 1
-                k = j + 1
-                while k < n and depth > 0:
-                    if code_text[k] == "[":
-                        depth += 1
-                    elif code_text[k] == "]":
-                        depth -= 1
-                    k += 1
-                inner = code_text[j + 1 : k - 1].strip()
-                total += _count_exemptions_in_attr(inner)
-                i = k
-                continue
-        i += 1
+    while (i := code_text.find("#", i)) != -1:
+        run = _attr_run(code_text, i)
+        if run is None:
+            i += 1
+            continue
+        i, _, attrs = run
+        total += sum(_count_exemptions_in_attr(body.strip()) for _, body in attrs)
     return total
 
 
 def _count_exemptions_in_attr(inner: str) -> int:
     m = re.match(r"^(allow|expect)\s*\((.*)\)\s*$", inner, re.DOTALL)
     if m:
-        return _count_lint_items_in_args(m.group(2))
+        return sum(not re.match(r"reason\s*=", item) for item in split_top_level_commas(m.group(2)))
 
     m_cfg = re.match(r"^cfg_attr\s*\((.*)\)\s*$", inner, re.DOTALL)
     if m_cfg:
@@ -891,101 +883,21 @@ def count_cargo_toml_allows(cargo_toml: pathlib.Path) -> int:
     return total
 
 
-def strip_sql_comments(sql: str) -> str:
-    """Remove SQL `--` and `/* ... */` comments without touching quoted SQL tokens."""
-    out: list[str] = []
-    i = 0
-    n = len(sql)
-    while i < n:
-        if sql[i] in ("'", '"', "`"):
-            quote = sql[i]
-            out.append(quote)
-            i += 1
-            while i < n:
-                if sql[i : i + 2] == quote * 2:
-                    out.append(quote * 2)
-                    i += 2
-                elif sql[i] == quote:
-                    out.append(quote)
-                    i += 1
-                    break
-                else:
-                    out.append(sql[i])
-                    i += 1
-            continue
-        if sql[i] == "[":
-            end = sql.find("]", i + 1)
-            if end != -1:
-                out.append(sql[i : end + 1])
-                i = end + 1
-                continue
-        if sql[i : i + 2] == "--":
-            nl = sql.find("\n", i)
-            if nl == -1:
-                break
-            out.append("\n")
-            i = nl + 1
-            continue
-        if sql[i : i + 2] == "/*":
-            end = sql.find("*/", i + 2)
-            if end == -1:
-                break
-            out.append(" ")
-            i = end + 2
-            continue
-        out.append(sql[i])
-        i += 1
-    return "".join(out)
+SQL_OPAQUE_RE = re.compile(
+    r"""--[^\n]*\n?|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*(?:'|\Z)|"(?:""|[^"])*(?:"|\Z)|`(?:``|[^`])*(?:`|\Z)|\[[^\]]*\]""",
+    re.DOTALL,
+)
 
 
-def mask_sql_string_literals(sql: str) -> str:
-    """Replace contents of SQL `'...'` literals with `''` while preserving quoted identifiers."""
-    out: list[str] = []
-    i = 0
-    n = len(sql)
-    while i < n:
-        if sql[i] in ('"', "`"):
-            quote = sql[i]
-            out.append(quote)
-            i += 1
-            while i < n:
-                if sql[i : i + 2] == quote * 2:
-                    out.append(quote * 2)
-                    i += 2
-                elif sql[i] == quote:
-                    out.append(quote)
-                    i += 1
-                    break
-                else:
-                    out.append(sql[i])
-                    i += 1
-            continue
-        if sql[i] == "[":
-            end = sql.find("]", i + 1)
-            if end != -1:
-                out.append(sql[i : end + 1])
-                i = end + 1
-                continue
-        if sql[i] == "'":
-            out.append("''")
-            i += 1
-            while i < n:
-                if sql[i : i + 2] == "''":
-                    i += 2
-                elif sql[i] == "'":
-                    i += 1
-                    break
-                else:
-                    i += 1
-            continue
-        out.append(sql[i])
-        i += 1
-    return "".join(out)
+def bare_sql(sql: str) -> str:
+    """SQL without comments and with every `'...'` literal emptied. Quoted identifiers stay."""
+    replacements = {"-": "\n", "/": " ", "'": "''"}
+    return SQL_OPAQUE_RE.sub(lambda m: replacements.get(m[0][0], m[0]), sql)
 
 
 def count_sql_objects(sql_path: pathlib.Path) -> tuple[int, int, int]:
     """Return (tables, virtual_tables, views) from a SQL schema snapshot (comments ignored)."""
-    cleaned = mask_sql_string_literals(strip_sql_comments(sql_path.read_text(encoding="utf-8")))
+    cleaned = bare_sql(sql_path.read_text(encoding="utf-8"))
     return (
         len(SQL_TABLE_RE.findall(cleaned)),
         len(SQL_VTABLE_RE.findall(cleaned)),

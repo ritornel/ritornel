@@ -14,7 +14,6 @@ import pathlib
 import sys
 import tomllib
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import guardrails_lib as gl
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -216,32 +215,19 @@ def main() -> None:
         methods = extract_paths(cfg.get("disallowed-methods", []))
         types = extract_paths(cfg.get("disallowed-types", []))
 
-        missing_root_m = sorted(required_methods - methods)
-        if missing_root_m:
-            errors.append(
-                f"{crate}/clippy.toml drops root disallowed-methods from clippy.template.toml: {', '.join(missing_root_m)}"
-            )
-        missing_root_t = sorted(required_types - types)
-        if missing_root_t:
-            errors.append(
-                f"{crate}/clippy.toml drops root disallowed-types from clippy.template.toml: {', '.join(missing_root_t)}"
-            )
-
-        extra_m = set(LAYER_METHOD_BANS.get(crate, set()))
-        if crate in ASYNC_CRATES:
-            extra_m |= ASYNC_METHOD_BANS
-        missing_layer_m = sorted(extra_m - methods)
-        if missing_layer_m:
-            errors.append(
-                f"{crate}/clippy.toml is missing required layer disallowed-methods: {', '.join(missing_layer_m)}"
-            )
-
-        extra_t = LAYER_TYPE_BANS.get(crate, set())
-        missing_layer_t = sorted(extra_t - types)
-        if missing_layer_t:
-            errors.append(
-                f"{crate}/clippy.toml is missing required layer disallowed-types: {', '.join(missing_layer_t)}"
-            )
+        layer_methods = LAYER_METHOD_BANS.get(crate, set()) | (ASYNC_METHOD_BANS if crate in ASYNC_CRATES else set())
+        for kind, present, root_bans, layer_bans in (
+            ("methods", methods, required_methods, layer_methods),
+            ("types", types, required_types, LAYER_TYPE_BANS.get(crate, set())),
+        ):
+            if missing := sorted(root_bans - present):
+                errors.append(
+                    f"{crate}/clippy.toml drops root disallowed-{kind} from clippy.template.toml: {', '.join(missing)}"
+                )
+            if missing := sorted(layer_bans - present):
+                errors.append(
+                    f"{crate}/clippy.toml is missing required layer disallowed-{kind}: {', '.join(missing)}"
+                )
 
     if errors:
         for e in errors:
