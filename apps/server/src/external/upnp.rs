@@ -150,8 +150,15 @@ fn description(xml: &str, location: Url, ip: IpAddr) -> Result<Description, Erro
     })
 }
 
+/// Disable HTTP/1.1 connection pooling: LinkPlay/WiiM UPnP servers reply with
+/// `Connection: keep-alive` and close the TCP socket immediately after the
+/// response body, so reusing a pooled socket fails back-to-back SOAP POSTs.
+/// Outgoing requests also send `Connection: close` so compliant renderers do
+/// not hold sockets idle until their own timeout.
 fn client() -> Http {
-    Client::builder(TokioExecutor::new()).build_http()
+    Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(0)
+        .build_http()
 }
 
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -161,13 +168,25 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(8);
 const DIALECT_STANDARD_ONLY: u8 = 1;
 const DIALECT_EXTENDED: u8 = 2;
 
-async fn read(http: &Http, request: Request<Body>, timeout: Duration) -> Result<String, Error> {
-    tokio::time::timeout(timeout, async {
-        let response = http
-            .request(request)
-            .await
-            .map_err(|_| Error::Unreachable)?;
-        if !response.status().is_success() {
+async fn read(
+    http: &Http,
+    request: Request<Body>,
+    timeout: Duration,
+    action: &str,
+) -> Result<String, Error> {
+    match tokio::time::timeout(timeout, async {
+        let response = http.request(request).await.map_err(|error| {
+            let cause = std::error::Error::source(&error).map(tracing::field::display);
+            tracing::debug!(action, %error, cause, "renderer HTTP request failed");
+            Error::Unreachable
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            tracing::debug!(
+                action,
+                status = status.as_u16(),
+                "renderer HTTP status was not successful"
+            );
             return Err(Error::Fault);
         }
         let bytes = axum::body::to_bytes(Body::new(response.into_body()), 512 * 1024)
@@ -176,7 +195,13 @@ async fn read(http: &Http, request: Request<Body>, timeout: Duration) -> Result<
         String::from_utf8(bytes.into()).map_err(|_| Error::Invalid)
     })
     .await
-    .map_err(|_| Error::Unreachable)?
+    {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::debug!(action, ?timeout, "renderer HTTP request timed out");
+            Err(Error::Unreachable)
+        }
+    }
 }
 
 /// Resolve a manual host once, then use the same LAN address for control and audio admission.
@@ -206,9 +231,10 @@ pub(crate) async fn fetch_description(url: Url) -> Result<Description, Error> {
     target.set_ip_host(ip).map_err(|_| Error::Invalid)?;
     let request = Request::get(target.as_str())
         .header("host", url.authority())
+        .header("connection", "close")
         .body(Body::empty())
         .map_err(|_| Error::Invalid)?;
-    let xml = read(&client(), request, DEFAULT_TIMEOUT).await?;
+    let xml = read(&client(), request, DEFAULT_TIMEOUT, "description").await?;
     description(&xml, url, ip)
 }
 
@@ -429,7 +455,7 @@ pub(crate) struct Upnp {
     dialect: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
-// A registry update is observable when the endpoint changes. Connection pools
+// A registry update is observable when the endpoint changes. The HTTP client
 // and the learned SOAP dialect are shared implementation details.
 impl PartialEq for Upnp {
     fn eq(&self, other: &Self) -> bool {
@@ -489,9 +515,11 @@ impl Upnp {
             Request::post(url.as_str())
                 .header("Content-Type", "text/xml; charset=\"utf-8\"")
                 .header("SOAPAction", format!("\"{service}#{action}\""))
+                .header("Connection", "close")
                 .body(Body::from(body))
                 .map_err(|_| Error::Invalid)?,
             timeout,
+            action,
         )
         .await?;
         let doc = Document::parse(&xml).map_err(|_| Error::Invalid)?;
@@ -647,5 +675,172 @@ impl Upnp {
             max_volume: field("max_volume"),
             upnp_uuid: field("upnp_uuid"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const DESCRIPTION_XML: &str = concat!(
+        r#"<root xmlns="urn:schemas-upnp-org:device-1-0"><device>"#,
+        r#"<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>"#,
+        r#"<manufacturer>Linkplay</manufacturer><modelName>Tabletop</modelName>"#,
+        r#"<modelDescription>Linkplay Renderer</modelDescription>"#,
+        r#"<friendlyName>Studio</friendlyName><UDN>uuid:TEST-KEEPALIVE</UDN>"#,
+        r#"<serviceList><service>"#,
+        r#"<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"#,
+        r#"<controlURL>/upnp/av</controlURL></service><service>"#,
+        r#"<serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>"#,
+        r#"<controlURL>/upnp/rc</controlURL></service></serviceList></device></root>"#,
+    );
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let headers = String::from_utf8(buf[..header_end].to_vec()).ok()?;
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Some(headers)
+    }
+
+    fn soap_response(headers: &str) -> String {
+        if headers.starts_with("GET /description.xml ") {
+            return DESCRIPTION_XML.to_owned();
+        }
+        let action = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("soapaction")
+                    .then(|| value.trim().trim_matches('"'))
+            })
+            .unwrap();
+        let (service, name) = action.split_once('#').unwrap();
+        let fields = match name {
+            "GetInfoEx" => {
+                "<CurrentTransportState>PLAYING</CurrentTransportState>\
+                 <TrackURI>http://127.0.0.1:4747/v1/stream/a/track.flac</TrackURI>\
+                 <PlayMedium>THIRD-DLNA</PlayMedium>"
+            }
+            _ => "",
+        };
+        format!(
+            concat!(
+                r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>"#,
+                r#"<u:{name}Response xmlns:u="{service}">{fields}</u:{name}Response>"#,
+                r#"</s:Body></s:Envelope>"#,
+            ),
+            name = name,
+            service = service,
+            fields = fields,
+        )
+    }
+
+    /// Mimics LinkPlay/WiiM UPnP HTTP/1.1 servers: replies `CONNECTION: keep-alive`
+    /// even when the client sends `Connection: close`, and holds each socket open
+    /// without serving a second request. Reusing a pooled socket hits an immediate
+    /// EOF when the task drops the stream without replying, whereas closing each
+    /// socket cleanly lets every server task observe EOF and exit.
+    #[tokio::test]
+    async fn back_to_back_soap_actions_never_reuse_false_keepalive_sockets() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let close_headers = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let conn_tasks = Arc::new(Mutex::new(Vec::new()));
+        let server_conns = Arc::clone(&connections);
+        let server_headers = Arc::clone(&close_headers);
+        let server_tasks = Arc::clone(&conn_tasks);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                server_conns.fetch_add(1, Ordering::SeqCst);
+                let headers_log = Arc::clone(&server_headers);
+                let task = tokio::spawn(async move {
+                    let Some(headers) = read_request(&mut stream).await else {
+                        return false;
+                    };
+                    let saw_close = headers.lines().any(|line| {
+                        line.split_once(':').is_some_and(|(k, v)| {
+                            k.eq_ignore_ascii_case("connection")
+                                && v.trim().eq_ignore_ascii_case("close")
+                        })
+                    });
+                    headers_log.lock().unwrap().push(saw_close);
+                    let body = soap_response(&headers);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nCONNECTION: keep-alive\r\n\
+                         CONTENT-LENGTH: {}\r\nCONTENT-TYPE: text/xml; charset=\"utf-8\"\r\n\r\n\
+                         {body}",
+                        body.len()
+                    );
+                    if stream.write_all(response.as_bytes()).await.is_err() {
+                        return false;
+                    }
+                    let _ = stream.flush().await;
+                    let mut extra = [0u8; 1];
+                    matches!(stream.read(&mut extra).await, Ok(0))
+                });
+                server_tasks.lock().unwrap().push(task);
+            }
+        });
+
+        let url = Url::parse(&format!("http://{addr}/description.xml")).unwrap();
+        let desc = fetch_description(url).await.unwrap();
+        let upnp = Upnp::new(desc);
+        upnp.stop().await.unwrap();
+        upnp.set_uri(false, "http://127.0.0.1:4747/v1/stream/a/track.flac", "")
+            .await
+            .unwrap();
+        upnp.play().await.unwrap();
+        assert_eq!(upnp.info().await.unwrap().state, "PLAYING");
+        upnp.set_uri(true, "http://127.0.0.1:4747/v1/stream/b/track.flac", "")
+            .await
+            .unwrap();
+        drop(upnp);
+
+        server.abort();
+        assert_eq!(connections.load(Ordering::SeqCst), 6);
+        let saw_close = close_headers.lock().unwrap().clone();
+        assert_eq!(saw_close.len(), 6);
+        assert!(saw_close.iter().all(|v| *v));
+        let tasks = std::mem::take(&mut *conn_tasks.lock().unwrap());
+        assert_eq!(tasks.len(), 6);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for task in tasks {
+                assert!(task.await.unwrap(), "client did not close socket cleanly");
+            }
+        })
+        .await
+        .expect("server tasks never observed client EOF");
     }
 }
