@@ -662,6 +662,23 @@ fn picture_that_is_lost_is_not_found_and_shows_no_longer() {
     }
 }
 
+/// A smaller cover could be made from a copy, but only reading the picture tells that
+/// it is lost.
+#[test]
+fn downloaded_picture_that_is_lost_is_noticed_beside_a_larger_copy() {
+    let (rig, release) = album();
+    let covers = covers(&rig);
+    answer(&rig.library, release, KeyKind::Names, &["front"]);
+    let front = offer(release, KeyKind::Names, "front");
+    let art = show(&rig, &covers, &front, png(600, [200, 30, 30]));
+    covers.render(&rig.library, &rig.server, art, 512).unwrap();
+    std::fs::remove_dir_all(cache(&rig).join("pictures")).unwrap();
+    std::fs::create_dir(cache(&rig).join("pictures")).unwrap();
+    let served = covers.render(&rig.library, &rig.server, art, 64);
+    assert!(matches!(served, Err(CoverError::NotFound)), "{served:?}");
+    assert_eq!(on_the_wall(&rig), None);
+}
+
 /// Two keys found it, and neither says where it is. It never waits for a download, and
 /// it is not the same as one of its name that does.
 #[test]
