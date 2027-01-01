@@ -122,21 +122,27 @@ pub enum Verdict {
     Absent,
 }
 
-type Index = HashMap<(String, String), BTreeSet<usize>>;
+/// Recordings by the artist's key, then by the title's.
+type Index = HashMap<String, HashMap<String, BTreeSet<usize>>>;
 
-/// The library as the matcher reads it: every recording under the keys of
-/// its artist and title.
+/// A key's half made of the artist, and its half made of the title.
+type Key = (fn(&str) -> String, fn(&str) -> String);
+
+/// The exact key, the loose key and the near key.
+const KEYS: [Key; 3] = [
+    (normalize, normalize),
+    (loose, loose_title),
+    (near_artist, near_title),
+];
+
+/// The library as the matcher reads it: every recording it was given, of which
+/// those by the artists it is asked of are found, under the keys of their
+/// artist and title.
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     recordings: Vec<Recording>,
-    exact: Index,
-    loose: Index,
-    near: Index,
-}
-
-/// The exact key: normalised artist and title.
-fn exact_key(artist: &str, title: &str) -> (String, String) {
-    (normalize(artist), normalize(title))
+    /// One for each of [`KEYS`].
+    indexes: [Index; 3],
 }
 
 /// The words that bring in a featured artist, with what is before them.
@@ -234,11 +240,15 @@ fn squash(key: &str) -> String {
 }
 
 /// The loose key: spacing, punctuation, a leading "The", accents and a
-/// featured artist passed over. The title's version markers, such as
-/// "live", are kept beside it, so that taking a featured artist out never
-/// takes a version with it.
-fn loose_key(artist: &str, title: &str) -> (String, String) {
-    let key = |text: &str| squash(&normalize(&without_featured(text)));
+/// featured artist passed over.
+fn loose(text: &str) -> String {
+    squash(&normalize(&without_featured(text)))
+}
+
+/// The loose key of a title. Its version markers, such as "live", are kept
+/// beside it, so that taking a featured artist out never takes a version
+/// with it.
+fn loose_title(title: &str) -> String {
     let mut kept = markers_of(title, 2);
     // And its numbers, as in "Take 2", wherever they are: one in a featured
     // artist's name may keep a play apart, and never binds a wrong one.
@@ -249,12 +259,17 @@ fn loose_key(artist: &str, title: &str) -> (String, String) {
             .map(str::to_owned),
     );
     kept.sort();
-    (key(artist), format!("{}|{}", key(title), kept.join(",")))
+    format!("{}|{}", loose(title), kept.join(","))
 }
 
 /// The near key: accents off, and the title without what is in brackets.
-fn near_key(artist: &str, title: &str) -> (String, String) {
-    (fold_accents(&normalize(artist)), fold_accents(&core(title)))
+fn near_artist(artist: &str) -> String {
+    fold_accents(&normalize(artist))
+}
+
+/// See [`near_artist`].
+fn near_title(title: &str) -> String {
+    fold_accents(&core(title))
 }
 
 /// The words an album is compared by: its title without a disc marker, a
@@ -523,10 +538,22 @@ pub fn corrected_track(artist: &str, title: &str, other_artist: &str, other_titl
 }
 
 impl Catalog {
-    /// Indexes these recordings under every artist and title they show,
-    /// their own and each appearance's.
-    pub fn new(recordings: Vec<Recording>) -> Self {
+    /// Indexes these recordings under every artist and title they show, their
+    /// own and each appearance's, to judge what `artists` played. Each key
+    /// has an artist's half, so a scrobble finds nothing by another artist:
+    /// those are left out, and their titles are not normalised.
+    pub fn of_artists<'a>(
+        recordings: Vec<Recording>,
+        artists: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
         let mut catalog = Self::default();
+        for artist in artists.into_iter().collect::<HashSet<_>>() {
+            for (index, (key, _)) in catalog.indexes.iter_mut().zip(KEYS) {
+                index.entry(key(artist)).or_default();
+            }
+        }
+        // A library has far fewer artists than songs.
+        let mut keyed: HashMap<&str, [String; 3]> = HashMap::new();
         for (at, recording) in recordings.iter().enumerate() {
             let mut names: Vec<(&str, &str)> = Vec::new();
             if let (Some(artist), Some(title)) = (&recording.artist, &recording.title) {
@@ -539,13 +566,16 @@ impl Catalog {
                     names.push((artist, title));
                 }
             }
+            names.dedup();
             for (artist, title) in names {
-                for (index, key) in [
-                    (&mut catalog.exact, exact_key(artist, title)),
-                    (&mut catalog.loose, loose_key(artist, title)),
-                    (&mut catalog.near, near_key(artist, title)),
-                ] {
-                    index.entry(key).or_default().insert(at);
+                let artist = keyed
+                    .entry(artist)
+                    .or_insert_with(|| KEYS.map(|(key, _)| key(artist)));
+                for ((index, artist), (_, key)) in catalog.indexes.iter_mut().zip(artist).zip(KEYS)
+                {
+                    if let Some(titles) = index.get_mut(artist) {
+                        titles.entry(key(title)).or_default().insert(at);
+                    }
                 }
             }
         }
@@ -568,6 +598,10 @@ impl Catalog {
 
     /// The same, with these canonical recordings no candidates: those the
     /// owner said the scrobble is not.
+    ///
+    /// A verdict on an artist the matcher was not made for says nothing: mostly
+    /// it is [`Verdict::Absent`], though the library may have the song. A caller
+    /// that acts on that would let a good binding go.
     pub fn judge_except(
         &self,
         scrobbled: Scrobbled<'_>,
@@ -586,20 +620,15 @@ impl Catalog {
                 })
                 .collect()
         };
+        let mut found = self.indexes.iter().zip(KEYS).map(|(index, key)| {
+            let titles = index.get(&key.0(artist))?;
+            let found = titles.get(&key.1(title)).map(allowed)?;
+            (!found.is_empty()).then_some(found)
+        });
         // The exact keys first, then the loose ones; the first binding
         // wins, and otherwise the first doubt is the verdict.
         let mut doubt = None;
-        for (index, key) in [
-            (&self.exact, exact_key(artist, title)),
-            (&self.loose, loose_key(artist, title)),
-        ] {
-            let Some(found) = index
-                .get(&key)
-                .map(allowed)
-                .filter(|found| !found.is_empty())
-            else {
-                continue;
-            };
+        for found in found.by_ref().take(2).flatten() {
             for album in &albums {
                 let verdict = self.choose(&found, album.as_ref());
                 if matches!(verdict, Verdict::Bind { .. }) {
@@ -611,12 +640,12 @@ impl Catalog {
         if let Some(doubt) = doubt {
             return doubt;
         }
-        match self.near.get(&near_key(artist, title)).map(allowed) {
-            Some(near) if !near.is_empty() => Verdict::Doubtful {
+        match found.next().flatten() {
+            Some(near) => Verdict::Doubtful {
                 doubt: Doubt::Near,
                 candidates: self.rows(&near),
             },
-            _ => Verdict::Absent,
+            None => Verdict::Absent,
         }
     }
 
@@ -681,7 +710,21 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    impl Catalog {
+        /// The matcher of every artist the library names.
+        pub(super) fn new(recordings: Vec<Recording>) -> Self {
+            let library = recordings.clone();
+            let artists = library.iter().flat_map(|recording| {
+                let of = recording.appearances.iter().map(|on| &on.artist);
+                of.chain([&recording.artist]).flatten().map(String::as_str)
+            });
+            Self::of_artists(recordings, artists)
+        }
+    }
 
     fn rk(row: i64) -> RecordingKey {
         RecordingKey::from_raw(row)
@@ -1227,6 +1270,122 @@ mod tests {
             }
         );
         assert_eq!(judge("Nobody We Have", None, "Lanterns"), Verdict::Absent);
+    }
+
+    /// Artists as libraries and players write them: some have one key, some
+    /// name a guest, and some have nothing to compare.
+    const ARTISTS: [&str; 16] = [
+        "The Quiet Harbour",
+        "quiet harbour",
+        "Quiet Harbour feat. Nia",
+        "Quiet & Harbour",
+        "Quiet and Harbour",
+        "\u{c9}l\u{e9}onore",
+        "Eleonore",
+        "Eleonore (ft. Mira Vale)",
+        "Mira Vale",
+        "MIRA  VALE!",
+        "Mira Vale [Remastered]",
+        "Various Artists",
+        "\u{21c4}",
+        "The",
+        "feat. Nia",
+        "",
+    ];
+    const TITLES: [&str; 9] = [
+        "Echo",
+        "\u{c9}cho!",
+        "Echo (Live)",
+        "Echo feat. Nia",
+        "Echo Take 2",
+        "Echo (Remastered 2011)",
+        "Paper Boats",
+        "\u{2026}",
+        "",
+    ];
+    const ALBUMS: [&str; 6] = [
+        "Glass",
+        "Glass (Deluxe Edition)",
+        "Live at the Hall",
+        "Mira Vale",
+        "s/t",
+        "",
+    ];
+
+    fn one_of(texts: &'static [&'static str]) -> impl Strategy<Value = Option<String>> {
+        proptest::option::weighted(0.9, proptest::sample::select(texts).prop_map(str::to_owned))
+    }
+
+    /// Songs whose appearances name artists, titles and albums of their own,
+    /// as a compilation does, and a song merged or renamed since.
+    fn library() -> impl Strategy<Value = Vec<Recording>> {
+        let on = (one_of(&ARTISTS), one_of(&TITLES), one_of(&ALBUMS));
+        let song = (
+            one_of(&ARTISTS),
+            one_of(&TITLES),
+            proptest::collection::vec(on, 1..4),
+        );
+        proptest::collection::vec(song, 0..24).prop_map(|songs| {
+            let mut library = Vec::new();
+            for (row, (artist, title, on)) in (1..).zip(songs) {
+                let appearances = (0..)
+                    .zip(on)
+                    .map(|(at, (artist, title, album))| Appearance {
+                        appearance: tk(row * 100 + at),
+                        recording: rk(row),
+                        title,
+                        artist,
+                        album,
+                    });
+                library.push(Recording {
+                    recording: rk(row),
+                    title,
+                    artist,
+                    appearances: appearances.collect(),
+                });
+            }
+            library
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Asked of some artists, the matcher says of whatever they played
+        /// what it says when asked of every artist there is.
+        #[test]
+        fn verdict_is_the_same_whoever_else_is_asked_of(
+            library in library(),
+            asked in proptest::collection::hash_set(proptest::sample::select(&ARTISTS[..]), 1..4),
+            except in proptest::collection::hash_set((1..24_i64).prop_map(rk), 0..3),
+        ) {
+            let whole = Catalog::of_artists(library.clone(), ARTISTS);
+            let some = Catalog::of_artists(library, asked.iter().copied());
+            for artist in asked {
+                for title in TITLES {
+                    for album in ALBUMS.map(Some).into_iter().chain([None]) {
+                        let played = Scrobbled { artist, album, title };
+                        prop_assert_eq!(
+                            some.judge_except(played, &except),
+                            whole.judge_except(played, &except),
+                            "{:?}", played
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn titles_by_artists_not_asked_of_are_left_out() {
+        let songs = vec![
+            recording(1, "Mira Vale", "Echo", &[(11, "Glass")]),
+            recording(2, "The Quiet Harbour", "Lanterns", &[(21, "Low Tide")]),
+        ];
+        let some = Catalog::of_artists(songs, ["Mira Vale"]);
+        for index in &some.indexes {
+            assert_eq!(index.values().flatten().count(), 1);
+        }
     }
 }
 
