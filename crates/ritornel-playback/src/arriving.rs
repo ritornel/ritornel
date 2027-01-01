@@ -92,6 +92,9 @@ struct Link {
     /// How many bytes came after the first of each, and how long they took.
     bytes: u64,
     spent: Duration,
+    /// Where a test says it: how many bytes it does not yet pay to leave out.
+    #[cfg(test)]
+    brings_at_once: Option<u64>,
 }
 
 impl Link {
@@ -109,6 +112,10 @@ impl Link {
 
     /// Whether `bytes` more take longer to come than it does to leave them out.
     fn is_slow_for(&self, bytes: u64) -> bool {
+        #[cfg(test)]
+        if let Some(at_once) = self.brings_at_once {
+            return bytes > at_once;
+        }
         self.spent.as_secs_f64() * bytes as f64
             > ANSWERS * self.answer.as_secs_f64() * self.bytes as f64
     }
@@ -608,7 +615,12 @@ impl Arriving {
 
     /// Makes the link as slow as asking on it is quick, whatever comes next.
     pub(crate) fn slow(&self) {
-        self.state.lock().unwrap().link.spent = Duration::from_secs(1 << 30);
+        self.slow_past(0);
+    }
+
+    /// As [`slow`](Self::slow), but for what is no more than this many bytes.
+    pub(crate) fn slow_past(&self, bytes: u64) {
+        self.state.lock().unwrap().link.brings_at_once = Some(bytes);
     }
 
     /// How much of it has come.

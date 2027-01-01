@@ -2407,6 +2407,40 @@ fn cover_on_a_slow_link_is_not_waited_for_and_every_sample_is_the_same() {
     }
 }
 
+/// A large cover, a small one that is waited for, and a frame after both that puts the
+/// tag in doubt: what was ready to play opens again with nothing more brought.
+#[test]
+fn doubt_behind_a_cover_that_is_waited_for_is_found_before_it_is_ready() {
+    let frame = |name: &[u8], flags: u8, size: usize| {
+        [
+            name,
+            &(size as u32).to_be_bytes(),
+            &[flags, 0],
+            &vec![1; size],
+        ]
+        .concat()
+    };
+    for flags in [0, 0x20] {
+        let frames = [
+            frame(b"APIC", 0, 300_000),
+            frame(b"APIC", 0, 3_000),
+            frame(b"TXXX", flags, 20),
+        ]
+        .concat();
+        let tag = [21, 14, 7, 0].map(|shift| (frames.len() >> shift) as u8 & 127);
+        let mp3 = std::fs::read(fixture("a.retagged.mp3")).unwrap();
+        let mp3 = [&b"ID3\x03\0\0"[..], &tag, &frames, &mp3].concat();
+        let (coming, bytes) = Coming::holding("a.retagged.mp3", mp3, 1);
+        coming.arriving.slow_past(100_000);
+        let readied = coming.with_feeder(&bytes, 200, 1, || coming.ready(0, 20));
+        assert_eq!(readied, super::Readied::Ready);
+        let came = coming.arriving.come();
+        assert_eq!(came < 300_000, flags == 0, "{came}");
+        coming.source(0).unwrap();
+        assert_eq!(coming.arriving.come(), came);
+    }
+}
+
 #[test]
 fn a_track_not_here_yet_is_refused_and_not_blamed() {
     for name in CONTAINERS {

@@ -8,6 +8,9 @@ use std::ops::Range;
 /// first that `passes_over` says to wait for. Every size around them stays, so a
 /// decoder shown nothing in their place reads the rest as it was.
 ///
+/// Where there are any, all up to the audio has been looked at, whatever is waited
+/// for: opened again once more of it has come, the file is not found to be in doubt.
+///
 /// `None` where anything says that Symphonia might take a frame to end elsewhere,
 /// or past the `len` bytes there are: then all of the file is read.
 pub(crate) fn covers(
@@ -15,7 +18,15 @@ pub(crate) fn covers(
     len: u64,
     passes_over: impl Fn(Range<u64>) -> bool,
 ) -> Option<Vec<Range<u64>>> {
-    let mut found = Vec::new();
+    let (mut found, mut waits) = (Vec::new(), false);
+    // Whether any is passed over so far.
+    let mut passed = |pixels: Range<u64>| {
+        waits = waits || !passes_over(pixels.clone());
+        if !waits {
+            found.push(pixels);
+        }
+        !found.is_empty()
+    };
     let mut at = 0;
     let head = read::<10>(file, 0)?;
     if head.starts_with(b"ID3") {
@@ -37,11 +48,8 @@ pub(crate) fn covers(
             if name.iter().any(odd) || (flags, more) != (0, 0) || at > tag {
                 return None;
             }
-            if name == *b"APIC" {
-                if !passes_over(body..at) {
-                    return Some(found);
-                }
-                found.push(body..at);
+            if name == *b"APIC" && !passed(body..at) {
+                return Some(Vec::new());
             }
         }
         at = tag;
@@ -53,19 +61,24 @@ pub(crate) fn covers(
             // Past the block's size, and if it is a picture's, past its type.
             let mut pixels = at + 8;
             at += 4 + number([0, a, b, c], 8)?;
+            if at > len {
+                return None;
+            }
             if kind & 0x7f == 6 {
                 // Two texts, each after its length, and five numbers.
                 for _ in 0..2 {
+                    if pixels + 4 > at {
+                        return None;
+                    }
                     pixels += 4 + number(read(file, pixels)?, 8)?;
                 }
                 pixels += 20;
-                if pixels > at || at > len {
+                if pixels > at {
                     return None;
                 }
-                if !passes_over(pixels..at) {
-                    break;
+                if !passed(pixels..at) {
+                    return Some(Vec::new());
                 }
-                found.push(pixels..at);
             }
             if kind & 0x80 != 0 {
                 break;
@@ -319,6 +332,48 @@ mod tests {
         let frame = [&b"APIC"[..], &(size as u32).to_be_bytes(), &[0, 0]].concat();
         let head = [&b"ID3\x03\0\0"[..], &syncsafe(size + 10), &frame].concat();
         assert_eq!(found(&[head, vec![0xab; PIXELS]].concat()), None);
+    }
+
+    /// What comes after a cover that is waited for decides about one before it that is
+    /// not: looked at later, it would put in doubt what was passed over already.
+    #[test]
+    fn nothing_is_passed_over_before_all_up_to_the_audio_was_looked_at() {
+        let found = |bytes: &[u8], waits_for_first: bool| {
+            let file = &mut std::io::Cursor::new(bytes);
+            let first = std::cell::Cell::new(true);
+            covers(file, bytes.len() as u64, |_| {
+                first.replace(false) != waits_for_first
+            })
+        };
+        let frame = |name: &[u8], flags: u8, size: usize| {
+            [
+                name,
+                &(size as u32).to_be_bytes(),
+                &[flags, 0],
+                &vec![1; size],
+            ]
+            .concat()
+        };
+        let tag = |last: Vec<u8>| {
+            let frames = [frame(b"APIC", 0, 900), frame(b"APIC", 0, 500), last].concat();
+            [&b"ID3\x03\0\0"[..], &syncsafe(frames.len()), &frames].concat()
+        };
+        let mp3 = |flags| [tag(frame(b"TXXX", flags, 20)), fixture("a.mp3")].concat();
+        let mut third = block(false, PIXELS);
+        // A description longer than its block.
+        third[4 + 17] = 1;
+        let good = flac(&[block(false, PIXELS), block(false, PIXELS)]);
+        let bad = flac(&[block(false, PIXELS), block(false, PIXELS), third]);
+        for (name, sound, doubtful) in [("mp3", mp3(0), mp3(0x20)), ("flac", good, bad)] {
+            assert_eq!(
+                found(&sound, false).map(|found| found.len()),
+                Some(1),
+                "{name}"
+            );
+            assert_eq!(found(&doubtful, false), None, "{name}");
+            // Nothing was passed over, and nothing more is looked at.
+            assert_eq!(found(&doubtful, true), Some(Vec::new()), "{name}");
+        }
     }
 
     #[test]

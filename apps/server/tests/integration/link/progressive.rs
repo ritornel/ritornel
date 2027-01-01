@@ -394,7 +394,16 @@ async fn a_link_lost_before_the_cover_comes_leaves_the_song_playing_and_the_mast
             "the cover came before the link was lost"
         );
 
-        // The cover is on its way as the link goes.
+        // The cover is on its way as the link goes: some of what had not come has.
+        let missing = head.len()
+            + came[head.len()..song]
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap();
+        while std::fs::read(&partial(&scratch)[0]).unwrap()[missing] == 0 {
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         wire.cut.send_replace(true);
         wire.dropped.wait_for(|dropped| *dropped > 0).await.unwrap();
         let lost_at = state(&desk_client).await.position_ms;
