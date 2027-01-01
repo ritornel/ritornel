@@ -716,13 +716,17 @@ fn set_during_a_rebuild_is_kept() {
     for seed in 1..=4 {
         let (lab, _) = filled(seed);
         let asked = request("history.rebuild");
+        let sets = std::cell::Cell::new(0);
         let set = |history: &crate::History<'_>, attempt: usize| {
-            let zones = [["Asia/Kolkata"], ["Pacific/Honolulu"]];
-            let Some([name]) = zones.get(attempt) else {
+            // The first attempt is 1, and begins again for the first set, as the second does
+            // for the other.
+            let zones = ["Asia/Kolkata", "Pacific/Honolulu"];
+            let Some(name) = attempt.checked_sub(1).and_then(|at| zones.get(at)) else {
                 return Ok(());
             };
             let periods = vec![zone(name, Some(TURNS[1]), None)];
             let asked = request("history.setTimeZones");
+            sets.set(sets.get() + 1);
             history
                 .set_zone_periods(asked, lab.listeners[0], None, periods, |_| String::new())
                 .map(drop)
@@ -735,6 +739,7 @@ fn set_during_a_rebuild_is_kept() {
             set,
         )
         .unwrap();
+        assert_eq!(sets.get(), 2, "seed {seed}");
         assert_as_afresh(&lab, &format!("seed {seed}"));
     }
 }
@@ -776,7 +781,12 @@ fn what_reads_local_dates_reads_what_a_set_wrote() {
             files.sort();
             let files = files.iter().map(|file| {
                 let text = std::fs::read_to_string(file).unwrap();
-                let mut lines: Vec<&str> = text.lines().collect();
+                let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                // The plays have an order of their own, also where two are of one instant.
+                if file.ends_with("plays.csv") {
+                    let numbered = lines.iter().enumerate();
+                    lines = numbered.map(|(at, line)| format!("{at}: {line}")).collect();
+                }
                 lines.sort_unstable();
                 (file.file_name().unwrap().to_owned(), lines.join("\n"))
             });

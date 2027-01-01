@@ -1612,6 +1612,9 @@ const PLAYS_DATED_BY_ZONE: &str = "
 /// Derives again the plays of these observations and of what is chained to them, and gives
 /// how many changed.
 fn rederive_counted(write: &Write<'_>, observations: &BTreeSet<i64>) -> Result<i64, Error> {
+    if observations.is_empty() {
+        return Ok(0);
+    }
     let connection = write.connection();
     let around = around(connection, observations)?;
     let rows = || -> Result<Vec<String>, Error> {
