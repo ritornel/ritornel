@@ -1574,6 +1574,53 @@ mod tests {
         );
     }
 
+    /// Making a plan clears `unplanned`, so a mark that stays says that none was made.
+    #[test]
+    fn name_icon_and_reminder_make_no_plan() {
+        use ritornel_contract::{CommandId, Frame, Request, RequestId};
+        use serde_json::{Value, json};
+
+        let (core, session, _scratch, device_id, device) = read_folder_device(None);
+        assert!(device.claim(DeviceActivity::Reading));
+        let planned = read::read_and_plan(&core, &device).expect("initial plan");
+        core.device_idle(&device);
+        let mut command = 2;
+        let mut is_planned_for = |mut change: Value| {
+            command += 1;
+            change["commandId"] = json!(CommandId::from(Id::from_bytes([command; 16])));
+            change["deviceId"] = json!(device_id);
+            device.state().unplanned = true;
+            let request = Frame::Request(Request {
+                id: RequestId::Number(1),
+                method: "devices.set".to_owned(),
+                params: Some(change),
+            });
+            let Some(Frame::Response(response)) = core.dispatch(&session, request) else {
+                panic!("devices.set gets a response");
+            };
+            let changed = response.outcome.unwrap();
+            (!device.state().unplanned, changed["device"].clone())
+        };
+
+        let (is_planned, shown) = is_planned_for(json!({ "name": "Pocket" }));
+        assert_eq!((is_planned, &shown["name"]), (false, &json!("Pocket")));
+        let (is_planned, shown) = is_planned_for(json!({ "iconKey": "player" }));
+        assert_eq!(
+            (is_planned, &shown["icon"]["key"]),
+            (false, &json!("player"))
+        );
+        assert!(!is_planned_for(json!({ "remindAfterDays": 9 })).0);
+        // The plan that stood is the one that would be made now.
+        let again = core
+            .with_library(|server, library| plan::replan(&core, server, library, &device).ok())
+            .flatten()
+            .expect("plan made again");
+        assert_eq!(again.revision, planned.revision);
+
+        assert!(is_planned_for(json!({ "whenFull": "ask" })).0);
+        assert!(is_planned_for(json!({ "name": "Coat", "whenFull": "fill" })).0);
+    }
+
     #[test]
     fn cancelling_queued_sync_replans_unplanned_rule_change_before_going_idle() {
         use ritornel_contract::{
