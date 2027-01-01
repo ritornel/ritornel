@@ -2001,23 +2001,9 @@ mod foreseen {
         rig.library.store_decisions(mark, decisions.into()).unwrap();
     }
 
-    /// Every row of every table, but for where the files are. Some tables are written in no
-    /// set order.
-    fn comparable(rig: &Rig) -> Vec<String> {
-        let root = rig.scratch.path().to_string_lossy().into_owned();
-        let rows = rig.dump().into_iter();
-        let mut rows: Vec<String> = rows.map(|row| row.replace(&root, "")).collect();
-        rows.sort_unstable();
-        rows
-    }
-
-    /// All that is stored after each step of a random series, and how many projections took
-    /// over what was foreseen.
-    fn series(seed: u64, is_anew: bool) -> (Vec<Vec<String>>, usize) {
+    /// A random series, and how many of its projections took over what was foreseen.
+    fn series(seed: u64) -> usize {
         let mut rig = Rig::new();
-        if is_anew {
-            rig.library.resolve_answers_anew();
-        }
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let names = ["Moss Trio", "The Moss Trio", "Moss Trio, The", "Orla Finch"];
         let mut added = 0;
@@ -2036,12 +2022,11 @@ mod foreseen {
         }
         rig.scan();
         let mut answers: Vec<String> = Vec::new();
-        let mut stored = Vec::new();
         for _ in 0..16 {
             let releases = rig.library.identifiable().unwrap().unwrap().releases;
             let [one, other] = [(); 2].map(|()| random.below(releases.len()));
             let both = vec![releases[one].0, releases[other].0];
-            // Many are refused, as where the two are one, in both series alike.
+            // Many are refused, as where the two are one.
             let answer = match random.below(10) {
                 0 | 1 => Some(rig.library.merge(request(), Kind::Release, both, answered)),
                 2 => Some(rig.library.keep_apart(request(), both, answered)),
@@ -2086,28 +2071,18 @@ mod foreseen {
                 }
             };
             if let Some(Ok(given)) = answer {
+                assert!(given.projected, "seed {seed}");
                 answers.push(given.written.result_json);
             }
-            stored.push(comparable(&rig));
         }
-        (stored, rig.library.projections_taken_over())
+        rig.library.projections_taken_over()
     }
 
-    /// The two libraries are the same row by row, public IDs included.
+    /// A debug build resolves again where a projection takes anything over. Where that finds
+    /// something else, the projection fails.
     #[test]
-    fn library_is_the_same_as_where_each_projection_resolves() {
-        let mut taken = 0;
-        for seed in 1..=8 {
-            let (anew, none) = series(seed, true);
-            let (stored, some) = series(seed, false);
-            for (step, (anew, stored)) in anew.iter().zip(&stored).enumerate() {
-                assert_eq!(anew.len(), stored.len(), "seed {seed}, step {step}");
-                let other = anew.iter().zip(stored).find(|(one, other)| one != other);
-                assert_eq!(other, None, "seed {seed}, step {step}");
-            }
-            assert_eq!(none, 0);
-            taken += some;
-        }
+    fn projections_find_what_was_foreseen() {
+        let taken: usize = (1..=8).map(series).sum();
         assert!(taken > 20, "only {taken} projections took anything over");
     }
 }

@@ -64,19 +64,17 @@ struct ExplicitJob {
 pub(crate) struct Foreseen {
     library: Library,
     resolution: Resolution,
+    pub(crate) changes_shown: bool,
 }
 
 impl Foreseen {
-    /// Also whether anything shown changes by it.
-    pub(crate) fn of(library: Library, resolution: Resolution, shown: &Shown) -> (bool, Self) {
+    pub(crate) fn of(library: Library, resolution: Resolution, shown: &Shown) -> Self {
         let plan = Plan::new(resolution, &library, shown, Policy::current().version);
-        let is_moved = plan.changes_shown();
-        let resolution = plan.resolution;
-        let foreseen = Self {
+        Self {
+            changes_shown: plan.changes_shown(),
+            resolution: plan.resolution,
             library,
-            resolution,
-        };
-        (is_moved, foreseen)
+        }
     }
 }
 
@@ -85,21 +83,11 @@ impl Foreseen {
 struct TestHooks {
     /// How many projections took over what was foreseen.
     taken_over: usize,
-    resolves_anew: bool,
     fail_next_projections: usize,
     before_projection: Option<fn()>,
     pause_gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     post_sync_gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     rehydrate_count: usize,
-}
-
-#[cfg(feature = "test-helpers")]
-impl TestHooks {
-    fn let_through(&mut self, foreseen: Option<Foreseen>) -> Option<Foreseen> {
-        let foreseen = foreseen.filter(|_| !self.resolves_anew);
-        self.taken_over += usize::from(foreseen.is_some());
-        foreseen
-    }
 }
 
 /// Lock-free progress callback invoked with `(done, total)` track counts
@@ -527,13 +515,6 @@ impl crate::Catalog {
             .map_or(0, |c| c.test_hooks.taken_over)
     }
 
-    /// Has each projection resolve the library itself.
-    pub fn resolve_answers_anew(&self) {
-        if let Ok(mut ctrl) = self.resolver.shared.ctrl() {
-            ctrl.test_hooks.resolves_anew = true;
-        }
-    }
-
     pub fn resident_rehydrate_count(&self) -> usize {
         self.resolver
             .shared
@@ -799,10 +780,12 @@ fn run_projection_cycle(
 
         let foreseen = shared.ctrl()?.foreseen.take();
         let foreseen = foreseen.filter(|of| of.library == state.library);
-        #[cfg(feature = "test-helpers")]
-        let foreseen = shared.ctrl()?.test_hooks.let_through(foreseen);
         let resolution = match foreseen {
             Some(of) => {
+                #[cfg(feature = "test-helpers")]
+                {
+                    shared.ctrl()?.test_hooks.taken_over += 1;
+                }
                 debug_assert!(
                     of.resolution == ritornel_domain::resolve(&state.library, policy),
                     "an answer foresaw what its projection does not find"

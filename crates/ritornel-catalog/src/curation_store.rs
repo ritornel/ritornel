@@ -1060,11 +1060,6 @@ impl<'a> Simulated<'a> {
         })
     }
 
-    /// Whether anything shown changes, and what the projection may take over.
-    fn moves(self) -> (bool, Foreseen) {
-        Foreseen::of(self.library, self.resolved, &self.resident.shown)
-    }
-
     /// Whether the two of this merge are one by it, whatever is undone later.
     fn are_one(&self, merge: &EntityMergeRecord) -> Result<(), Error> {
         let (from, to) = (merge.from_entity_id, merge.to_entity_id);
@@ -1247,7 +1242,7 @@ impl Catalog {
         let policy = Policy::current();
 
         type StandingValues = HashMap<(i64, String), Vec<(i64, Option<String>)>>;
-        let (mut standing_by_item_field, joins, resolved_shown, foreseen) =
+        let (mut standing_by_item_field, joins, foreseen): (StandingValues, Vec<Join>, Foreseen) =
             self.resolver.with_resident(|res| {
                 if res.shown.catalog_revision != cache_key.catalog_rev
                     || res.shown.projected_catalog_revision != cache_key.projected_catalog_rev
@@ -1299,6 +1294,7 @@ impl Catalog {
                 let mut sim_lib = res.library.clone();
                 let answered: HashSet<_> = said.iter().map(|value| value.item).collect();
                 without_sets_of(&mut sim_lib, &res.base_facts, &answered);
+                // No rule reads it. It only makes this library equal the one that is stored.
                 sim_lib.answered.extend(answered);
                 let album_keys = if with_edition {
                     let mut alone = sim_lib.clone();
@@ -1329,7 +1325,7 @@ impl Catalog {
                 sim_lib.answer_joins.extend(raw_joins.iter().cloned());
                 let sim_res = ritornel_domain::resolve(&sim_lib, &policy);
                 let now = resolved_releases_by_item(&sim_res, &sim_lib);
-                let (resolved_shown, foreseen) = Foreseen::of(sim_lib, sim_res, &res.shown);
+                let foreseen = Foreseen::of(sim_lib, sim_res, &res.shown);
                 let joins: Vec<Join> = raw_joins
                     .into_iter()
                     .zip(&all)
@@ -1346,9 +1342,9 @@ impl Catalog {
                         join
                     })
                     .collect();
-                Ok((standing, joins, resolved_shown, foreseen))
+                Ok((standing, joins, foreseen))
             })?;
-        let shown = resolved_shown || settled;
+        let shown = foreseen.changes_shown || settled;
 
         let scoped = request
             .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
@@ -1510,8 +1506,8 @@ impl Catalog {
             })?;
         let undone: HashSet<i64> = all.iter().copied().collect();
         let policy = Policy::current();
-        let (resolved_shown, foreseen) = if !has_touched {
-            (false, None)
+        let foreseen = if !has_touched {
+            None
         } else {
             self.resolver.with_resident(|res| {
                 Self::check_watermarks(
@@ -1522,11 +1518,11 @@ impl Catalog {
                 let mut sim_lib = res.library.clone();
                 reset_answers_for_undo(&mut sim_lib, &res.base_facts, &res.raw_curation, &undone)?;
                 let sim_res = ritornel_domain::resolve(&sim_lib, &policy);
-                let (is_moved, foreseen) = Foreseen::of(sim_lib, sim_res, &res.shown);
-                Ok((is_moved, Some(foreseen)))
+                Ok(Some(Foreseen::of(sim_lib, sim_res, &res.shown)))
             })?
         };
-        let shown = resolved_shown || settled;
+        let is_moved = foreseen.as_ref().is_some_and(|of| of.changes_shown);
+        let shown = is_moved || settled;
 
         let scoped = request
             .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
@@ -1873,16 +1869,17 @@ impl Catalog {
             return Ok(replayed);
         }
         let settled = self.settle_caught_up()?;
-        let (snap, record, (moves, foreseen)) = self.resolver.with_resident(|res| {
+        let (snap, record, foreseen) = self.resolver.with_resident(|res| {
             let (snap, record) = self.read_snapshot(|connection| {
                 let snap = Self::caught_up_watermarks(connection)?;
                 Ok((snap, read(connection, res)?))
             })?;
             let sim = Simulated::of(res, snap, kind, &record)?;
             check(&sim, &record)?;
-            Ok((snap, record, sim.moves()))
+            let foreseen = Foreseen::of(sim.library, sim.resolved, &res.shown);
+            Ok((snap, record, foreseen))
         })?;
-        let shown = moves || settled;
+        let shown = foreseen.changes_shown || settled;
         let scoped = request
             .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
             .search_when_marked();

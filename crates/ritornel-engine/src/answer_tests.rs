@@ -70,6 +70,7 @@ fn confirm(rig: &Rig, byte: u8, confirmations: Vec<Confirmation>) -> Result<Vec<
                 .collect();
             serde_json::json!({ "answers": ids, "moved": moved }).to_string()
         })?;
+    assert!(written.projected);
     let result: serde_json::Value = serde_json::from_str(&written.written.result_json).unwrap();
     Ok(result["answers"]
         .as_array()
@@ -80,9 +81,11 @@ fn confirm(rig: &Rig, byte: u8, confirmations: Vec<Confirmation>) -> Result<Vec<
 }
 
 fn undo(rig: &Rig, byte: u8, answers: Vec<Id>) -> Result<(), Error> {
-    rig.library
-        .undo(command(byte), answers, |_, _, _| String::new())
-        .map(|_| ())
+    let undone = rig
+        .library
+        .undo(command(byte), answers, |_, _, _| String::new())?;
+    assert!(undone.projected);
+    Ok(())
 }
 
 /// What a file and anything it leads to shows, with public IDs: every live
