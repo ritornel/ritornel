@@ -504,12 +504,14 @@ impl AppState {
 /// the 4 Hz playback ticker re-renders only `ScrubBar`.
 ///
 /// GPUI leaves what a cached view draws again out of the frame's accessibility
-/// tree, so while a screen reader is on `Shell` is rendered with every frame.
+/// tree, so once a program has read the window `Shell` is rendered with every
+/// frame. On macOS and Windows GPUI is not told when the reading ends, so that
+/// lasts until the window closes.
 pub(crate) struct MainWindow {
     pub(crate) shell: Entity<Shell>,
     pub(crate) scrub: Entity<ScrubBar>,
     slot: ScrubSlot,
-    /// Stands in for a screen reader, which GPUI's test window cannot have.
+    /// Stands in for `Window::is_a11y_active`, which GPUI's test window never is.
     #[cfg(test)]
     reader: bool,
 }
@@ -551,6 +553,7 @@ impl Render for MainWindow {
         let reader = window.is_a11y_active();
         #[cfg(test)]
         let reader = reader || self.reader;
+        self.scrub.update(cx, |scrub, _| scrub.whole_page = reader);
         let page = if reader {
             self.shell.clone().into_element()
         } else {
@@ -4013,6 +4016,11 @@ mod scrub_isolation_tests {
 
     /// GPUI's tree holds only what is rendered in a frame, so for a reader to
     /// keep the page it is rendered in each, whatever asked for the frame.
+    ///
+    /// `MainWindow::reader` goes round the activation, so this stays green
+    /// without the call to `is_a11y_active`. GPUI 0.3.16 has
+    /// `simulate_accessibility_activation`: once the pin is there, use it in
+    /// place of the field, and look for the page in `debug_a11y_tree_json`.
     #[gpui::test]
     fn partial_draws_render_the_page_for_a_screen_reader(cx: &mut gpui::TestAppContext) {
         let (
@@ -4049,6 +4057,11 @@ mod scrub_isolation_tests {
             });
             // The first cached draw after a reader has gone renders the page.
             cx.run_until_parked();
+            assert_eq!(
+                scrub.read_with(cx, |scrub, _| scrub.track_px() == Some(1.)),
+                reader,
+                "the fill asks for no frames of its own, reader {reader}"
+            );
 
             let before = renders(cx);
             cx.executor().advance_clock(Duration::from_millis(1_010));

@@ -200,6 +200,8 @@ pub(crate) struct ScrubBar {
     seek_bounds: SeekBounds,
     /// Last rendered `(entry, clock_seconds, fill_px)` to skip no-op progress ticks.
     last_visual: Option<(Option<Id>, u64, i32)>,
+    /// Whether a frame renders the whole page and not this row alone.
+    pub(crate) whole_page: bool,
     /// Wakes on the next clock second or fill-pixel boundary while playing.
     ticker: Option<Task<()>>,
     _subs: [Subscription; 3],
@@ -230,6 +232,7 @@ impl ScrubBar {
             held: None,
             seek_bounds: Rc::default(),
             last_visual: None,
+            whole_page: false,
             ticker: None,
             #[cfg(test)]
             renders: 0,
@@ -238,7 +241,12 @@ impl ScrubBar {
         bar
     }
 
-    fn track_px(&self) -> Option<f32> {
+    /// How many steps the fill takes along the track: its pixels, or one where
+    /// each would render the whole page, so that only the clock asks for frames.
+    pub(crate) fn track_px(&self) -> Option<f32> {
+        if self.whole_page {
+            return Some(1.);
+        }
         let (bounds, scale) = self.seek_bounds.get()?;
         let width = f32::from(bounds.size.width) * scale;
         (width >= 1.).then_some(width)
@@ -1626,6 +1634,9 @@ mod tests {
         let (ticks_long, secs_long) = simulate(1_800_000, 728., 60_000);
         assert!(ticks_long <= 85, "30m 2x ticks in 60s: {ticks_long}");
         assert_eq!(secs_long, 60);
+
+        // One step for the whole track (`whole_page`): the clock alone asks.
+        assert_eq!(simulate(240_000, 1., 60_000), (60, 60));
 
         // Short track never wakes faster than SCRUB_TICK for pixel steps.
         assert!(next_scrub_delay(0, 20_000, Some(728.)) >= SCRUB_TICK);
