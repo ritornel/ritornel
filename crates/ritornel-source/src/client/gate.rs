@@ -427,8 +427,12 @@ impl Gate {
         self.control.get().map_or(Ok(()), |control| control.check())
     }
 
-    pub(super) fn sending(&self, wanted: super::Wanted) {
-        let _ = LAST.try_with(|last| last.borrow_mut().sent = Some(wanted));
+    /// Notes that a request is sent. Says whether it is the first of its operation. A
+    /// connection that fails ends one, so any before it counts as having reached the
+    /// service. So does a request outside of one, of which nothing before it is known.
+    pub(super) fn sending(&self, wanted: super::Wanted) -> bool {
+        let is_first = LAST.try_with(|last| last.borrow_mut().sent.replace(wanted).is_none());
+        is_first.unwrap_or(false)
     }
 
     pub(super) async fn operation<T>(
@@ -436,12 +440,10 @@ impl Gate {
         stopped: &watch::Sender<bool>,
         work: impl Future<Output = Result<T, crate::Error>>,
     ) -> Result<T, crate::Error> {
-        let Some(control) = self.control.get() else {
-            return work.await;
-        };
         LAST.scope(Default::default(), async {
             let result = work.await;
-            if let Some(wanted) = LAST.with(|last| last.borrow().sent)
+            if let Some(control) = self.control.get()
+                && let Some(wanted) = LAST.with(|last| last.borrow().sent)
                 && !*stopped.borrow()
                 && !result.as_ref().is_err_and(|error| error.lasting == UNSENT)
             {

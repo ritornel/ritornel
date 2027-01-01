@@ -184,9 +184,8 @@ impl Control for Bucket {
             if let Some(why) = note_answer(&core, self.service, denied, error) {
                 warn!(service = self.service, %why, "provider requests suspended");
                 if !denied
-                    && let Some(&until) = lock(&core.reconciler().availability)
-                        .rests
-                        .get(self.service)
+                    && let Some(until) =
+                        lock(&core.reconciler().availability).kept_rest(self.service)
                 {
                     return self.save("hub", until);
                 }

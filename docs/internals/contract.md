@@ -844,7 +844,7 @@ Contract 25 replaces `lookups.status` and `library.settings` with the calls of t
   - `url` is the address that is asked. Its `value` is there only for a session with `folders:manage`, as `[musicbrainz] url` may name a server on the listener's own network. A link session never holds that, so a satellite's client gets `setBy` alone.
   - `paceMs` is the least time between the starts of two requests.
   - `pause` is the provider's own pause, whatever `globalPause` is.
-  - `waits` has what holds requests back, each with its `endsAtMs`: `global` (the provider said to wait), `search` (that holds for searches alone) and `hub` (it is left alone for an hour after five requests in a row without a usable answer).
+  - `waits` has what holds requests back, each with its `endsAtMs`: `global` (the provider said to wait), `search` (that holds for searches alone) and `hub` (it is left alone after five requests in a row without a usable answer: for an hour, or for 30 seconds to an hour where no connection came about).
   - `active` has the requests under way, each with its `priority` (`asked`, `in_view` or `background`) and `startedAtMs`.
 
 **`providers.set`** (command, `services:connect`) changes what it names and answers with a receipt and the `list` as it is then. `enabled` and `globalPause` are for all providers, and `providers` has a change for each `key`: `on`, `pause`, `options` and `credential`, where `null` removes the credential that a call set.

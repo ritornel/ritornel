@@ -185,7 +185,7 @@ Whenever a match changes, it is looked at whether the album that is being asked 
 **Failures and service waits.** A failure of one album is kept with its retry time, and the shared gate applies service waits across callers. Both survive a restart.
 
 - An album that a service failed for is asked about again an hour later, after those that did not fail. One whose release was stored again meanwhile is asked about at once, as its editions go by that.
-- After five operations in a row without a usable answer across all callers, the hub leaves that service alone for an hour. The other goes on. Replies that cannot be read count here too, as a service that is out of order may send any.
+- After five operations in a row without a usable answer across all callers, the hub leaves that service alone for an hour, or for less where [no connection came about](plugins.md#the-reconciler). The other goes on. Replies that cannot be read count here too, as a service that is out of order may send any.
 - When Discogs refuses the token (401 or 403), nothing more is sent to it until the server starts again. The log says so once, without the token. MusicBrainz goes on.
 
 ### What is stored

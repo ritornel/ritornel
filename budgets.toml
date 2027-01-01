@@ -467,7 +467,9 @@ shipped = true
 # one at a time and with a bound on how many wait, adds 55.
 # Checking after a scan what a start did not read, to repair it, adds 17 net of the
 # startup pass over unread gain that goes.
-max_loc = 50562
+# Telling a service that was never reached from one that failed, so that a short outage of
+# the network does not rest it for an hour, adds 29 (net +13 over cap).
+max_loc = 50575
 
 [crates."crates/ritornel-audio"]
 shipped = true
@@ -804,7 +806,9 @@ shipped = true
 # Search page totals and per-medium identification evidence add 13 (#1090).
 # The titles of media add 1 line (#1092).
 # SubjectKind conflict checks, PictureOffers, and EmptyOffers add 44 lines (net +14 over cap, #1153).
-max_loc = 1714
+# Telling a service that was never reached from one that failed, so that a short outage of
+# the network does not rest it for an hour, adds 8 that did not fit.
+max_loc = 1722
 
 [crates."crates/ritornel-store"]
 shipped = true
