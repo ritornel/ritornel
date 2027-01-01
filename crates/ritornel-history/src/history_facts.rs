@@ -227,7 +227,7 @@ pub(crate) fn facts(gathered: &Gathered, today: Today) -> Vec<Fact> {
 
     // A play with no local date before it may be from a day earlier still,
     // so nothing is said.
-    if let Some(&(first_at, first, _)) = dated.iter().min_by_key(|(at, ..)| *at)
+    if let Some(&(first_at, first, _)) = dated.iter().min_by_key(|(at, date, _)| (*at, *date))
         && !record.plays.iter().any(|heard| {
             heard.date.is_none() && instant(heard).is_some_and(|earlier| earlier < first_at)
         })
@@ -406,8 +406,8 @@ WHERE ta.public_uuid = ?1";
 
 /// A song's plays, wherever heard, and the last of them: the play with the
 /// latest instant not after now (`?3`), which is not always the one with
-/// the latest local date when plays were heard in zones far apart, and one
-/// with a local date of those at the same instant. Its instant and its
+/// the latest local date when plays were heard in zones far apart, and the one
+/// with the latest local date of those at the same instant. Its instant and its
 /// local date. A play dated after now, by a clock that was wrong, is
 /// counted and is not the last.
 const SONG_PLAYS: &str = "
@@ -416,7 +416,7 @@ FROM play_event
 LEFT JOIN (SELECT event_at_ms, local_date_ymd FROM play_event
            WHERE listener_id = ?1 AND recording_id = ?2 AND counts = 1 AND excluded = 0
              AND event_at_ms <= ?3
-           ORDER BY event_at_ms DESC, local_date_ymd IS NULL, id DESC LIMIT 1) last
+           ORDER BY event_at_ms DESC, local_date_ymd DESC LIMIT 1) last
   ON true
 WHERE listener_id = ?1 AND recording_id = ?2 AND counts = 1 AND excluded = 0";
 

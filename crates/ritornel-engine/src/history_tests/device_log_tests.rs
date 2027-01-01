@@ -20,7 +20,7 @@ fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (Vec<Id>, Ve
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::{
     DeviceLogIngested, DeviceLogInventory, DeviceLogRead, Error, Id, LibraryStore, Observations,
-    SEND_WITHIN_MS, SendingTo, ServerStore, Settled, WriteRequest,
+    SEND_WITHIN_MS, SendingTo, ServerIdentity, ServerStore, Settled, WriteRequest, Written,
 };
 
 /// 2026-11-15 21:00:00 UTC, which a player set by it shows as its own time.
@@ -30,14 +30,14 @@ const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
 
 /// Where two files of the album are on the player.
-const KITES: &str = "Music/Moss Arcade/Tin Weather/01 Paper Kites.flac";
-const LANTERN: &str = "Music/Moss Arcade/Tin Weather/02 Lanternfish.flac";
+pub(super) const KITES: &str = "Music/Moss Arcade/Tin Weather/01 Paper Kites.flac";
+pub(super) const LANTERN: &str = "Music/Moss Arcade/Tin Weather/02 Lanternfish.flac";
 
 /// A library with a player whose two files were written a day before.
-struct Rig {
-    library: LibraryStore,
-    clock: Arc<FixedClock>,
-    server: Id,
+pub(super) struct Rig {
+    pub(super) library: LibraryStore,
+    pub(super) clock: Arc<FixedClock>,
+    pub(super) server: Id,
     account: Id,
     target: Id,
 }
@@ -48,18 +48,24 @@ const FULL_READ: ritornel_source::Span = ritornel_source::Span {
 };
 
 fn rig() -> Rig {
+    rig_in(|server, clock, entropy| {
+        LibraryStore::create_in_memory(server, request(), |_| String::new(), clock, entropy)
+    })
+}
+
+/// A rig whose library is made by `create`.
+pub(super) fn rig_in(
+    create: impl FnOnce(
+        &ServerIdentity,
+        Arc<FixedClock>,
+        Arc<CountingEntropy>,
+    ) -> Result<(LibraryStore, Written), Error>,
+) -> Rig {
     let clock = Arc::new(FixedClock::at(T0));
     let entropy = Arc::new(CountingEntropy::default());
     let servers = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
     let (server, _) = servers.ensure_identity("desk").unwrap();
-    let (library, _) = LibraryStore::create_in_memory(
-        &server,
-        request(),
-        |_| String::new(),
-        clock.clone(),
-        entropy,
-    )
-    .unwrap();
+    let (library, _) = create(&server, clock.clone(), entropy).unwrap();
     catalog(&library, server.server_id, &ALBUM);
     let account = library
         .history()
@@ -97,7 +103,7 @@ fn line(at_ms: i64, position_ms: i64, path: &str) -> String {
 }
 
 impl Rig {
-    fn sql(&self, sql: String) {
+    pub(super) fn sql(&self, sql: String) {
         let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         self.library
             .write(scoped, move |write| {
@@ -108,7 +114,7 @@ impl Rig {
     }
 
     /// A player set up, on a volume, in its first epoch.
-    fn player(&self, row: i64, id: Id, serial: &str) {
+    pub(super) fn player(&self, row: i64, id: Id, serial: &str) {
         let pid: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
         self.sql(format!(
             "INSERT INTO device
@@ -127,7 +133,7 @@ impl Rig {
     }
 
     /// The player in `row` was sent the album's `file`, at `path`.
-    fn write_file(&self, row: i64, file: i64, path: &str, at_ms: i64) {
+    pub(super) fn write_file(&self, row: i64, file: i64, path: &str, at_ms: i64) {
         self.sql(format!(
             "INSERT INTO device_object
                (device_id, epoch_id, track_id, source_item_id, source_revision_id,
@@ -153,7 +159,12 @@ impl Rig {
         ));
     }
 
-    fn read_by(&self, target: Id, log: &str, clock: Option<ClockPair>) -> DeviceLogIngested {
+    pub(super) fn read_by(
+        &self,
+        target: Id,
+        log: &str,
+        clock: Option<ClockPair>,
+    ) -> DeviceLogIngested {
         self.library
             .history()
             .ingest_device_log(
@@ -184,7 +195,7 @@ impl Rig {
         )
     }
 
-    fn rows(&self, sql: &str) -> Vec<String> {
+    pub(super) fn rows(&self, sql: &str) -> Vec<String> {
         let sql = sql.to_owned();
         self.library
             .read(move |connection| {
@@ -266,7 +277,7 @@ impl Rig {
     }
 
     /// The service lists a scrobble of `title` at `at_ms`.
-    fn scrobbled(&self, at_ms: i64, title: &str) {
+    pub(super) fn scrobbled(&self, at_ms: i64, title: &str) {
         let batch = ritornel_source::Batch {
             records: vec![ritornel_source::ImportRecord {
                 source_key: format!("{title}{at_ms}").into_bytes(),

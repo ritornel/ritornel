@@ -58,6 +58,10 @@ use crate::key::{EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceI
 /// Version 6 evaluates bounded recording windows on undated counter intervals.
 /// Version 7 joins a continuation only to a listen that ended so that it may
 /// be continued, never to one played to its end.
+///
+/// The rules of the time zones are part of it: with others, plays that are stored have
+/// other local dates than the same plays derived now, and only a rebuild mends that. So a
+/// new release of them is a new version too, which a test asks for.
 pub const GROUPER_VERSION: i64 = 7;
 
 /// How long after the end of a listen one that continues it may start and
@@ -775,6 +779,15 @@ pub struct PlayTime {
     pub clock_basis: ClockBasis,
     /// How far the instant may be off.
     pub precision_ms: Option<i64>,
+    /// Which zone that was in, and what the calendar showed there.
+    pub calendar: Calendar,
+    /// What a play with no instant was no earlier than, and no later.
+    pub bounds_ms: Option<(i64, i64)>,
+}
+
+/// The zone of a play and what the calendar showed there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Calendar {
     /// The zone the local date is read in.
     pub zone_name: Option<String>,
     /// Where that zone came from.
@@ -783,8 +796,6 @@ pub struct PlayTime {
     pub local: Option<LocalTime>,
     /// Where the local date came from.
     pub calendar_basis: CalendarBasis,
-    /// What a play with no instant was no earlier than, and no later.
-    pub bounds_ms: Option<(i64, i64)>,
 }
 
 /// One play, derived.
@@ -955,26 +966,55 @@ pub fn assumed_zone(
         .max_by_key(|period| (period.from_ms, period.to_ms.map(|to| -to)))
 }
 
-/// Prefer a recognised zone from the sender. When it is missing, unknown
-/// or UTC, use the listener's zone for that date. A captured UTC is the
-/// fallback when the listener has no zone for the date.
-fn zone_of(
-    listen: &Listen,
-    event_at_ms: i64,
-    periods: &[TimeZonePeriod],
-) -> (Option<String>, ZoneBasis) {
-    let captured = listen.zone_name.as_ref().filter(|name| known_zone(name));
-    if let Some(captured) = captured
-        && !says_nothing(captured)
-    {
-        return (Some(captured.clone()), ZoneBasis::Captured);
+impl Calendar {
+    /// Of a play that has no instant.
+    const NONE: Self = Self {
+        zone_name: None,
+        zone_basis: ZoneBasis::None,
+        local: None,
+        calendar_basis: CalendarBasis::None,
+    };
+
+    /// In this zone at an instant. The bases are those of a zone and a date that there are.
+    fn read(
+        zone: Option<&str>,
+        zone_basis: ZoneBasis,
+        at_ms: i64,
+        calendar_basis: CalendarBasis,
+    ) -> Self {
+        let Some(name) = zone else {
+            return Self::NONE;
+        };
+        let local = local_time(at_ms, name);
+        Self {
+            zone_name: Some(name.to_owned()),
+            zone_basis,
+            calendar_basis: local.map_or(CalendarBasis::None, |_| calendar_basis),
+            local,
+        }
     }
-    if let Some(period) = assumed_zone(listen.listener, event_at_ms, periods) {
-        return (Some(period.zone_name.clone()), ZoneBasis::Assumed);
-    }
-    match captured {
-        Some(captured) => (Some(captured.clone()), ZoneBasis::Captured),
-        None => (None, ZoneBasis::None),
+
+    /// At an instant, in the zone that the sender `captured`. When that is missing,
+    /// unknown or UTC, it is the listener's zone for that date. A captured UTC is the
+    /// fallback when the listener has no zone for the date. With none of these there is
+    /// no local date.
+    ///
+    /// All that `periods` can change of a play is what this gives, but for a line of a
+    /// player's log, whose instant they give too.
+    pub fn at(
+        captured: Option<&str>,
+        listener: ListenerKey,
+        at_ms: i64,
+        periods: &[TimeZonePeriod],
+    ) -> Self {
+        let captured = captured.filter(|name| known_zone(name));
+        let assumed = assumed_zone(listener, at_ms, periods).map(|period| &*period.zone_name);
+        let (zone, basis) = match (captured, assumed) {
+            (Some(name), _) if !says_nothing(name) => (captured, ZoneBasis::Captured),
+            (_, Some(_)) => (assumed, ZoneBasis::Assumed),
+            (_, None) => (captured, ZoneBasis::Captured),
+        };
+        Self::read(zone, basis, at_ms, CalendarBasis::Zone)
     }
 }
 
@@ -987,25 +1027,12 @@ fn source_time(
     anchor: TimeAnchor,
     periods: &[TimeZonePeriod],
 ) -> PlayTime {
-    let zone = assumed_zone(listener, at_ms, periods);
-    let local = zone.and_then(|period| local_time(at_ms, &period.zone_name));
     PlayTime {
         event_at_ms: Some(at_ms),
         anchor,
         clock_basis: ClockBasis::SourceUtc,
         precision_ms: Some(SOURCE_SECOND_PRECISION_MS),
-        zone_name: zone.map(|period| period.zone_name.clone()),
-        zone_basis: if zone.is_some() {
-            ZoneBasis::Assumed
-        } else {
-            ZoneBasis::None
-        },
-        calendar_basis: if local.is_some() {
-            CalendarBasis::Zone
-        } else {
-            CalendarBasis::None
-        },
-        local,
+        calendar: Calendar::at(None, listener, at_ms, periods),
         bounds_ms: None,
     }
 }
@@ -1013,23 +1040,13 @@ fn source_time(
 /// When a play whose first listen is `head` was.
 fn play_time(head: &Listen, periods: &[TimeZonePeriod]) -> PlayTime {
     let (event_at_ms, clock_basis, precision_ms) = date_listen(head);
-    let (zone, zone_basis) = zone_of(head, event_at_ms, periods);
-    let local = zone
-        .as_deref()
-        .and_then(|name| local_time(event_at_ms, name));
+    let captured = head.zone_name.as_deref();
     PlayTime {
         event_at_ms: Some(event_at_ms),
         anchor: TimeAnchor::Start,
         clock_basis,
         precision_ms: Some(precision_ms),
-        zone_name: zone,
-        zone_basis,
-        calendar_basis: if local.is_some() {
-            CalendarBasis::Zone
-        } else {
-            CalendarBasis::None
-        },
-        local,
+        calendar: Calendar::at(captured, head.listener, event_at_ms, periods),
         bounds_ms: None,
     }
 }
@@ -1037,7 +1054,7 @@ fn play_time(head: &Listen, periods: &[TimeZonePeriod]) -> PlayTime {
 /// Maximum track length subtracted when deriving a device play's start time
 /// from its end (24 hours), guarding against corrupt log entries pushing
 /// timestamps out of JavaScript's safe integer range.
-const MAX_DEVICE_ELAPSED_MS: i64 = 24 * 60 * 60 * 1000;
+pub const MAX_DEVICE_ELAPSED_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// The instant a wall clock showed `wall_s`, written as if it were Unix
 /// seconds, in the zone `name`. A time the zone's clocks skipped is read as
@@ -1471,10 +1488,7 @@ fn line_time(line: &DeviceLine, periods: &[TimeZonePeriod]) -> PlayTime {
             anchor: TimeAnchor::None,
             clock_basis: ClockBasis::None,
             precision_ms: None,
-            zone_name: None,
-            zone_basis: ZoneBasis::None,
-            local: None,
-            calendar_basis: CalendarBasis::None,
+            calendar: Calendar::NONE,
             bounds_ms: Some((line.written_at_ms, line.read_at_ms)),
         };
     };
@@ -1488,7 +1502,10 @@ fn line_time(line: &DeviceLine, periods: &[TimeZonePeriod]) -> PlayTime {
             .find(|name| known_zone(name))
             .map(str::to_owned),
     };
-    let local = zone.as_deref().and_then(|name| local_time(start, name));
+    let basis = match line.log_clock {
+        LogClock::Local => CalendarBasis::DeviceWall,
+        LogClock::Utc => CalendarBasis::Zone,
+    };
     let agreed = line.read_clock.and_then(|(device_ms, host_ms)| {
         clock_agrees(
             line.listener,
@@ -1508,18 +1525,7 @@ fn line_time(line: &DeviceLine, periods: &[TimeZonePeriod]) -> PlayTime {
         } else {
             DEVICE_WALL_PRECISION_MS
         }),
-        zone_basis: if zone.is_some() {
-            ZoneBasis::Assumed
-        } else {
-            ZoneBasis::None
-        },
-        calendar_basis: match (local.is_some(), line.log_clock) {
-            (true, LogClock::Local) => CalendarBasis::DeviceWall,
-            (true, LogClock::Utc) => CalendarBasis::Zone,
-            (false, _) => CalendarBasis::None,
-        },
-        zone_name: zone,
-        local,
+        calendar: Calendar::read(zone.as_deref(), ZoneBasis::Assumed, start, basis),
         bounds_ms: None,
     }
 }
@@ -2389,10 +2395,7 @@ fn derive_counters(
                 anchor: TimeAnchor::None,
                 clock_basis: ClockBasis::None,
                 precision_ms: None,
-                zone_name: None,
-                zone_basis: ZoneBasis::None,
-                local: None,
-                calendar_basis: CalendarBasis::None,
+                calendar: Calendar::NONE,
                 bounds_ms: Some((counter.not_before_ms, end)),
             },
             played_ms: None,

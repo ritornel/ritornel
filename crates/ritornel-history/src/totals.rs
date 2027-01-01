@@ -352,7 +352,7 @@ fn read_recording_plays(
                 (SELECT p2.local_date_ymd FROM play_event p2
                  WHERE p2.listener_id = ?1 AND p2.recording_id = pe.recording_id
                    AND p2.counts = 1 AND p2.excluded = 0 AND p2.event_at_ms IS NOT NULL
-                 ORDER BY p2.event_at_ms DESC, p2.local_date_ymd IS NULL, p2.id DESC
+                 ORDER BY p2.event_at_ms DESC, p2.local_date_ymd DESC
                  LIMIT 1)
          FROM play_event pe
          WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 {filter}
@@ -469,8 +469,7 @@ pub(crate) fn album_plays_sql(scoped: bool) -> String {
            SELECT tile_key, event_at_ms, local_date_ymd,
                   row_number() OVER (
                     PARTITION BY tile_key
-                    ORDER BY event_at_ms IS NULL, event_at_ms DESC,
-                             local_date_ymd IS NULL, play_id DESC
+                    ORDER BY event_at_ms DESC, local_date_ymd DESC
                   ) AS rn
            FROM tile_plays
          ),

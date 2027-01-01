@@ -156,50 +156,63 @@ fn library() -> Library {
     }
 }
 
+/// A listen by one listener on a server, of an appearance, its file and that file's
+/// sound, which is the invented album's track of this number.
+pub(super) fn listen_of(
+    key: u8,
+    (listener, server): (Id, Id),
+    (appearance, source_item, asset): (Id, Id, Id),
+    track: usize,
+    start: i64,
+    played_ms: i64,
+) -> ListenRecord {
+    ListenRecord {
+        record_version: LISTEN_RECORD_VERSION,
+        observation_id: Id::from_bytes([key; 16]).into(),
+        listener_id: listener.into(),
+        actor_session_id: None,
+        played_on_server_id: server.into(),
+        track_id: appearance.into(),
+        audio_asset_id: asset.into(),
+        copy_kind: "master".to_owned(),
+        player_id: None,
+        hardware_kind: None,
+        via: None,
+        source_item_id: source_item.into(),
+        source_revision_number: 1,
+        started_at_ms: start,
+        zone_name: Some("America/New_York".to_owned()),
+        started_mono_ms: start - T0 + 1_000_000,
+        boot_id: BOOT.into(),
+        start_reason: "user_pick".to_owned(),
+        continues_observation_id: None,
+        start_position_ms: 0,
+        track_duration_ms: ALBUM[track].length_ms,
+        played_ms,
+        heard_ranges: vec![[0, played_ms]],
+        heard_ranges_approximate: false,
+        max_position_ms: played_ms,
+        seek_count: 0,
+        pause_count: 0,
+        end_position_ms: played_ms,
+        end_reason: "finished".to_owned(),
+        ended_at_ms: start + played_ms,
+        handoff_mono_ms: None,
+        ended_mono_ms: Some(start - T0 + 1_000_000 + played_ms),
+        context_kind: "album".to_owned(),
+        context_id: None,
+        shuffle: false,
+        output_name: None,
+        platform: None,
+    }
+}
+
 impl Library {
     /// A listen of track `track` (0 to 2), sent in the boot it was heard
     /// in, a minute after it ended.
     fn listen(&self, key: u8, track: usize, start: i64, played_ms: i64) -> ListenRecord {
-        let (appearance, source_item, asset) = self.tracks[track];
-        ListenRecord {
-            record_version: LISTEN_RECORD_VERSION,
-            observation_id: Id::from_bytes([key; 16]).into(),
-            listener_id: self.listener.into(),
-            actor_session_id: None,
-            played_on_server_id: self.server.server_id.into(),
-            track_id: appearance.into(),
-            audio_asset_id: asset.into(),
-            copy_kind: "master".to_owned(),
-            player_id: None,
-            hardware_kind: None,
-            via: None,
-            source_item_id: source_item.into(),
-            source_revision_number: 1,
-            started_at_ms: start,
-            zone_name: Some("America/New_York".to_owned()),
-            started_mono_ms: start - T0 + 1_000_000,
-            boot_id: BOOT.into(),
-            start_reason: "user_pick".to_owned(),
-            continues_observation_id: None,
-            start_position_ms: 0,
-            track_duration_ms: ALBUM[track].length_ms,
-            played_ms,
-            heard_ranges: vec![[0, played_ms]],
-            heard_ranges_approximate: false,
-            max_position_ms: played_ms,
-            seek_count: 0,
-            pause_count: 0,
-            end_position_ms: played_ms,
-            end_reason: "finished".to_owned(),
-            ended_at_ms: start + played_ms,
-            handoff_mono_ms: None,
-            ended_mono_ms: Some(start - T0 + 1_000_000 + played_ms),
-            context_kind: "album".to_owned(),
-            context_id: None,
-            shuffle: false,
-            output_name: None,
-            platform: None,
-        }
+        let who = (self.listener, self.server.server_id);
+        listen_of(key, who, self.tracks[track], track, start, played_ms)
     }
 
     /// The stamps of `record` sent a minute after it ended, then.

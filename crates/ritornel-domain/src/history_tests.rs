@@ -413,7 +413,7 @@ fn a_sender_whose_wall_clock_is_an_hour_fast_is_dated_by_age_in_the_same_boot() 
     assert_eq!(play.time.clock_basis, ClockBasis::HubAge);
     assert_eq!(play.time.precision_ms, Some(HUB_AGE_PRECISION_MS));
     // 16:00 in New York, not 17:00.
-    assert_eq!(play.time.local.unwrap().hour, 16);
+    assert_eq!(play.time.calendar.local.unwrap().hour, 16);
 
     // Sent after a restart, the age is not known. The wall clock is used,
     // less the skew measured at the send.
@@ -434,11 +434,14 @@ fn a_sender_whose_wall_clock_is_an_hour_fast_is_dated_by_age_in_the_same_boot() 
 #[test]
 fn a_captured_zone_gives_the_local_date_hour_weekday_and_offset_across_dst() {
     let [play] = plays(&[listen(0, 1, 200_000)]).try_into().unwrap();
-    assert_eq!(play.time.zone_name.as_deref(), Some("America/New_York"));
-    assert_eq!(play.time.zone_basis, ZoneBasis::Captured);
-    assert_eq!(play.time.calendar_basis, CalendarBasis::Zone);
     assert_eq!(
-        play.time.local,
+        play.time.calendar.zone_name.as_deref(),
+        Some("America/New_York")
+    );
+    assert_eq!(play.time.calendar.zone_basis, ZoneBasis::Captured);
+    assert_eq!(play.time.calendar.calendar_basis, CalendarBasis::Zone);
+    assert_eq!(
+        play.time.calendar.local,
         Some(LocalTime {
             date: 20_261_115,
             month_day: 1115,
@@ -474,21 +477,27 @@ fn a_zone_that_says_nothing_gives_way_to_the_listeners_zone_for_that_date() {
         },
     ];
     let derived = derive_with(&[in_utc.clone(), no_zone.clone()], &[], &periods);
-    assert_eq!(derived[0].time.zone_name.as_deref(), Some("Europe/Lisbon"));
-    assert_eq!(derived[0].time.zone_basis, ZoneBasis::Assumed);
-    assert_eq!(derived[1].time.zone_name.as_deref(), Some("Asia/Tokyo"));
+    assert_eq!(
+        derived[0].time.calendar.zone_name.as_deref(),
+        Some("Europe/Lisbon")
+    );
+    assert_eq!(derived[0].time.calendar.zone_basis, ZoneBasis::Assumed);
+    assert_eq!(
+        derived[1].time.calendar.zone_name.as_deref(),
+        Some("Asia/Tokyo")
+    );
     // 21:20 UTC is 06:20 the next morning in Tokyo.
-    let local = derived[1].time.local.unwrap();
+    let local = derived[1].time.calendar.local.unwrap();
     assert_eq!((local.date, local.hour), (20_261_116, 6));
 
     // With no period, a captured UTC stands, and no zone at all gives no
     // local date.
     let derived = plays(&[in_utc, no_zone]);
-    assert_eq!(derived[0].time.zone_basis, ZoneBasis::Captured);
-    assert_eq!(derived[0].time.local.unwrap().hour, 21);
-    assert_eq!(derived[1].time.zone_basis, ZoneBasis::None);
-    assert_eq!(derived[1].time.calendar_basis, CalendarBasis::None);
-    assert_eq!(derived[1].time.local, None);
+    assert_eq!(derived[0].time.calendar.zone_basis, ZoneBasis::Captured);
+    assert_eq!(derived[0].time.calendar.local.unwrap().hour, 21);
+    assert_eq!(derived[1].time.calendar.zone_basis, ZoneBasis::None);
+    assert_eq!(derived[1].time.calendar.calendar_basis, CalendarBasis::None);
+    assert_eq!(derived[1].time.calendar.local, None);
     assert!(derived[1].time.event_at_ms.is_some());
     assert!(says_nothing("Etc/UTC") && says_nothing("UTC") && !says_nothing("Europe/London"));
 }
@@ -702,21 +711,27 @@ fn an_import_counts_by_its_sources_verdict_and_is_dated_in_the_listeners_zone_th
     assert_eq!((play.outcome, play.played_ms), (Outcome::Listened, None));
     assert_eq!((play.recording, play.source_item), (None, si(9)));
     assert_eq!(play.time.clock_basis, ClockBasis::SourceUtc);
-    assert_eq!(play.time.zone_name.as_deref(), Some("Europe/Helsinki"));
-    assert_eq!(play.time.zone_basis, ZoneBasis::Assumed);
-    assert_eq!(play.time.local.unwrap().date, 20_090_701);
+    assert_eq!(
+        play.time.calendar.zone_name.as_deref(),
+        Some("Europe/Helsinki")
+    );
+    assert_eq!(play.time.calendar.zone_basis, ZoneBasis::Assumed);
+    assert_eq!(play.time.calendar.local.unwrap().date, 20_090_701);
 
     // Outside the trip, the open period holds; with none, there is no date.
     let [home] = derive_all(&[], &[import(5, at)], &[], &periods[..1])
         .try_into()
         .unwrap();
-    assert_eq!(home.time.local.unwrap().date, 20_090_630);
+    assert_eq!(home.time.calendar.local.unwrap().date, 20_090_630);
     let [nowhere] = derive_all(&[], &[import(5, at)], &[], &[])
         .try_into()
         .unwrap();
     assert_eq!(nowhere.time.event_at_ms, Some(at));
     assert_eq!(
-        (nowhere.time.local, nowhere.time.calendar_basis),
+        (
+            nowhere.time.calendar.local,
+            nowhere.time.calendar.calendar_basis
+        ),
         (None, CalendarBasis::None)
     );
 }
@@ -807,10 +822,10 @@ fn an_unrecognised_captured_zone_leaves_room_for_the_listeners_zone() {
             &[],
             std::slice::from_ref(&period),
         );
-        assert_eq!(plays[0].time.zone_basis, ZoneBasis::Assumed);
-        assert_eq!(plays[0].time.local.unwrap().hour, 6);
+        assert_eq!(plays[0].time.calendar.zone_basis, ZoneBasis::Assumed);
+        assert_eq!(plays[0].time.calendar.local.unwrap().hour, 6);
         assert_eq!(
-            derive_with(&[heard], &[], &[])[0].time.zone_basis,
+            derive_with(&[heard], &[], &[])[0].time.calendar.zone_basis,
             ZoneBasis::None
         );
     }
@@ -1266,7 +1281,7 @@ fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
     assert_eq!(utc.time.event_at_ms, Some(WALL * 1000 - 200_000));
     assert_eq!(utc.time.anchor, TimeAnchor::End);
     assert_eq!(utc.time.clock_basis, ClockBasis::DeviceWall);
-    assert_eq!(utc.time.calendar_basis, CalendarBasis::DeviceWall);
+    assert_eq!(utc.time.calendar.calendar_basis, CalendarBasis::DeviceWall);
     assert_eq!(utc.time.precision_ms, Some(DEVICE_CLOCK_TOLERANCE_MS));
     assert_eq!(
         (utc.counts, utc.outcome, utc.count_basis, utc.played_ms),
@@ -1297,8 +1312,8 @@ fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
         play.time.event_at_ms,
         Some((WALL + 5 * 3_600) * 1000 - 200_000)
     );
-    assert_eq!(play.time.local.map(|local| local.hour), Some(11));
-    assert_eq!(play.time.zone_basis, ZoneBasis::Assumed);
+    assert_eq!(play.time.calendar.local.map(|local| local.hour), Some(11));
+    assert_eq!(play.time.calendar.zone_basis, ZoneBasis::Assumed);
     assert_eq!(play.time.precision_ms, Some(DEVICE_CLOCK_TOLERANCE_MS));
     // With no zone at all, a local clock's instant is not known.
     let nowhere = DeviceLine {
@@ -1326,10 +1341,13 @@ fn a_utc_device_log_dates_directly_and_uses_zone_only_for_calendar_fields() {
     assert_eq!(play.time.event_at_ms, Some(WALL * 1000 - 200_000));
     assert_eq!(play.time.anchor, TimeAnchor::End);
     assert_eq!(play.time.clock_basis, ClockBasis::DeviceWall);
-    assert_eq!(play.time.calendar_basis, CalendarBasis::Zone);
-    assert_eq!(play.time.zone_name.as_deref(), Some("America/Chicago"));
-    assert_eq!(play.time.zone_basis, ZoneBasis::Assumed);
-    assert_eq!(play.time.local.map(|local| local.hour), Some(6));
+    assert_eq!(play.time.calendar.calendar_basis, CalendarBasis::Zone);
+    assert_eq!(
+        play.time.calendar.zone_name.as_deref(),
+        Some("America/Chicago")
+    );
+    assert_eq!(play.time.calendar.zone_basis, ZoneBasis::Assumed);
+    assert_eq!(play.time.calendar.local.map(|local| local.hour), Some(6));
     assert_eq!(play.time.precision_ms, Some(DEVICE_WALL_PRECISION_MS));
 
     // Even with no zone at all, a UTC log still produces a dated instant.
@@ -1339,10 +1357,10 @@ fn a_utc_device_log_dates_directly_and_uses_zone_only_for_calendar_fields() {
     };
     let play = &derive_lines_of(&[zoneless], &[])[0];
     assert_eq!(play.time.event_at_ms, Some(WALL * 1000 - 200_000));
-    assert_eq!(play.time.zone_name, None);
-    assert_eq!(play.time.zone_basis, ZoneBasis::None);
-    assert_eq!(play.time.calendar_basis, CalendarBasis::None);
-    assert_eq!(play.time.local, None);
+    assert_eq!(play.time.calendar.zone_name, None);
+    assert_eq!(play.time.calendar.zone_basis, ZoneBasis::None);
+    assert_eq!(play.time.calendar.calendar_basis, CalendarBasis::None);
+    assert_eq!(play.time.calendar.local, None);
 }
 
 #[test]
@@ -1441,7 +1459,7 @@ fn a_time_outside_what_the_hub_knows_makes_an_undated_play_that_still_counts() {
         )[0];
         assert_eq!(play.time.event_at_ms, None, "{wall_s:?}");
         assert_eq!(play.time.clock_basis, ClockBasis::None);
-        assert_eq!(play.time.local, None);
+        assert_eq!(play.time.calendar.local, None);
         assert!(play.counts);
     }
     for (at, read_clock) in [
@@ -1802,7 +1820,7 @@ fn utc_device_line_uses_start_time_zone_and_caps_elapsed_duration() {
     });
     assert_eq!(plays.len(), 1);
     assert_eq!(
-        plays[0].time.zone_name.as_deref(),
+        plays[0].time.calendar.zone_name.as_deref(),
         Some("America/Los_Angeles")
     );
     assert_eq!(plays[0].time.event_at_ms, Some(WALL * 1000 - 200_000));
@@ -1846,8 +1864,8 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
     assert_eq!(play.time.event_at_ms, None);
     assert_eq!(play.time.anchor, TimeAnchor::None);
     assert_eq!(play.time.clock_basis, ClockBasis::None);
-    assert_eq!(play.time.zone_basis, ZoneBasis::None);
-    assert_eq!(play.time.calendar_basis, CalendarBasis::None);
+    assert_eq!(play.time.calendar.zone_basis, ZoneBasis::None);
+    assert_eq!(play.time.calendar.calendar_basis, CalendarBasis::None);
     assert_eq!(
         play.time.bounds_ms,
         Some((1_700_000_000_000, 1_700_003_600_000))
@@ -2558,4 +2576,17 @@ fn when_filter_matches_weekdays_and_wraparound_hours() {
     for h in [4, 12, 21] {
         assert!(!late_night.matches(Some(2), Some(h)), "hour {h}");
     }
+}
+
+/// Plays that are stored keep the local dates that the zones' rules of then gave, until they
+/// are derived again. A new release of the rules therefore needs a new `GROUPER_VERSION`, by
+/// which each server derives every play again at its next start. Raise that, and then this.
+#[test]
+fn rules_of_the_time_zones_are_those_of_this_grouper() {
+    let lock = include_str!("../../../Cargo.lock").replace('\r', "");
+    let (_, zones) = lock
+        .split_once("name = \"jiff-tzdb\"\nversion = \"")
+        .unwrap();
+    let release = zones.split('"').next().unwrap();
+    assert_eq!((GROUPER_VERSION, release), (7, "1.0.0"));
 }
