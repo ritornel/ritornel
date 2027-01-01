@@ -385,7 +385,7 @@ impl Player {
             .index_of(entry)
             .ok_or(Error::NotFound("no such entry in the queue"))?;
         self.find_listener(server, library)?;
-        self.fetched.clear();
+        self.keep_prepared(index);
         self.leave(server, EndReason::Jump);
         self.current = Some(index);
         self.user_pick();
