@@ -61,7 +61,7 @@ pub mod credit_sources;
 mod credit_tests;
 #[cfg(test)]
 mod evidence_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "portable-sync"))]
 mod first_scan_series_tests;
 #[cfg(test)]
 mod first_scan_tests;

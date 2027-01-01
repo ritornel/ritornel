@@ -213,6 +213,7 @@ impl Rig {
     }
 
     /// Takes up the scan that a run of the server left.
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn take_up(&mut self, settings: ScanSettings) -> crate::ScanRun {
         self.boot += 1;
         let requeued = self.server.requeue_jobs_of_other_runs(id(self.boot));
