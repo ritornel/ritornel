@@ -2746,6 +2746,8 @@ struct Relay {
     holding: Arc<std::sync::atomic::AtomicBool>,
     /// The connections that no longer carry what the hub sends, and stay open.
     stalled: Arc<std::sync::Mutex<Vec<usize>>>,
+    /// Whether what the satellite sends on those is lost as well.
+    losing: Arc<std::sync::atomic::AtomicBool>,
     /// What, once the hub has sent it and it has been passed on, holds back
     /// what follows on every connection.
     holds_after: Arc<std::sync::Mutex<Option<&'static [u8]>>>,
@@ -2782,6 +2784,8 @@ impl Relay {
         let held = Arc::clone(&holding);
         let stalled = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stalling = Arc::clone(&stalled);
+        let losing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loses = Arc::clone(&losing);
         let holds_after = Arc::new(std::sync::Mutex::new(None::<&'static [u8]>));
         let holding_after = Arc::clone(&holds_after);
         let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2795,6 +2799,7 @@ impl Relay {
                 let acceptor = acceptor.clone();
                 let held = Arc::clone(&held);
                 let stalling = Arc::clone(&stalling);
+                let loses = Arc::clone(&loses);
                 let holding_after = Arc::clone(&holding_after);
                 let hearing = Arc::clone(&hearing);
                 let asking = Arc::clone(&asking);
@@ -2817,10 +2822,16 @@ impl Relay {
                         heard.push(Vec::new());
                         asked.len() - 1
                     };
+                    let dead = Arc::clone(&stalling);
                     tokio::spawn(async move {
                         let mut chunk = vec![0; 16 * 1024];
                         while let Ok(read @ 1..) = from_satellite.read(&mut chunk).await {
                             asking.lock().unwrap()[connection].extend_from_slice(&chunk[..read]);
+                            if loses.load(Ordering::SeqCst)
+                                && dead.lock().unwrap().contains(&connection)
+                            {
+                                continue;
+                            }
                             if hiding.load(Ordering::SeqCst) {
                                 let range = b"\r\nrange: ";
                                 let sent = &mut chunk[..read];
@@ -2871,6 +2882,7 @@ impl Relay {
             address,
             holding,
             stalled,
+            losing,
             holds_after,
             heard,
             asked,

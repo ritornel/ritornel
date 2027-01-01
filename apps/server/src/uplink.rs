@@ -769,19 +769,22 @@ impl Uplink {
         }
     }
 
+    /// `let_go` forgets a connection that failed, and says whether another has taken
+    /// its place.
     async fn call_with_retry<Get, Fut, DropFn>(
         &self,
         method: &str,
         params: Value,
         mut get: Get,
-        mut on_lost: DropFn,
+        mut let_go: DropFn,
     ) -> Result<Value, RpcError>
     where
         Get: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<Client>, RpcError>>,
-        DropFn: FnMut(&Arc<Client>),
+        DropFn: FnMut(&Arc<Client>) -> bool,
     {
         let mut result = None;
+        let mut is_replaced = false;
         for _ in 0..2 {
             if self.stopped() {
                 return Err(self.stopping());
@@ -791,28 +794,29 @@ impl Uplink {
             let lost =
                 matches!(&sent, Err(error) if !matches!(error, ritornel_client::Error::Call(_)));
             result = Some(sent);
-            if lost {
-                on_lost(&client);
-            }
+            is_replaced = lost && let_go(&client);
             if !(lost && again) {
                 break;
             }
         }
         match result {
+            // The hub has answered on another connection since, so that this one says
+            // nothing of it. Where there is no other, the hub may be what is gone.
+            Some(Err(_)) if is_replaced && !self.stopped() => Err(self.unreachable()),
             Some(result) => self.answer(result),
             None => Err(self.unreachable()),
         }
     }
 
-    /// Removes `session`'s hub connection if it is still `client`.
-    fn evict_session_client(&self, session: &Session, client: &Arc<Client>) {
+    /// Removes `session`'s hub connection if it is still `client`, and says whether
+    /// another has taken its place. There may be none: its relay removes one that
+    /// closes as well, maybe before the calls on it have failed.
+    fn evict_session_client(&self, session: &Session, client: &Arc<Client>) -> bool {
         let mut sessions = lock(&self.sessions);
-        if sessions
-            .get(&session.id())
-            .is_some_and(|held| Arc::ptr_eq(held, client))
-        {
+        if (sessions.get(&session.id())).is_some_and(|held| Arc::ptr_eq(held, client)) {
             sessions.remove(&session.id());
         }
+        sessions.contains_key(&session.id())
     }
 
     /// Sends a client's library call to the hub, unchanged, on the
@@ -837,8 +841,8 @@ impl Uplink {
                 // have opened a new one meanwhile. Mark the session cut even
                 // if the retry opens a replacement before the old relay exits,
                 // so downstream clients still receive a reconcile nudge.
-                self.evict_session_client(session, client);
                 self.cut.mark(session);
+                self.evict_session_client(session, client)
             },
         )
         .await
@@ -859,8 +863,11 @@ impl Uplink {
     /// Makes one call on a connection and waits for its answer up to
     /// [`wait_for`] (unbounded for `history.rebuild`, which relies on the
     /// uplink WebSocket heartbeat), and never past a stop's deadline. Also
-    /// says whether the call may be sent again at once on a new connection:
-    /// not after a wait that ran out, which would double it.
+    /// says whether the call may be sent again at once on a new connection.
+    /// After a wait that ran out only a pause or a stop may, as it may have gone
+    /// ahead of a read on a connection that had died. A command's ID keeps the
+    /// hub from carrying it out twice, but one that never reached it would be
+    /// carried out late: a volume, say, over a mute set there since.
     async fn ask_async(
         &self,
         client: &Client,
@@ -868,6 +875,7 @@ impl Uplink {
         params: Value,
     ) -> (Result<Value, ritornel_client::Error>, bool) {
         let wait = wait_for(method, self.call_wait);
+        let again = matches!(method, "playback.pause" | "playback.stop");
         match self.wait_async(wait, client.call_raw(method, params)).await {
             Some(answer) => (answer, true),
             None => (
@@ -877,7 +885,7 @@ impl Uplink {
                     }
                     _ => self.why_stopped().to_owned(),
                 })),
-                false,
+                again,
             ),
         }
     }
@@ -1021,9 +1029,8 @@ impl Uplink {
                 // Only the connection that was lost: another thread may
                 // have opened a new one meanwhile.
                 let mut own = lock(&self.own);
-                if own.as_ref().is_some_and(|held| Arc::ptr_eq(held, client)) {
-                    *own = None;
-                }
+                drop(own.take_if(|held| Arc::ptr_eq(held, client)));
+                own.is_some()
             },
         )
         .await
@@ -1949,6 +1956,33 @@ mod relay_tests {
             })),
         })
         .encode()
+    }
+
+    /// A connection that closes is removed by its relay too, maybe before the calls on it
+    /// have failed. Where nothing has taken its place, the hub may be what is gone.
+    #[tokio::test]
+    async fn call_on_a_closed_connection_holds_the_hub_lost_unless_another_took_its_place() {
+        let (core, _scratch) = crate::testing::core();
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        let closed = || Arc::new(Client::over_memory(mpsc::channel(1).0, mpsc::channel(1).1));
+        let dead = closed();
+        for (held, is_lost) in [
+            (Some(Arc::clone(&dead)), true),
+            (None, true),
+            (Some(closed()), false),
+        ] {
+            let uplink = super::wait_tests::uplink();
+            let held = held.map(|held| (session.id(), held));
+            super::lock(&uplink.sessions).extend(held);
+            let called = uplink.call_with_retry(
+                "playback.set",
+                json!({}),
+                async || Ok(Arc::clone(&dead)),
+                |client| uplink.evict_session_client(&session, client),
+            );
+            called.await.unwrap_err();
+            assert_eq!(uplink.away(), is_lost);
+        }
     }
 
     async fn lagged_upstream() -> (
