@@ -382,13 +382,13 @@ fn attention_state(reason: &DeviceAttentionCode) -> &'static str {
         Code::Connect => "Time to connect it",
         Code::RootUnbound => "Folder not found",
         Code::UnsupportedDriver => "Needs a USB driver",
-        Code::ReplayGainUnread => "Waiting for the library",
+        Code::ReplayGainUnread => "Volume levels not read",
         Code::LogTooLong => "Play log is too long",
         Code::SyncFailed => "Last sync failed",
         Code::SyncFailedInPart => "Some files failed",
         Code::SyncCutOff => "Last sync was cut off",
         Code::ReadFailed => "Couldn’t be read",
-        Code::BadRule => "A rule can’t be read",
+        Code::BadRule => "Rules can’t be worked out",
         Code::LoggingOff => "Plays are being lost",
         Code::Unrecognized(_) => "Needs a look",
     }
@@ -447,9 +447,9 @@ pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static
             "A sync would lose the plays in it, so none can start. Move the log off the device and connect it again, or turn off Import plays under History.",
         ),
         Code::ReplayGainUnread => (
-            "Some of the library’s volume levels haven’t been read.",
-            "They’re part of every file’s tags, so nothing syncs until they are. \
-             The next scan reads them.",
+            "Some of its songs’ volume levels haven’t been read.",
+            "They’re part of each file’s tags, so it won’t sync until they are. The next scan \
+             reads them.",
         ),
         Code::SyncFailed => (
             "The last sync failed.",
@@ -468,8 +468,8 @@ pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static
             "Unplug it and plug it in again. If it keeps failing, its storage may need to be repaired.",
         ),
         Code::BadRule => (
-            "One of its rules can’t be read by this version.",
-            "Remove or change it under Rules. Nothing is synced until then.",
+            "Its rules can’t be worked out, so nothing is synced.",
+            "Nothing on the device has changed. Update Ritornel, or change a rule.",
         ),
         Code::LoggingOff => (
             "Plays on it are being lost.",
@@ -1176,7 +1176,7 @@ pub(crate) fn refused(reason: ErrorReason) -> Option<&'static str> {
         ErrorReason::Signature => "The file changed since it was shown.",
         ErrorReason::RulesStale => "Its rules were changed elsewhere. They’ve been refreshed.",
         ErrorReason::ActionsExpired => "That run’s details are no longer kept.",
-        ErrorReason::ReplayGainUnread => "Some of the library’s volume levels haven’t been read.",
+        ErrorReason::ReplayGainUnread => "Some of its songs’ volume levels haven’t been read.",
         ErrorReason::HubUnreachable => crate::words::HUB_SILENT,
         ErrorReason::NoDevices => "This server syncs no devices.",
         ErrorReason::NotBuilt => "This server was built without device sync.",

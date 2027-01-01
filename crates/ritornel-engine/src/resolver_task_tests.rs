@@ -992,9 +992,9 @@ fn catch_up_restores_replay_gain_from_scan_payloads() {
             Ok(String::new())
         })
         .unwrap();
-    assert_eq!(rig.library.replay_gain_unread().unwrap(), 2);
+    assert_eq!(rig.gain_unread(), "2");
     assert!(rig.library.catch_up_catalog().unwrap().projected);
-    assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
+    assert_eq!(rig.gain_unread(), "0");
     for (file, track, album, peak, header) in [
         ("tagged.flac", -6.02, 20.0, Some(0.125), None),
         ("tagged.opus", -5.5, -4.0, None, Some(-1536)),

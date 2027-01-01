@@ -19,9 +19,7 @@ use ritornel_engine::sync::{
     SyncInputs, SyncTarget, TargetCache, breakers, purpose_defaults,
 };
 use ritornel_engine::{Error, LibraryStore, ListError, ServerStore};
-use ritornel_sync::device::{
-    Description, DeviceDriver, MetadataMode, ObjectKeyKind, ObjectPath, Storage,
-};
+use ritornel_sync::device::{Description, DeviceDriver, ObjectKeyKind, ObjectPath, Storage};
 use ritornel_transcode::{AudioAsset, Derivative, EncoderId, GainTags, Profile, Target};
 use serde::{Deserialize, Serialize};
 
@@ -98,7 +96,10 @@ impl std::fmt::Display for NoPlan {
 
 impl From<Error> for NoPlan {
     fn from(error: Error) -> Self {
-        Self::Engine(error)
+        match error {
+            Error::ReplayGainUnread => Self::NotYet(ErrorReason::ReplayGainUnread),
+            error => Self::Engine(error),
+        }
     }
 }
 
@@ -109,7 +110,7 @@ impl From<ListError> for NoPlan {
                 Self::Wrong(why)
             }
             ListError::PageTooLarge => Self::Wrong(error.to_string()),
-            ListError::Engine(error) => Self::Engine(error),
+            ListError::Engine(error) => error.into(),
         }
     }
 }
@@ -211,9 +212,6 @@ fn inputs(
     description: &Description,
     format: Option<DeviceFormat>,
 ) -> Result<SyncInputs, NoPlan> {
-    if description.metadata_mode != MetadataMode::OutOfBand && library.replay_gain_unread()? > 0 {
-        return Err(NoPlan::NotYet(ErrorReason::ReplayGainUnread));
-    }
     let transcodes = core.transcodes();
     let known = lazy_known(server, &transcodes);
     Ok(library.sync_inputs_in(
@@ -776,9 +774,6 @@ pub(crate) fn format_offers(
     }
     if candidates.is_empty() {
         return Ok(Vec::new());
-    }
-    if description.metadata_mode != MetadataMode::OutOfBand && library.replay_gain_unread()? > 0 {
-        return Err(NoPlan::NotYet(ErrorReason::ReplayGainUnread));
     }
     let snapshot =
         library.sync_snapshot(target.id, core.server_id(), &roots(server)?, &description)?;

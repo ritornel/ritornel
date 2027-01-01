@@ -1131,6 +1131,94 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
 }
 
 #[test]
+fn plan_reads_only_what_is_wanted_or_recorded() {
+    let mut at = rig();
+    let song = |at: &Rig, n: usize| Query {
+        filter: Some(Filter {
+            version: 1,
+            predicate: Predicate::Tracks {
+                track_ids: vec![at.appearances[n].into()],
+            },
+        }),
+        ..Query::default()
+    };
+    at.rule(
+        1,
+        "in_order",
+        "tracks",
+        ListKind::Tracks,
+        song(&at, 0),
+        "NULL",
+    );
+    let mut first = at.look();
+    at.cut_off(1, &mut first, 1);
+    at.look();
+    at.sql("DELETE FROM sync_rule");
+    at.rule(
+        1,
+        "in_order",
+        "tracks",
+        ListKind::Tracks,
+        song(&at, 1),
+        "NULL",
+    );
+    // A plan that reads a copy of any other song fails on it.
+    at.sql(&format!(
+        "UPDATE audio_asset SET audio_hash = substr(audio_hash, 1, 16) WHERE id IN (
+           SELECT sr.audio_asset_id FROM source_item_revision sr
+           JOIN source_item si ON si.id = sr.source_item_id
+           WHERE si.provider_key IN ('{}', '{}'))",
+        ALBUM[2].file, ALBUM[3].file
+    ));
+    assert_eq!(
+        at.told(),
+        [(Kind::Remove, Reason::NotWanted), (Kind::Add, Reason::Rule)]
+    );
+}
+
+/// What was merged into another keeps its rows, which name it still.
+#[test]
+fn merged_song_and_album_are_planned_as_what_they_became() {
+    let mut at = rig();
+    let a = [0, 1, 2, 3].map(|n| at.appearance_id(n));
+    let release = at.count("SELECT min(release_id) FROM track");
+    // Two of the songs are on a release that became the album's.
+    at.sql(&format!(
+        "INSERT INTO entity (id, kind, public_uuid, rev) VALUES (900, 'release', randomblob(16), 1);
+         INSERT INTO release (id, public_uuid, release_group_id, rev)
+         SELECT 900, e.public_uuid, r.release_group_id, 1
+         FROM entity e, release r WHERE e.id = 900 AND r.id = {release};
+         INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+         VALUES (900, 'release', {release}, 1);
+         UPDATE track SET release_id = 900 WHERE id IN ({}, {});",
+        a[2], a[3]
+    ));
+    let albums = Query::default();
+    at.rule(1, "in_order", "albums", ListKind::Albums, albums, "1");
+    assert_eq!(at.wanted(), [a]);
+    let tracks_of = |at: &Rig| at.library.sync_labels(&a[..1]).unwrap()[&a[0]].album_tracks;
+    assert_eq!(tracks_of(&at), Some(4));
+    let mut first = at.look();
+    at.cut_off(1, &mut first, 4);
+    at.look();
+    // The first song's own file is gone, and the last, whose file is there,
+    // became the first.
+    at.sql(&format!(
+        "UPDATE source_item SET retired_at_ms = 5 WHERE provider_key = '{}';
+         INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+         VALUES ({}, 'track', {}, 1);
+         UPDATE track SET filed_title = NULL, listed = 0 WHERE id = {};",
+        ALBUM[0].file, a[3], a[0], a[3]
+    ));
+    assert_eq!(at.wanted(), [a[..3].to_vec()]);
+    assert_eq!(tracks_of(&at), Some(3));
+    let (master, ..) = at.inputs().unwrap().recipe(a[0]).unwrap();
+    assert_eq!(master.path, at.master(ALBUM[3].file));
+    at.sql("DELETE FROM sync_rule");
+    assert_eq!(at.told(), vec![(Kind::Remove, Reason::NotWanted); 4]);
+}
+
+#[test]
 fn fetched_cover_changes_no_plan() {
     let mut rig = rig();
     rig.want_everything();
@@ -1343,7 +1431,48 @@ fn a_plan_waits_for_replay_gain_and_refuses_a_format_the_device_does_not_play() 
     assert_eq!(inputs.tracks[&a0].file, Err(Unmade::NoFormat));
     assert_eq!(inputs.tracks[&a1].file, Err(Unmade::NoMaster));
     at.sql("UPDATE source_item_facts SET gain_read = 0 WHERE revision_id = 3");
-    assert!(plays(PLAYS).is_err());
+    let unread = plays(PLAYS);
+    assert!(matches!(
+        unread,
+        Err(ListError::Engine(crate::Error::ReplayGainUnread))
+    ));
+    // One that is not to be sent holds up no other.
+    at.sql("UPDATE sync_rule SET row_limit = 2");
+    assert_eq!(plays(PLAYS).unwrap().tracks.len(), 2);
+}
+
+#[test]
+fn plan_waits_only_for_the_gain_of_the_copy_it_picks() {
+    let at = rig();
+    let a0 = at.appearance_id(0);
+    at.want_everything();
+    at.sql("UPDATE sync_rule SET row_limit = 1");
+    // The first song has a lossy copy as well, which is not picked.
+    let (picked, other) = (ALBUM[0].file, ALBUM[3].file);
+    at.sql(&format!(
+        "UPDATE placement
+         SET (track_id, recording_id) = (SELECT id, recording_id FROM track WHERE id = {a0})
+         WHERE source_item_id = (SELECT id FROM source_item WHERE provider_key = '{other}');
+         UPDATE audio_asset SET lossless = 0, codec = 'mp3'
+         WHERE id = (SELECT sr.audio_asset_id FROM source_item si
+                     JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                     WHERE si.provider_key = '{other}');"
+    ));
+    let copies = format!("SELECT count(*) FROM placement WHERE track_id = {a0}");
+    assert_eq!(at.count(&copies), 2);
+    let unread = |file: &str| {
+        at.sql(&format!(
+            "UPDATE source_item_facts SET gain_read = revision_id <> (
+               SELECT current_revision_id FROM source_item WHERE provider_key = '{file}')"
+        ));
+        at.inputs()
+    };
+    let (master, ..) = unread(other).unwrap().recipe(a0).unwrap();
+    assert_eq!(master.path, at.master(picked));
+    assert!(matches!(
+        unread(picked),
+        Err(ListError::Engine(crate::Error::ReplayGainUnread))
+    ));
 }
 
 #[test]

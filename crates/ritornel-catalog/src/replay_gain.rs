@@ -5,7 +5,7 @@
 use ritornel_domain::payload::Payload;
 use rusqlite::{Connection, OptionalExtension, Row};
 
-use crate::{Catalog, Error};
+use crate::Error;
 use ritornel_audio::gain::{GainTag, GainTags, of_tags};
 
 pub(crate) fn from_payload(payload: &Payload) -> GainTags {
@@ -76,25 +76,4 @@ pub fn of_revision(
         )?
         .query_row((item, revision_number), |row| columns(row, 0))
         .optional()?)
-}
-
-impl Catalog {
-    /// How many files have ReplayGain that has not been read. A scan reads
-    /// it with each revision it records, so it is 0 in a library that scans
-    /// filled, and no device is set up unless it is.
-    pub fn replay_gain_unread(&self) -> Result<u64, Error> {
-        self.read(|connection| {
-            let count: i64 = connection.query_row(
-                "SELECT count(*) FROM source_item si
-                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
-                 WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL
-                   AND sr.audio_asset_id IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM source_item_facts rg
-                                   WHERE rg.revision_id = sr.id AND rg.gain_read)",
-                [],
-                |row| row.get(0),
-            )?;
-            Ok(u64::try_from(count).unwrap_or(0))
-        })
-    }
 }

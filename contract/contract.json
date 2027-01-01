@@ -3449,7 +3449,7 @@
                 },
                 {
                   "const": "replay_gain_unread",
-                  "description": "Some of the library's ReplayGain tags have not been read (`level: \"none\"`).",
+                  "description": "Some of the device's songs have ReplayGain tags that have not been read (`level: \"none\"`).",
                   "type": "string"
                 },
                 {
@@ -3479,7 +3479,7 @@
                 },
                 {
                   "const": "bad_rule",
-                  "description": "A rule's query is invalid or unsupported.",
+                  "description": "What the device's rules want cannot be worked out.",
                   "type": "string"
                 },
                 {
@@ -6566,7 +6566,7 @@
                 },
                 {
                   "const": "replay_gain_unread",
-                  "description": "Some of the library's volume levels have not been read.",
+                  "description": "Some of the device's songs have volume levels that have not been read.",
                   "type": "string"
                 },
                 {
@@ -18114,12 +18114,12 @@
                 },
                 {
                   "const": "bad_rule",
-                  "description": "A sync rule query is invalid.",
+                  "description": "What the device's rules want cannot be worked out.",
                   "type": "string"
                 },
                 {
                   "const": "replay_gain_unread",
-                  "description": "Some of the library's volume levels have not been read.",
+                  "description": "Some of the device's songs have volume levels that have not been read.",
                   "type": "string"
                 },
                 {
