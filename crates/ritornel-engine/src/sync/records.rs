@@ -2069,6 +2069,7 @@ impl LibraryStore {
                         action,
                         signature,
                         choice: DeviceChoice::Skip,
+                        offered: true,
                     });
                 }
             }

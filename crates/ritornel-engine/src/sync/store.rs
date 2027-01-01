@@ -1156,6 +1156,8 @@ impl LibraryStore {
                  LEFT JOIN entity_successor sa ON sa.entity_id = a.track_id
                  JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
                                     AND si.retired_at_ms IS NULL
+                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                                             AND sr.audio_asset_id IS NOT NULL
                  JOIN source src ON src.id = si.source_id
                  JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
                  JOIN server s ON s.id = lr.server_id

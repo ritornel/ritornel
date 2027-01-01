@@ -1932,7 +1932,8 @@ pub struct ResolveDeviceParams {
     #[serde(default)]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<DeviceResolution>>"))]
     pub choices: Vec<DeviceResolution>,
-    /// One choice for every conflict.
+    /// One choice for every conflict. `keep_library` leaves out those that the
+    /// library has no file for, where it would remove the device's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub all: Option<DeviceChoice>,
