@@ -475,10 +475,15 @@ async fn hub_found_again_is_not_lost_by_what_still_waits_on_the_dead_connection(
             (hub.answers, hub.since_at_ms, hub.problem)
         };
         desk.ask("history.span", json!({ "by": "year" })).await;
-        desk.relay.stall(ON_SESSIONS);
+        let dead = desk.relay.stall(ON_SESSIONS);
+        let before = desk.relay.asked_on(dead);
 
         let given_up = desk.send("history.songs", json!({ "limit": 6 })).await;
         let answered = desk.send("history.songs", json!({ "limit": 7 })).await;
+        while desk.relay.asked_on(dead) == before {
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         // sleep: the volume is sent later than the read, so that it is given up later.
         tokio::time::sleep(Duration::from_secs(2)).await;
         let hubs = PlayerId::from(desk.servers[0].server_id());
