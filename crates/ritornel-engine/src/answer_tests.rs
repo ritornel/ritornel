@@ -156,6 +156,7 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
 
     let answers = confirm(&rig, 1, group(&rig)).unwrap();
     assert_eq!(answers.len(), 2);
+    assert_eq!(rig.library.projections_taken_over(), 1);
     // One durable curation_decision revision + one async catalog projection revision.
     assert_eq!(rig.revision(), revision + 2, "decision + projection");
     assert_eq!(

@@ -249,7 +249,8 @@
 # Reading the library once for its overview, not for each count, adds 20 in the
 # catalog.
 # Keeping off-screen album and artist wall pages across artwork refreshes adds 34 in desktop (net +33 over cap).
-max_shipped_loc = 266691
+# Reusing a curation answer's in-memory match in catalog projection when inputs match adds 62 in catalog.
+max_shipped_loc = 266753
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -632,7 +633,8 @@ shipped = true
 # Passing over the choice of a picture where joins are looked for, by one condition, adds 5.
 # Letting go of the catalog in memory once it is unused adds 11.
 # Reading an MP3 again whose length may be a guess adds 7.
-max_loc = 22198
+# Reusing a curation answer's in-memory match in catalog projection when inputs match adds 62.
+max_loc = 22260
 
 [crates."crates/ritornel-engine"]
 shipped = true
