@@ -258,7 +258,7 @@ impl Core {
         let written = self
             .lookup_library_async(move |library| keep(library).map_err(match_refused))
             .await?;
-        self.reconciler().wake(Stage::Identification);
+        self.reconciler().listener_changed_match(&written);
         stored(IdentificationChoose::NAME, &written.result_json)
     }
 
@@ -286,7 +286,7 @@ impl Core {
                 .refuse_match(request, shown, edition, finish)
                 .map_err(match_refused)
         })?;
-        self.reconciler().wake(Stage::Identification);
+        self.reconciler().listener_changed_match(&written);
         stored(IdentificationRefuse::NAME, &written.result_json)
     }
 
@@ -314,7 +314,7 @@ impl Core {
                 .undo_match_decision(request, decision, finish)
                 .map_err(match_refused)
         })?;
-        self.reconciler().wake(Stage::Identification);
+        self.reconciler().listener_changed_match(&written);
         stored(IdentificationUndo::NAME, &written.result_json)
     }
 }

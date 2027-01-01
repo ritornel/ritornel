@@ -29,6 +29,7 @@ const ASK: &str = "file_identifier.outcome = \"ask\"\ndisc_id.outcome = \"ask\""
 
 mod by_hand;
 mod candidates;
+mod joins;
 mod status;
 
 /// How long a test waits for what it checks.

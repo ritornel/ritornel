@@ -10,12 +10,12 @@
 //! came of it.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ritornel_engine::identification::Policy;
-use ritornel_engine::{Error, LibraryStore, reconciliation};
+use ritornel_engine::{Error, LibraryStore, Written, reconciliation};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -61,6 +61,8 @@ pub(crate) struct Reconciler {
     pub(crate) waiting: watch::Sender<Option<Waiting>>,
     /// The last catalog that a commit showed.
     catalog: AtomicI64,
+    /// Whether a listener changed a match since the loop last looked at this.
+    pub(crate) has_listener_changed_match: AtomicBool,
     /// Who may be asked now.
     pub(crate) availability: Mutex<Availability>,
     /// What failed.
@@ -91,6 +93,14 @@ impl Reconciler {
 
     pub(crate) fn wake_all(&self) {
         Stage::ALL.into_iter().for_each(|stage| self.wake(stage));
+    }
+
+    /// Says that a listener chose, refused or took back a match by this write, unless it
+    /// only gave the answer from before.
+    pub(crate) fn listener_changed_match(&self, written: &Written) {
+        self.has_listener_changed_match
+            .fetch_or(!written.replayed, Ordering::AcqRel);
+        self.wake(Stage::Identification);
     }
 
     /// Says which catalog a commit to the library left.
@@ -211,13 +221,25 @@ async fn carry(core: Arc<Core>, task: Task) -> Result<bool, Error> {
     }
 }
 
-/// How often artists and albums are joined by their matches while more of those are on
-/// their way.
+/// How long it is at least between two times that artists and albums are joined by their
+/// matches while more of those are on their way.
 const JOIN_EVERY: Duration = Duration::from_secs(30);
 
+/// It is this many times as long as it took to join them, up to [`JOIN_WITHIN`], unless a
+/// listener waits. Each time resolves the whole library, however few matches are new.
+const JOIN_REST_FACTOR: u32 = 100;
+const JOIN_WITHIN: Duration = Duration::from_secs(15 * 60);
+
+/// How long they are not joined again, after it took this long.
+fn join_rest(took: Duration) -> Duration {
+    (took * JOIN_REST_FACTOR).clamp(JOIN_EVERY, JOIN_WITHIN)
+}
+
 /// Has the catalog show what the matches say of artists and albums. A scan ends with
-/// other files, so nothing is joined while one runs.
-async fn join(core: &Arc<Core>, policy: &Arc<Policy>) {
+/// other files, so nothing is joined while one runs. Says how long it took, or no time
+/// where it failed.
+async fn join(core: &Arc<Core>, policy: &Arc<Policy>) -> Duration {
+    let began = Instant::now();
     let policy = Arc::clone(policy);
     let done = core.run_in_flight(move |core| {
         core.with_library(|server, library| -> Result<bool, Error> {
@@ -227,12 +249,15 @@ async fn join(core: &Arc<Core>, policy: &Arc<Policy>) {
             Ok(!server.running("scan")? && reconciliation::reconcile(library, &policy)?)
         })
     });
-    // One that a stop ended is left to the next start.
-    if let Some(Some(Err(error))) = done.await
-        && !matches!(error, Error::WriterStopped)
-    {
-        warn!(%error, "artists and albums could not be joined by their matches");
+    match done.await {
+        Some(Some(Ok(_))) => return began.elapsed(),
+        // One that a stop ended is left to the next start.
+        Some(Some(Err(error))) if !matches!(error, Error::WriterStopped) => {
+            warn!(%error, "artists and albums could not be joined by their matches");
+        }
+        _ => {}
     }
+    Duration::ZERO
 }
 
 /// One service, asked for one stage.
@@ -249,7 +274,8 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     let mut plans: BTreeMap<Stage, Plan> = BTreeMap::new();
     let mut running = JoinSet::new();
     let mut lanes: HashMap<tokio::task::Id, Lane> = HashMap::new();
-    let mut joins_at = Instant::now();
+    let mut joined_at = Instant::now();
+    let mut joins_at = joined_at;
     while !*stop.borrow() {
         #[cfg(all(test, feature = "musicbrainz"))]
         reconciler.waiting.send_replace(None);
@@ -301,9 +327,14 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             let has_more = plans.get(stage).is_some_and(|plan| !plan.is_empty());
             has_more || lanes.values().any(|(of, _)| of == stage)
         });
+        let has_changed = &reconciler.has_listener_changed_match;
+        if has_changed.swap(false, Ordering::AcqRel) {
+            joins_at = joins_at.min(joined_at + JOIN_EVERY);
+        }
         if !is_matching || joins_at <= Instant::now() {
-            join(&core, &policy).await;
-            joins_at = Instant::now() + JOIN_EVERY;
+            let took = join(&core, &policy).await;
+            joined_at = Instant::now();
+            joins_at = joined_at + join_rest(took);
         }
         let again = plans.values().filter_map(Plan::again);
         let again = again.chain(core.identifying().stores_at(false));
@@ -355,6 +386,14 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joining_rests_by_how_long_it_took() {
+        let secs = Duration::from_secs;
+        assert_eq!(join_rest(Duration::from_millis(200)), JOIN_EVERY);
+        assert_eq!(join_rest(secs(5)), secs(500));
+        assert_eq!(join_rest(secs(60)), JOIN_WITHIN);
+    }
 
     #[test]
     fn shutdown_leaves_a_look_to_the_next_start() {
