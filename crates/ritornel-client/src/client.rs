@@ -194,6 +194,7 @@ struct PendingAnswer {
 #[derive(Debug, Default)]
 struct Waiting {
     next: i64,
+    answered: u64,
     closed: bool,
     answers: HashMap<i64, PendingAnswer>,
 }
@@ -311,6 +312,13 @@ impl Client {
         self
     }
 
+    /// How many calls the server has answered on this connection.
+    pub fn answered(&self) -> u64 {
+        self.waiting
+            .upgrade()
+            .map_or(0, |waiting| lock(&waiting).answered)
+    }
+
     /// Takes the hub's requests from a presence connection.
     pub fn take_requests(&mut self) -> Option<mpsc::Receiver<Request>> {
         self.requests.take()
@@ -385,69 +393,7 @@ impl Client {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, Error> {
-        let send_and_wait = async {
-            let permit = self
-                .calls
-                .reserve()
-                .await
-                .map_err(|_| transport("the connection closed"))?;
-            let hook = match method {
-                ServerHello::NAME => {
-                    let version = params
-                        .get("contractVersion")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok())
-                        .unwrap_or(ContractRange::CURRENT.version);
-                    let min = params
-                        .get("minContractVersion")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok())
-                        .unwrap_or(ContractRange::CURRENT.min);
-                    ResponseHook::Hello(ContractRange::new(version, min))
-                }
-                EventsSubscribe::NAME => ResponseHook::Subscribe,
-                _ => ResponseHook::None,
-            };
-            let (answer, answered) = oneshot::channel();
-            let id = {
-                let shared = self
-                    .waiting
-                    .upgrade()
-                    .ok_or_else(|| transport("the connection closed"))?;
-                let mut waiting = lock(&shared);
-                if waiting.closed {
-                    return Err(transport("the connection closed"));
-                }
-                waiting.next += 1;
-                let id = waiting.next;
-                waiting.answers.insert(
-                    id,
-                    PendingAnswer {
-                        sender: answer,
-                        hook,
-                    },
-                );
-                id
-            };
-            let mut pending = Pending {
-                waiting: &self.waiting,
-                id: Some(id),
-            };
-            let frame = Frame::Request(Request {
-                id: RequestId::Number(id),
-                method: method.to_owned(),
-                params: Some(params),
-            });
-            permit.send(Outbound {
-                id: Some(id),
-                text: frame.encode(),
-            });
-            let reply = answered
-                .await
-                .map_err(|_| transport("the connection closed"))?;
-            pending.id = None;
-            reply
-        };
+        let send_and_wait = async { self.queue_raw(method, params).await?.await };
         match timeout {
             Some(limit) => tokio::time::timeout(limit, send_and_wait)
                 .await
@@ -457,6 +403,82 @@ impl Client {
                 })?,
             None => send_and_wait.await,
         }
+    }
+
+    /// Puts a call in this connection's queue, where the server hears it before any
+    /// that is queued later, and returns the wait for its answer. Neither has a timeout,
+    /// and the observer of failed calls hears of neither. To drop the wait takes back a
+    /// request that is not written yet.
+    pub async fn queue_raw(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<impl Future<Output = Result<Value, Error>>, Error> {
+        let permit = self
+            .calls
+            .reserve()
+            .await
+            .map_err(|_| transport("the connection closed"))?;
+        let hook = match method {
+            ServerHello::NAME => {
+                let version = params
+                    .get("contractVersion")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(ContractRange::CURRENT.version);
+                let min = params
+                    .get("minContractVersion")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(ContractRange::CURRENT.min);
+                ResponseHook::Hello(ContractRange::new(version, min))
+            }
+            EventsSubscribe::NAME => ResponseHook::Subscribe,
+            _ => ResponseHook::None,
+        };
+        let (answer, answered) = oneshot::channel();
+        let id = {
+            let shared = self
+                .waiting
+                .upgrade()
+                .ok_or_else(|| transport("the connection closed"))?;
+            let mut waiting = lock(&shared);
+            if waiting.closed {
+                return Err(transport("the connection closed"));
+            }
+            waiting.next += 1;
+            let id = waiting.next;
+            waiting.answers.insert(
+                id,
+                PendingAnswer {
+                    sender: answer,
+                    hook,
+                },
+            );
+            id
+        };
+        let pending = Pending {
+            waiting: &self.waiting,
+            id: Some(id),
+        };
+        let frame = Frame::Request(Request {
+            id: RequestId::Number(id),
+            method: method.to_owned(),
+            params: Some(params),
+        });
+        permit.send(Outbound {
+            id: Some(id),
+            text: frame.encode(),
+        });
+        Ok(async move {
+            // All of it, and not its `id` alone, or the reply's slot is let go here.
+            let mut pending = pending;
+            let reply = answered
+                .await
+                .map_err(|_| transport("the connection closed"))?;
+            pending.id = None;
+            reply
+        })
     }
 
     /// Calls a method of the contract, with the params and the result the
@@ -766,7 +788,11 @@ async fn run(
                         id: Some(RequestId::Number(id)),
                         outcome,
                     }) => {
-                        let pending = lock(&waiting).answers.remove(&id);
+                        let pending = {
+                            let mut waiting = lock(&waiting);
+                            waiting.answered += 1;
+                            waiting.answers.remove(&id)
+                        };
                         if let Some(pending) = pending {
                             let delivered = match (pending.hook, outcome) {
                                 (ResponseHook::Hello(client_range), Ok(value)) => {

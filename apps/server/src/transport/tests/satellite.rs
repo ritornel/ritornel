@@ -95,11 +95,64 @@ impl Desk {
     /// Answers a call, whose reply is the next.
     async fn answer(&mut self, id: i64, outcome: Outcome) {
         self.answers.remove(&id).unwrap().send(outcome).unwrap();
+        self.replied(id).await;
+    }
+
+    /// Takes the next reply, which is to that call.
+    async fn replied(&mut self, id: i64) {
         let Frame::Response(reply) = next_frame(&mut self.from_server).await else {
             panic!("expected a response");
         };
         assert_eq!(reply.id, Some(RequestId::Number(id)));
     }
+}
+
+/// Up to eight reads that go to the hub as they are. A read answered here, a
+/// subscription and a command wait for them all.
+#[tokio::test]
+async fn forwarded_reads_are_under_way_together_and_answered_in_turn() {
+    let mut desk = Desk::new();
+    let mut calls = vec![("albums.list", json!({})); 10];
+    calls.extend([
+        ("queue.window", json!({})),
+        ("albums.list", json!({})),
+        ("events.subscribe", json!({})),
+        ("albums.list", json!({})),
+        ("albums.get", json!({})),
+        ("library.setRating", json!({})),
+    ]);
+    desk.send(&calls).await;
+    assert_eq!(desk.started().await, [1, 2, 3, 4, 5, 6, 7, 8]);
+    // The second is ready first, and is not let out before the first.
+    desk.answers.remove(&2).unwrap().send(ok()).unwrap();
+    assert_eq!(desk.started().await, [0; 0]);
+    assert!(desk.from_server.try_recv().is_err());
+    desk.answer(1, ok()).await;
+    desk.replied(2).await;
+    assert_eq!(desk.started().await, [9, 10]);
+    for id in 3..=16 {
+        desk.answer(id, ok()).await;
+        let next = match id {
+            10..=12 | 15 => vec![id + 1],
+            13 => vec![14, 15],
+            _ => vec![],
+        };
+        assert_eq!(desk.started().await, next, "after {id}");
+    }
+}
+
+/// Whichever thread the next call then runs on, this one has gone out before it.
+#[tokio::test]
+async fn a_read_has_been_sent_once_it_is_started() {
+    let sent = Arc::new(AtomicBool::new(false));
+    let sending = Arc::clone(&sent);
+    let read = start_in_turn(async move {
+        sending.store(true, Ordering::SeqCst);
+        std::future::pending::<()>().await;
+    });
+    let read = read.await;
+    assert!(sent.load(Ordering::SeqCst));
+    read.abort();
 }
 
 fn ok() -> Outcome {
@@ -125,17 +178,17 @@ async fn controls_pass_reads_the_hub_never_answers() {
         ("playback.set", json!({ "volume": 0.4 })),
     ])
     .await;
-    assert_eq!(desk.started().await, [1, 6]);
+    assert_eq!(desk.started().await, [1, 2, 6]);
     // One control at a time.
     desk.answer(6, ok()).await;
     assert_eq!(desk.started().await, [8]);
     desk.answer(8, ok()).await;
-    // What was passed is still asked in turn.
+    // What was passed is still answered in turn.
     for id in [1, 2, 3, 4, 5, 7] {
         desk.answer(id, ok()).await;
         let next = match id {
             5 => vec![7],
-            7 => vec![],
+            1 | 7 => vec![],
             id => vec![id + 1],
         };
         assert_eq!(desk.started().await, next);
@@ -158,9 +211,7 @@ async fn assert_order(method: &str, params: Value, passes: bool) {
     if passes {
         assert_eq!(desk.started().await, [1, 2], "{said}");
         desk.answer(2, ok()).await;
-        assert_eq!(desk.started().await, [4], "{said}");
-        desk.answer(1, ok()).await;
-        assert_eq!(desk.started().await, [3], "{said}");
+        assert_eq!(desk.started().await, [3, 4], "{said}");
     } else {
         assert_eq!(desk.started().await, [1], "{said}");
         desk.answer(1, ok()).await;

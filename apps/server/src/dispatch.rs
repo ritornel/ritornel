@@ -1850,6 +1850,15 @@ impl Core {
             .is_some_and(|id| id.info().kind != MethodKind::Command && !is_slow_call(method))
     }
 
+    /// Whether a read may be under way beside others. Only one that a satellite sends
+    /// on as it is may, as the hub answers a repeated one no older than the one before
+    /// it.
+    pub(crate) fn goes_with_others(&self, method: &str) -> bool {
+        self.uplink().is_some()
+            && MethodId::from_name(method)
+                .is_some_and(|id| id.info().on_satellite == OnSatellite::Forward)
+    }
+
     /// Whether a call waits for the reads beside it that were sent before it. On a
     /// satellite every call does but the few that start no song (`passes_reads`).
     pub(crate) fn follows_reads(&self, request: &Request) -> bool {
@@ -1984,6 +1993,8 @@ impl Core {
             self.admit_call(session, method, params)?
         };
         match routed {
+            // Nothing is awaited before this for a client of a satellite: its reads stand
+            // in line for the hub in the order they were started (`start_in_turn`).
             Routed::Forward(uplink, method_id, params) => {
                 let shared = self.open_session_arc(session)?;
                 note_focus(&shared, method_id, params.as_ref())?;

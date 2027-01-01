@@ -31,7 +31,11 @@ pub(crate) const MAX_SESSION_SLOW_CALLS: usize = 6;
 /// disconnect and reconnect while slow calls are in flight.
 pub(crate) const MAX_SERVER_SLOW_CALLS: usize = 32;
 
-/// How many reads of one session (`Core::reads_beside`) may wait for the one
+/// How many reads of one session a satellite has under way at its hub at once. The
+/// desktop has had up to nine open. Sixteen here gained nothing over eight.
+pub(crate) const MAX_READS_AT_HUB: usize = 8;
+
+/// How many reads of one session (`Core::reads_beside`) may wait for those
 /// before them. The transport reads no more frames until one of them starts, so
 /// a client cannot make the queue grow.
 pub(crate) const MAX_WAITING_READS: usize = 32;
@@ -59,7 +63,9 @@ pub const STOP_GRACE: Duration = Duration::from_secs(5);
 /// nothing by the time anyone reads it.
 pub const TICKET_LIFE: Duration = Duration::from_secs(10);
 
-/// The longest a satellite waits for its hub to answer a call. The longest
+/// The longest a satellite waits for its hub to answer a call. A read is given as
+/// long again each time the hub has answered another call on its connection
+/// meanwhile, as it may be waiting its turn there. The longest
 /// call a client makes through a satellite, such as a history page, takes
 /// a fraction of this on a hub, and a client that asks while the hub is
 /// away hears so in seconds, not after its own wait runs out.

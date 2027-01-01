@@ -7,13 +7,14 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use ritornel_contract::{ErrorCode, ErrorReason, Frame, Request, Response, RpcError};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::bounds::{MAX_SESSION_SLOW_CALLS, MAX_WAITING_READS};
+use crate::bounds::{MAX_READS_AT_HUB, MAX_SESSION_SLOW_CALLS, MAX_WAITING_READS};
 use crate::dispatch::{Core, Received, is_slow_call};
 use crate::session::Session;
 
@@ -114,7 +115,9 @@ impl Drop for DetachedSet {
 /// time in arrival order as well, but beside the ordered calls: one starts only
 /// after any ordered call before it has finished, and later calls may overtake
 /// it. They are queued and never refused. A call that must not overtake them
-/// ([`Core::follows_reads`]) waits for them all.
+/// ([`Core::follows_reads`]) waits for them all. Up to `MAX_READS_AT_HUB` of those
+/// that a satellite sends to its hub ([`Core::goes_with_others`]) are under way at
+/// once. They too start, and are answered, in arrival order.
 ///
 /// Whatever this is waiting on, it stops waiting when the session closes.
 /// A write to a client that has stopped reading never finishes by itself,
@@ -161,6 +164,27 @@ async fn finish_serial(serial: &mut Option<JoinHandle<()>>) -> Result<(), tokio:
         Some(handle) => handle.await,
         None => std::future::pending().await,
     }
+}
+
+/// Starts a call, and waits until it stands in line at `Session::upstream`, before the
+/// call that is started after it. It is there after one poll: that takes one unit of
+/// the task's cooperative budget, which even one it inherits has left, and nothing is
+/// awaited before (`Core::dispatch_call_async`).
+async fn start_in_turn<T: Send + 'static>(
+    call: impl Future<Output = T> + Send + 'static,
+) -> JoinHandle<T> {
+    let (begun, has_begun) = tokio::sync::oneshot::channel::<()>();
+    let started = tokio::spawn(async move {
+        let mut call = std::pin::pin!(call);
+        let first = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+        drop(begun);
+        match first {
+            Poll::Ready(done) => done,
+            Poll::Pending => call.await,
+        }
+    });
+    let _ = has_begun.await;
+    started
 }
 
 #[cfg(test)]
@@ -221,8 +245,9 @@ async fn exchange_async<W, F, Fut>(
     let session_permits = Arc::new(Semaphore::new(max_session_slow));
     let mut serial: Option<JoinHandle<()>> = None;
     let mut concurrent = DetachedSet(JoinSet::new());
-    // The read that runs beside the ordered calls, and those that wait for it.
-    let mut reading: Option<JoinHandle<()>> = None;
+    // The reads that run beside the ordered calls, oldest first, each with whether
+    // others may run with it, and those that wait for them.
+    let mut reading: VecDeque<(bool, JoinHandle<_>)> = VecDeque::new();
     let mut waiting: VecDeque<Request> = VecDeque::new();
     // A call that waits for all of them. Nothing is read while there is one.
     let mut held: Option<Incoming> = None;
@@ -264,10 +289,17 @@ async fn exchange_async<W, F, Fut>(
         if session.is_closed() {
             break true;
         }
-        if reading.is_none()
+        while let Some(joins) = waiting
+            .front()
+            .map(|read| core.goes_with_others(&read.method))
+            && reading.len() < MAX_READS_AT_HUB
+            && reading.back().is_none_or(|(joined, _)| *joined && joins)
             && let Some(request) = waiting.pop_front()
         {
-            reading = Some(tokio::spawn(begin(request, None)));
+            let guard = core.enter_in_flight();
+            let reply = answer(Arc::clone(core), Arc::clone(session), request);
+            let read = start_in_turn(async move { (reply.await, guard) }).await;
+            reading.push_back((joins, read));
         }
         let room = waiting.len() < MAX_WAITING_READS;
         tokio::select! {
@@ -295,11 +327,16 @@ async fn exchange_async<W, F, Fut>(
                     break false;
                 }
             }
-            read = finish_serial(&mut reading), if reading.is_some() => {
-                reading = None;
-                if read.is_err() {
-                    break false;
+            // Only the oldest is answered, whichever is done first.
+            read = async {
+                match reading.front_mut() {
+                    Some((_, read)) => read.await,
+                    None => std::future::pending().await,
                 }
+            }, if !reading.is_empty() => {
+                reading.pop_front();
+                let Ok((reply, _guard)) = read else { break false };
+                session.reply(reply);
             }
             // The held call is taken and given in one poll, so it cannot be lost.
             message = async {
@@ -307,7 +344,7 @@ async fn exchange_async<W, F, Fut>(
                     Some(call) => Some(call),
                     None => wire.recv().await,
                 }
-            }, if serial.is_none() && room && (held.is_none() || reading.is_none()) => {
+            }, if serial.is_none() && room && (held.is_none() || reading.is_empty()) => {
                 let Some(message) = message else { break false };
                 session.heard();
                 let Incoming::Text(text) = message else { continue };
@@ -320,7 +357,7 @@ async fn exchange_async<W, F, Fut>(
                     waiting.push_back(request);
                     continue;
                 }
-                if reading.is_some() && core.follows_reads(&request) {
+                if !reading.is_empty() && core.follows_reads(&request) {
                     held = Some(Incoming::Text(text));
                     continue;
                 }
@@ -1175,6 +1212,7 @@ mod tests {
             .map(|row| row.name)
             .filter(|method| is_heavy_read(method))
             .collect();
+        let most = if on_satellite { MAX_READS_AT_HUB } else { 1 };
         for seed in 0..100 {
             let mut dice = Dice(seed);
             let asked: Vec<_> = (0..CALLS)
@@ -1208,38 +1246,51 @@ mod tests {
                 let (revision, running) = (Arc::clone(&revision), Arc::clone(&running));
                 let mut wire = ChannelWire { incoming, outgoing };
                 async move {
-                    pump_with(&core, &session, &mut wire, move |_, _, request| {
-                        let RequestId::Number(id) = request.id else {
-                            panic!("a test's IDs are numbers");
-                        };
-                        let call = asked[id as usize];
-                        assert_eq!(request.method, call.method(), "seed {seed}");
-                        {
-                            let mut running = running.lock().unwrap();
-                            running.push(call);
-                            let heavy = running.iter().filter(|c| matches!(c, Asked::Heavy(_)));
-                            let heavy = heavy.count();
-                            assert!(heavy <= 1, "seed {seed}");
-                            // On a satellite every read runs where a heavy one does.
-                            let is_beside = |c: &&Asked| match c {
-                                Asked::Ordered(_) => on_satellite,
-                                call => matches!(call, Asked::Heavy(_)),
+                    let slow_calls = Arc::clone(core.slow_calls());
+                    exchange_async(
+                        &core,
+                        &session,
+                        &mut wire,
+                        2,
+                        slow_calls,
+                        move |_, _, request| {
+                            let RequestId::Number(id) = request.id else {
+                                panic!("a test's IDs are numbers");
                             };
-                            let reads = running.iter().filter(is_beside).count();
-                            assert!(reads <= 1, "seed {seed}");
-                            assert!(running.len() <= reads + 1, "seed {seed}");
-                        }
-                        let began = revision.load(Ordering::SeqCst);
-                        let _ = waits[id as usize].lock().unwrap().recv();
-                        let at = match call {
-                            Asked::Change => revision.fetch_add(1, Ordering::SeqCst) + 1,
-                            _ => began,
-                        };
-                        let mut running = running.lock().unwrap();
-                        let ended = running.iter().position(|c| *c == call).unwrap();
-                        running.remove(ended);
-                        ok_frame(request.id, json!(at))
-                    })
+                            let call = asked[id as usize];
+                            assert_eq!(request.method, call.method(), "seed {seed}");
+                            {
+                                let mut running = running.lock().unwrap();
+                                running.push(call);
+                                let heavy = running.iter().filter(|c| matches!(c, Asked::Heavy(_)));
+                                let heavy = heavy.count();
+                                assert!(heavy <= most, "seed {seed}");
+                                // On a satellite every read runs where a heavy one does.
+                                let is_beside = |c: &&Asked| match c {
+                                    Asked::Ordered(_) => on_satellite,
+                                    call => matches!(call, Asked::Heavy(_)),
+                                };
+                                let reads = running.iter().filter(is_beside).count();
+                                assert!(reads <= most, "seed {seed}");
+                                assert!(running.len() <= reads + 1, "seed {seed}");
+                            }
+                            let began = revision.load(Ordering::SeqCst);
+                            let (waits, revision) = (Arc::clone(&waits), Arc::clone(&revision));
+                            let running = Arc::clone(&running);
+                            let answer = move || {
+                                let _ = waits[id as usize].lock().unwrap().recv();
+                                let at = match call {
+                                    Asked::Change => revision.fetch_add(1, Ordering::SeqCst) + 1,
+                                    _ => began,
+                                };
+                                let mut running = running.lock().unwrap();
+                                let ended = running.iter().position(|c| *c == call).unwrap();
+                                running.remove(ended);
+                                ok_frame(request.id, json!(at))
+                            };
+                            async move { tokio::task::spawn_blocking(answer).await.unwrap() }
+                        },
+                    )
                     .await;
                 }
             });

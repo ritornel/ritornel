@@ -21,8 +21,8 @@
 //! checks that the server there proves it holds the hub's pinned key
 //! before it presents its link session.
 
-use ritornel_contract::ErrorReason;
-use ritornel_contract::PlayerId;
+use ritornel_contract::methods::MethodId;
+use ritornel_contract::{ErrorReason, MethodKind, PlayerId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,7 +97,8 @@ struct Reach {
 /// not kept waiting on each.
 const RETRY_AFTER_MS: i64 = 2_000;
 
-/// How long a call waits for the hub's answer: a lookup of an album's
+/// How long a call waits for the hub's answer, and a read for any answer on its
+/// connection (`Uplink::ask_async`): a lookup of an album's
 /// discs, of a release to choose or of the albums to choose from, as long as it
 /// can take
 /// ([`HUB_LOOKUP_WAIT`](crate::bounds::HUB_LOOKUP_WAIT)), device I/O calls as
@@ -118,6 +119,31 @@ fn wait_for(method: &str, call_wait: std::time::Duration) -> Option<std::time::D
         "history.setTimeZones" => Some(call_wait.max(crate::bounds::HUB_REBUILD_WAIT)),
         "history.rebuild" => None,
         _ => Some(call_wait),
+    }
+}
+
+/// Whether a call only reads, so that it may be sent again whatever became of it.
+fn is_query(method: &str) -> bool {
+    let info = |id: MethodId| id.info().kind == MethodKind::Query;
+    MethodId::from_name(method).is_some_and(info)
+}
+
+/// What is held in the place of a connection that a call has failed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Same,
+    /// Opened since another call gave that one up.
+    Another,
+    None,
+}
+
+impl Found {
+    fn of(held: Option<&Arc<Client>>, client: &Arc<Client>) -> Self {
+        match held {
+            Some(held) if Arc::ptr_eq(held, client) => Self::Same,
+            Some(_) => Self::Another,
+            None => Self::None,
+        }
     }
 }
 
@@ -376,7 +402,7 @@ impl Uplink {
                     .map_err(|_| self.unreachable())?,
             );
             let (confirmed, _) = self
-                .ask_async(&client, LinkConfirm::NAME, serde_json::json!({}))
+                .ask_async(&client, (), LinkConfirm::NAME, serde_json::json!({}))
                 .await;
             self.answer(confirmed)?;
             let mut own = lock(&self.own);
@@ -769,9 +795,8 @@ impl Uplink {
         }
     }
 
-    /// `let_go` forgets a connection that failed, and says whether another has taken
-    /// its place.
-    async fn call_with_retry<Get, Fut, DropFn>(
+    /// `let_go` forgets a connection that failed, and says what it found.
+    async fn call_with_retry<Get, Fut, Turn, DropFn>(
         &self,
         method: &str,
         params: Value,
@@ -780,8 +805,8 @@ impl Uplink {
     ) -> Result<Value, RpcError>
     where
         Get: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<Arc<Client>, RpcError>>,
-        DropFn: FnMut(&Arc<Client>) -> bool,
+        Fut: std::future::Future<Output = Result<(Arc<Client>, Turn), RpcError>>,
+        DropFn: FnMut(&Arc<Client>) -> Found,
     {
         let mut result = None;
         let mut is_replaced = false;
@@ -789,13 +814,18 @@ impl Uplink {
             if self.stopped() {
                 return Err(self.stopping());
             }
-            let client = get().await?;
-            let (sent, again) = self.ask_async(&client, method, params.clone()).await;
+            let (client, turn) = get().await?;
+            let asked = self.ask_async(&client, turn, method, params.clone());
+            let (sent, again) = asked.await;
             let lost =
                 matches!(&sent, Err(error) if !matches!(error, ritornel_client::Error::Call(_)));
             result = Some(sent);
-            is_replaced = lost && let_go(&client);
-            if !(lost && again) {
+            let found = lost.then(|| let_go(&client));
+            is_replaced = found == Some(Found::Another);
+            // A read that waited behind the one that gave the connection up is sent
+            // again, as if it had not been sent before that was known.
+            let behind = matches!(found, Some(Found::Another | Found::None)) && is_query(method);
+            if !(lost && again || behind) {
                 break;
             }
         }
@@ -808,15 +838,16 @@ impl Uplink {
         }
     }
 
-    /// Removes `session`'s hub connection if it is still `client`, and says whether
-    /// another has taken its place. There may be none: its relay removes one that
-    /// closes as well, maybe before the calls on it have failed.
-    fn evict_session_client(&self, session: &Session, client: &Arc<Client>) -> bool {
+    /// Removes `session`'s hub connection if it is still `client`, and says what it
+    /// found. There may be none: its relay removes one that closes as well, maybe
+    /// before the calls on it have failed.
+    fn evict_session_client(&self, session: &Session, client: &Arc<Client>) -> Found {
         let mut sessions = lock(&self.sessions);
-        if (sessions.get(&session.id())).is_some_and(|held| Arc::ptr_eq(held, client)) {
+        let found = Found::of(sessions.get(&session.id()), client);
+        if found == Found::Same {
             sessions.remove(&session.id());
         }
-        sessions.contains_key(&session.id())
+        found
     }
 
     /// Sends a client's library call to the hub, unchanged, on the
@@ -861,33 +892,46 @@ impl Uplink {
     }
 
     /// Makes one call on a connection and waits for its answer up to
-    /// [`wait_for`] (unbounded for `history.rebuild`, which relies on the
+    /// [`wait_for`], and a read as long again each time the hub has answered
+    /// another call there meanwhile (unbounded for `history.rebuild`, which relies on the
     /// uplink WebSocket heartbeat), and never past a stop's deadline. Also
     /// says whether the call may be sent again at once on a new connection.
     /// After a wait that ran out only a pause or a stop may, as it may have gone
     /// ahead of a read on a connection that had died. A command's ID keeps the
     /// hub from carrying it out twice, but one that never reached it would be
-    /// carried out late: a volume, say, over a mute set there since.
-    async fn ask_async(
+    /// carried out late: a volume, say, over a mute set there since. `turn` is let go
+    /// once the call stands in the connection's queue, for the next one.
+    async fn ask_async<Turn>(
         &self,
         client: &Client,
+        turn: Turn,
         method: &str,
         params: Value,
     ) -> (Result<Value, ritornel_client::Error>, bool) {
         let wait = wait_for(method, self.call_wait);
         let again = matches!(method, "playback.pause" | "playback.stop");
-        match self.wait_async(wait, client.call_raw(method, params)).await {
-            Some(answer) => (answer, true),
-            None => (
-                Err(ritornel_client::Error::Transport(match wait {
-                    Some(wait) if !self.stopped() => {
-                        format!("no answer in {} seconds", wait.as_secs())
-                    }
-                    _ => self.why_stopped().to_owned(),
-                })),
-                again,
-            ),
+        let call = async {
+            let answer = client.queue_raw(method, params).await;
+            drop(turn);
+            answer?.await
+        };
+        tokio::pin!(call);
+        loop {
+            let answered = client.answered();
+            if let Some(answer) = self.wait_async(wait, call.as_mut()).await {
+                return (answer, true);
+            }
+            // The hub may answer in turn, and this read be next. Nothing but a read waits
+            // on: a command could be carried out long after it was given.
+            if !is_query(method) || client.answered() == answered || self.stopped() {
+                break;
+            }
         }
+        let why = match wait {
+            Some(wait) if !self.stopped() => format!("no answer in {} seconds", wait.as_secs()),
+            _ => self.why_stopped().to_owned(),
+        };
+        (Err(ritornel_client::Error::Transport(why)), again)
     }
 
     /// Asks the hub for these topics on the session's connection, opening
@@ -914,7 +958,7 @@ impl Uplink {
         let params = serde_json::json!(FocusParams {
             subject: Some(subject),
         });
-        let (said, _) = self.ask_async(client, "focus", params).await;
+        let (said, _) = self.ask_async(client, (), "focus", params).await;
         if let Err(error) = said {
             debug!(%error, "the hub was not told what a client has on screen");
         }
@@ -922,12 +966,12 @@ impl Uplink {
 
     /// The session's connection, opened if it is not. A new one, or one
     /// asked to, is subscribed to the hub's topics the session has.
-    async fn session_client_async(
+    async fn session_client_async<'a>(
         &self,
-        session: &Arc<Session>,
+        session: &'a Arc<Session>,
         subscribe: Subscribe,
-    ) -> Result<Arc<Client>, RpcError> {
-        let _updating = session.upstream.lock().await;
+    ) -> Result<(Arc<Client>, tokio::sync::MutexGuard<'a, ()>), RpcError> {
+        let updating = session.upstream.lock().await;
         let held = lock(&self.sessions).get(&session.id()).cloned();
         let is_new = held.is_none();
         let (client, subscribe) = match held {
@@ -972,7 +1016,7 @@ impl Uplink {
         // The topics as they are once connected: one unsubscribed from
         // meanwhile is not asked for.
         if matches!(subscribe, Subscribe::OnConnect) {
-            return Ok(client);
+            return Ok((client, updating));
         }
         for (player, mut topics) in followed(session) {
             if matches!(subscribe, Subscribe::Player(selected) if selected != player) {
@@ -983,7 +1027,10 @@ impl Uplink {
                 continue;
             }
             let params = topics_params(player, topics);
-            match self.ask_async(&client, "events.subscribe", params).await {
+            match self
+                .ask_async(&client, (), "events.subscribe", params)
+                .await
+            {
                 (Ok(_), _) => {}
                 // The hub refused: asking again would be refused again.
                 (Err(ritornel_client::Error::Call(error)), _) => {
@@ -999,7 +1046,7 @@ impl Uplink {
                 }
             }
         }
-        Ok(client)
+        Ok((client, updating))
     }
 
     /// Calls the hub on the server's own connection, opening it if it is
@@ -1010,7 +1057,7 @@ impl Uplink {
             params,
             || async {
                 if let Some(client) = lock(&self.own).clone() {
-                    return Ok(client);
+                    return Ok((client, ()));
                 }
                 let client = Arc::new(
                     self.wait_async(None, self.connect(None, true))
@@ -1023,14 +1070,15 @@ impl Uplink {
                     return Err(self.stopping());
                 }
                 *own = Some(Arc::clone(&client));
-                Ok(client)
+                Ok((client, ()))
             },
             |client| {
                 // Only the connection that was lost: another thread may
                 // have opened a new one meanwhile.
                 let mut own = lock(&self.own);
-                drop(own.take_if(|held| Arc::ptr_eq(held, client)));
-                own.is_some()
+                let found = Found::of(own.as_ref(), client);
+                own.take_if(|_| found == Found::Same);
+                found
             },
         )
         .await
@@ -1068,7 +1116,7 @@ impl Uplink {
     ) -> Result<Value, RpcError> {
         self.follower_answer(
             self.runtime
-                .block_on(self.ask_async(client, method, params))
+                .block_on(self.ask_async(client, (), method, params))
                 .0,
         )
     }
@@ -1107,7 +1155,10 @@ impl Uplink {
             return;
         }
         let params = topics_params(player, topics.into_iter().cloned());
-        if let (Err(error), _) = self.ask_async(&client, "events.unsubscribe", params).await {
+        if let (Err(error), _) = self
+            .ask_async(&client, (), "events.unsubscribe", params)
+            .await
+        {
             warn!(%error, "the hub's events could not be unsubscribed from");
             if !matches!(error, ritornel_client::Error::Call(_)) {
                 self.evict_session_client(session, &client);
@@ -1181,7 +1232,7 @@ impl Uplink {
     async fn subscribe_media_topics(&self, client: &Client, player: Id) -> bool {
         for (scope, topic) in [(Some(player), Topic::Playback), (None, Topic::Players)] {
             let params = topics_params(scope, [topic]);
-            let (sent, _) = self.ask_async(client, "events.subscribe", params).await;
+            let (sent, _) = self.ask_async(client, (), "events.subscribe", params).await;
             if let Err(error) = self.follower_answer(sent) {
                 warn!(%error, "the hub refused to send its events");
                 return false;
@@ -1793,6 +1844,201 @@ pub(crate) mod wait_tests {
         )
     }
 
+    /// On a connection that is lost, by whether the call is the first to find that out,
+    /// and by whether another has taken its place since.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_read_is_sent_again_because_another_call_lost_the_connection() {
+        let uplink = uplink();
+        for (method, found, sends) in [
+            ("history.songs", super::Found::Same, 1),
+            ("history.songs", super::Found::None, 2),
+            ("history.songs", super::Found::Another, 2),
+            ("playback.set", super::Found::Another, 1),
+            ("playback.pause", super::Found::Same, 2),
+        ] {
+            let (to_hub, _from_client) = tokio::sync::mpsc::channel::<String>(8);
+            let (_to_client, from_hub) = tokio::sync::mpsc::channel::<String>(8);
+            let client = std::sync::Arc::new(super::Client::over_memory(to_hub, from_hub));
+            let sent = std::cell::Cell::new(0);
+            let connection = || {
+                sent.set(sent.get() + 1);
+                std::future::ready(Ok((client.clone(), ())))
+            };
+            let params = serde_json::json!({});
+            let answer = uplink.call_with_retry(method, params, connection, |_| found);
+            answer.await.unwrap_err();
+            assert_eq!(sent.get(), sends, "{method}, {found:?}");
+        }
+    }
+
+    /// Takes the next request that the hub hears.
+    async fn hears(
+        from_client: &mut tokio::sync::mpsc::Receiver<String>,
+    ) -> ritornel_contract::Request {
+        let asked = from_client.recv().await.unwrap();
+        let Ok(ritornel_contract::Frame::Request(request)) =
+            ritornel_contract::Frame::decode(&asked)
+        else {
+            panic!("expected a request");
+        };
+        request
+    }
+
+    /// The way to the hub is lost after a read has gone out, and a volume that unmutes
+    /// never arrives. The answer to the read comes back, and somebody mutes at the hub.
+    /// The volume is given up after its eight seconds all the same, so that it is not
+    /// sent again when the connection closes at ten.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_a_read_gives_a_command_no_more_time() {
+        use serde_json::json;
+
+        let (to_hub, mut from_client) = tokio::sync::mpsc::channel::<String>(8);
+        let (to_client, from_hub) = tokio::sync::mpsc::channel::<String>(8);
+        tokio::spawn(async move {
+            let id = Some(hears(&mut from_client).await.id);
+            // sleep: how long things take, on the test's own clock.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let reply = ritornel_contract::Response {
+                id,
+                outcome: Ok(json!({})),
+            };
+            let reply = ritornel_contract::Frame::Response(reply).encode();
+            to_client.send(reply).await.unwrap();
+            // sleep: the same.
+            tokio::time::sleep(Duration::from_secs(9)).await;
+        });
+        let client = super::Client::over_memory(to_hub, from_hub).with_call_timeout(None);
+        let client = std::sync::Arc::new(client);
+        let uplink = uplink();
+        let began = tokio::time::Instant::now();
+        let ask = async |method| {
+            let sent = std::cell::Cell::new(0);
+            let connection = || {
+                sent.set(sent.get() + 1);
+                std::future::ready(Ok((client.clone(), ())))
+            };
+            let answer =
+                uplink.call_with_retry(method, json!({}), connection, |_| super::Found::Same);
+            (answer.await.is_ok(), sent.get(), began.elapsed().as_secs())
+        };
+        let ended = tokio::join!(ask("history.songs"), ask("playback.set"));
+        assert_eq!(ended, ((true, 1, 1), (false, 1, 8)));
+    }
+
+    /// Polls a call once. Whether it still waits.
+    fn begin(call: std::pin::Pin<&mut impl Future>) -> bool {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        call.poll(&mut cx).is_pending()
+    }
+
+    /// The session's connection is there already while its subscriptions are restored,
+    /// and calls wait at the lock for that. They go out in the order they came to it.
+    #[tokio::test]
+    async fn calls_that_waited_at_the_lock_reach_the_hub_in_turn() {
+        let (to_hub, mut from_client) = tokio::sync::mpsc::channel::<String>(8);
+        let (_to_client, from_hub) = tokio::sync::mpsc::channel::<String>(8);
+        let client = super::Client::over_memory(to_hub, from_hub);
+        let uplink = uplink();
+        let session = super::Session::new(7, crate::session::SessionGrant::OWNER);
+        let session = std::sync::Arc::new(session);
+        super::lock(&uplink.sessions).insert(7, client.into());
+
+        // Who is given the connection has the lock until it lets its turn go.
+        let given = uplink.session_client_async(&session, super::Subscribe::OnConnect);
+        let turn = given.await.unwrap();
+        assert!(session.upstream.try_lock().is_err());
+        drop(turn);
+
+        let restoring = session.upstream.lock().await;
+        let mut first = std::pin::pin!(uplink.forward_async(&session, "first", None));
+        let mut second = std::pin::pin!(uplink.forward_async(&session, "second", None));
+        assert!(begin(first.as_mut()) && begin(second.as_mut()));
+        drop(restoring);
+        // The second is polled first here, and still waits its turn.
+        assert!(begin(second.as_mut()) && begin(first.as_mut()) && begin(second.as_mut()));
+        assert_eq!(hears(&mut from_client).await.method, "first");
+        assert_eq!(hears(&mut from_client).await.method, "second");
+    }
+
+    /// The next call may go out the moment the lock is let go, so this one stands in
+    /// the connection's queue by then, also where tokio has it yield on the way because
+    /// its task has used up its cooperative budget.
+    #[tokio::test]
+    async fn the_lock_is_let_go_once_the_call_is_queued() {
+        struct Next<F: FnMut()>(F);
+        impl<F: FnMut()> Drop for Next<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+
+        let (to_hub, mut from_client) = tokio::sync::mpsc::channel::<String>(8);
+        let (_to_client, from_hub) = tokio::sync::mpsc::channel::<String>(8);
+        let client = std::sync::Arc::new(super::Client::over_memory(to_hub, from_hub));
+        let uplink = uplink();
+        // A task has 128 units for each time it runs.
+        for used in 0..=128 {
+            let kept = std::cell::RefCell::new(Vec::new());
+            let connection = || {
+                let turn = Next(|| {
+                    let next = client.call_raw("next", serde_json::json!({}));
+                    let mut next = Box::pin(tokio::task::unconstrained(next));
+                    assert!(begin(next.as_mut()));
+                    kept.borrow_mut().push(next);
+                });
+                std::future::ready(Ok((client.clone(), turn)))
+            };
+            let call = uplink.call_with_retry("this", serde_json::json!({}), connection, |_| {
+                super::Found::Same
+            });
+            let mut call = std::pin::pin!(call);
+            tokio::task::yield_now().await;
+            for _ in 0..used {
+                tokio::task::consume_budget().await;
+            }
+            assert!(begin(call.as_mut()));
+            tokio::task::yield_now().await;
+            assert!(begin(call.as_mut()));
+            assert_eq!(hears(&mut from_client).await.method, "this", "{used}");
+            assert_eq!(hears(&mut from_client).await.method, "next", "{used}");
+        }
+    }
+
+    /// A hub of an older build answers the calls of a connection in turn, here each
+    /// after five of the eight seconds that a call waits. None is given up while it
+    /// does, and those that are left once it stops are, eight seconds later.
+    #[tokio::test(start_paused = true)]
+    async fn call_waits_on_while_the_hub_answers_those_before_it() {
+        use ritornel_contract::{Frame, Response};
+        use serde_json::json;
+
+        let (to_hub, mut from_client) = tokio::sync::mpsc::channel::<String>(8);
+        let (to_client, from_hub) = tokio::sync::mpsc::channel::<String>(8);
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let request = hears(&mut from_client).await;
+                // sleep: how long the hub takes, on the test's own clock.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let outcome = Ok(json!({}));
+                let id = Some(request.id);
+                let reply = Frame::Response(Response { id, outcome });
+                to_client.send(reply.encode()).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        let client = super::Client::over_memory(to_hub, from_hub).with_call_timeout(None);
+        let uplink = uplink();
+        let began = tokio::time::Instant::now();
+        let ask = async || {
+            let (answer, _) = uplink
+                .ask_async(&client, (), "history.songs", json!({}))
+                .await;
+            (answer.is_ok(), began.elapsed().as_secs())
+        };
+        let ended = tokio::join!(ask(), ask(), ask(), ask());
+        assert_eq!(ended, ((true, 5), (true, 10), (true, 15), (false, 24)));
+    }
+
     #[tokio::test]
     async fn backward_clock_step_does_not_extend_the_redial_delay() {
         use crate::testing::SetClock;
@@ -1977,7 +2223,7 @@ mod relay_tests {
             let called = uplink.call_with_retry(
                 "playback.set",
                 json!({}),
-                async || Ok(Arc::clone(&dead)),
+                async || Ok((Arc::clone(&dead), ())),
                 |client| uplink.evict_session_client(&session, client),
             );
             called.await.unwrap_err();

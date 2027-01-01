@@ -419,13 +419,39 @@ async fn pause_of_the_hubs_player_is_sent_again_and_carried_out_once() {
         let resume = json!({ "commandId": command() });
         at_hub.call_raw("playback.resume", resume).await.unwrap();
 
-        read.await.unwrap().unwrap_err();
+        // Which of the two is given up first is not set. The read fails only if it is.
+        let _ = read.await.unwrap();
         pause.await.unwrap().unwrap();
         let state = at_hub.call_raw("playback.get", json!({})).await.unwrap();
         assert_eq!(
             state["status"], "playing",
             "the pause was carried out twice"
         );
+    })
+    .await;
+}
+
+/// The session's connection dies without closing while several reads wait on it. The
+/// first whose wait runs out fails, and the others are sent again on a new
+/// connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_behind_the_one_that_finds_a_dead_connection_are_answered() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let desk = Desk::new(&scratch, Bounds::default().hub_call_wait).await;
+        desk.ask("history.span", json!({ "by": "year" })).await;
+        desk.relay.stall(ON_SESSIONS);
+
+        let mut reads = Vec::new();
+        for limit in 1..=5 {
+            let read = desk.send("history.songs", json!({ "limit": limit })).await;
+            reads.push(read);
+        }
+        let mut failed = 0;
+        for read in reads {
+            failed += usize::from(read.await.unwrap().is_err());
+        }
+        assert_eq!(failed, 1);
     })
     .await;
 }
@@ -450,7 +476,8 @@ async fn volume_of_the_hubs_player_is_not_sent_again() {
         let mute = with_id(json!({ "muted": true }));
         at_hub.call_raw("playback.set", mute).await.unwrap();
 
-        read.await.unwrap().unwrap_err();
+        // Which of the two is given up first is not set. The read fails only if it is.
+        let _ = read.await.unwrap();
         let failed = louder.await.unwrap().unwrap_err();
         assert_eq!(code(&failed), Some(ErrorCode::Unavailable), "{failed}");
         let state = at_hub.call_raw("playback.get", json!({})).await.unwrap();
@@ -460,8 +487,8 @@ async fn volume_of_the_hubs_player_is_not_sent_again() {
 }
 
 /// A volume for the hub's player waits on a connection that two reads have waited on
-/// for longer. The first read gives that up, and the second is answered on a new one.
-/// The volume fails later, and the hub is not held lost for it again.
+/// for longer. One read gives that up, and the other is answered on a new one. The
+/// volume fails later, and the hub is not held lost for it again.
 #[tokio::test(flavor = "multi_thread")]
 async fn hub_found_again_is_not_lost_by_what_still_waits_on_the_dead_connection() {
     bounded(async {
@@ -490,8 +517,9 @@ async fn hub_found_again_is_not_lost_by_what_still_waits_on_the_dead_connection(
         let louder = with_id(json!({ "volume": 0.9, "playerId": hubs }));
         let louder = desk.send("playback.set", louder).await;
 
-        given_up.await.unwrap().unwrap_err();
-        answered.await.unwrap().unwrap();
+        // Both were on their way, so either may be the one that gives it up.
+        let reads = [given_up.await.unwrap(), answered.await.unwrap()];
+        assert_eq!(reads.iter().filter(|read| read.is_err()).count(), 1);
         let found_again = hub().await;
         assert_eq!(found_again.0, Some(true));
         assert!(!louder.is_finished(), "the volume was given up first");
