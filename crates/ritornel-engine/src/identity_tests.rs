@@ -2961,6 +2961,7 @@ fn a_title_edit_reaches_the_commit_hook_and_a_rebuild_advances_the_history_revis
                         write.rev(),
                     ),
                 )?;
+                write.advance_catalog_revision();
                 Ok(String::new())
             },
         )

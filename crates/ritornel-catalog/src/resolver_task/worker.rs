@@ -20,6 +20,10 @@ use crate::{Error, WriteRequest, Written};
 /// Default timeout interactive writers wait for `ResolverTask` to project.
 pub(super) const INTERACTIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// So many readers of the resident catalog may make the pass after titles begin again. Later
+/// ones wait for it, or a client that keeps asking would keep it from ending.
+const READS: usize = 10;
+
 /// Maximum retries to pair a SQLite snapshot with a consistent resident catalog.
 const CONSISTENCY_ATTEMPTS: usize = 4;
 
@@ -85,6 +89,10 @@ struct Control {
     titles: usize,
     titled: i64,
     is_due: bool,
+    /// How many wait to read the resident catalog, and how many have read it while titles
+    /// were still to be resolved.
+    readers: usize,
+    reads: usize,
     last_resolved: Resolved,
     progress: Option<ProgressSink>,
     #[cfg(feature = "test-helpers")]
@@ -100,7 +108,12 @@ impl Control {
     /// Whether a pass is to end that began with all up to this revision: it could not be
     /// committed any more, or it only `follows` titles and somebody waits for another.
     fn has_passed(&self, revision: i64, follows: bool) -> bool {
-        self.latest() > revision || (follows && !self.explicit.is_empty())
+        self.latest() > revision || (follows && (!self.explicit.is_empty() || self.is_to_read()))
+    }
+
+    /// Whether the pass after titles waits until somebody has read the resident catalog.
+    fn is_to_read(&self) -> bool {
+        self.readers > 0 && self.reads < READS
     }
 }
 
@@ -161,6 +174,18 @@ impl ResolverShared {
                 self.resident.lock().map_err(|_| Error::WriterPanicked)
             }
         }
+    }
+
+    /// As [`resident`](Self::resident), for somebody who waits for an answer: the pass after
+    /// titles gives way to them.
+    fn resident_to_read(&self) -> Result<MutexGuard<'_, Option<ResidentCatalog>>, Error> {
+        self.ctrl()?.readers += 1;
+        let resident = self.resident();
+        let mut ctrl = self.ctrl()?;
+        ctrl.readers -= 1;
+        ctrl.reads += usize::from(ctrl.titled > ctrl.projected_catalog_rev);
+        self.wake_worker.notify_one();
+        resident
     }
 }
 
@@ -262,7 +287,7 @@ impl ResolverHandle {
         &self,
         work: impl FnOnce(&ResidentCatalog) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut guard = self.shared.resident()?;
+        let mut guard = self.shared.resident_to_read()?;
         work(sync_resident(&self.shared, &mut guard, &|| Ok(()))?)
     }
 
@@ -295,7 +320,7 @@ impl ResolverHandle {
                     snap,
                 } => (rev, cat_rev, proj_rev, snap),
             };
-            let mut guard = self.shared.resident()?;
+            let mut guard = self.shared.resident_to_read()?;
             let state = sync_resident(&self.shared, &mut guard, &|| Ok(()))?;
             if state.shown.catalog_revision == cat_rev
                 && state.shown.projected_catalog_revision == proj_rev
@@ -504,6 +529,11 @@ impl crate::Catalog {
         (entered_rx, release_tx)
     }
 
+    /// How many wait to read the resident catalog, and how many have while titles wait.
+    pub fn resident_readers(&self) -> (usize, usize) {
+        (self.resolver.shared.ctrl()).map_or((0, 0), |c| (c.readers, c.reads))
+    }
+
     pub fn resident_rehydrate_count(&self) -> usize {
         self.resolver
             .shared
@@ -573,7 +603,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                     ctrl.force_pass = false;
                     break (None, None, ctrl.requested_catalog_rev);
                 }
-                if ctrl.is_due {
+                if ctrl.is_due && !ctrl.is_to_read() {
                     ctrl.is_due = false;
                     break (None, Some(ctrl.titled), ctrl.requested_catalog_rev);
                 }
@@ -648,7 +678,10 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
         let mut tries = 0usize;
         // What is in memory is let go between two passes, for whoever waits to read it.
         let (result, new_proj_rev) = loop {
-            let asked = shared.ctrl()?.latest();
+            let (asked, reads) = {
+                let ctrl = shared.ctrl()?;
+                (ctrl.latest(), ctrl.reads)
+            };
             let passed = {
                 let mut resident = match shared.resident() {
                     Ok(guard) => guard,
@@ -688,12 +721,11 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
             }
             // To begin again as the catalog moved on is no failure, however often.
             let mut ctrl = shared.ctrl()?;
-            let has_passed = ctrl.has_passed(asked, follows.is_some());
-            if has_passed && follows.is_some() {
+            if follows.is_some() && (ctrl.has_passed(asked, true) || ctrl.reads > reads) {
                 ctrl.is_due = true;
                 break (Ok(None), passed.1);
             }
-            tries += usize::from(!has_passed);
+            tries += usize::from(!ctrl.has_passed(asked, false));
             if tries > 5 {
                 break passed;
             }
@@ -707,6 +739,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                         ctrl.projected_catalog_rev = proj;
                         if outcome.is_some() {
                             ctrl.titles = 0;
+                            ctrl.reads = 0;
                         }
                         if outcome.is_none()
                             && ctrl.requested_catalog_rev == cycle_requested
@@ -803,7 +836,8 @@ fn run_projection_cycle(
         false => check(),
     };
     let resolution = ritornel_domain::resolve_unless(&state.library, policy, &check)?;
-    if job.follows == Some(target_cat_rev) {
+    // Nothing but titles is new in what was synced, whichever of them this was begun for.
+    if shared.store.read(unresolved_titles)? == Some(target_cat_rev) {
         state.shown.check_titles(&resolution);
     }
     let plan = Plan::build(
@@ -956,7 +990,7 @@ mod tests {
         shared.ctrl().unwrap().test_hooks.post_sync_gate = Some((entered, resume));
         let passed = std::thread::scope(|scope| {
             scope.spawn(move || {
-                held.recv().unwrap();
+                held.recv_timeout(Duration::from_secs(60)).unwrap();
                 ask(resolver);
                 release.send(()).unwrap();
             });
@@ -997,7 +1031,8 @@ mod tests {
         assert!(!ends(None, job));
     }
 
-    /// The pass runs here and not in the worker, which would catch the panic.
+    /// The pass runs here and not in the worker, which would catch the panic. It was begun
+    /// for another title than the last, which came before it read the library.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "was shown with another title")]
@@ -1018,7 +1053,11 @@ mod tests {
             run_projection_cycle(&resolver.shared, resident, &Policy::current(), job).unwrap()
         };
         assert!(pass(&mut resident, None).is_some());
-        let scoped = resolve_request().scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let titled = WriteRequest {
+            method: crate::resolver_task::titles::METHOD,
+            ..resolve_request()
+        };
+        let scoped = titled.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
         let written = store.write(scoped, |write| {
             write.advance_catalog_revision();
             Ok(String::new())
@@ -1026,7 +1065,21 @@ mod tests {
         let shown = &mut resident.as_mut().unwrap().shown;
         let song = shown.recordings.keys().next().unwrap().raw();
         shown.take_titles([vec![(song, Some("Wrong".to_owned()))], Vec::new()]);
-        pass(&mut resident, Some(written.unwrap().catalog_revision));
+        pass(&mut resident, Some(written.unwrap().catalog_revision - 1));
+    }
+
+    #[cfg(feature = "test-helpers")]
+    #[test]
+    fn pass_after_titles_gives_way_to_so_many_readers() {
+        let reader = |reads: usize| {
+            move |resolver: &ResolverHandle| {
+                let mut ctrl = resolver.shared.ctrl().unwrap();
+                (ctrl.readers, ctrl.reads) = (1, reads);
+            }
+        };
+        assert!(ends(Some(i64::MAX), reader(0)));
+        assert!(!ends(Some(i64::MAX), reader(READS)));
+        assert!(!ends(None, reader(0)), "somebody waits for any other");
     }
 
     /// Whoever asks for no more than titles waits for the pass that they have, which

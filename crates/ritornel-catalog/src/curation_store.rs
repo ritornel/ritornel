@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use crate::library_store::Write;
 use crate::reconciliation::StoredSet;
 use crate::resolver_task::{
-    EvidenceCache, Plan, ProjectedWrite, ResidentCatalog, Shown, StoredValue, disagree,
+    EvidenceCache, Plan, ProjectedWrite, ResidentCatalog, Shown, StoredValue, TITLE, disagree,
     evidence_key, file_value, load_in, method, paths_of, preview_shown, reset_answers_for_undo,
     revision, rows, unsigned, watermarks, without_sets_of,
 };
@@ -1175,13 +1175,10 @@ impl Catalog {
         }
     }
 
-    fn finish_edit(&self, written: Written, kind: Kind, entity: Id) -> ProjectedWrite {
+    fn finish_edit(&self, written: Written, title_of: Option<(Kind, Id)>) -> ProjectedWrite {
         // The edit is kept by now, so what fails here is left to the resolver.
-        let shown = self.show_title(&written, (kind, entity));
-        shown
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| self.finish_curation_write(written))
+        let shown = title_of.and_then(|of| self.show_title(&written, of).ok().flatten());
+        shown.unwrap_or_else(|| self.finish_curation_write(written))
     }
 
     /// Says yes to proposals, each with its candidate and the fingerprint it
@@ -2052,6 +2049,7 @@ impl Catalog {
                 ));
             }
         }
+        let title_of = (field == TITLE).then_some((kind, entity));
         let field = field.to_owned();
         let value = value.to_owned();
         let scoped = request
@@ -2074,7 +2072,7 @@ impl Catalog {
             write.advance_catalog_revision();
             Ok(serde_json::to_string(&write.rev())?)
         })?;
-        Ok(self.finish_edit(written, kind, entity))
+        Ok(self.finish_edit(written, title_of))
     }
 
     /// Withdraws the active metadata edit on the exact entity named, releases
@@ -2091,6 +2089,7 @@ impl Catalog {
         if field.is_empty() {
             return Err(Error::Invalid("an edit must name a field"));
         }
+        let title_of = (field == TITLE).then_some((kind, entity));
         let field = field.to_owned();
         let scoped = request
             .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
@@ -2106,7 +2105,7 @@ impl Catalog {
             write.advance_catalog_revision();
             Ok(serde_json::to_string(&write.rev())?)
         }) {
-            Ok(written) => Ok(Some(self.finish_edit(written, kind, entity))),
+            Ok(written) => Ok(Some(self.finish_edit(written, title_of))),
             Err(Error::Invalid(NO_ACTIVE_EDIT)) => Ok(None),
             Err(err) => Err(err),
         }

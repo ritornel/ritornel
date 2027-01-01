@@ -46,7 +46,7 @@ pub(crate) use resident::{
 };
 pub use resident::{claims_for_revision, facts_upsert};
 pub use titles::is_all_shown;
-pub(crate) use titles::unresolved_titles;
+pub(crate) use titles::{TITLE, unresolved_titles};
 pub(crate) use worker::ResolverHandle;
 use worker::{ExplicitMode, INTERACTIVE_WAIT_TIMEOUT};
 

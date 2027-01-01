@@ -5462,6 +5462,25 @@ mod corrected_titles {
         .unwrap()
     }
 
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn reached(gate: &std::sync::mpsc::Receiver<()>) {
+        gate.recv_timeout(DEADLINE)
+            .expect("no pass came to the gate");
+    }
+
+    fn until(what_never_happened: &str, is_so: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + DEADLINE;
+        while !is_so() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what_never_happened}"
+            );
+            // sleep: neither the file nor a lock tells of it.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn revisions(library: &LibraryStore) -> (i64, i64) {
         let of = library.read(crate::resolver_task::watermarks).unwrap();
         (of.projected_catalog_rev, of.catalog_rev)
@@ -5588,7 +5607,7 @@ mod corrected_titles {
         let song = of_album(&rig, "AlbumA", "recording_id");
         let (entered, go_on) = rig.library.install_post_sync_gate();
         assert!(correct(&rig, Kind::Recording, song, Some("Quiet Harbour")).projected);
-        entered.recv().unwrap();
+        reached(&entered);
         let (_, titled) = revisions(&rig.library);
         rig.put("AlbumB/01.flac", "b.no-artist.flac");
         // A comparison asked for now has all that it reads: it waits for no pass, nor asks for one.
@@ -5599,10 +5618,9 @@ mod corrected_titles {
             s.spawn(move || {
                 let reader = rusqlite::Connection::open(path).unwrap();
                 let sql = "SELECT catalog_revision FROM library_meta";
-                while reader.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() == titled {
-                    // sleep: another process's view of the file has no event.
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
+                until("the scan never recorded its file", || {
+                    reader.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() != titled
+                });
                 go_on.send(()).unwrap();
             });
             rig.scan()
@@ -5623,7 +5641,7 @@ mod corrected_titles {
         let song = of_album(&rig, "AlbumA", "recording_id");
         let (entered, release) = rig.library.install_post_sync_gate();
         assert!(correct(&rig, Kind::Recording, song, Some("Quiet Harbour")).projected);
-        entered.recv().unwrap();
+        reached(&entered);
         rig.put("AlbumB/01.flac", "b.no-artist.flac");
         let settings = ScanSettings {
             fail_after_step: Some(1),
@@ -5645,6 +5663,55 @@ mod corrected_titles {
         assert_eq!(rig.one(unplaced), "1");
     }
 
+    /// What is offered is worked out from the resident catalog, which the pass holds. The
+    /// second gate is where it begins again, so it has ended for the one who declines.
+    #[test]
+    fn decline_waits_for_no_pass_after_a_title() {
+        let (_scratch, store) = invented_test_store(24);
+        seed_disc_replies_for_invented(&store, 4);
+        let proposal = store.curation_list(true).unwrap().proposals[0].clone();
+        let song = "SELECT e.public_uuid FROM placement p JOIN entity e ON e.id = p.recording_id
+                    ORDER BY e.id LIMIT 1";
+        let song = store.read(|c| Ok(c.query_row(song, [], |r| r.get(0))?));
+        let (kind, song) = (Kind::Recording, Id::from_bytes(song.unwrap()));
+        let (entered, release) = store.install_post_sync_gate();
+        let titled = store.set_metadata_edit(req("edit"), kind, song, "title", "Quiet Harbour");
+        assert!(titled.unwrap().projected);
+        reached(&entered);
+        let (again, go_on) = store.install_post_sync_gate();
+        let store = &store;
+        // The gates open where this fails, or it would wait for its own threads for ever.
+        std::thread::scope(move |s| {
+            let (answer, answered) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let asked = ritornel_contract::DeclineParams {
+                    command_id: (Id::new_v7(20_000, [2; 10])).into(),
+                    proposal_id: proposal.proposal_id,
+                    fingerprint: proposal.fingerprint.clone(),
+                    mb_release_group_id: None,
+                    mb_release_id: None,
+                    stop_asking: true,
+                };
+                let declined = store.decline(req("decline"), asked, |_, _, _| String::new());
+                answer.send(declined).unwrap();
+            });
+            until("the decline never read the catalog", || {
+                store.resident_readers().0 > 0
+            });
+            release.send(()).unwrap();
+            let declined = answered.recv_timeout(DEADLINE);
+            declined.expect("the decline waits for the pass").unwrap();
+            let (projected, catalog) = revisions(store);
+            assert!(projected < catalog, "the decline waited for the pass");
+            assert!(store.resident_readers().1 > 0, "it was not counted");
+            reached(&again);
+            go_on.send(()).unwrap();
+        });
+        assert!(store.catch_up_catalog().unwrap().projected);
+        assert_eq!(store.resident_readers(), (0, 0), "the next one begins anew");
+        assert!(store.plan().unwrap().is_none());
+    }
+
     /// The resolver is stopped, so that a pass of the scan's own would fail it.
     #[test]
     fn scan_without_news_leaves_titles_to_their_pass() {
@@ -5660,16 +5727,16 @@ mod corrected_titles {
         rig.put("AlbumA/01.flac", "a.flac");
         rig.scan();
         let song = of_album(&rig, "AlbumA", "recording_id");
-        let mut gate = rig.library.install_post_sync_gate();
         std::thread::scope(|s| {
+            let mut gate = rig.library.install_post_sync_gate();
             let asked = s.spawn(|| rig.library.resolve(req("test.resolve")));
             for at in 0..8 {
-                gate.0.recv().unwrap();
+                reached(&gate.0);
                 assert!(correct(&rig, Kind::Recording, song, Some(&format!("{at}"))).projected);
                 let next = rig.library.install_post_sync_gate();
                 std::mem::replace(&mut gate, next).1.send(()).unwrap();
             }
-            gate.0.recv().unwrap();
+            reached(&gate.0);
             gate.1.send(()).unwrap();
             assert!(asked.join().unwrap().unwrap().is_some());
         });
@@ -5722,7 +5789,7 @@ mod corrected_titles {
         let read = rig.library.resident_rehydrate_count();
         let (entered, release) = rig.library.install_post_sync_gate();
         assert!(correct(&rig, Kind::Recording, songs[0], Some("Quiet Harbour")).projected);
-        entered.recv().unwrap();
+        reached(&entered);
         assert!(correct(&rig, Kind::Recording, songs[1], Some("Low Lantern")).projected);
         assert!(correct(&rig, Kind::Recording, songs[0], None).projected);
         // As though that had shown a wrong one: the pass puts it right, or in a debug build

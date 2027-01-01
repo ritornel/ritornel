@@ -21,7 +21,10 @@ use crate::{Catalog, Error, WriteRequest, Written};
 
 /// The method of a commit that shows titles alone. A catalog that waits since such a one
 /// shows all that was changed.
-const METHOD: &str = "catalog.title";
+pub(super) const METHOD: &str = "catalog.title";
+
+/// The field that is shown ahead.
+pub(crate) const TITLE: &str = "title";
 
 /// So many corrections are shown before the library is resolved. The next one waits for
 /// that, or somebody who never stops would keep it from ending.
@@ -86,7 +89,8 @@ fn title_now(
     if files.clone().next().is_none() {
         return Ok(None);
     }
-    let is_of_it = |of: &&MetadataEdit| of.kind == kind && of.entity.raw() == row;
+    let is_of_it =
+        |of: &&MetadataEdit| of.kind == kind && of.entity.raw() == row && of.field == TITLE;
     let edit = library.edits.iter().rfind(is_of_it);
     let title = edit.map(|edit| edit.value.clone());
     Ok(Some((row, title.or_else(|| title_of(files)))))
