@@ -359,7 +359,11 @@ fn markers(
     parts: PartNumbers,
 ) -> Vec<String> {
     let text = text.unwrap_or("");
-    let lower: String = text.nfkc().flat_map(char::to_lowercase).collect();
+    let lower = if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        text.nfkc().flat_map(char::to_lowercase).collect()
+    };
     let split: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
