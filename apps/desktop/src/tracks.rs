@@ -9,6 +9,8 @@
 //! on its row.
 
 use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -16,7 +18,7 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, PlayContext, PlaySource, QueuePlace, TrackRow};
-use ritornel_ui::{InteractiveExt as _, focus_ring};
+use ritornel_ui::{InteractiveExt as _, focus_ring, rows_in_sight};
 
 use crate::button::{IconShape, IconVariant, icon_button};
 use crate::icons::icon;
@@ -49,14 +51,16 @@ pub(crate) struct Tracks {
     /// How wide the list is, and in how many columns.
     pub width: f32,
     pub columns: usize,
-    /// The star the pointer is on, and the row it is in.
-    star: Option<(usize, u32)>,
+    /// The star the pointer is on, and the song it is of.
+    star: Option<(Id, u32)>,
+    /// The song whose row has the keys, or had them last.
+    keys: Option<Id>,
     /// The songs just queued with their +, for a moment.
     added: HashMap<Id, Task<()>>,
     /// The song search found, marked as a row chosen is, and where it was
     /// last drawn, for the page to bring it into view.
     pub mark: Option<Id>,
-    pub marked: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub marked: Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// The song whose menu is open, or closing, and how strongly it shows.
     menued: Option<(String, f32)>,
     /// The record's cover, for a song carried to Up next to show: an
@@ -80,9 +84,10 @@ impl Tracks {
             width: 0.,
             columns: 1,
             star: None,
+            keys: None,
             added: HashMap::new(),
             mark: None,
-            marked: std::rc::Rc::default(),
+            marked: Rc::default(),
             menued: None,
             art: None,
             disc_titles: HashMap::new(),
@@ -243,9 +248,10 @@ impl Tracks {
             return;
         };
         let list = cx.entity().downgrade();
+        let appearance = song.track_id.into();
         let entries = crate::menu::song_menu(
             crate::menu::Song {
-                appearance: song.track_id.into(),
+                appearance,
                 title: song.title.clone(),
                 release: song.release_id.map(Into::into),
                 album_title: song.album_title.clone(),
@@ -254,7 +260,7 @@ impl Tracks {
                 context: self.context,
             },
             Box::new(move |_, cx| {
-                let _ = list.update(cx, |list, cx| list.play_from(index, cx));
+                let _ = list.update(cx, |list, cx| list.play_appearance(appearance, cx));
             }),
         );
         let key = format!("song:{}", song.track_id);
@@ -340,15 +346,15 @@ impl Tracks {
                         format!("track-{appearance}").into(),
                         stars,
                         self.star
-                            .filter(|(row, _)| *row == at)
+                            .filter(|(song, _)| *song == appearance.into())
                             .map(|(_, star)| star),
                         can_rate,
                         13.,
                         cx,
                         move |list: &mut Self, star, over, _| {
                             if over {
-                                list.star = Some((at, star));
-                            } else if list.star == Some((at, star)) {
+                                list.star = Some((appearance.into(), star));
+                            } else if list.star == Some((appearance.into(), star)) {
                                 list.star = None;
                             }
                         },
@@ -414,6 +420,7 @@ impl Tracks {
         let activate_list = cx.entity().downgrade();
         let mut row = div()
             .id(SharedString::from(format!("track-row-{appearance}")))
+            .debug_selector(|| format!("track-{at}"))
             .keyboard_button(title.clone(), theme::focus_ring())
             .focus_visible(|s| {
                 focus_ring(theme::focus_ring(), s)
@@ -484,7 +491,7 @@ impl Tracks {
                 .border_color(gpui::transparent_white());
         }
         if self.mark == Some(song.track_id.into()) {
-            let marked = std::rc::Rc::clone(&self.marked);
+            let marked = Rc::clone(&self.marked);
             row = row
                 .relative()
                 .bg(theme::fill2())
@@ -542,6 +549,50 @@ impl Tracks {
             );
         div().child(ritornel_ui::reveal_focus(row))
     }
+
+    /// Where `song` is among the songs in `order`.
+    fn place(&self, order: &[usize], song: Option<Id>) -> Option<usize> {
+        let is = |at: &usize| self.songs.get(*at).map(|song| song.track_id.into()) == song;
+        song.and_then(|_| order.iter().position(is))
+    }
+
+    /// The rows `part` of the songs in `order`, built as they come into sight.
+    /// The places of the song with the keys and of the one search found are
+    /// worked out for each render, as songs come and go above them.
+    fn rows(
+        &self,
+        order: &Rc<[usize]>,
+        (keys, found): (Option<usize>, Option<usize>),
+        part: Range<usize>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (count, tall) = (order.len(), window.pixel_snap(px(ROW)));
+        let (tracks, order, here) = (cx.entity(), Rc::clone(order), part.clone());
+        let build = {
+            let (tracks, order) = (tracks.clone(), Rc::clone(&order));
+            move |rows: &[usize], _: &mut Window, cx: &mut gpui::App| {
+                tracks.update(cx, |list, cx| {
+                    // A row that goes is not told that the pointer has left its stars.
+                    let star = list.place(&order, list.star.map(|(song, _)| song));
+                    if star.is_none_or(|row| here.contains(&row) && !rows.contains(&row)) {
+                        list.star = None;
+                    }
+                    let songs = rows.iter().filter_map(|row| order.get(*row).copied());
+                    let row = |at: usize| Some(list.row(at, list.songs.get(at)?, cx).w_full());
+                    let rows = songs.filter_map(row);
+                    rows.map(IntoElement::into_any_element).collect()
+                })
+            }
+        };
+        let keys_in = move |row: usize, cx: &mut gpui::App| {
+            tracks.update(cx, |list, _| {
+                let song = order.get(row).and_then(|at| list.songs.get(*at));
+                list.keys = song.map(|song| song.track_id.into());
+            });
+        };
+        rows_in_sight(part, count, tall, keys, found, build, keys_in)
+    }
 }
 
 impl Render for Tracks {
@@ -559,27 +610,29 @@ impl Render for Tracks {
             // In several columns, running down each in turn.
             let rows = songs.len().div_ceil(self.columns);
             let mut columns = div().flex().items_start().gap(px(COLUMN_GAP));
+            let order: Rc<[usize]> = (0..songs.len()).collect();
+            let kept = (self.place(&order, self.keys), self.place(&order, self.mark));
             for column in 0..self.columns {
-                let mut each = div().flex_1().min_w_0().flex().flex_col();
-                for at in column * rows..((column + 1) * rows).min(songs.len()) {
-                    if let Some(song) = songs.get(at) {
-                        let row = self.row(at, song, cx);
-                        each = each.child(row);
-                    }
-                }
-                columns = columns.child(each);
+                let part = column * rows..((column + 1) * rows).min(songs.len());
+                let each = div().flex_1().min_w_0().flex().flex_col();
+                columns = columns.child(each.child(self.rows(&order, kept, part, window, cx)));
             }
             list = list.child(columns);
         } else {
-            let mut discs: Vec<i64> = Vec::new();
-            for song in songs {
+            // The discs in the order they come, and the places of their songs.
+            let mut discs: Vec<(i64, Vec<usize>)> = Vec::new();
+            for (at, song) in songs.iter().enumerate() {
                 let disc = disc(song);
-                if !discs.contains(&disc) {
-                    discs.push(disc);
+                match discs.iter_mut().find(|(known, _)| *known == disc) {
+                    Some((_, songs)) => songs.push(at),
+                    None => discs.push((disc, vec![at])),
                 }
             }
             let several = discs.len() > 1;
-            for (index, disc) in discs.iter().enumerate() {
+            let order: Rc<[usize]> = discs.iter().flat_map(|(_, songs)| songs).copied().collect();
+            let kept = (self.place(&order, self.keys), self.place(&order, self.mark));
+            let mut from = 0;
+            for (index, (disc, songs)) in discs.iter().enumerate() {
                 if several {
                     let title = self.disc_titles.get(disc).map(String::as_str);
                     let heading = crate::words::disc_heading(*disc, title);
@@ -591,14 +644,9 @@ impl Render for Tracks {
                             .child(crate::record::heading_sized(heading, 15.)),
                     );
                 }
-                for (at, song) in songs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, song)| self::disc(song) == *disc)
-                {
-                    let row = self.row(at, song, cx);
-                    list = list.child(row);
-                }
+                let part = from..from + songs.len();
+                from = part.end;
+                list = list.child(self.rows(&order, kept, part, window, cx));
             }
         }
         list
@@ -857,5 +905,263 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(calls.try_recv().is_err());
+    }
+
+    /// A page that scrolls the list, and takes a song carried to its foot.
+    struct Page {
+        tracks: Entity<Tracks>,
+        top: f32,
+        /// Whether the list is on the page, as after Back.
+        shown: bool,
+        dropped: Option<String>,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let list = div().absolute().top(px(-self.top)).left_0();
+            let foot = div().absolute().bottom_0().left_0().w(px(500.)).h(px(40.));
+            div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .children(self.shown.then(|| list.child(self.tracks.clone())))
+                .child(foot.on_drop(cx.listener(|page, carried, _, _| {
+                    if let crate::carry::Carried::Songs { name, .. } = carried {
+                        page.dropped = Some(name.clone());
+                    }
+                })))
+        }
+    }
+
+    fn id(at: u8) -> Id {
+        Id::from_bytes([at + 1; 16])
+    }
+
+    fn song(at: u8) -> super::TrackRow {
+        serde_json::from_value(serde_json::json!({
+            "trackId": TrackId::from(id(at)), "recordingId": RecordingId::from(id(at)),
+            "title": format!("Song {at}"), "disc": at % 200 / 50 + 1, "rating": 40,
+            "playCount": 0, "copies": [], "loved": false
+        }))
+        .unwrap_or_else(|e| unreachable!("song parses: {e}"))
+    }
+
+    /// Reads the songs again after `change`, as when a scan has found others.
+    fn refresh(
+        tracks: &Entity<Tracks>,
+        cx: &mut gpui::VisualTestContext,
+        change: impl FnOnce(&mut Vec<super::TrackRow>),
+    ) {
+        tracks.update(cx, |tracks, cx| {
+            let mut songs = tracks.songs.clone();
+            change(&mut songs);
+            let context = PlayContext::of(ContextKind::Album, None);
+            tracks.set(songs, 2, None, context, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// Three songs come first that were not there.
+    fn three_more(songs: &mut Vec<super::TrackRow>) {
+        songs.splice(0..0, (200..203).map(song));
+    }
+
+    /// `count` songs on discs of 50, on a page 400 points high.
+    fn long_list(
+        count: u8,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<Page>, Entity<Tracks>, &mut gpui::VisualTestContext) {
+        let link = cx.update(crate::link::unlinked);
+        let notices = AppContext::new(cx, |_| Notices::default());
+        let player = AppContext::new(cx, |cx| Player::new(&link, notices, cx));
+        let (send, _calls) = mpsc::channel::<String>(8);
+        let (_answers, receive) = mpsc::channel::<String>(8);
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let net = Arc::new(Net::satellite(client, true));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(net)));
+        let tracks = AppContext::new(cx, |cx| Tracks::new(player, cx));
+        tracks.update(cx, |tracks, cx| {
+            tracks.width = 500.;
+            let context = PlayContext::of(ContextKind::Album, None);
+            tracks.set((0..count).map(song).collect(), 1, None, context, cx);
+        });
+        let list = tracks.clone();
+        let (page, cx) = cx.add_window_view(|_, _| Page {
+            tracks: list,
+            top: 0.,
+            shown: true,
+            dropped: None,
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(500.), px(400.)));
+        cx.run_until_parked();
+        (page, tracks, cx)
+    }
+
+    /// Changes the page, and draws it once.
+    fn turn(page: &Entity<Page>, cx: &mut gpui::VisualTestContext, change: impl FnOnce(&mut Page)) {
+        page.update(cx, |page, cx| {
+            change(page);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn built(count: u8, cx: &mut gpui::VisualTestContext) -> Vec<u8> {
+        let name = |at| -> &'static str { Box::leak(format!("track-{at}").into_boxed_str()) };
+        (0..count)
+            .filter(|at| cx.debug_bounds(name(*at)).is_some())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn long_album_builds_the_songs_in_sight_at_once(cx: &mut gpui::TestAppContext) {
+        let _runtime = crate::net::rt().enter();
+        let (page, tracks, cx) = long_list(200, cx);
+        let top = built(200, cx);
+        assert!(top.len() < 20 && top.starts_with(&[0, 1, 2, 3, 4, 5, 6, 7, 8]));
+        // Gone and back, as an album is after Back: its first frame has them.
+        turn(&page, cx, |page| page.top = 4000.);
+        let down = built(200, cx);
+        assert!(down.len() < 20 && down.contains(&95) && down.contains(&100));
+        turn(&page, cx, |page| page.shown = false);
+        assert!(built(200, cx).is_empty());
+        turn(&page, cx, |page| page.shown = true);
+        assert_eq!(built(200, cx), down);
+        // In columns, those in sight of each.
+        tracks.update(cx, |tracks, _| tracks.columns = 2);
+        turn(&page, cx, |page| page.top = 0.);
+        let columns = built(200, cx);
+        assert!(columns.len() < 40 && columns.contains(&5) && columns.contains(&105));
+    }
+
+    /// With the keys in song 30 and the page scrolled `top` down, whether
+    /// they are where they were once the songs were read again, and the songs
+    /// they are in after each of four more Tabs.
+    fn keys_after(
+        change: fn(&mut Vec<super::TrackRow>),
+        (tall, top): (f32, f32),
+        cx: &mut gpui::TestAppContext,
+    ) -> (bool, Vec<Option<Id>>) {
+        let (page, tracks, cx) = long_list(100, cx);
+        cx.simulate_window_resize(cx.window_handle(), size(px(500.), px(tall)));
+        let tab = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            tracks.read_with(cx, |tracks, _| tracks.keys)
+        };
+        let reached = (0..200).any(|_| tab(cx) == Some(id(30)));
+        assert!(reached);
+        let held = cx.update(|window, cx| window.focused(cx));
+        assert!(held.is_some());
+        turn(&page, cx, |page| page.top = top);
+        refresh(&tracks, cx, change);
+        let same = cx.update(|window, cx| window.focused(cx)) == held;
+        (same, (0..4).map(|_| tab(cx)).collect())
+    }
+
+    #[gpui::test]
+    fn keys_stay_with_their_song_as_others_come_and_go(cx: &mut gpui::TestAppContext) {
+        let _runtime = crate::net::rt().enter();
+        let changes: [fn(&mut Vec<super::TrackRow>); 5] = [
+            three_more,
+            |songs| drop(songs.drain(4..9)),
+            |songs| drop(songs.remove(30)),
+            |songs| songs.reverse(),
+            |songs| songs.truncate(20),
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            let away = keys_after(change, (400., 3900.), cx);
+            // A window that has every row in sight, so all are built.
+            let all = keys_after(change, (4400., 0.), cx);
+            assert_eq!(away, all, "change {n}");
+        }
+        let (same, songs) = keys_after(three_more, (400., 3900.), cx);
+        let on = |at| Some(id(at));
+        // Its stars, its +, and the next song with its stars.
+        assert!(same);
+        assert_eq!(songs, [on(30), on(30), on(31), on(31)]);
+    }
+
+    #[gpui::test]
+    fn song_that_search_found_is_built_out_of_sight(cx: &mut gpui::TestAppContext) {
+        let _runtime = crate::net::rt().enter();
+        let (page, tracks, cx) = long_list(200, cx);
+        tracks.update(cx, |tracks, _| {
+            tracks.mark = Some(id(30));
+        });
+        turn(&page, cx, |_| {});
+        let marked = tracks.read_with(cx, |tracks, _| tracks.marked.get());
+        let song = cx.debug_bounds("track-30");
+        assert!(song.is_some_and(|song| song.top() > px(1200.)));
+        // The border of a row is outside what marks it.
+        assert_eq!(marked.map(|at| at.top()), song.map(|at| at.top()));
+        refresh(&tracks, cx, three_more);
+        let moved = tracks.read_with(cx, |tracks, _| tracks.marked.get());
+        assert_eq!(
+            moved.map(|at| at.top() - px(120.)),
+            marked.map(|at| at.top())
+        );
+    }
+
+    #[gpui::test]
+    fn star_pointed_at_goes_with_its_song(cx: &mut gpui::TestAppContext) {
+        let _runtime = crate::net::rt().enter();
+        let (page, tracks, cx) = long_list(200, cx);
+        let none = gpui::Modifiers::none();
+        let star = |cx: &gpui::VisualTestContext| tracks.read_with(cx, |tracks, _| tracks.star);
+        let Some(row) = cx.debug_bounds("track-3") else {
+            unreachable!("song 3 is in sight");
+        };
+        let mut at = row.center();
+        while star(cx).is_none_or(|(_, star)| star != 4) && at.x < row.right() {
+            at.x += px(2.);
+            cx.simulate_mouse_move(at, None, none);
+            cx.run_until_parked();
+        }
+        assert_eq!(star(cx), Some((id(3), 4)));
+        // Another song comes under the pointer, and goes again.
+        refresh(&tracks, cx, three_more);
+        assert_eq!(star(cx), Some((id(0), 4)));
+        refresh(&tracks, cx, |songs| drop(songs.drain(..3)));
+        assert_eq!(star(cx), Some((id(3), 4)));
+        // Past the end, where no other song comes under the pointer.
+        turn(&page, cx, |page| page.top = 99999.);
+        assert_eq!(star(cx), None);
+    }
+
+    #[gpui::test]
+    fn drag_and_menu_outlive_their_row(cx: &mut gpui::TestAppContext) {
+        let _runtime = crate::net::rt().enter();
+        let (page, tracks, cx) = long_list(200, cx);
+        let none = gpui::Modifiers::none();
+        let Some(row) = cx.debug_bounds("track-3") else {
+            unreachable!("song 3 is in sight");
+        };
+        let from = gpui::point(px(120.), row.center().y);
+        cx.simulate_mouse_down(from, gpui::MouseButton::Right, none);
+        turn(&page, cx, |page| page.top = 4000.);
+        assert!(!built(200, cx).contains(&3));
+        refresh(&tracks, cx, three_more);
+        let menued = tracks.read_with(cx, |tracks, _| tracks.menued.clone());
+        let song = format!("song:{}", TrackId::from(id(3)));
+        assert_eq!(menued.map(|(key, _)| key), Some(song));
+        refresh(&tracks, cx, |songs| drop(songs.drain(..3)));
+        cx.update(|_, cx| {
+            assert!(cx.has_global::<crate::menu::Marked>());
+            cx.remove_global::<crate::menu::Marked>();
+        });
+
+        turn(&page, cx, |page| page.top = 0.);
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, none);
+        let near = from + gpui::point(px(0.), px(12.));
+        cx.simulate_mouse_move(near, gpui::MouseButton::Left, none);
+        turn(&page, cx, |page| page.top = 4000.);
+        assert!(!built(200, cx).contains(&3));
+        refresh(&tracks, cx, three_more);
+        let foot = gpui::point(px(120.), px(380.));
+        cx.simulate_mouse_move(foot, gpui::MouseButton::Left, none);
+        cx.simulate_mouse_up(foot, gpui::MouseButton::Left, none);
+        let dropped = page.read_with(cx, |page, _| page.dropped.clone());
+        assert_eq!(dropped.as_deref(), Some("Song 3"));
     }
 }

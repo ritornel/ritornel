@@ -11,6 +11,7 @@ pub mod elastic;
 pub mod icons;
 pub mod marks;
 pub mod overlay;
+pub mod rows;
 pub mod scroll;
 pub mod theme;
 pub mod tracked;
@@ -24,4 +25,5 @@ pub use overlay::{
     AnchorPlacement, DismissHandler, EDGE_MARGIN, OutsideDismiss, OverlayAnchor, OverlayHost,
     OverlayTier, capture_bounds, layer, popover,
 };
+pub use rows::rows_in_sight;
 pub use scroll::{ScrollFrame, ScrollState, ScrollView, ScrollbarStyle};
