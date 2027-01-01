@@ -1930,7 +1930,7 @@ fn reload_partial_arrival_is_never_cached_mixed_with_stale_lists(cx: &mut gpui::
         ),
     ];
 
-    let (net, _) = gated_hub(replies, None);
+    let (net, asked) = gated_hub(replies, None);
     let link = cx.update(crate::link::unlinked);
     let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
     link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
@@ -1945,6 +1945,14 @@ fn reload_partial_arrival_is_never_cached_mixed_with_stale_lists(cx: &mut gpui::
         })));
     });
     cx.background_executor.advance_clock(SETTLE);
+    // The hub answers in turn, so it must have been asked for the reloaded lists
+    // before the year's: a question leaves on its own, even once the page has moved on.
+    let lists = ["history.artists", "history.albums", "history.songs"];
+    wait_for(cx, "reloaded lists asked of the hub", |_| {
+        let asked = asked.lock().unwrap();
+        let times = |list| asked.iter().filter(|(method, _)| method == list).count();
+        lists.into_iter().all(|list| times(list) == 2)
+    });
     wait_for(cx, "reloaded span landed while artists still gated", |cx| {
         page.read_with(cx, |p, _| {
             p.view
