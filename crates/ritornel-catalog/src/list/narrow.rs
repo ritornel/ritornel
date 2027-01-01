@@ -216,8 +216,11 @@ pub(super) fn period_bounds(year: u16, month: Option<u8>) -> (i64, i64) {
     (start, end)
 }
 
-/// Count each recording first. As in the lifetime album totals, a recording
-/// contributes only once per tile even when it appears on several editions.
+/// Counts each recording that was heard first, then finds its songs, and those
+/// of the recordings merged into it, by index: a month takes no longer in a
+/// large library than in a small one. As in the lifetime album totals, a
+/// recording contributes only once per tile even when it appears on several
+/// editions.
 pub(super) fn period_plays(
     connection: &Connection,
     albums: bool,
@@ -226,25 +229,32 @@ pub(super) fn period_plays(
     minimum: u32,
 ) -> Result<HashMap<i64, u64>, Error> {
     let (first, last) = period_bounds(year, month);
-    let members = if albums {
-        "SELECT DISTINCT r.tile_key AS member, coalesce(s.successor_id,t.recording_id) AS recording
-         FROM track t JOIN release r ON r.id=t.release_id
-         LEFT JOIN entity_successor s ON s.entity_id=t.recording_id AND s.kind='recording'
-         WHERE t.filed_title IS NOT NULL AND r.tile_key IS NOT NULL"
+    let (member, of) = if albums {
+        (
+            "DISTINCT r.tile_key AS member, heard.recording_id",
+            "CROSS JOIN release r ON r.id=t.release_id
+             WHERE t.filed_title IS NOT NULL AND r.tile_key IS NOT NULL",
+        )
     } else {
-        "SELECT t.id AS member, coalesce(s.successor_id,t.recording_id) AS recording
-         FROM track t LEFT JOIN entity_successor s ON s.entity_id=t.recording_id
-         AND s.kind='recording' WHERE t.listed=1"
+        ("t.id AS member", "WHERE t.listed=1")
     };
     let sql = format!(
-        "WITH heard AS (
-           SELECT recording_id,count(*) AS n FROM play_event
+        "WITH heard AS MATERIALIZED (
+           SELECT recording_id,count(*) AS n FROM play_event INDEXED BY counted_date
            WHERE listener_id=(SELECT min(id) FROM listener) AND counts=1 AND excluded=0
              AND local_date_ymd BETWEEN ?1 AND ?2 AND recording_id IS NOT NULL
            GROUP BY recording_id
-         ), members AS ({members})
-         SELECT member,sum(n) AS plays FROM members JOIN heard ON recording=recording_id
-         GROUP BY member HAVING sum(n)>=?3"
+         ), members AS (
+           SELECT {member}, n FROM heard
+           CROSS JOIN track t INDEXED BY track_recording ON t.recording_id IN (
+             SELECT heard.recording_id
+             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id=heard.recording_id)
+             UNION ALL
+             SELECT entity_id FROM entity_successor INDEXED BY entity_successor_successor
+             WHERE successor_id=heard.recording_id AND kind='recording')
+           {of}
+         )
+         SELECT member,sum(n) AS plays FROM members GROUP BY member HAVING sum(n)>=?3"
     );
     Ok(connection
         .prepare_cached(&sql)?
@@ -429,8 +439,15 @@ const ALBUM_ADDED_WITHIN: &str = "SELECT tile_key FROM release
 
 #[cfg(test)]
 mod tests {
-    use super::ALBUM_ADDED_WITHIN;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    use ritornel_store::{SystemClock, migrate};
+    use rusqlite::StatementStatus::VmStep;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use rusqlite::{Connection, types::Value};
+
+    use super::ALBUM_ADDED_WITHIN;
 
     #[test]
     fn artist_totals_use_counted_library_credits() {
@@ -470,6 +487,9 @@ mod tests {
              CREATE TABLE release(id,tile_key,listed,display_year,sort_year);
              CREATE TABLE track(id,release_id,recording_id,filed_title,listed,album_year);
              CREATE TABLE play_event(recording_id,listener_id,counts,excluded,local_date_ymd);
+             CREATE INDEX counted_date ON play_event(listener_id,local_date_ymd);
+             CREATE INDEX track_recording ON track(recording_id);
+             CREATE INDEX entity_successor_successor ON entity_successor(successor_id);
              INSERT INTO listener VALUES(1);
              INSERT INTO release VALUES (1,10,0,1975,1975),(2,10,1,2011,1975),(3,-3,1,2020,2020);
              INSERT INTO entity_successor VALUES (11,12,'recording');
@@ -486,6 +506,60 @@ mod tests {
             super::period_plays(&conn, false, 2024, Some(11), 2).unwrap(),
             [(2, 2), (3, 2)].into()
         );
+    }
+
+    /// `songs` songs, each on a record of its own. The first forty were heard in
+    /// May 2024, one to four times, and the files of every third are of a
+    /// recording merged into the one that was heard.
+    fn library_of(songs: i64) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate::run(&mut conn, migrate::LIBRARY, &SystemClock).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO listener (id, public_uuid, name, rev) VALUES (1, randomblob(16), 'one', 1);
+             CREATE TEMP TABLE song AS
+               WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < {songs})
+               SELECT id, printf('%05d', id) AS name FROM n;
+             INSERT INTO release (id, public_uuid, release_group_id, tile_key, listed, rev)
+             SELECT id, randomblob(16), id, id, 1, 1 FROM song;
+             INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, listed, rev)
+             SELECT id, randomblob(16), iif(id % 3 = 0, 100000 + id, id), id, name, 1, 1 FROM song;
+             INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             SELECT 100000 + id, 'recording', id, 1 FROM song WHERE id % 3 = 0;
+             INSERT INTO play_event (public_uuid, listener_id, recording_id, time_anchor,
+                                     clock_basis, zone_basis, local_date_ymd, calendar_basis,
+                                     evidence_class, outcome, counts, count_basis,
+                                     play_rule_version, grouper_version, is_ours, rev)
+             SELECT randomblob(16), 1, song.id, 'start', 'source_utc', 'none', 20240501, 'offset',
+                    'observed', 'listened', 1, 'source_verdict', 2, 7, 0, 1
+             FROM song JOIN json_each('[0,1,2,3]') nth ON nth.value <= song.id % 4
+             WHERE song.id <= 40;"
+        ))
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn period_costs_what_was_heard_and_not_the_whole_library() {
+        let due = (1..=40).map(|id| (id, 1 + id as u64 % 4)).collect();
+        let steps = [100, 5_000].map(|songs| {
+            let mut conn = library_of(songs);
+            let steps = Arc::new(AtomicI32::new(0));
+            let counted = Arc::clone(&steps);
+            let profile = move |event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(statement, _) = event {
+                    counted.fetch_add(statement.get_status(VmStep), Ordering::Relaxed);
+                }
+            };
+            conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile))
+                .unwrap();
+            for albums in [true, false] {
+                let plays = super::period_plays(&conn, albums, 2024, Some(5), 1).unwrap();
+                assert_eq!(plays, due, "albums: {albums}, of {songs} songs");
+            }
+            steps.load(Ordering::Relaxed)
+        });
+        assert!(steps[1] < steps[0] * 2, "{steps:?}");
     }
 
     #[test]
