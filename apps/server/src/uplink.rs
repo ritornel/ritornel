@@ -769,19 +769,22 @@ impl Uplink {
         }
     }
 
+    /// `let_go` forgets a connection that failed, and says whether it was still
+    /// the one in use.
     async fn call_with_retry<Get, Fut, DropFn>(
         &self,
         method: &str,
         params: Value,
         mut get: Get,
-        mut on_lost: DropFn,
+        mut let_go: DropFn,
     ) -> Result<Value, RpcError>
     where
         Get: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<Client>, RpcError>>,
-        DropFn: FnMut(&Arc<Client>),
+        DropFn: FnMut(&Arc<Client>) -> bool,
     {
         let mut result = None;
+        let mut was_in_use = true;
         for _ in 0..2 {
             if self.stopped() {
                 return Err(self.stopping());
@@ -791,28 +794,29 @@ impl Uplink {
             let lost =
                 matches!(&sent, Err(error) if !matches!(error, ritornel_client::Error::Call(_)));
             result = Some(sent);
-            if lost {
-                on_lost(&client);
-            }
+            was_in_use = !lost || let_go(&client);
             if !(lost && again) {
                 break;
             }
         }
         match result {
+            // Another call has given that connection up, and the next opens a new one,
+            // which shows whether the hub is there. This one says nothing of it.
+            Some(Err(_)) if !was_in_use && !self.stopped() => Err(self.unreachable()),
             Some(result) => self.answer(result),
             None => Err(self.unreachable()),
         }
     }
 
-    /// Removes `session`'s hub connection if it is still `client`.
-    fn evict_session_client(&self, session: &Session, client: &Arc<Client>) {
+    /// Removes `session`'s hub connection if it is still `client`, and says whether
+    /// it was.
+    fn evict_session_client(&self, session: &Session, client: &Arc<Client>) -> bool {
         let mut sessions = lock(&self.sessions);
-        if sessions
-            .get(&session.id())
-            .is_some_and(|held| Arc::ptr_eq(held, client))
-        {
+        let is_held = (sessions.get(&session.id())).is_some_and(|held| Arc::ptr_eq(held, client));
+        if is_held {
             sessions.remove(&session.id());
         }
+        is_held
     }
 
     /// Sends a client's library call to the hub, unchanged, on the
@@ -837,8 +841,9 @@ impl Uplink {
                 // have opened a new one meanwhile. Mark the session cut even
                 // if the retry opens a replacement before the old relay exits,
                 // so downstream clients still receive a reconcile nudge.
-                self.evict_session_client(session, client);
+                let is_held = self.evict_session_client(session, client);
                 self.cut.mark(session);
+                is_held
             },
         )
         .await
@@ -1025,9 +1030,7 @@ impl Uplink {
                 // Only the connection that was lost: another thread may
                 // have opened a new one meanwhile.
                 let mut own = lock(&self.own);
-                if own.as_ref().is_some_and(|held| Arc::ptr_eq(held, client)) {
-                    *own = None;
-                }
+                own.take_if(|held| Arc::ptr_eq(held, client)).is_some()
             },
         )
         .await

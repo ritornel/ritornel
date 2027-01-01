@@ -459,6 +459,66 @@ async fn volume_of_the_hubs_player_is_not_sent_again() {
     .await;
 }
 
+/// A volume for the hub's player waits on a connection that two reads have waited on
+/// for longer. The first read gives that up, and the second is answered on a new one.
+/// The volume fails later, and the hub is not held lost for it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn hub_found_again_is_not_lost_by_what_still_waits_on_the_dead_connection() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let desk = Desk::new(&scratch, Duration::from_secs(4)).await;
+        // What the satellite says of its hub to another client, which waits for none of these.
+        let other = client(&scratch, "desk", &desk.servers[1]).await;
+        let hub = async || {
+            let status = other.call::<ServerStatus>(&NoParams {}).await.unwrap();
+            let hub = status.hub.unwrap();
+            (hub.answers, hub.since_at_ms, hub.problem)
+        };
+        desk.ask("history.span", json!({ "by": "year" })).await;
+        desk.relay.stall(ON_SESSIONS);
+
+        let given_up = desk.send("history.songs", json!({ "limit": 6 })).await;
+        let answered = desk.send("history.songs", json!({ "limit": 7 })).await;
+        // sleep: the volume is sent later than the read, so that it is given up later.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let hubs = PlayerId::from(desk.servers[0].server_id());
+        let louder = with_id(json!({ "volume": 0.9, "playerId": hubs }));
+        let louder = desk.send("playback.set", louder).await;
+
+        given_up.await.unwrap().unwrap_err();
+        answered.await.unwrap().unwrap();
+        let found_again = hub().await;
+        assert_eq!(found_again.0, Some(true));
+        assert!(!louder.is_finished(), "the volume was given up first");
+        let failed = louder.await.unwrap().unwrap_err();
+        assert_eq!(code(&failed), Some(ErrorCode::Unavailable), "{failed}");
+        assert_eq!(hub().await, found_again);
+    })
+    .await;
+}
+
+/// The connection dies both ways, so the first copy of a pause never arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_that_never_arrived_is_carried_out_when_sent_again() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let desk = Desk::new(&scratch, Duration::from_secs(4)).await;
+        let at_hub = client(&scratch, "hub", &desk.servers[0]).await;
+        let play = json!({ "commandId": command(), "source": desk.tracks(1), "start": 0 });
+        at_hub.call_raw("playback.play", play).await.unwrap();
+        desk.ask("history.span", json!({ "by": "year" })).await;
+        desk.relay.stall(ON_SESSIONS);
+        desk.relay.losing.store(true, Ordering::SeqCst);
+
+        let hubs = PlayerId::from(desk.servers[0].server_id());
+        desk.ask("playback.pause", with_id(json!({ "playerId": hubs })))
+            .await;
+        let state = at_hub.call_raw("playback.get", json!({})).await.unwrap();
+        assert_eq!(state["status"], "paused");
+    })
+    .await;
+}
+
 /// Numbers that look random and are the same for one seed (SplitMix64).
 struct Dice(u64);
 
