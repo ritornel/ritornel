@@ -3003,3 +3003,43 @@ fn import_reads_the_library_for_its_matcher_before_its_write() {
         ["Low Water -> -"]
     );
 }
+
+#[test]
+fn import_compiles_what_it_asks_for_each_play_once() {
+    use rusqlite::StatementStatus::RePrepare;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    const EACH_PLAY: [&str; 3] = [
+        "SELECT observation_id, artist, title, accepted_artist, accepted_title",
+        "SELECT e.public_uuid, o.external_key FROM history_observation o",
+        "SELECT ta.display_artist_credit_id, rc.release_group_id FROM track ta",
+    ];
+    let rig = rig();
+    let ran = Arc::new(std::sync::Mutex::new([(0, 0); 3]));
+    let told = Arc::clone(&ran);
+    let tell = move |event: TraceEvent<'_>| {
+        if let TraceEvent::Profile(statement, _) = event {
+            let sql = statement.sql();
+            let asked = EACH_PLAY.iter().position(|asked| sql.starts_with(asked));
+            if let Some(at) = asked {
+                let (runs, compiled_again) = &mut told.lock().unwrap()[at];
+                *runs += 1;
+                *compiled_again = statement.get_status(RePrepare).max(*compiled_again);
+            }
+        }
+    };
+    rig.library
+        .run_on_writer_for_test(move |connection| {
+            Ok(connection.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(tell))?)
+        })
+        .unwrap();
+    let records = ALBUM.iter().zip(1..).map(|(song, hours)| {
+        let at_ms = T0 - hours * HOUR;
+        record(at_ms, "Moss Arcade", song.title, 0)
+    });
+    rig.ingest(&batch(records.collect(), T0 - 5 * HOUR, T0));
+    let ran = ran.lock().unwrap();
+    for (asked, (runs, compiled_again)) in EACH_PLAY.iter().zip(*ran) {
+        assert!(runs >= ALBUM.len(), "ran {runs} times: {asked}");
+        assert_eq!(compiled_again, 0, "of {runs} times: {asked}");
+    }
+}

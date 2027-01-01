@@ -624,7 +624,8 @@ impl<'c> Linker<'c> {
         Ok(Vec::new())
     }
 
-    /// An appearance's credit and the record it is on.
+    /// An appearance's credit and the record it is on. By `+?`, as in
+    /// [`echo_candidates`](crate::history_store::echo_candidates).
     fn appearance(&mut self, appearance: i64) -> Result<(Option<i64>, Option<i64>), Error> {
         if let Some(found) = self.appearances.get(&appearance) {
             return Ok(*found);
@@ -635,7 +636,7 @@ impl<'c> Linker<'c> {
                 "SELECT ta.display_artist_credit_id, rc.release_group_id FROM track ta
                  LEFT JOIN entity_successor sr ON sr.entity_id = ta.release_id
                  LEFT JOIN release rc ON rc.id = coalesce(sr.successor_id, ta.release_id)
-                 WHERE ta.id = ?1",
+                 WHERE ta.id = +?1",
             )?
             .query_row([appearance], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?
