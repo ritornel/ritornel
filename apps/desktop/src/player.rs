@@ -952,11 +952,37 @@ impl Player {
             player_id: self.target.map(Into::into),
             command_id: key.into(),
         };
-        if self.playing() {
-            self.send::<PlaybackPause>(params, cx).detach();
-        } else {
+        if !self.playing() {
             self.send::<PlaybackResume>(params, cx).detach();
+            return;
         }
+        // Shown once it is answered, unless a newer state has come. Its event may be
+        // seconds late, or missed, while the place is not followed yet, and until
+        // then the next press would pause again. What it is by now is read as well:
+        // somebody may have played since, and that event be missed too.
+        let revision = |player: &Self| player.state.as_ref().map(|state| state.revision);
+        let sent = (self.generation, revision(self));
+        let paused = self.send::<PlaybackPause>(params, cx);
+        cx.spawn(async move |this, cx| {
+            if paused.await.is_none() {
+                return;
+            }
+            this.update(cx, |player, cx| {
+                let position_ms = player.position();
+                let is_shown = (player.generation, revision(player)) == sent;
+                if let Some(state) = player.state.as_mut().filter(|_| is_shown) {
+                    state.status = PlaybackStatus::Paused;
+                    player.tick.position_ms = position_ms;
+                    player.tick.playing = false;
+                    player.end_wait();
+                    player.carry();
+                    player.read(cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn skip(&mut self, direction: SkipDirection, cx: &mut Context<Self>) {

@@ -117,7 +117,7 @@ async fn controls_pass_reads_the_hub_never_answers() {
     desk.send(&[
         ("history.songs", json!({})),
         ("history.span", json!({})),
-        ("focus", json!({})),
+        ("events.subscribe", json!({})),
         ("queue.window", json!({})),
         ("playback.get", elsewhere()),
         ("playback.pause", json!({})),
@@ -214,13 +214,7 @@ async fn only_pause_stop_and_volume_pass_reads() {
 
 #[tokio::test]
 async fn every_other_call_waits_for_reads() {
-    for (method, params) in [
-        ("library.setRating", json!({})),
-        ("events.subscribe", json!({})),
-        ("server.hello", json!({})),
-        ("playback.setMediaTarget", json!({})),
-        ("no.such", json!({})),
-    ] {
+    for (method, params) in [("library.setRating", json!({})), ("no.such", json!({}))] {
         assert_order(method, params, false).await;
     }
 }
@@ -290,8 +284,7 @@ async fn reads_follow_the_method_table() {
     core.link_for_test();
     assert!(!core.reads_beside("no.such"));
     for row in ritornel_contract::METHODS {
-        let is_query = row.kind == MethodKind::Query;
-        let is_read = (is_query && !is_slow_call(row.name)) || row.name == "focus";
+        let is_read = row.kind != MethodKind::Command && !is_slow_call(row.name);
         assert_eq!(core.reads_beside(row.name), is_read, "{}", row.name);
     }
 }
