@@ -386,3 +386,135 @@ async fn change_that_means_nothing_is_refused() {
     }
     assert_eq!(std::fs::read_dir(hub.dir.path()).unwrap().count(), 0);
 }
+
+const DISC: &str = "49HHV7Eb8UKF3aQiNmu1GR8vKTY-";
+
+/// The address of a MusicBrainz that gives these replies, one to a connection, and lets go
+/// of its port as it gives the last.
+fn leaving(replies: &[(&'static str, &str)]) -> String {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let replies: Vec<_> = replies
+        .iter()
+        .map(|(head, body)| (*head, (*body).to_owned()))
+        .collect();
+    std::thread::spawn(move || {
+        let mut listener = Some(listener);
+        for (at, (head, body)) in replies.iter().enumerate() {
+            let (mut stream, _) = listener.as_ref().unwrap().accept().unwrap();
+            let asked = BufReader::new(&stream).lines();
+            asked.map(Result::unwrap).find(|line| line.is_empty());
+            // The port is its own until the next connection is to be refused.
+            if at + 1 == replies.len() {
+                listener.take();
+            }
+            let length = body.len();
+            write!(
+                stream,
+                "HTTP/1.1 {head}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+    });
+    url
+}
+
+/// The services of a hub that asks the MusicBrainz at this address, without a pause.
+fn asking(url: &str) -> CoreServices {
+    let run = Run::default();
+    let musicbrainz = ritornel_musicbrainz::MusicBrainz::on_loopback(url).unwrap();
+    let source = crate::providers::services_over(musicbrainz, policy(""));
+    let policies = run.artwork.policies().unwrap();
+    CoreServices {
+        providers: Providers::of(&run, true, Some(source), &policies),
+        ..CoreServices::default()
+    }
+}
+
+/// Asks about a disc through the hub's gate, and says why there was no answer.
+async fn fails(core: &Core) -> ritornel_source::Error {
+    let catalogue = core.providers().catalogue.clone().unwrap();
+    let question = catalogue.disc(DISC);
+    let asked = catalogue.ask(&question, ritornel_source::Priority::Background);
+    asked.await.unwrap_err()
+}
+
+/// How many minutes MusicBrainz is still left alone, counting one begun as whole.
+fn rest(core: &Core) -> Option<u64> {
+    let availability = super::lock(&core.reconciler().availability);
+    let until = availability.rests.get("musicbrainz")?;
+    let left = until.saturating_duration_since(tokio::time::Instant::now());
+    Some(left.as_secs().div_ceil(60))
+}
+
+const REFUSED: (&str, &str) = ("400 Bad Request", "{}");
+const FAILED: (&str, &str) = ("500 Internal Server Error", "{}");
+
+/// The fifth is tried twice, and finds nobody the second time.
+#[tokio::test]
+async fn service_in_trouble_has_its_hour_though_it_goes_away() {
+    let url = leaving(&[REFUSED, REFUSED, REFUSED, REFUSED, FAILED]);
+    let (core, scratch) = core_with(asking(&url));
+    crate::testing::create_library(&core);
+    for _ in 0..5 {
+        assert_eq!(rest(&core), None);
+        assert!(!fails(&core).await.is_unreached());
+    }
+    assert_eq!(rest(&core), Some(60));
+    assert!(fails(&core).await.is_held());
+    // Another start goes on with it.
+    let (again, _) = crate::identifying::tests::reopened(&core, &scratch, asking(&url));
+    assert_eq!(rest(&again), Some(60));
+}
+
+/// It had the request that led to the next.
+#[tokio::test]
+async fn request_before_the_failed_connection_reached_the_service() {
+    const MOVED: (&str, &str) = ("302 Found\r\nLocation: /elsewhere", "");
+    // As many releases as a page holds, so there may be more.
+    let releases: Vec<Value> = (0..25).map(|n| json!({"id": n.to_string()})).collect();
+    let page = json!({"id": DISC, "releases": releases}).to_string();
+    for before in [FAILED, MOVED, ("200 OK", &page)] {
+        let (core, _scratch) = core_with(asking(&leaving(&[before])));
+        let failed = fails(&core).await;
+        assert!(
+            failed.to_string().ends_with("could not be reached"),
+            "{failed}"
+        );
+        assert!(!failed.is_unreached(), "{}", before.0);
+    }
+}
+
+/// Two have reached it, so the connections that fail make the five with them.
+#[tokio::test]
+async fn hour_that_a_failed_connection_begins_is_kept() {
+    let url = leaving(&[REFUSED, REFUSED]);
+    let (core, scratch) = core_with(asking(&url));
+    crate::testing::create_library(&core);
+    for is_unreached in [false, false, true, true, true] {
+        assert_eq!(rest(&core), None);
+        assert_eq!(fails(&core).await.is_unreached(), is_unreached);
+    }
+    assert_eq!(rest(&core), Some(60));
+    let (again, _) = crate::identifying::tests::reopened(&core, &scratch, asking(&url));
+    assert_eq!(rest(&again), Some(60));
+}
+
+/// Another start may be on another network.
+#[tokio::test]
+async fn start_forgets_a_rest_for_want_of_a_network() {
+    // No test is ever given this port, so it stays without a listener.
+    let nobody = "http://127.0.0.1:1/";
+    let (core, scratch) = core_with(asking(nobody));
+    crate::testing::create_library(&core);
+    for _ in 0..5 {
+        assert_eq!(rest(&core), None);
+        assert!(fails(&core).await.is_unreached());
+    }
+    assert_eq!(rest(&core), Some(1));
+    assert!(fails(&core).await.is_held());
+    let (again, _) = crate::identifying::tests::reopened(&core, &scratch, asking(nobody));
+    assert_eq!(rest(&again), None);
+}

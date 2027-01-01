@@ -362,17 +362,6 @@ impl Client {
         wanted: Wanted,
         max_bytes: usize,
     ) -> Result<Answer, Failure> {
-        let no_reply = |error: &reqwest::Error, otherwise: &str| {
-            if !error.is_timeout() {
-                return Failure::Final(self.failed(otherwise));
-            }
-            Failure::Retryable {
-                message: format!("{} did not answer in time", self.name),
-                is_busy: false,
-                zone: Zone::Global,
-                advice: None,
-            }
-        };
         // A build for tests sends nothing beyond this machine, whatever
         // address it was given.
         #[cfg(any(test, feature = "fake"))]
@@ -393,7 +382,23 @@ impl Client {
             return Err(Failure::Final(self.when_stopped()));
         }
         self.gate.check().map_err(Failure::Final)?;
-        self.gate.sending(wanted);
+        let is_first = self.gate.sending(wanted);
+        let no_reply = |error: &reqwest::Error, otherwise: &str| {
+            if !error.is_timeout() {
+                let is_unreached = is_first && error.is_connect();
+                let lasting = is_unreached.then_some(crate::Lasting::Unreached);
+                return Failure::Final(Error {
+                    lasting,
+                    ..self.failed(otherwise)
+                });
+            }
+            Failure::Retryable {
+                message: format!("{} did not answer in time", self.name),
+                is_busy: false,
+                zone: Zone::Global,
+                advice: None,
+            }
+        };
         let mut response = request
             .send()
             .await
@@ -790,6 +795,39 @@ mod tests {
             broken.unwrap_err().to_string(),
             "Tin Weather's credential cannot be sent"
         );
+    }
+
+    /// A name that is not found and a network that is not there are told alike.
+    #[tokio::test]
+    async fn service_is_unreached_only_without_a_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = Client::on_loopback(&TIN_WEATHER, &url, None).unwrap();
+        // It hangs up on whoever connects, without a word.
+        let hang_up = async { drop(listener.accept().await.unwrap()) };
+        let (cut, ()) = tokio::join!(client.operation(get(&client, "there")), hang_up);
+        assert!(!cut.unwrap_err().is_unreached());
+        // No test is ever given this port, so it stays without a listener.
+        let nobody = Client::on_loopback(&TIN_WEATHER, "http://127.0.0.1:1/", None).unwrap();
+        let refused = nobody.operation(get(&nobody, "there")).await.unwrap_err();
+        assert!(refused.is_unreached());
+        // The same as a second request, and where nobody knows what was before it.
+        let second = async {
+            get(&nobody, "there").await.unwrap_err();
+            get(&nobody, "there").await
+        };
+        assert!(!nobody.operation(second).await.unwrap_err().is_unreached());
+        assert!(!get(&nobody, "there").await.unwrap_err().is_unreached());
+        assert!(!refused.is_held() && !refused.is_busy());
+        assert_eq!(refused.to_string(), "Tin Weather could not be reached");
+
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        for status in [400, 429, 500, 503] {
+            fake.reply("there".to_owned(), status, &[], "");
+            let failed = client.operation(get(&client, "there")).await.unwrap_err();
+            assert!(!failed.is_unreached(), "{status}");
+        }
     }
 
     #[tokio::test]

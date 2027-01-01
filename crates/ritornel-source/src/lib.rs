@@ -337,6 +337,8 @@ enum Lasting {
     Held {
         sent: bool,
     },
+    /// No connection came about for the first request, so nobody was asked anything.
+    Unreached,
     Denied,
     Unreadable,
     TooLarge,
@@ -446,6 +448,12 @@ impl Error {
     /// Whether the reply came and cannot be read by this version of its reader.
     pub fn is_unreadable(&self) -> bool {
         matches!(self.lasting, Some(Lasting::Unreadable | Lasting::TooLarge))
+    }
+
+    /// Whether no connection to the source came about, for this or for any request of the
+    /// same operation before it. Mostly this machine has no network.
+    pub fn is_unreached(&self) -> bool {
+        self.lasting == Some(Lasting::Unreached)
     }
 
     /// Whether the reply exceeded the caller's byte allowance.
