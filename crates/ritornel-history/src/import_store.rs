@@ -139,10 +139,20 @@ fn subject(
     Ok((connection.last_insert_rowid(), true))
 }
 
-/// The library as the matcher reads it: every canonical recording a file
-/// reaches, with what it and each of its appearances show.
-fn catalog(connection: &Connection) -> Result<Catalog, Error> {
-    Ok(Catalog::new(catalog_recordings(connection)?))
+/// The library as the matcher reads it, to judge what `artists` played: every
+/// canonical recording a file reaches, with what it and each of its
+/// appearances show.
+fn catalog<'a>(
+    connection: &Connection,
+    artists: impl IntoIterator<Item = &'a str>,
+) -> Result<Catalog, Error> {
+    let recordings = catalog_recordings(connection)?;
+    Ok(Catalog::of_artists(recordings, artists))
+}
+
+/// The artists these subjects name.
+fn artists_of(subjects: &[Subject]) -> impl Iterator<Item = &str> {
+    subjects.iter().map(|(_, artist, ..)| artist.as_str())
 }
 
 test_helper! {
@@ -202,10 +212,11 @@ test_helper! {
                 recording.appearances.push(appearance);
             }
         }
-        Ok(recordings
-            .into_values()
-            .filter(|recording| !recording.appearances.is_empty())
-            .collect())
+        // Dropped before the list is made, so that it is made at its size: macOS
+        // keeps a block this large that grew step by step for minutes after it
+        // is freed.
+        recordings.retain(|_, recording| !recording.appearances.is_empty());
+        Ok(recordings.into_values().collect())
     }
 }
 
@@ -426,7 +437,8 @@ fn changes(connection: &Connection, scope: Scope) -> Result<Vec<Change>, Error> 
     if judged.is_empty() {
         return Ok(found);
     }
-    let catalog = catalog(connection)?;
+    let artists = judged.iter().map(|(_, (_, artist, ..), _)| artist.as_str());
+    let catalog = catalog(connection, artists)?;
     let except = exclusions(connection)?;
     let none = HashSet::new();
     for (instance, subject, now) in judged {
@@ -966,7 +978,7 @@ pub(crate) fn ingest_imports(
         // whole library.
         let matcher = match matcher.filter(|(revision, _)| revision + 1 == write.rev()) {
             Some((_, matcher)) => matcher,
-            None => catalog(connection)?,
+            None => catalog(connection, artists_of(&new_items))?,
         };
         match_items(write, &matcher, &new_items)?;
     }
@@ -1265,7 +1277,10 @@ impl crate::History<'_> {
                 set_aside: 0,
             });
         }
-        let matcher = recordings.map(|(revision, found)| (revision, Catalog::new(found)));
+        let matcher = recordings.map(|(revision, found)| {
+            let artists = batch.records.iter().map(|record| &*record.track.artist);
+            (revision, Catalog::of_artists(found, artists))
+        });
         let batch = batch.clone();
         let written = self.write_guarded(
             WriteRequest {
@@ -1397,7 +1412,7 @@ impl crate::History<'_> {
                     touched_items.push(*item);
                 }
                 if !made.is_empty() {
-                    match_items(write, &catalog(connection)?, &made)?;
+                    match_items(write, &catalog(connection, artists_of(&made))?, &made)?;
                 }
                 crate::totals::sync_for_source_items(
                     connection,
@@ -1762,7 +1777,8 @@ fn report(connection: &Connection, account: Id, limit: usize) -> Result<ImportRe
     report.tracks = plays_of.len() as i64;
     report.matched_tracks = plays_of.keys().filter(|item| bound.contains(item)).count() as i64;
 
-    let catalog = catalog(connection)?;
+    let unbound = unbound_subjects(connection, rows.instance)?;
+    let catalog = catalog(connection, artists_of(&unbound))?;
     let except = exclusions(connection)?;
     let none = HashSet::new();
     let shows = |recording: RecordingKey| -> Result<(Option<String>, Option<String>), Error> {
@@ -1774,7 +1790,7 @@ fn report(connection: &Connection, account: Id, limit: usize) -> Result<ImportRe
         )?)
     };
     let mut doubtful = Vec::new();
-    for (item, artist, album, title) in unbound_subjects(connection, rows.instance)? {
+    for (item, artist, album, title) in unbound {
         let Some(&plays) = plays_of.get(&item) else {
             continue;
         };
@@ -1918,7 +1934,7 @@ pub fn match_account_in_write(write: &Write<'_>, account: Id) -> Result<usize, E
         .into_iter()
         .map(|(subject, _)| subject)
         .collect();
-    let catalog = catalog(connection)?;
+    let catalog = catalog(connection, artists_of(&subjects))?;
     let bound = match_items_scoped(write, &catalog, &subjects)?;
     sync_bound(write, bound.items, bound.recs)?;
     Ok(bound.summary)
@@ -1929,7 +1945,7 @@ pub fn match_subjects_in_write(
     write: &Write<'_>,
     items: &[(i64, String, Option<String>, String)],
 ) -> Result<usize, Error> {
-    let catalog = catalog(write.connection())?;
+    let catalog = catalog(write.connection(), artists_of(items))?;
     let bound = match_items_scoped(write, &catalog, items)?;
     sync_bound(write, bound.items, bound.recs)?;
     Ok(bound.summary)

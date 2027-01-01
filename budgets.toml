@@ -570,7 +570,8 @@ shipped = true
 # mastering, artwork and business from editions that do not match add 31 (#1152).
 # Working out how far two plain titles are apart a word of bits at a time, for the
 # matching that every change to the library waits for, adds 29.
-max_loc = 17157
+# Making the scrobble matcher only for the artists that are judged adds 13 (net +1 over cap).
+max_loc = 17158
 
 [crates."crates/ritornel-catalog"]
 shipped = true
