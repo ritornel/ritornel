@@ -119,10 +119,15 @@ impl Core {
         library: &LibraryStore,
         album: AlbumRef,
     ) -> Result<Vec<(PersonId, bool)>, Error> {
-        let Some((evidence, Some(read))) = self.read_credits(library, album)? else {
+        let Some((evidence, Some(mut read))) = self.read_credits(library, album)? else {
             return Ok(Vec::new());
         };
         let (mut answer, tracks) = answer_of(evidence);
+        // The owner of a reused portrait handles its refresh. The page keeps
+        // showing the previous crop while this person waits for a replacement.
+        read.portraits.shown.retain(|person, (id, _)| {
+            read.portraits.reused.contains(person) || !self.artwork().old_crop(*id)
+        });
         let filled = fill(&mut answer, tracks, read.page, &read.portraits)?;
         Ok(filled
             .without_portrait

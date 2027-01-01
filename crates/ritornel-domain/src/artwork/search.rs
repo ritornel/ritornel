@@ -7,6 +7,9 @@ use super::{ArtworkRole, At, Key, MIN_OWN_COVER_PX, NextStep, Offered, OwnArt, P
 /// How many pixels wide and high a picture is.
 type Size = (u32, u32);
 
+/// The shorter side of an automatic portrait or header, after cropping.
+const MIN_ARTIST_SIDE: u32 = 112;
+
 /// A cover whose longer side has fewer pixels ends no search: a larger one is looked for.
 const SMALL: u32 = MIN_OWN_COVER_PX;
 
@@ -28,9 +31,12 @@ fn is_narrower((width, height): Size, hundredths: u64) -> bool {
 /// unfolded sleeve and the card of a cassette are, or where it is as small as the album's
 /// own. The front of a digipak may, at 0.84 to 0.89.
 pub fn may_show(role: ArtworkRole, size: Option<Size>, own: OwnArt) -> bool {
+    if role != ArtworkRole::Cover {
+        return size.is_none_or(|(width, height)| width.min(height) >= MIN_ARTIST_SIDE);
+    }
     let is_misshapen = size.is_some_and(|size| is_narrower(size, 72));
     let is_as_small = own == OwnArt::Small && OwnArt::of_cover(size) == OwnArt::Small;
-    role != ArtworkRole::Cover || !(is_misshapen || is_as_small)
+    !(is_misshapen || is_as_small)
 }
 
 /// A picture that may show, once it is stored.

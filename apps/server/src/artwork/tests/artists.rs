@@ -364,14 +364,263 @@ mod crops {
     }
 
     #[tokio::test]
-    async fn portrait_of_several_faces_is_the_middle_square() {
+    async fn group_square_follows_both_members_to_the_right() {
         let fakes = Fakes::start();
         fakes.is_a(json!("Group"), None, None);
-        let band = drawn(1500, 900, &[(400.0, 450.0), (1100.0, 450.0)]);
+        let band = drawn(1500, 900, &[(800.0, 450.0), (1250.0, 450.0)]);
         fakes.has_fanart(&[band], &[]);
         let mut rig = started(fakes).await;
         assert_eq!(rig.sizes("artist_portrait"), ["900 x 900"]);
         assert!(is_near(rig.middle().await, PLAIN));
+        let portrait = rig.portrait(1024).await.unwrap();
+        assert_eq!(portrait.dimensions(), (900, 900));
+        for x in [225, 675] {
+            assert!(!is_near(Some(portrait.get_pixel(x, 450).0), PLAIN));
+        }
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn one_visible_member_keeps_the_group_square() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Group"), None, None);
+        fakes.has_fanart(&[face()], &[]);
+        let mut rig = started(fakes).await;
+        assert_eq!(rig.sizes("artist_portrait"), ["900 x 900"]);
+        assert!(!is_near(rig.middle().await, PLAIN));
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn group_with_no_faces_keeps_the_centre_of_a_tall_picture() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Group"), None, None);
+        let photo = RgbImage::from_fn(400, 1000, |_, y| {
+            Rgb(if (300..700).contains(&y) { GREEN } else { RED })
+        });
+        fakes.has_fanart(&[png_of(photo)], &[]);
+        let mut rig = started(fakes).await;
+        let portrait = rig.portrait(512).await.unwrap();
+        assert_eq!(portrait.dimensions(), (400, 400));
+        for y in [5, 200, 394] {
+            assert!(is_near(Some(portrait.get_pixel(200, y).0), GREEN));
+        }
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn person_skips_a_blank_portrait_for_a_face() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        fakes.has_fanart(&[square(900, RED), face()], &[]);
+        let mut rig = started(fakes).await;
+        let status = rig.rows("SELECT status FROM artwork_offer ORDER BY source_order");
+        assert_eq!(status, ["dropped", "stored"]);
+        assert!(rig.artist().artist.portrait);
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn header_follows_a_low_face() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        fakes.has_fanart(&[], &[drawn(1500, 1200, &[(750.0, 920.0)])]);
+        let mut rig = started(fakes).await;
+        let band = rig.header(2048).await.unwrap();
+        assert_eq!(band.dimensions(), (1500, 500));
+        assert!(!is_near(Some(band.get_pixel(750, 250).0), PLAIN));
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn small_crops_are_only_for_the_chooser() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Group"), None, None);
+        fakes.has_fanart(
+            &[square(111, RED), square(112, GREEN)],
+            &[square(333, BLUE), square(336, GREEN)],
+        );
+        let mut rig = started(fakes).await;
+        for (kind, automatic, manual) in [
+            ("artist_portrait", "112 x 112", "111 x 111"),
+            ("artist_header", "336 x 112", "333 x 111"),
+        ] {
+            assert_eq!(rig.sizes(kind), [automatic]);
+            let offers = rig.artist_offers(kind);
+            let tile = &offers["tiles"][0]["tileId"];
+            let decision = rig.chooses_for(kind, json!({"type":"tile","tileId":tile}));
+            assert_eq!(rig.sizes(kind), [manual]);
+            rig.undoes_choice(&decision);
+            assert_eq!(rig.sizes(kind), [automatic]);
+        }
+        rig.stop().await;
+    }
+
+    /// Install an earlier crop through the normal cache and display writes.
+    pub(super) fn show_old(rig: &Rig, of: ArtworkOf, format: image::ImageFormat) -> Id {
+        use ritornel_engine::covers::FetchedPicture;
+
+        let covers = rig.core.covers();
+        rig.core
+            .with_library(|server, library| {
+                let record = library.artwork_record(of).unwrap().unwrap();
+                let answer = record
+                    .answers
+                    .iter()
+                    .find(|a| a.by.source == "fanarttv")
+                    .unwrap();
+                let id = OfferId {
+                    of,
+                    by: answer.by.clone(),
+                    reference: answer.offers[0].offer.reference.clone(),
+                };
+                let width = if of.role() == ArtworkRole::Header {
+                    480
+                } else {
+                    160
+                };
+                let crop = DynamicImage::ImageRgb8(RgbImage::from_pixel(width, 160, Rgb(RED)));
+                let mut file = std::io::Cursor::new(Vec::new());
+                crop.write_to(&mut file, format).unwrap();
+                let old =
+                    FetchedPicture::cut_out(file.get_ref(), &crop, (1500, 900), "ritornel-crop 1")
+                        .unwrap();
+                assert_eq!(image::guess_format(old.bytes()).unwrap(), format);
+                let image = covers
+                    .store_fetched_picture(library, server, &record.of, id.clone(), &old)
+                    .unwrap()
+                    .unwrap();
+                assert!(covers.show_fetched_picture(library, server, id).unwrap());
+                image
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_old_crops_through_outage_and_offline_restart() {
+        assert_eq!(ritornel_crop::CROP_RULE_VERSION, 2);
+        for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg] {
+            let fakes = Fakes::start();
+            fakes.is_a(json!("Group"), None, None);
+            fakes.has_fanart(&[face()], &[square(900, GREEN)]);
+            for path in ["thumb/0.png", "background/0.png"] {
+                fakes.fanarttv.reply(path.to_owned(), 503, &[], "");
+            }
+            let mut rig = started(fakes).await;
+            let artist = rig.artist().artist.artist_id.into();
+            let portrait = show_old(&rig, ArtworkOf::Portrait(artist), format);
+            let header = show_old(&rig, ArtworkOf::Header(artist), format);
+            let displayed = |rig: &Rig| {
+                let page = rig.artist();
+                (
+                    page.artist.image_id.map(Id::from),
+                    page.header_image_id.map(Id::from),
+                )
+            };
+            let old = (Some(portrait), Some(header));
+            let seen = rig.fakes.fanarttv.seen().len();
+            rig.reopen(ON, "").await;
+            assert_eq!(displayed(&rig), old);
+            rig.start();
+            rig.settled().await;
+            let requests = rig.fakes.fanarttv.seen();
+            for path in ["thumb/0.png", "background/0.png"] {
+                assert!(
+                    requests[seen..].iter().any(|r| r.path.contains(path)),
+                    "{path}"
+                );
+            }
+            assert_eq!(displayed(&rig), old);
+            rig.reopen(OFF, "").await;
+            assert_eq!(displayed(&rig), old);
+            assert!(is_near(rig.middle().await, RED));
+            assert_eq!(rig.header(2048).await.unwrap().dimensions(), (480, 160));
+
+            rig.fakes.has_fanart(&[face()], &[square(900, GREEN)]);
+            rig.reopen(ON, "").await;
+            assert_eq!(displayed(&rig), old);
+            rig.start();
+            rig.settled().await;
+            let current = displayed(&rig);
+            assert_ne!(current.0, old.0);
+            assert_ne!(current.1, old.1);
+            assert_eq!(rig.sizes("artist_portrait"), ["900 x 900"]);
+            assert_eq!(rig.sizes("artist_header"), ["900 x 300"]);
+            rig.reopen(ON, "").await;
+            assert_eq!(displayed(&rig), current);
+            assert_eq!(rig.rows("SELECT count(*) || '' FROM image"), ["2"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn old_crop_survives_a_missing_original_until_a_new_one_is_evaluated() {
+        for (kind, side, status) in [("Person", 400, "dropped"), ("Group", 111, "stored")] {
+            let fakes = Fakes::start();
+            fakes.is_a(json!(kind), None, None);
+            fakes.has_fanart(&[square(side, RED), face()], &[]);
+            let path = "thumb/0.png".to_owned();
+            fakes.fanarttv.reply(path.clone(), 503, &[], "");
+            let mut rig = started(fakes).await;
+            let artist = rig.artist().artist.artist_id.into();
+            let of = ArtworkOf::Portrait(artist);
+            let old = show_old(&rig, of, image::ImageFormat::Png);
+            rig.fakes.fanarttv.reply(path.clone(), 404, &[], "");
+            let requests = |rig: &Rig| {
+                rig.fakes
+                    .fanarttv
+                    .seen()
+                    .iter()
+                    .filter(|r| r.path.contains(&path))
+                    .count()
+            };
+            let before = requests(&rig);
+            rig.reopen(ON, "").await;
+            rig.start();
+            rig.settled().await;
+            assert_eq!(rig.artist().artist.image_id.map(Id::from), Some(old));
+            let after = requests(&rig);
+            assert!(after > before);
+            rig.fakes
+                .fanarttv
+                .reply(path.clone(), 200, &[], square(side, RED));
+            rig.pass_time(HOUR + Duration::from_secs(60)).await;
+            rig.settled().await;
+            assert_eq!(requests(&rig), after);
+            assert_eq!(rig.artist().artist.image_id.map(Id::from), Some(old));
+            rig.reopen(ON, "").await;
+            rig.start();
+            rig.settled().await;
+            assert!(requests(&rig) > after);
+            assert_eq!(
+                rig.rows("SELECT status FROM artwork_offer ORDER BY source_order"),
+                [status, "stored"]
+            );
+            assert!(rig.artist().artist.portrait);
+            assert_ne!(rig.artist().artist.image_id.map(Id::from), Some(old));
+            assert!(!is_near(rig.middle().await, RED));
+            rig.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn picked_old_crop_keeps_its_bytes() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Group"), None, None);
+        fakes.has_fanart(&[face()], &[]);
+        fakes.fanarttv.reply("thumb/0.png".to_owned(), 503, &[], "");
+        let mut rig = started(fakes).await;
+        let of = ArtworkOf::Portrait(rig.artist().artist.artist_id.into());
+        let old = show_old(&rig, of, image::ImageFormat::Jpeg);
+        let kind = "artist_portrait";
+        let tile = rig.artist_offers(kind)["tiles"][0]["tileId"].clone();
+        rig.chooses_for(kind, json!({"type":"tile","tileId":tile}));
+        rig.fakes.has_fanart(&[face()], &[]);
+        rig.reopen(ON, "").await;
+        rig.start();
+        rig.settled().await;
+        assert_eq!(rig.artist_offers(kind)["inForce"], "picked");
+        assert_eq!(rig.artist().artist.image_id.map(Id::from), Some(old));
+        assert!(is_near(rig.middle().await, RED));
         rig.stop().await;
     }
 
@@ -400,13 +649,13 @@ mod crops {
         rig.stop().await;
     }
 
-    /// A logo is a portrait only of who is known to be a person or a group.
+    /// A logo can stand for a group.
     #[tokio::test]
-    async fn picture_without_a_face_needs_a_known_subject() {
+    async fn picture_without_a_face_needs_a_group() {
         for (kind, shows) in [
             (json!(null), false),
             (json!("Character"), false),
-            (json!("Person"), true),
+            (json!("Person"), false),
             (json!("Orchestra"), true),
         ] {
             let fakes = Fakes::start();
@@ -452,7 +701,7 @@ mod crops {
             .write_to(&mut jpeg, image::ImageFormat::Jpeg)
             .unwrap();
         for file in [square(900, RED), jpeg.into_inner()] {
-            let cut = cropper.cut(file.clone(), ArtworkRole::Header);
+            let cut = cropper.cut(file.clone(), ArtworkRole::Header, SubjectKind::Unknown);
             let cut = cut.unwrap().unwrap().picture;
             let version = format!("ritornel-crop {}", ritornel_crop::CROP_RULE_VERSION);
             let has = |bytes: &[u8]| {
@@ -475,7 +724,7 @@ mod order {
     async fn larger_of_two_portraits_shows() {
         for (fanart, audiodb, shows) in [(400, 500, GREEN), (500, 400, RED), (400, 400, RED)] {
             let fakes = Fakes::start();
-            fakes.is_a(json!("Person"), None, None);
+            fakes.is_a(json!("Group"), None, None);
             fakes.has_fanart(&[square(fanart, RED)], &[]);
             fakes.has_audiodb(&square(audiodb, GREEN));
             let mut rig = started(fakes).await;
@@ -484,12 +733,26 @@ mod order {
         }
     }
 
+    #[tokio::test]
+    async fn larger_crop_wins_over_a_larger_original() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Group"), None, None);
+        let wide = RgbImage::from_pixel(1400, 300, Rgb(RED));
+        fakes.has_fanart(&[png_of(wide)], &[]);
+        fakes.has_audiodb(&square(500, GREEN));
+        let mut rig = started(fakes).await;
+        assert_eq!(rig.sizes("artist_portrait"), ["500 x 500"]);
+        assert_eq!(rig.artist().portrait_source.unwrap().source, "theaudiodb");
+        assert!(is_near(rig.middle().await, GREEN));
+        rig.stop().await;
+    }
+
     /// One of the two cannot say. The other's picture shows for now, and nobody after
     /// them is asked.
     #[tokio::test]
     async fn one_portrait_shows_while_the_other_is_waited_for() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), Some("Q42"), None);
+        fakes.is_a(json!("Group"), Some("Q42"), None);
         fakes.has_fanart(&[square(400, RED)], &[]);
         fakes
             .theaudiodb
@@ -508,7 +771,7 @@ mod order {
     #[tokio::test]
     async fn fanart_and_audiodb_are_credited_by_name_alone() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), None, None);
+        fakes.is_a(json!("Group"), None, None);
         fakes.has_fanart(&[square(400, RED)], &[]);
         fakes.has_audiodb(&square(500, GREEN));
         let mut rig = started(fakes).await;
@@ -530,7 +793,7 @@ mod order {
     #[tokio::test]
     async fn commons_is_asked_by_the_link_and_credited() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), Some("Q42"), None);
+        fakes.is_a(json!("Group"), Some("Q42"), None);
         fakes.has_commons((1300, 900), &drawn(1300, 900, &[]));
         let mut rig = started(fakes).await;
         let page = rig.artist();
@@ -548,7 +811,7 @@ mod order {
     #[tokio::test]
     async fn discogs_comes_last_and_has_portraits_alone() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), None, Some(72));
+        fakes.is_a(json!("Group"), None, Some(72));
         fakes.discogs.file("wren.png", 200, &square(300, BLUE));
         let uri = format!("{}wren.png", fakes.discogs.base_url());
         let artist = json!({"id": 72, "images": [
@@ -675,11 +938,11 @@ mod asking {
     #[tokio::test]
     async fn outdated_links_are_asked_for_again() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), None, None);
+        fakes.is_a(json!("Group"), None, None);
         let mut rig = started(fakes).await;
         assert_eq!(rig.fakes.asked_about_artists()[0], 1);
         rig.outdates_links().await;
-        rig.fakes.is_a(json!("Person"), Some("Q42"), None);
+        rig.fakes.is_a(json!("Group"), Some("Q42"), None);
         rig.fakes.has_commons((1300, 900), &square(300, GREEN));
         // On a thread of its own, as one that waits for itself never ends.
         let core = Arc::clone(&rig.core);
@@ -702,7 +965,7 @@ mod asking {
     #[tokio::test]
     async fn look_goes_on_while_outdated_links_are_asked_for() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), None, None);
+        fakes.is_a(json!("Group"), None, None);
         fakes.has_fanart(&[square(400, RED)], &[square(900, RED)]);
         let mut rig = started(fakes).await;
         rig.outdates_links().await;
@@ -715,7 +978,7 @@ mod asking {
         rig.start();
         until("asked", || rig.fakes.asked_about_artists()[0] == 2).await;
         let offers = rig.artist_offers(kind);
-        rig.fakes.is_a(json!("Person"), Some("Q42"), None);
+        rig.fakes.is_a(json!("Group"), Some("Q42"), None);
         drop(held);
         let found = states(&offers);
         assert!(!found.is_empty() && found.iter().all(|(_, state)| *state == "asking"));
@@ -733,7 +996,7 @@ mod asking {
     #[tokio::test]
     async fn portrait_that_leaves_its_folder_is_looked_for() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), None, None);
+        fakes.is_a(json!("Group"), None, None);
         fakes.has_fanart(&[square(300, RED)], &[]);
         let mut rig = by_artist(fakes, Some(ARTIST));
         rig.imports(&square(200, BLUE));
@@ -811,7 +1074,7 @@ mod asking {
         assert!(states(&offers).iter().all(|(_, state)| *state == "not_now"));
         assert_eq!(states(&offers).len(), 4);
         assert_eq!(states_of(&rig.coverage("portraits")), "failed 1");
-        rig.fakes.is_a(json!("Person"), None, None);
+        rig.fakes.is_a(json!("Group"), None, None);
         rig.pass_time(HOUR + Duration::from_secs(60)).await;
         rig.settled().await;
         assert!(is_near(rig.middle().await, RED));
@@ -843,7 +1106,7 @@ mod asking {
     #[tokio::test]
     async fn service_that_refuses_its_key_is_passed_over() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), Some("Q42"), None);
+        fakes.is_a(json!("Group"), Some("Q42"), None);
         // How TheAudioDB answers a wrong key.
         fakes
             .theaudiodb
@@ -863,7 +1126,7 @@ mod asking {
     #[tokio::test]
     async fn replaced_key_goes_on_with_what_was_under_way() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), None, None);
+        fakes.is_a(json!("Group"), None, None);
         fakes.has_fanart(&[square(300, RED)], &[]);
         let list = format!("music/{ARTIST}");
         let held = fakes.fanarttv.hold(&list);
@@ -888,7 +1151,7 @@ mod asking {
     #[tokio::test]
     async fn service_switched_off_meanwhile_is_let_go() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), None, None);
+        fakes.is_a(json!("Group"), None, None);
         fakes.has_fanart(&[square(300, RED)], &[]);
         let list = format!("music/{ARTIST}");
         let held = fakes.fanarttv.hold(&list);
@@ -964,7 +1227,7 @@ mod asking {
     #[tokio::test]
     async fn coverage_has_each_kind_of_picture() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), None, None);
+        fakes.is_a(json!("Group"), None, None);
         fakes.has_fanart(&[square(300, RED)], &[]);
         let mut rig = started(fakes).await;
         let states = ["covers", "portraits", "headers"];
@@ -994,7 +1257,7 @@ mod choices {
     /// The folder has one, Fanart.tv two, and Wikimedia Commons a header.
     async fn choosing() -> Rig {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), None, None);
+        fakes.is_a(json!("Group"), None, None);
         fakes.has_fanart(
             &[square(300, RED), square(320, GREEN)],
             &[
@@ -1150,7 +1413,7 @@ mod choices {
     #[tokio::test]
     async fn picked_portrait_without_a_face_shows_by_the_pick_alone() {
         let fakes = Fakes::start();
-        fakes.is_a(json!(null), None, None);
+        fakes.is_a(json!("Person"), None, None);
         fakes.has_fanart(&[square(400, RED)], &[]);
         let file = "thumb/0.png".to_owned();
         fakes.fanarttv.reply(file.clone(), 503, &[], "");
@@ -1184,7 +1447,7 @@ mod choices {
     #[tokio::test]
     async fn picked_portrait_keeps_its_place_by_size() {
         let fakes = Fakes::start();
-        fakes.is_a(json!("Person"), None, None);
+        fakes.is_a(json!("Group"), None, None);
         fakes.has_fanart(&[square(400, RED)], &[]);
         fakes.has_audiodb(&square(700, GREEN));
         let file = "images/thumb.png".to_owned();

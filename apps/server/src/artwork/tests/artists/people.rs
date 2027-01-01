@@ -356,7 +356,7 @@ async fn commons_comes_first_and_theaudiodb_is_not_asked() {
     ] {
         let fakes = Fakes::start();
         fakes.knows(WREN, json!("Person"), Some("Q42"), Some(72));
-        let picture = square(300, GREEN);
+        let picture = face();
         match who {
             "wikimedia" => fakes.has_commons((300, 300), &picture),
             "discogs" => fakes.has_at_discogs(72, &[picture]),
@@ -428,7 +428,8 @@ async fn kind_of_subject_decides() {
     // What MusicBrainz says that they are, whether the picture has a face, and whether
     // it shows.
     for (kind, has_face, shows) in [
-        (json!("Person"), false, true),
+        (json!("Person"), false, false),
+        (json!("Person"), true, true),
         (json!("Group"), false, true),
         (json!(null), false, false),
         (json!(null), true, true),
@@ -572,8 +573,9 @@ async fn portrait_that_is_left_of_nobody_is_not_shown() {
 async fn crop_is_around_one_face_and_in_the_middle_of_several() {
     let band = drawn(1500, 900, &[(400.0, 450.0), (1100.0, 450.0)]);
     for (picture, is_middle) in [(face(), false), (band, true)] {
+        let kind = if is_middle { "Group" } else { "Person" };
         let fakes = Fakes::start();
-        fakes.knows(WREN, json!("Group"), Some("Q42"), None);
+        fakes.knows(WREN, json!(kind), Some("Q42"), None);
         fakes.has_commons((1500, 900), &picture);
         let mut rig = produced_by(fakes).await;
         rig.read_through(1).await;
@@ -1024,6 +1026,46 @@ async fn library_artist_portrait_is_reused_in_album_credits() {
         );
     }
     assert_eq!(rig.fakes.asked_about_people().0.len(), discogs_before);
+    assert_eq!(rig.shown(), 0);
+    rig.stop().await;
+}
+
+/// Refreshing the artist's old crop must not start a second search for a credit.
+#[tokio::test]
+async fn credit_keeps_reusing_an_artist_crop_during_an_outage() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[("producer", ARTIST, "Wren Calloway")], &[]);
+    fakes.is_a(json!("Person"), None, Some(72));
+    fakes.has_fanart(&[face()], &[]);
+    fakes.fanarttv.reply("thumb/0.png".to_owned(), 503, &[], "");
+    fakes.has_at_discogs(72, &[face()]);
+    let mut rig = Rig::over(fakes, ON, "", |music| {
+        write_by(music, "Low Tide", "Wren Calloway", Some(ARTIST));
+        write_tagged(music, "Album 1", &release_id(1));
+    });
+    rig.start();
+    rig.settled().await;
+    let of = rig
+        .core
+        .with_library(|_, library| {
+            library
+                .artwork_wanted(ArtworkRole::Portrait)
+                .unwrap()
+                .remove(0)
+                .of
+                .of
+        })
+        .unwrap();
+    let old = crops::show_old(&rig, of, image::ImageFormat::Png);
+    rig.reopen(ON, "").await;
+    rig.start();
+    rig.settled().await;
+    let before = rig.fakes.asked_about_people().0;
+    let credits = rig.read_through(1).await;
+    let shown: ritornel_contract::ImageId =
+        serde_json::from_value(credits["sections"][0]["entries"][0]["imageId"].clone()).unwrap();
+    assert_eq!(Id::from(shown), old);
+    assert_eq!(rig.fakes.asked_about_people().0, before);
     assert_eq!(rig.shown(), 0);
     rig.stop().await;
 }

@@ -361,10 +361,8 @@ fn cover(data_dir: &Path, cover: Cover) {
         let artists = library.list_artists(&ListParams::default()).unwrap();
         let id = artists.items[0].artist_id.into();
         // Each is a picture of its own, as crops are.
-        let cut = |made_by: &str| {
-            let whole = ritornel_engine::covers::decode(PICTURE).unwrap();
-            FetchedPicture::cut_out(PICTURE, &whole, (9, 9), made_by).unwrap()
-        };
+        let cut =
+            |made_by: &str| FetchedPicture::cut_out(PICTURE, &large, (500, 500), made_by).unwrap();
         // Neither of the people is an artist of the library.
         let people = [PersonId::MusicBrainz(id), PersonId::Discogs(72)];
         let portraits = [

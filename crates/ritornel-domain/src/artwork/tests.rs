@@ -370,7 +370,7 @@ mod together {
         let [fanart, audiodb] = answers;
         let of = |source: &str, kind, (mut answer, pixels): (Answer, Option<u32>)| {
             if let There(offers) = &mut answer {
-                let size = pixels.map(|pixels| (pixels, 1));
+                let size = pixels.map(|side| (side, side));
                 offers.iter_mut().for_each(|of| of.size = size);
             }
             let key = Key {
@@ -400,6 +400,20 @@ mod together {
         // Neither is larger.
         assert_eq!(of(Some(500), Some(500)), done(2, 0));
         assert_eq!(of(None, None), done(2, 0));
+    }
+
+    #[test]
+    fn tiny_first_crop_does_not_set_the_rank_of_the_next() {
+        let policy = ArtworkPolicy::shipped(ArtworkRole::Portrait).unwrap();
+        let mut keys = keys([
+            (there(&[Stored, Stored]), Some(600)),
+            (one(Stored), Some(500)),
+        ]);
+        let There(offers) = &mut keys[2].answer else {
+            unreachable!()
+        };
+        offers[0].size = Some((80, 80));
+        assert_eq!(policy.automatic(&keys, OwnArt::None), Some(at(2, 1)));
     }
 
     #[test]
@@ -502,7 +516,7 @@ mod covers {
 
     /// A header is three times as wide as it is high.
     #[test]
-    fn pictures_of_artists_are_not_judged() {
+    fn artist_pictures_need_a_minimum_short_side() {
         let rules = [
             (ArtworkRole::Portrait, "wikimedia", KeyKind::Wikidata),
             (ArtworkRole::Header, "fanarttv", KeyKind::Artist),
@@ -515,7 +529,7 @@ mod covers {
                 kind,
                 cassette_only: false,
             };
-            for size in [sized(1000, 185), sized(100, 85), square(40)] {
+            for size in [sized(1000, 185), sized(336, 112), square(112)] {
                 let keys = [Asked {
                     key: key.clone(),
                     answer: There(vec![size, PENDING]),
@@ -523,6 +537,15 @@ mod covers {
                 assert!(policy.may_show(size.size, OwnArt::None));
                 assert_eq!(policy.next_step(&keys, OwnArt::None, NOW), done(0, 0));
                 assert_eq!(policy.automatic(&keys, OwnArt::None), Some(at(0, 0)));
+            }
+            for size in [sized(333, 111), sized(111, 333), square(40)] {
+                let keys = [Asked {
+                    key: key.clone(),
+                    answer: There(vec![size, PENDING, square(224)]),
+                }];
+                assert!(!policy.may_show(size.size, OwnArt::None));
+                assert_eq!(policy.next_step(&keys, OwnArt::None, NOW), download(0, 1));
+                assert_eq!(policy.automatic(&keys, OwnArt::None), Some(at(0, 2)));
             }
         }
     }
