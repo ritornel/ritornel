@@ -38,11 +38,6 @@ const LONG_AGO_MS: i64 = 2 * YEAR_MS + DAY_MS / 2;
 const FIRST_WEEKS_MS: i64 = 30 * DAY_MS;
 /// How many of an artist's records stand under their picture.
 const RECORDS: usize = 6;
-/// How far apart two zones' clocks can be: from UTC−12 to UTC+14. The
-/// first local date of a history is among its plays within this long of
-/// the first in time, and its last among those within this long of the
-/// last.
-pub(crate) const ZONES_APART_MS: i64 = 26 * 3_600_000;
 
 pub(crate) const MONTHS: [&str; 12] = [
     "January",
@@ -342,17 +337,7 @@ fn history_of(
     while let Some(row) = rows.next()? {
         facts.add(row.get(0)?, row.get(1)?, row.get(2)?, today);
     }
-    // Where the listener's history begins, whatever is bound: through the
-    // index of plays by time, the oldest first.
-    let began: Option<i64> = connection
-        .prepare_cached(
-            "SELECT event_at_ms FROM play_event
-             WHERE listener_id = ?1 AND event_at_ms IS NOT NULL
-               AND counts = 1 AND excluded = 0
-             ORDER BY event_at_ms LIMIT 1",
-        )?
-        .query_row([listener], |row| row.get(0))
-        .optional()?;
+    let began = began(connection, listener)?;
     let span = span(connection, listener, today)?;
     let records = match album_tiles {
         Some(lookup) => played_most(connection, &facts, lookup)?,
@@ -375,39 +360,43 @@ fn history_of(
     })
 }
 
-/// The years the listener's whole history runs over, if any play has a
-/// local date: from the local year of their first dated play to this year,
-/// or to the next, where a play already heard in a zone ahead of the
-/// server's has reached it. A play dated after now, by a clock that was
-/// wrong, neither begins nor stretches it. The first dated play in time is
-/// not always the first by local date: one heard just after midnight on
-/// New Year's Day in a zone far ahead can come before one heard late on
-/// New Year's Eve in a zone far behind. So each end is the earliest or latest
-/// local date among the plays near it in time.
-fn span(connection: &Connection, listener: i64, today: Today) -> Result<Option<YearSpan>, Error> {
-    let (first, last): (Option<i64>, Option<i64>) = connection
+/// When the listener's history begins, whatever is bound: through the index of plays by
+/// time, the oldest first. Left to itself SQLite can take the smaller index of counted
+/// plays, and read and sort all of them.
+fn began(connection: &Connection, listener: i64) -> Result<Option<i64>, Error> {
+    Ok(connection
         .prepare_cached(
-            "SELECT
-               (SELECT min(pe.local_date_ymd) FROM play_event pe,
-                  (SELECT event_at_ms AS at FROM play_event
-                   WHERE listener_id = ?1 AND counts = 1 AND excluded = 0
-                     AND local_date_ymd IS NOT NULL AND event_at_ms <= ?3
-                   ORDER BY event_at_ms LIMIT 1) began
-                WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
-                  AND pe.local_date_ymd IS NOT NULL
-                  AND pe.event_at_ms BETWEEN began.at AND min(began.at + ?2, ?3)),
-               (SELECT max(pe.local_date_ymd) FROM play_event pe,
-                  (SELECT event_at_ms AS at FROM play_event
-                   WHERE listener_id = ?1 AND counts = 1 AND excluded = 0
-                     AND local_date_ymd IS NOT NULL AND event_at_ms <= ?3
-                   ORDER BY event_at_ms DESC LIMIT 1) latest
-                WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
-                  AND pe.local_date_ymd IS NOT NULL
-                  AND pe.event_at_ms BETWEEN latest.at - ?2 AND latest.at)",
+            "SELECT event_at_ms FROM play_event INDEXED BY play_event_recent
+             WHERE listener_id = ?1 AND event_at_ms IS NOT NULL
+               AND counts = 1 AND excluded = 0
+             ORDER BY event_at_ms LIMIT 1",
         )?
-        .query_row(params![listener, ZONES_APART_MS, today.now_ms], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+        .query_row([listener], |row| row.get(0))
+        .optional()?)
+}
+
+/// The years the listener's whole history runs over, if any play has a
+/// local date: from the first local year played in to this year, or to the
+/// next, where a play already heard in a zone ahead of the server's has
+/// reached it. A play dated after now, by a clock that was wrong, neither
+/// begins nor stretches it. Both ends are read from the index of local
+/// dates: the first play in time need not have the first date, as one heard
+/// just after midnight on New Year's Day in a zone far ahead can come before
+/// one heard late on New Year's Eve in a zone far behind. An import has no
+/// local dates until somebody says where they lived, and is not read.
+fn span(connection: &Connection, listener: i64, today: Today) -> Result<Option<YearSpan>, Error> {
+    let end = |order: &str| -> Result<Option<i64>, Error> {
+        Ok(connection
+            .prepare_cached(&format!(
+                "SELECT local_date_ymd FROM play_event INDEXED BY counted_date
+                 WHERE listener_id = ?1 AND counts = 1 AND excluded = 0
+                   AND local_date_ymd IS NOT NULL AND event_at_ms <= ?2
+                 ORDER BY local_date_ymd {order} LIMIT 1"
+            ))?
+            .query_row([listener, today.now_ms], |row| row.get(0))
+            .optional()?)
+    };
+    let (first, last) = (end("ASC")?, end("DESC")?);
     Ok(first.map(|first| YearSpan {
         from_year: year_of(first).min(today.year),
         to_year: last.map_or(today.year, year_of).max(today.year),

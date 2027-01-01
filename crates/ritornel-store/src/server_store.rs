@@ -251,14 +251,11 @@ impl ServerStore {
         sqlite::assert_version()?;
         location.ensure_owner_only(true)?;
         let writer = Writer::start(&location, "server.db writer", migrate::SERVER)?;
-        let file_backed = matches!(location, Location::File(_));
         let (migrated, pauses) = {
             let clock = Arc::clone(&clock);
             writer.call(move |connection| {
                 let migrated = migrate::run(connection, migrate::SERVER, &*clock)?;
-                if file_backed {
-                    sqlite::optimize_on_open(connection);
-                }
+                sqlite::set_statistics(connection, sqlite::NO_STATISTICS);
                 Ok((migrated, Pauses::load(connection)?))
             })?
         };
@@ -770,6 +767,28 @@ mod tests {
 
     fn on_disk(path: &Path) -> Result<ServerStore, Error> {
         ServerStore::open(path, Arc::new(SystemClock), Arc::new(OsEntropy))
+    }
+
+    #[test]
+    fn statistics_that_an_older_server_took_are_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.db");
+        on_disk(&path).unwrap().close().unwrap();
+        let count = || -> i64 {
+            let sql =
+                "SELECT (SELECT count(*) FROM sqlite_stat1) + (SELECT count(*) FROM sqlite_stat4)";
+            Connection::open(&path)
+                .unwrap()
+                .query_row(sql, [], crate::sql_row::scalar)
+                .unwrap()
+        };
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("ANALYZE")
+            .unwrap();
+        assert!(count() > 0);
+        on_disk(&path).unwrap().close().unwrap();
+        assert_eq!(count(), 0);
     }
 
     sql_row! {

@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use crate::Error;
 use crate::migrate::{self, Migration};
@@ -132,16 +132,49 @@ impl Location {
     }
 }
 
-/// Refreshes `sqlite_stat1` on startup for unanalyzed or grown tables using
-/// SQLite's bounded analysis limit (`0x10000` check all tables | `0x10`
-/// default analysis limit | `0x02` run `ANALYZE`), capping the writer's page
-/// cache during the startup sweep so one-time scan pages are not retained in
-/// idle memory.
-pub(crate) fn optimize_on_open(connection: &Connection) {
-    let _ = connection.pragma_update(None, "cache_size", -512_i64);
-    let _ = connection.execute_batch("PRAGMA optimize = 0x10012; PRAGMA shrink_memory;");
-    if let Err(err) = connection.pragma_update(None, "cache_size", CACHE_SIZE_KIB) {
-        tracing::warn!(%err, "failed to restore SQLite writer cache_size after startup optimize");
+/// The statistics of an ordinary library, a row of `sqlite_stat1` to a line. They are
+/// made by `scripts/make-statistics.py`.
+pub(crate) const LIBRARY_STATISTICS: &str = include_str!("../statistics/library.tsv");
+/// None, for `server.db`. Its tables are small, and SQLite does well there without:
+/// figures that say most jobs have ended would have it read them all for one that runs.
+pub(crate) const NO_STATISTICS: &str = "";
+
+/// Gives the database the statistics that SQLite plans its queries by, if it has any
+/// others. They are the same for every library, and never taken of the one at hand:
+/// that may be a single album on the day it is tried, and the plans made for it would
+/// still be in use once the whole collection is there.
+///
+/// Without them everything still works, only slower, so a disk that is full stops
+/// nothing here. It is called before the first reader is opened, as an open connection
+/// does not take up statistics that change later.
+pub(crate) fn set_statistics(connection: &mut Connection, statistics: &str) {
+    let set = |connection: &mut Connection| -> rusqlite::Result<()> {
+        let held = "SELECT tbl || char(9) || ifnull(idx, '') || char(9) || stat AS line
+                    FROM sqlite_stat1 ORDER BY line";
+        let held: Vec<String> = match connection.prepare(held) {
+            Ok(mut held) => held
+                .query_map([], sql_row::scalar)?
+                .collect::<Result<_, _>>()?,
+            Err(_) => Vec::new(), // There is no such table until something is analyzed.
+        };
+        if held.iter().map(String::as_str).eq(statistics.lines()) {
+            return Ok(());
+        }
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS sqlite_stat1; DROP TABLE IF EXISTS sqlite_stat4;
+             ANALYZE schema_migration; DELETE FROM sqlite_stat1; DELETE FROM sqlite_stat4;",
+        )?;
+        let mut insert = tx.prepare("INSERT INTO sqlite_stat1 VALUES (?1, nullif(?2, ''), ?3)")?;
+        for line in statistics.lines() {
+            insert.execute(rusqlite::params_from_iter(line.split('\t')))?;
+        }
+        drop(insert);
+        tx.commit()?;
+        connection.execute_batch("ANALYZE sqlite_schema")
+    };
+    if let Err(err) = set(connection) {
+        tracing::warn!(%err, "could not set the statistics that queries are planned by");
     }
 }
 
@@ -372,12 +405,10 @@ impl Writer {
         answer.recv().map_err(|_| Error::WriterStopped)?
     }
 
-    /// Runs `PRAGMA optimize`, moves everything in the write-ahead log into
-    /// the database file and empties the log, then stops the thread. Readers
-    /// must be closed first.
+    /// Moves everything in the write-ahead log into the database file and
+    /// empties the log, then stops the thread. Readers must be closed first.
     pub(crate) fn close(mut self) -> Result<(), Error> {
         let truncated = self.call(|connection| {
-            let _ = connection.execute_batch("PRAGMA optimize");
             let checkpoint = connection.query_row(
                 "PRAGMA wal_checkpoint(TRUNCATE)",
                 [],

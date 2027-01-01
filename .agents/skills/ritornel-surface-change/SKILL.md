@@ -50,6 +50,7 @@ Every RPC method, event, permission, route constant, and wire type lives in `cra
    mise run schema
    ```
    This regenerates `schema/library.sql` and `schema/server.sql`. If any `replica = true` table or column changed, update `schema/replica.sql` (written by hand and embedded as `REPLICA_SCHEMA`) and export logic in `crates/ritornel-store/src/replica.rs` (remember `scripts/check-contract.py` also tracks `schema/replica.sql` compatibility).
+   After a table or an index of `library.db` was added or changed, run `mise run statistics` as well. It makes the query planner's statistics that every library is given (`crates/ritornel-store/statistics/library.tsv`), and says if a new table needs an amount in `scripts/make-statistics.py`.
 5. **Run schema, budget, and snapshot checks:**
    ```sh
    mise run schema-check

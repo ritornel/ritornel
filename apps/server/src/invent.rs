@@ -6,6 +6,7 @@
 //! ritornel-server invent --data-dir <dir> --root <dir> --albums <n>
 //!                        [--seed <n>] [--cover-min <px>] [--cover-max <px>]
 //!                        [--showcase] [--plays <n> [--years <n>] [--zone <zone>]]
+//!                        [--now <ms>]
 //! ```
 //!
 //! `--showcase` adds, after the drawn records, a small library made by hand
@@ -13,7 +14,8 @@
 //! listening history of that many plays over `--years` (18 by default), of
 //! the library's music and of strangers', imported as a Last.fm account
 //! named `invented` would be: see `ritornel_engine::invent::invent_plays`.
-//! Its plays are dated in `--zone`, or in this machine's zone.
+//! Its plays are dated in `--zone`, or in this machine's zone. `--now` takes
+//! another moment for the present, so that the same library can be made again.
 //!
 //! It takes the data directory's lock, as `serve` does, so it runs while no
 //! server does. It fills a new data directory only: one that has a
@@ -78,6 +80,9 @@ pub(crate) struct InventArgs {
     /// The zone the invented plays are dated in.
     #[arg(long)]
     zone: Option<String>,
+    /// The moment taken for the present, in milliseconds since 1970.
+    #[arg(long)]
+    now: Option<i64>,
 }
 
 fn failed(doing: &'static str, path: &std::path::Path, why: impl std::fmt::Display) -> Error {
@@ -146,7 +151,7 @@ pub(crate) fn run(args: &InventArgs, env: Env<'_>, out: &mut dyn Write) -> Resul
         albums: args.albums,
         seed: args.seed,
         root: args.root.clone(),
-        now_ms: clock.now_ms(),
+        now_ms: args.now.unwrap_or_else(|| clock.now_ms()),
         cover_sides: (args.cover_min, args.cover_max.max(args.cover_min)),
     };
     let started = Instant::now();
@@ -225,6 +230,7 @@ mod tests {
             plays: 0,
             years: 18,
             zone: None,
+            now: None,
         }
     }
 

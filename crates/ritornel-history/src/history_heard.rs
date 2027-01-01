@@ -83,8 +83,10 @@ use ritornel_store::{
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::answer::shorten;
-use crate::history_pages::ZONES_APART_MS;
 use crate::{Error, Id, Today};
+
+/// How far apart two zones' clocks can be: from UTC−12 to UTC+14.
+const ZONES_APART_MS: i64 = 26 * 3_600_000;
 
 const REACHED_RELEASE_SQL: &str = "EXISTS (
   SELECT 1 FROM track y
