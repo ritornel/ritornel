@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use ritornel_contract::route;
@@ -323,15 +324,15 @@ pub(crate) async fn within<T>(
 /// gets nothing from the satellite: every connection is TLS pinned to the
 /// hub's key, and one that answers with another key is closed in the
 /// handshake, before anything is sent ([`crate::tls::dial`]).
-pub(crate) async fn resolve(route: &str) -> Result<Vec<SocketAddr>, String> {
+pub(crate) async fn resolve(route: String) -> Result<Vec<SocketAddr>, String> {
     let found: Vec<SocketAddr> = within(RESOLVE_WAIT, async {
-        tokio::net::lookup_host(route)
+        tokio::net::lookup_host(&route)
             .await
             .map(Iterator::collect)
             .map_err(|error| format!("it could not be resolved: {error}"))
     })
     .await?;
-    let usable = usable(route, &found);
+    let usable = usable(&route, &found);
     if usable.is_empty() {
         return Err(if found.is_empty() {
             "it resolves to no address".to_owned()
@@ -450,19 +451,35 @@ impl Way {
 /// to one, then a tailnet, so a satellite at home pulls masters over its
 /// own network and uses a tunnel only when that fails. Among equals, the
 /// order the invite named them holds.
-pub(crate) async fn candidates(routes: &[String]) -> (Vec<(String, SocketAddr)>, Vec<String>) {
-    let routes: Vec<&String> = routes.iter().take(MAX_ROUTES).collect();
-    let resolved =
-        futures_util::future::join_all(routes.iter().map(|route| resolve_recently(route))).await;
+///
+/// `known` is as in [`first_answer`]. While a route written as an address gives
+/// it, a name that did not resolve the last time is waited for only briefly.
+/// Also says whether it gave up on a name.
+pub(crate) async fn candidates(
+    routes: &[String],
+    known: Option<SocketAddr>,
+) -> (Vec<(String, SocketAddr)>, Vec<String>, bool) {
+    let is_brief = needs_no_name(routes, known);
+    let routes: Vec<String> = routes.iter().take(MAX_ROUTES).cloned().collect();
+    let look = |route: &String| resolve_recently(route.clone(), is_brief, resolve(route.clone()));
+    let resolved = futures_util::future::join_all(routes.iter().map(look)).await;
     let mut problems = Vec::new();
     let mut found = Vec::new();
+    let mut gave_up = false;
     for (route, addresses) in routes.into_iter().zip(resolved) {
         match addresses {
-            Ok(addresses) => found.push((route.clone(), addresses)),
-            Err(why) => problems.push(format!("{route}: {why}")),
+            Some(Ok(addresses)) => found.push((route, addresses)),
+            Some(Err(why)) => problems.push(format!("{route}: {why}")),
+            None => gave_up = true,
         }
     }
-    (order(found), problems)
+    (order(found), problems, gave_up)
+}
+
+/// Whether the hub is `known` to answer at an address that a route gives
+/// without a lookup, so that a dial can do without the names.
+fn needs_no_name(routes: &[String], known: Option<SocketAddr>) -> bool {
+    known.is_some_and(|known| routes.iter().any(|route| route.parse() == Ok(known)))
 }
 
 /// What routes resolved to, one address a line, best first: by where each
@@ -499,27 +516,52 @@ const RESOLVED_FOR: Duration = Duration::from_secs(30);
 
 type Resolved = Result<Vec<SocketAddr>, String>;
 
-/// What each route resolved to lately, and when.
-static RECENTLY: std::sync::LazyLock<Mutex<HashMap<String, (Instant, Resolved)>>> =
-    std::sync::LazyLock::new(Mutex::default);
+/// What a route last resolved to.
+#[derive(Default)]
+struct Looked {
+    /// That, and when. Held by the lookup that runs.
+    last: tokio::sync::Mutex<Option<(tokio::time::Instant, Resolved)>>,
+    failed: AtomicBool,
+}
 
-/// [`resolve`], or what it gave for `route` within [`RESOLVED_FOR`].
-async fn resolve_recently(route: &str) -> Resolved {
-    let recent = RECENTLY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(route)
-        .filter(|(at, _)| at.elapsed() < RESOLVED_FOR)
-        .map(|(_, resolved)| resolved.clone());
-    if let Some(resolved) = recent {
-        return resolved;
-    }
-    let resolved = resolve(route).await;
-    RECENTLY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(route.to_owned(), (Instant::now(), resolved.clone()));
-    resolved
+static LOOKED: LazyLock<Mutex<HashMap<String, Arc<Looked>>>> = LazyLock::new(Mutex::default);
+
+/// What `lookup`, which is [`resolve`], gives for `route`, or gave within
+/// [`RESOLVED_FOR`]. One lookup of a route runs at a time: a dial that comes
+/// meanwhile takes what that one finds.
+///
+/// If `is_brief`, a route that gave nothing the last time is waited for no longer
+/// than [`HEAD_START`]: away from home a system can take seconds to give a
+/// `.local` name up. `None` if that was not enough. The lookup goes on all the
+/// same, for later dials.
+async fn resolve_recently(
+    route: String,
+    is_brief: bool,
+    lookup: impl Future<Output = Resolved> + Send + 'static,
+) -> Option<Resolved> {
+    let looked = {
+        let mut routes = LOOKED.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(routes.entry(route).or_default())
+    };
+    let is_brief = is_brief && looked.failed.load(Ordering::Relaxed);
+    let looking = tokio::spawn(async move {
+        let mut last = looked.last.lock().await;
+        if let Some((at, resolved)) = &*last
+            && at.elapsed() < RESOLVED_FOR
+        {
+            return resolved.clone();
+        }
+        let resolved = lookup.await;
+        looked.failed.store(resolved.is_err(), Ordering::Relaxed);
+        *last = Some((tokio::time::Instant::now(), resolved.clone()));
+        resolved
+    });
+    let found = if is_brief {
+        tokio::time::timeout(HEAD_START, looking).await.ok()?
+    } else {
+        looking.await
+    };
+    Some(found.unwrap_or_else(|error| Err(error.to_string())))
 }
 
 /// Asks the server at `route` for its descriptor with a fresh nonce, over
@@ -682,7 +724,7 @@ pub(crate) async fn request(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1085,7 +1127,7 @@ mod tests {
             "10.0.0.2:4747",
         ]
         .map(str::to_owned);
-        let (found, problems) = candidates(&routes).await;
+        let (found, problems, _) = candidates(&routes, None).await;
         let order: Vec<_> = found
             .iter()
             .map(|(route, address)| (route.as_str(), address.ip().to_string()))
@@ -1106,9 +1148,123 @@ mod tests {
         );
     }
 
+    /// Looks up the first of `routes`, a name, as a dial does when `known`
+    /// answered last. The system gives `gives` after so many milliseconds.
+    /// Returns what came, and when.
+    async fn look_up(
+        routes: &[&str],
+        known: Option<&str>,
+        (takes, gives): (u64, Resolved),
+    ) -> (Option<Resolved>, Duration) {
+        let started = tokio::time::Instant::now();
+        let lookup = async move {
+            // sleep: how long the system takes, on the paused clock.
+            tokio::time::sleep(Duration::from_millis(takes)).await;
+            gives
+        };
+        let all: Vec<String> = routes.iter().map(|&route| route.to_owned()).collect();
+        let is_brief = needs_no_name(&all, known.map(|at| at.parse().unwrap()));
+        let came = resolve_recently(routes[0].to_owned(), is_brief, lookup).await;
+        (came, started.elapsed())
+    }
+
+    fn away() -> Resolved {
+        Err("no answer".to_owned())
+    }
+
+    fn home() -> Resolved {
+        Ok(vec![HOME.parse().unwrap()])
+    }
+
+    /// `name` gave nothing, long enough ago to be looked up again.
+    pub(crate) async fn failed_before(name: &str) {
+        let (came, _) = look_up(&[name], None, (3000, away())).await;
+        assert_eq!(came, Some(away()));
+        tokio::time::advance(RESOLVED_FOR).await;
+    }
+
+    /// A lookup of `name` that runs, for the dials made meanwhile to share: it
+    /// gives `gives` after so many milliseconds.
+    pub(crate) async fn lookup_runs(name: &str, takes: u64, gives: Option<SocketAddr>) {
+        let gives = gives.map_or_else(away, |at| Ok(vec![at]));
+        let lookup = async move {
+            // sleep: how long the system takes.
+            tokio::time::sleep(Duration::from_millis(takes)).await;
+            gives
+        };
+        let _ = futures_util::poll!(std::pin::pin!(resolve_recently(
+            name.to_owned(),
+            true,
+            lookup
+        )));
+        // Until it has its turn.
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_name_is_waited_for_briefly_beside_an_address_that_answers() {
+        let routes = ["missing.local:4747", TUNNEL];
+        let dial = || look_up(&routes, Some(TUNNEL), (3000, away()));
+        // Nothing is known of it yet.
+        assert_eq!(dial().await, (Some(away()), Duration::from_secs(3)));
+        assert_eq!(dial().await, (Some(away()), Duration::ZERO));
+        tokio::time::advance(RESOLVED_FOR).await;
+        assert_eq!(dial().await, (None, HEAD_START));
+    }
+
+    /// With no other way to the hub, giving up would leave it unreached.
+    #[tokio::test(start_paused = true)]
+    async fn slow_name_is_waited_for_in_full_when_no_address_is_known_to_answer() {
+        let slow = Duration::from_millis(800);
+        for (name, others, known) in [
+            // The name alone: with nothing known, as for a join or after a loss,
+            // and with the hub at the address the name gave.
+            ("alone.local:4747", vec![], None),
+            ("where-it-was.local:4747", vec![], Some(HOME)),
+            // Beside an address that is out of date.
+            ("beside-old.local:4747", vec![NAMED], None),
+            ("beside-old-too.local:4747", vec![NAMED], Some(HOME)),
+        ] {
+            failed_before(name).await;
+            let routes = [vec![name], others].concat();
+            let (came, took) = look_up(&routes, known, (800, home())).await;
+            assert_eq!((came, took), (Some(home()), slow), "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dials_during_a_lookup_take_what_it_finds() {
+        let routes = ["shared.local:4747", TUNNEL];
+        failed_before(routes[0]).await;
+        let first = look_up(&routes, Some(TUNNEL), (200, home()));
+        // Its own would fail, and after the first has found the hub.
+        let second = look_up(&routes, None, (500, away()));
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first, (None, HEAD_START));
+        assert_eq!(second, (Some(home()), Duration::from_millis(200)));
+        // sleep: until that failure would have come, on the paused clock.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let later = look_up(&routes, Some(TUNNEL), (0, away())).await;
+        assert_eq!(later, (Some(home()), Duration::ZERO));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn name_that_is_back_is_waited_for_in_full_from_then_on() {
+        let routes = ["back.local:4747", TUNNEL];
+        failed_before(routes[0]).await;
+        // Soon enough for this dial.
+        let took = Duration::from_millis(40);
+        let came = look_up(&routes, Some(TUNNEL), (40, home())).await;
+        assert_eq!(came, (Some(home()), took));
+        tokio::time::advance(RESOLVED_FOR).await;
+        let took = Duration::from_millis(900);
+        let came = look_up(&routes, Some(TUNNEL), (900, home())).await;
+        assert_eq!(came, (Some(home()), took));
+    }
+
     #[tokio::test]
     async fn a_route_resolves_to_its_private_addresses_only() {
-        let resolved = resolve("localhost:4747").await.unwrap();
+        let resolved = resolve("localhost:4747".to_owned()).await.unwrap();
         assert!(!resolved.is_empty());
         assert!(
             resolved
@@ -1116,9 +1272,9 @@ mod tests {
                 .all(|address| address.is_ipv4() && address.ip().is_loopback())
         );
         assert_eq!(
-            resolve("192.168.1.20:4747").await.unwrap(),
+            resolve("192.168.1.20:4747".to_owned()).await.unwrap(),
             vec!["192.168.1.20:4747".parse().unwrap()]
         );
-        assert!(resolve("8.8.8.8:4747").await.is_err());
+        assert!(resolve("8.8.8.8:4747".to_owned()).await.is_err());
     }
 }

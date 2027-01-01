@@ -25,9 +25,11 @@ use ritornel_contract::ErrorReason;
 use ritornel_contract::PlayerId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use futures_util::future::{self, Either};
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, ErrorCode, FocusParams, HelloParams, HubStatus, Id,
     MIN_CONTRACT_VERSION, Permission, PresenceHello, RpcError, ServerRole, Topic, TopicsParams,
@@ -695,19 +697,44 @@ impl Uplink {
         // to it is chosen again: this network before a tailnet, and the
         // next tried soon when one does not answer, the sooner on the way to
         // where the hub last did (`link::first_answer`).
-        let (candidates, mut tried) = link::candidates(&self.link.routes).await;
         let ordinary = presence.is_none();
-        match link::first_answer(candidates, known, |address| async move {
-            let client = self.open(address, !ordinary).await?;
-            let info = if ordinary {
-                Some(self.hello(&client, None).await?)
-            } else {
-                None
-            };
-            Ok((client, info))
-        })
-        .await
-        {
+        // An address that both dials below come to is tried by one at a time: a second
+        // connection could be refused for the first, which holds the hub's last session.
+        let turns = Mutex::new(HashMap::<SocketAddr, Arc<tokio::sync::Mutex<()>>>::new());
+        let attempt = |address| {
+            let turn = Arc::clone(lock(&turns).entry(address).or_default());
+            async move {
+                let _turn = turn.lock().await;
+                let client = self.open(address, !ordinary).await?;
+                let info = if ordinary {
+                    Some(self.hello(&client, None).await?)
+                } else {
+                    None
+                };
+                Ok((client, info))
+            }
+        };
+        // The dial that waits for every name, and beside it one that acts only if
+        // it gave up on a name, which proves nothing when it fails.
+        let whole = async {
+            let (candidates, problems, _) = link::candidates(&self.link.routes, None).await;
+            let found = link::first_answer(candidates, known, attempt).await;
+            found.map_err(|failed| [problems, failed].concat())
+        };
+        let quick = async {
+            let (candidates, _, gave_up) = link::candidates(&self.link.routes, known).await;
+            if !gave_up {
+                return Err(Vec::new());
+            }
+            link::first_answer(candidates, known, attempt).await
+        };
+        // One that fails does not end the other, which may be about to connect.
+        let found = match future::select(pin!(quick), pin!(whole)).await {
+            Either::Left((Ok(found), _)) | Either::Right((Ok(found), _)) => Ok(found),
+            Either::Left((Err(_), whole)) => whole.await,
+            Either::Right((Err(tried), quick)) => quick.await.map_err(|_| tried),
+        };
+        let tried = match found {
             Ok((via, address, (client, ordinary_info))) => {
                 // Only the winning route may register a presence socket.
                 let info = match (presence, ordinary_info) {
@@ -733,8 +760,8 @@ impl Uplink {
                 self.answered(Some((via, address)), Some(info));
                 return Ok(client);
             }
-            Err(failed) => tried.extend(failed),
-        }
+            Err(tried) => tried,
+        };
         let why = if tried.is_empty() {
             "the link has no route to the hub".to_owned()
         } else {
@@ -1849,6 +1876,236 @@ pub(crate) mod wait_tests {
         let held = holding.await.unwrap();
         let let_go = std::sync::mpsc::RecvTimeoutError::Disconnected;
         assert_eq!(held, Err(let_go), "not dialled until the clock moved on");
+    }
+
+    /// A link by `name` and by the address of `tunnel`, where the hub answers as
+    /// far as is known. The name gave nothing the last time.
+    async fn away_with(name: &str, tunnel: std::net::SocketAddr) -> super::Uplink {
+        crate::link::tests::failed_before(name).await;
+        let mut uplink = uplink();
+        uplink.link.routes = vec![name.to_owned(), tunnel.to_string()];
+        let info = super::HubInfo {
+            contract_version: ritornel_contract::CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+            capabilities: Vec::new(),
+            permissions: Vec::new(),
+            image_sizes: Vec::new(),
+        };
+        uplink.seed_media_route_for_test(&tunnel.to_string(), tunnel, info);
+        uplink
+    }
+
+    async fn listener() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    /// Home again, before presence has noticed that the tunnel is down.
+    #[tokio::test(start_paused = true)]
+    async fn slow_home_name_is_dialled_beside_the_quick_way() {
+        let (_silent, tunnel) = listener().await;
+        let (hub, home) = listener().await;
+        let name = "slow-home.local:4747";
+        let uplink = away_with(name, tunnel).await;
+        crate::link::tests::lookup_runs(name, 800, Some(home)).await;
+        tokio::select! {
+            biased;
+            dialled = hub.accept() => { dialled.unwrap(); }
+            result = uplink.connect(None, true) => panic!("never dialled: {result:?}"),
+        }
+        assert!(!uplink.away(), "held lost before every way was tried");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hub_that_is_gone_is_held_lost_no_later() {
+        let (_silent, tunnel) = listener().await;
+        let name = "gone.local:4747";
+        let uplink = away_with(name, tunnel).await;
+        crate::link::tests::lookup_runs(name, 3000, None).await;
+        let started = tokio::time::Instant::now();
+        let why = uplink.connect(None, true).await.unwrap_err();
+        // The name's three seconds, and the address's four: as long as when each
+        // dial waited for the name.
+        assert_eq!(started.elapsed(), Duration::from_secs(7));
+        let said: Vec<&str> = why.split("; ").collect();
+        assert_eq!(said.len(), 2, "{why}");
+        assert!(
+            why.contains(name) && why.contains(&tunnel.to_string()),
+            "{why}"
+        );
+        assert!(uplink.away());
+    }
+
+    /// What a name gave runs out while another is waited for. It is not asked for
+    /// again: the dial that waits has asked for every name at the start.
+    #[tokio::test(start_paused = true)]
+    async fn hub_with_many_names_is_held_lost_no_later() {
+        use crate::link::tests::lookup_runs;
+        let (_silent, tunnel) = listener().await;
+        let (missing, new) = ("many-missing.local:1", "many-new.local:1");
+        // Asked for again, this one would resolve, and be one more to dial.
+        let (_other, again) = listener().await;
+        let kept = format!("localhost:{}", again.port());
+        let mut uplink = away_with(missing, tunnel).await;
+        uplink.link.routes.extend([new.to_owned(), kept.clone()]);
+        lookup_runs(&kept, 0, None).await;
+        tokio::time::advance(Duration::from_secs(29)).await;
+        lookup_runs(missing, 3000, None).await;
+        lookup_runs(new, 2000, None).await;
+        let started = tokio::time::Instant::now();
+        let why = uplink.connect(None, true).await.unwrap_err();
+        assert!(!why.contains(&again.to_string()), "{why}");
+        assert_eq!(started.elapsed(), Duration::from_secs(7), "{why}");
+        assert_eq!(why.split("; ").count(), 4, "{why}");
+    }
+
+    /// A hub at `listener` that takes one connection and answers its hello.
+    async fn answers_hello(
+        listener: tokio::net::TcpListener,
+        signer: ritornel_engine::Signer,
+        id: ritornel_contract::ServerId,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use ritornel_contract::{Frame, Request, RequestId, Response};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (core, _scratch) = crate::testing::core();
+        let session = core.open_session(crate::session::SessionGrant::OWNER);
+        let request = Request {
+            id: RequestId::Number(1),
+            method: "server.hello".to_owned(),
+            params: Some(serde_json::json!({
+                "name": "desk", "kind": "satellite", "version": "1",
+                "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+            })),
+        };
+        let greeting = core.dispatch(&session.unwrap(), Frame::Request(request));
+        let Some(Frame::Response(greeting)) = greeting else {
+            panic!("a request gets a response");
+        };
+        let mut descriptor = greeting.outcome.unwrap();
+        descriptor["serverId"] = serde_json::json!(id);
+        descriptor["role"] = serde_json::json!("hub");
+
+        let acceptor = crate::tls::acceptor(std::sync::Arc::new(signer)).unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(tls).await.unwrap();
+        while let Some(Ok(message)) = socket.next().await {
+            let Ok(Frame::Request(request)) = Frame::decode(message.to_text().unwrap_or("")) else {
+                continue;
+            };
+            let reply = Frame::Response(Response {
+                id: Some(request.id),
+                outcome: Ok(descriptor.clone()),
+            });
+            let _ = socket.send(Message::Text(reply.encode().into())).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quick_way_connects_while_a_name_is_looked_up() {
+        let (hub, tunnel) = listener().await;
+        let name = "never-back.local:4747";
+        let mut uplink = away_with(name, tunnel).await;
+        let signer = ritornel_engine::Signer::from_seed([2; 32]);
+        uplink.link.hub_public_key = signer.public_key();
+        // A handshake takes real time. The lookup goes on far beyond it.
+        tokio::time::resume();
+        crate::link::tests::lookup_runs(name, 3_600_000, None).await;
+        let connected = tokio::select! {
+            () = answers_hello(hub, signer, uplink.link.hub.into()) => panic!("the satellite left"),
+            connected = uplink.connect(None, true) => connected,
+            // sleep: a backstop, for a connection that never comes.
+            () = tokio::time::sleep(Duration::from_secs(60)) => panic!("it waited for the name"),
+        };
+        connected.unwrap();
+        assert_eq!(uplink.route(), Some(tunnel));
+    }
+
+    /// The hub has one session left. The quick dial has it, and waits for the hub's
+    /// hello when the name is given up and the other dial comes to the same address.
+    #[tokio::test(start_paused = true)]
+    async fn address_is_not_dialled_again_while_it_may_still_answer() {
+        let (hub, tunnel) = listener().await;
+        let (relay, seen) = listener().await;
+        let name = "gone-while-dialling.local:4747";
+        let mut uplink = away_with(name, seen).await;
+        let signer = ritornel_engine::Signer::from_seed([2; 32]);
+        uplink.link.hub_public_key = signer.public_key();
+        // A handshake takes real time.
+        tokio::time::resume();
+        crate::link::tests::lookup_runs(name, 200, None).await;
+        let dials = std::sync::atomic::AtomicUsize::new(0);
+        let relayed = async {
+            let (mut satellite, _) = relay.accept().await.unwrap();
+            dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut to_hub = tokio::net::TcpStream::connect(tunnel).await.unwrap();
+            let refuses = async {
+                loop {
+                    // Closed at once: there is no session for it.
+                    drop(relay.accept().await.unwrap());
+                    dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            };
+            let carries = async {
+                // sleep: a hub that is slow to answer, until well after the name was given up.
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::io::copy_bidirectional(&mut satellite, &mut to_hub).await
+            };
+            tokio::select! { () = refuses => {}, _ = carries => {} }
+        };
+        let id = uplink.link.hub.into();
+        let connected = tokio::select! {
+            connected = uplink.connect(None, true) => connected,
+            () = relayed => panic!("the satellite left"),
+            () = answers_hello(hub, signer, id) => panic!("the satellite left"),
+        };
+        connected.unwrap();
+        assert_eq!(dials.into_inner(), 1);
+        assert_eq!(uplink.route(), Some(seen));
+        assert!(!uplink.away());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn address_with_another_key_is_sent_nothing() {
+        let (other, tunnel) = listener().await;
+        let (hub, home) = listener().await;
+        let name = "beside-a-stranger.local:4747";
+        let uplink = away_with(name, tunnel).await;
+        // A handshake takes real time.
+        tokio::time::resume();
+        crate::link::tests::lookup_runs(name, 800, Some(home)).await;
+        let stranger = std::sync::Arc::new(ritornel_engine::Signer::from_seed([7; 32]));
+        let acceptor = crate::tls::acceptor(stranger).unwrap();
+        let handshakes = std::sync::atomic::AtomicUsize::new(0);
+        let answers = async {
+            loop {
+                let (tcp, _) = other.accept().await.unwrap();
+                handshakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // The satellite ends each, before there is anything to read.
+                assert!(acceptor.accept(tcp).await.is_err());
+            }
+        };
+        let dialled = async {
+            // The hub's is, closed at once so that the dial ends.
+            drop(hub.accept().await.unwrap());
+            std::future::pending::<()>().await;
+        };
+        let why = tokio::select! {
+            () = answers => unreachable!(),
+            () = dialled => unreachable!(),
+            result = uplink.connect(None, true) => result.unwrap_err(),
+        };
+        assert_eq!(handshakes.into_inner(), 2, "{why}");
+        assert!(why.contains(&home.to_string()), "{why}");
+        assert_eq!(
+            why.matches("another server answered there").count(),
+            1,
+            "{why}"
+        );
     }
 
     #[tokio::test]
