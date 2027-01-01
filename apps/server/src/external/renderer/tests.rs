@@ -3952,3 +3952,186 @@ async fn standard_renderer_updates_position_and_mute_when_volume_read_fails() {
         }]
     );
 }
+
+#[tokio::test]
+async fn startup_recovers_when_play_response_is_lost_over_http() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let current_uri = Arc::new(Mutex::new(String::new()));
+    let dropped_plays = Arc::new(AtomicUsize::new(0));
+    let uri_slot = Arc::clone(&current_uri);
+    let plays_slot = Arc::clone(&dropped_plays);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let uri_slot = Arc::clone(&uri_slot);
+            let plays_slot = Arc::clone(&plays_slot);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_length {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let req_body =
+                    String::from_utf8_lossy(&buf[header_end..header_end + content_length]);
+                let action = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("soapaction")
+                            .then(|| v.trim().trim_matches('"'))
+                    })
+                    .unwrap_or("");
+                if action.ends_with("#Play") {
+                    // Simulate a speaker that accepts Play and drops the HTTP reply.
+                    plays_slot.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                let resp_body = if action.ends_with("#SetAVTransportURI") {
+                    let tag = "<CurrentURI>";
+                    let start = req_body.find(tag).unwrap() + tag.len();
+                    let end = req_body.find("</CurrentURI>").unwrap();
+                    *uri_slot.lock().unwrap() = req_body[start..end].to_owned();
+                    concat!(
+                        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">"#,
+                        r#"<s:Body><u:SetAVTransportURIResponse "#,
+                        r#"xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/>"#,
+                        r#"</s:Body></s:Envelope>"#,
+                    )
+                    .to_owned()
+                } else {
+                    let uri = uri_slot.lock().unwrap().clone();
+                    format!(
+                        concat!(
+                            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">"#,
+                            r#"<s:Body><u:GetInfoExResponse "#,
+                            r#"xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">"#,
+                            r#"<CurrentTransportState>PLAYING</CurrentTransportState>"#,
+                            r#"<TrackURI>{uri}</TrackURI><RelTime>00:00:00</RelTime>"#,
+                            r#"<TrackDuration>00:01:00</TrackDuration>"#,
+                            r#"<PlayMedium>THIRD-DLNA</PlayMedium>"#,
+                            r#"</u:GetInfoExResponse></s:Body></s:Envelope>"#,
+                        ),
+                        uri = uri,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nCONTENT-LENGTH: {}\r\n\
+                     CONTENT-TYPE: text/xml; charset=\"utf-8\"\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let base = url::Url::parse(&format!("http://{addr}/description.xml")).unwrap();
+    let desc = upnp::Description {
+        friendly_name: "Studio".into(),
+        manufacturer: "Linkplay".into(),
+        model_name: "Tabletop".into(),
+        model_description: "Linkplay".into(),
+        udn: "uuid:TEST-PLAY-DROP".into(),
+        description_url: base.clone(),
+        renderer_ip: addr.ip(),
+        av_transport_url: base.join("/upnp/av").unwrap(),
+        rendering_control_url: base.join("/upnp/rc").unwrap(),
+        connection_manager_url: None,
+    };
+    let id = upnp::external_player_id(&desc.udn);
+    let device = Device {
+        player_id: id,
+        control: Upnp::new(desc),
+        fixed_volume: false,
+        external_source: None,
+        volume: None,
+        muted: None,
+        reachable: true,
+        since_ms: 0,
+    };
+    let (_tx, snapshot) = watch::channel(Devices::from([(id, device)]));
+    let (mut output, mut actor) = UpnpBackend::prepare_actor(
+        id,
+        snapshot,
+        "127.0.0.1:4747".parse().unwrap(),
+        StreamTokens::default(),
+        Timing::default(),
+    )
+    .unwrap();
+    let audio = tempfile::Builder::new()
+        .suffix(".flac")
+        .tempfile()
+        .unwrap()
+        .into_temp_path();
+    std::fs::write(&audio, b"media").unwrap();
+    let facts = FileFacts::of(&std::fs::metadata(&audio).unwrap());
+    let meta = TrackMeta {
+        title: Some("Signal".into()),
+        artist: Some("The Paper Dial".into()),
+        album: Some("Glass Minutes".into()),
+        mime: Some("audio/flac".into()),
+        duration_ms: Some(60000),
+        size_bytes: facts.size_bytes,
+        sample_rate_hz: Some(44100),
+        bit_depth: Some(24),
+        channels: Some(2),
+        art_id: None,
+    };
+
+    output.load(&audio, facts, &meta, 0, 1).unwrap();
+    output.play();
+    let clock = Instant::now();
+    while let Ok(cmd) = actor.commands.try_recv() {
+        actor.control_at(cmd, || clock).await;
+    }
+
+    assert_eq!(dropped_plays.load(Ordering::SeqCst), 1);
+    let uri = current_uri.lock().unwrap().clone();
+    assert!(output.lost().is_none());
+    assert!(
+        output
+            .tokens
+            .lookup(uri.rsplit('/').nth(1).unwrap())
+            .is_some()
+    );
+
+    actor.poll(|| clock).await;
+    server.abort();
+    assert!(output.lost().is_none());
+    assert!(
+        output
+            .drain()
+            .iter()
+            .any(|event| matches!(event, Event::Began { span: 1, .. }))
+    );
+}
