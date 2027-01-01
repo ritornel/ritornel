@@ -3635,10 +3635,11 @@ impl Rig {
             shuffle: None,
             known: false,
         };
+        let catalog = Away::new(&self.library, &self.away);
         self.player
-            .play(request, what, &self.server, Some(&self.library))
+            .play(request, what, &self.server, Some(&catalog))
             .unwrap();
-        self.player.tick(&self.server, Some(&self.library)).unwrap();
+        self.player.tick(&self.server, Some(&catalog)).unwrap();
     }
 }
 
@@ -4713,6 +4714,29 @@ fn skip_round_to_the_first_track_plays_it_unasked_when_fetched_ahead() {
     rig.skip(Direction::Next);
     assert_eq!(rig.player.state().status, Status::Playing);
     assert_eq!(rig.entry(), rig.entry_at(0));
+}
+
+/// Two entries of one track, one after the other for ever. What was fetched to play
+/// one joins the other, and is asked for again after that.
+#[test]
+fn two_entries_of_a_track_do_not_hand_one_copy_to_each_other_for_ever() {
+    let mut rig = Rig::new();
+    rig.fake.gapless();
+    rig.elsewhere(&[0]);
+    rig.play_tracks(&[0, 0]);
+    rig.set(None, Some(super::Repeat::All));
+    for on in [0, 1, 0] {
+        assert_eq!(rig.waits_for(), Some(rig.tracks[0]), "for {on}");
+        rig.hand_back(rig.player.wanted().unwrap(), Ok(()));
+        assert_eq!(rig.entry(), rig.entry_at(on));
+        rig.pass(1_000);
+        assert_eq!(rig.waits_for(), None, "for what follows {on}");
+
+        rig.skip(Direction::Next);
+        assert_eq!(rig.player.state().status, Status::Playing);
+        assert_eq!(rig.entry(), rig.entry_at(1 - on));
+        rig.pass(1_000);
+    }
 }
 
 #[test]

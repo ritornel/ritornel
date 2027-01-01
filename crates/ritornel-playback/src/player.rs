@@ -403,8 +403,6 @@ struct Loaded {
     from_count: u64,
     /// The span's rendered audio, once it has ended.
     ended: Option<Played>,
-    /// The copy fetched for it, where it was prepared from one.
-    fetched: Option<(Fetch, Copy)>,
 }
 
 /// State of the entry following an active track for gapless transition.
@@ -412,7 +410,13 @@ struct Loaded {
 enum NextTrack {
     None,
     Fetching(Fetch),
-    Loaded(Id, Box<Loaded>, Option<TrackDisplay>),
+    /// Also the copy fetched for it, where it was prepared from one.
+    Loaded(
+        Id,
+        Box<Loaded>,
+        Option<TrackDisplay>,
+        Option<Box<(Fetch, Copy)>>,
+    ),
     Declined(Id),
 }
 
@@ -1036,7 +1040,7 @@ impl Player {
     /// fetched for the current or following entry that it has yet to open.
     pub fn files(&self) -> Vec<PathBuf> {
         let prepared = self.phase.active().and_then(|a| match &a.next {
-            NextTrack::Loaded(_, loaded, _) => Some(&loaded.copy),
+            NextTrack::Loaded(_, loaded, ..) => Some(&loaded.copy),
             _ => None,
         });
         let next = self.following().and_then(|index| self.queue.get(index));
@@ -1097,7 +1101,7 @@ impl Player {
                 if a.loaded.copy.listen.continues == Some(listen_id) {
                     a.loaded.copy.listen.continues = None;
                 }
-                if let NextTrack::Loaded(_, next, _) = &mut a.next
+                if let NextTrack::Loaded(_, next, ..) = &mut a.next
                     && next.copy.listen.continues == Some(listen_id)
                 {
                     next.copy.listen.continues = None;
@@ -1452,7 +1456,7 @@ impl Player {
             .active_mut()
             .map(|a| std::mem::replace(&mut a.next, NextTrack::None));
         match prepared {
-            Some(NextTrack::Loaded(entry_id, loaded, display))
+            Some(NextTrack::Loaded(entry_id, loaded, display, _))
                 if loaded.span == next
                     && let Some(index) = self.queue.index_of(entry_id) =>
             {
@@ -1804,12 +1808,19 @@ impl Player {
                     // immediately following distinct entry shares this exact
                     // appearance (e.g. the same track queued twice in a row),
                     // let the immediate `prepare_next` reuse the copy just
-                    // validated and then forget it.
+                    // validated and then forget it: one that was fetched for this
+                    // entry to play now. One fetched ahead, or for another entry, is
+                    // not handed on, or two entries of one track could go on with it
+                    // for ever.
                     let repeating_same = self
                         .following()
                         .and_then(|index| self.queue.get(index))
                         .is_some_and(|next| next.entry_id == entry.entry_id);
-                    if repeating_same {
+                    let is_validated = self
+                        .fetched
+                        .iter()
+                        .any(|(fetch, _)| (fetch.entry, fetch.next) == (entry.entry_id, false));
+                    if repeating_same || !is_validated {
                         self.forget_fetched_appearance(entry.appearance);
                     }
                     // Before it plays, so that its decoder has the next before
@@ -1958,7 +1969,6 @@ impl Player {
                             from_ms,
                             from_count: 0,
                             ended: None,
-                            fetched: None,
                             copy: TrackCopy {
                                 path,
                                 facts: copy.facts,
@@ -2943,7 +2953,6 @@ impl Player {
             from_ms,
             from_count: 0,
             ended: None,
-            fetched: None,
             copy: *copy,
         };
         let next = next_fetch.map_or(NextTrack::None, NextTrack::Fetching);
@@ -3163,7 +3172,7 @@ impl Player {
             && self.phase.active().is_some_and(|a| {
                 matches!(
                     &a.next,
-                    NextTrack::Loaded(entry_id, loaded, _)
+                    NextTrack::Loaded(entry_id, loaded, ..)
                         if Some(*entry_id) != failed_entry
                             && self.queue.index_of(*entry_id).is_some()
                             && failed_path.as_deref() != Some(loaded.copy.path.as_path())
@@ -3314,7 +3323,7 @@ impl Player {
     /// it already, when the join takes it wherever it is.
     fn forget_prepared(&mut self) {
         let Some((entry_id, decided)) = self.phase.active().and_then(|a| match &a.next {
-            NextTrack::Loaded(entry_id, loaded, _) => {
+            NextTrack::Loaded(entry_id, loaded, ..) => {
                 Some((*entry_id, Some(loaded.copy.listen.start_reason)))
             }
             NextTrack::Declined(entry_id) => Some((*entry_id, None)),
@@ -3438,7 +3447,7 @@ impl Player {
                             retry: false,
                             ..fetch
                         };
-                        (fetch, copy.clone())
+                        Box::new((fetch, copy.clone()))
                     });
                     let duration_ms = duration_of(copy, &format);
                     let mut listen = Started {
@@ -3446,12 +3455,11 @@ impl Player {
                         ..listen
                     };
                     self.register(span, &mut listen, 0, None);
-                    opened = Some(Loaded {
+                    let loaded = Loaded {
                         span,
                         from_ms: 0,
                         from_count: 0,
                         ended: None,
-                        fetched,
                         copy: TrackCopy {
                             path,
                             facts: copy.facts,
@@ -3461,7 +3469,8 @@ impl Player {
                             duration_ms,
                             listen,
                         },
-                    });
+                    };
+                    opened = Some((loaded, fetched));
                     break;
                 }
                 // It cannot be joined: it loads when its turn comes.
@@ -3505,7 +3514,9 @@ impl Player {
         }
         if let Some(a) = self.phase.active_mut() {
             a.next = match opened {
-                Some(loaded) => NextTrack::Loaded(entry.entry_id, Box::new(loaded), display),
+                Some((loaded, fetched)) => {
+                    NextTrack::Loaded(entry.entry_id, Box::new(loaded), display, fetched)
+                }
                 None => NextTrack::Declined(entry.entry_id),
             };
         }
@@ -3740,10 +3751,10 @@ impl Player {
     fn keep_prepared(&mut self, index: usize) {
         let entry = self.queue.get(index).map(|entry| entry.entry_id);
         let prepared = self.phase.active_mut().and_then(|a| match &mut a.next {
-            NextTrack::Loaded(next, loaded, _) if Some(*next) == entry => loaded.fetched.take(),
+            NextTrack::Loaded(next, .., fetched) if Some(*next) == entry => fetched.take(),
             _ => None,
         });
-        self.fetched = prepared.into_iter().collect();
+        self.fetched = prepared.map(|kept| *kept).into_iter().collect();
     }
 
     /// Consumes any one-shot fetched copy kept for `appearance` once opened.
