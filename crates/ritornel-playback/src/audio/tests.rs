@@ -555,12 +555,12 @@ fn bare() -> Vec<u8> {
 
 /// What the player makes of these bytes from `start_ms`, and how long it
 /// expected them to be.
-fn decoded_bytes(bytes: &[u8], start_ms: u64) -> (Vec<f32>, u64) {
+fn decoded_bytes(bytes: &[u8], start_ms: u64) -> (Vec<f32>, Option<u64>) {
     let scratch = crate::testing::scratch();
     let path = scratch.path().join("song.mp3");
     std::fs::write(&path, bytes).unwrap();
     let source = Source::open(&path, start_ms).unwrap();
-    let expected = source.info.duration_ms.unwrap();
+    let expected = source.info.duration_ms;
     (decoded_source(source, AS_IS), expected)
 }
 
@@ -572,15 +572,14 @@ fn close(samples: &[f32], reference: &[f32]) {
 }
 
 #[test]
-fn mp3_with_no_header_plays_past_the_length_guessed_for_it() {
+fn mp3_with_no_header_plays_to_its_end() {
     let reference = s16("fades.bare.mp3.s16le");
-    let ms = |samples: &[f32]| samples.len() as u64 / 16;
-    let (samples, guessed) = decoded_bytes(&bare(), 0);
-    assert_eq!((guessed, ms(&samples)), (1_368, 1_584));
+    // Its first frames, louder than the rest, would give it 1,368 ms.
+    let (samples, expected) = decoded_bytes(&bare(), 0);
+    assert_eq!((samples.len(), expected), (1_584 * 16, None));
     close(&samples, &reference);
-    // Before the guess, just past it, near the end, and past that. The first two
-    // frames after a seek lack those before them, as in any MP3.
-    for start_ms in [300, guessed + 1, 1_500, 1_584, 60_000] {
+    // The first two frames after a seek lack those before them, as in any MP3.
+    for start_ms in [300, 1_369, 1_500, 1_584, 60_000] {
         let rest = &samples[samples.len().min(start_ms as usize * 16)..];
         let (sought, _) = decoded_bytes(&bare(), start_ms);
         assert_eq!(sought.len(), rest.len(), "from {start_ms}");
@@ -591,43 +590,62 @@ fn mp3_with_no_header_plays_past_the_length_guessed_for_it() {
     let id3v1 = [&b"TAG"[..], &[b' '; 125]].concat();
     let (tagged, _) = decoded_bytes(&[bare(), id3v1].concat(), 0);
     assert!(tagged == samples);
-    // Cut in the middle, or from a header that was never filled in, it plays
-    // what there is.
+    // Cut in the middle, it plays what there is.
     let (cut, _) = decoded_bytes(&bare()[..6_000], 0);
     assert!(!cut.is_empty() && samples.starts_with(&cut));
-    let mut unfilled = std::fs::read(fixture("fades.mp3")).unwrap();
-    let count = unfilled
-        .windows(4)
-        .position(|word| word == b"Xing")
-        .unwrap()
-        + 8;
-    unfilled[count..count + 4].fill(0);
-    let (unfilled, _) = decoded_bytes(&unfilled, 0);
-    assert!(ms(&unfilled) >= 1_500, "{}", ms(&unfilled));
+    // A header's name where no header is says nothing.
+    let mut named = bare();
+    named[13..17].copy_from_slice(b"Info");
+    assert_eq!(decoded_bytes(&named, 0).0.len(), samples.len());
+}
+
+#[test]
+fn mp3_whose_header_was_never_filled_in_plays_to_its_end() {
+    let mut bytes = std::fs::read(fixture("fades.mp3")).unwrap();
+    let whole = decoded_bytes(&bytes, 0).0;
+    bytes[21..25].fill(0);
+    let (samples, _) = decoded_bytes(&bytes, 0);
+    assert!(samples.starts_with(&whole));
+    for start_ms in [300, 1_369, 60_000] {
+        let rest = &samples[samples.len().min(start_ms as usize * 16)..];
+        assert!(decoded_bytes(&bytes, start_ms).0 == rest, "from {start_ms}");
+    }
 }
 
 #[test]
 fn mp3_whose_header_counts_its_frames_ends_where_that_says() {
     let whole = std::fs::read(fixture("fades.mp3")).unwrap();
     let (samples, expected) = decoded_bytes(&whole, 0);
-    assert_eq!((samples.len(), expected), (24_000, 1_500));
-    // Frames after those it counts are not its own, also where something stands
-    // before the header.
+    assert_eq!((samples.len(), expected), (24_000, Some(1_500)));
+    // Frames after those it counts are not its own, whatever stands before the
+    // header: nothing, zeros, two ID3 tags, or one with a footer.
     let more = &bare()[..3_000];
-    for before in [0, 100] {
-        let bytes = [&vec![0; before], &whole[..], more].concat();
-        assert!(
-            decoded_bytes(&bytes, 0).0 == samples,
-            "{before} bytes before"
-        );
+    let title = b"TIT2\0\0\0\x05\0\0\0Tone";
+    let id3 = [&b"ID3\x04\0\0\0\0\0\x0f"[..], title].concat();
+    let footed = [
+        &b"ID3\x04\0\x10\0\0\0\x0f"[..],
+        title,
+        b"3DI\x04\0\x10\0\0\0\x0f",
+    ];
+    for before in [vec![], vec![0; 100], id3.repeat(2), footed.concat()] {
+        let bytes = [&before[..], &whole, more].concat();
+        assert!(decoded_bytes(&bytes, 0).0 == samples, "after {before:?}");
     }
+    // Fraunhofer's header counts them in another place.
+    let mut vbri = [&[0], &whole[..]].concat();
+    vbri[5..181].fill(0);
+    vbri[37..43].copy_from_slice(b"VBRI\0\x01");
+    vbri[54] = 44;
+    vbri.extend(&whole);
+    let (counted, expected) = decoded_bytes(&vbri, 0);
+    assert_eq!((counted.len(), expected), (25_344, Some(1_584)));
     // Nor where the count is all that can be read of it: LAME's part of a header
     // has a checksum, which is wrong here.
     let mut plain = whole;
     let encoder = plain.windows(4).position(|word| word == b"Lavc").unwrap();
     plain[encoder..encoder + 4].copy_from_slice(b"LAME");
     let (samples, expected) = decoded_bytes(&plain, 0);
-    assert_eq!((samples.len(), expected), (25_344, 1_584));
+    assert_eq!((samples.len(), expected), (25_344, Some(1_584)));
     assert!(decoded_bytes(&[&plain[..], more].concat(), 0).0 == samples);
 }
 

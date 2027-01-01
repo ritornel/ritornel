@@ -47,7 +47,7 @@ use ritornel_domain::history::{ContextKind, CopyKind, EndReason, StartReason};
 
 use crate::arriving::Arriving;
 use crate::catalog::{Catalog, Copy, TrackDisplay};
-use crate::listen::{Recorder, Span};
+use crate::listen::{Recorder, Span, place};
 use crate::move_store::forget_player_takes;
 use crate::queue::{Queue, Random, Repeat};
 use crate::renderer::{
@@ -82,9 +82,6 @@ pub const CLOSE_OUTPUT_AFTER_MS: i64 = 30_000;
 
 /// How often a progress event goes out while playing.
 const PROGRESS_EVERY_MS: i64 = 1_000;
-/// How far past its length a track plays before that is taken to be wrong, and
-/// not the rounding of its last frames.
-const OUTLASTS_MS: i64 = 500;
 
 /// Previous restarts the track when it is further in than this, and goes
 /// back an entry otherwise.
@@ -980,17 +977,8 @@ impl Player {
     }
 
     /// Where the current entry is, as far as the output had played when
-    /// last asked, and no further than it is long.
+    /// last asked.
     fn position(&self) -> i64 {
-        let end = |loaded: &Loaded| loaded.copy.duration_ms.max(loaded.from_ms);
-        let position = self.reached();
-        self.phase
-            .loaded()
-            .map_or(position, |loaded| position.min(end(loaded)))
-    }
-
-    /// Where the output has come to in the current entry.
-    fn reached(&self) -> i64 {
         let loaded = match &self.phase {
             Phase::Playing(a) | Phase::PausedLoaded(a, _) => &a.loaded,
             Phase::PausedHeld(_, pos, _) => return *pos,
@@ -1001,8 +989,8 @@ impl Player {
             None if self.progress.span == loaded.span => self.progress.played,
             None => Played::default(),
         };
-        let heard = played.saturating_sub(loaded.from_count).to_ms();
-        loaded.from_ms.saturating_add(heard)
+        let heard = played.saturating_sub(loaded.from_count);
+        place(loaded.from_ms, heard, loaded.copy.duration_ms)
     }
 
     /// The player this is: its queue, its session and its listens are kept
@@ -1125,6 +1113,16 @@ impl Player {
         }
     }
 
+    /// How long the current entry is, or as far as it has come where the library
+    /// has it shorter.
+    fn length(&self) -> Option<i64> {
+        let known = match self.phase.track_copy() {
+            Some(copy) => Some(copy.duration_ms),
+            None => self.display.as_ref().and_then(|track| track.duration_ms),
+        };
+        known.map(|length| length.max(self.position()))
+    }
+
     /// The state, whole.
     pub fn state(&self) -> PlayerState {
         let copy = self.phase.track_copy();
@@ -1146,10 +1144,7 @@ impl Player {
             },
             current,
             position_ms: self.position(),
-            duration_ms: match copy {
-                Some(copy) => Some(copy.duration_ms),
-                None => self.display.as_ref().and_then(|track| track.duration_ms),
-            },
+            duration_ms: self.length(),
             queue_revision: self.queue_revision,
             queue_length: self.queue.len(),
             shuffle: self.queue.shuffled(),
@@ -2465,15 +2460,9 @@ impl Player {
         {
             self.close_output();
         }
+        let end = self.length().unwrap_or(i64::MAX).max(0);
+        let target = position_ms.clamp(0, end);
         let Some(loaded) = self.phase.loaded().cloned() else {
-            // Nothing is open to say how long it is, but the held copy or library may know.
-            let end = self
-                .phase
-                .track_copy()
-                .map(|copy| copy.duration_ms)
-                .or_else(|| self.display.as_ref().and_then(|track| track.duration_ms))
-                .unwrap_or(i64::MAX);
-            let target = position_ms.clamp(0, end.max(0));
             self.phase.set_unloaded_position(target);
             self.fetch_from_here(target);
             // A listen held while its track is opened afresh moves too.
@@ -2481,7 +2470,6 @@ impl Player {
             self.sync(server);
             return Ok(());
         };
-        let target = position_ms.clamp(0, loaded.copy.duration_ms);
         // Should the listen have ended by the time it begins, it opens
         // one of its own.
         let mut listen = Started {
@@ -2507,6 +2495,7 @@ impl Player {
             a.loaded.span = span;
             a.loaded.from_ms = target;
             a.loaded.copy.listen = listen;
+            a.loaded.copy.duration_ms = end;
             a.loaded.ended = None;
             // The renderer let a track queued after this one go: it is
             // prepared again at once.
@@ -2772,18 +2761,16 @@ impl Player {
             && mono - self.last_progress_mono >= PROGRESS_EVERY_MS
             && let Some(entry) = self.entry().map(|entry| entry.entry_id)
         {
-            // An MP3 that does not say how long it is can be longer than the library
-            // has it. A client shows no position past the length it was told, so it
-            // is told the length so far. A listen keeps the one it began with.
-            let reached = self.reached();
+            let position_ms = self.position();
+            // A client shows no position past the length it was told: of a track
+            // that is longer it is told the length so far.
             if let Some(active) = self.phase.active_mut()
-                && reached > active.loaded.copy.duration_ms + OUTLASTS_MS
+                && position_ms > active.loaded.copy.duration_ms
             {
-                active.loaded.copy.duration_ms = reached;
+                active.loaded.copy.duration_ms = position_ms;
                 self.changed();
                 return Ok(self.take_events());
             }
-            let position_ms = self.position();
             let playing = self.progress_playing();
             // Do not snap a client's carried playhead backward when a
             // coarse-clocked renderer simply has not polled its next step yet.

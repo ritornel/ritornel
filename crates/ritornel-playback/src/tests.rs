@@ -3357,12 +3357,71 @@ fn song_longer_than_the_library_has_it_shows_its_length_so_far() {
     assert_eq!(shown(&rig), (250_000, 299_000));
     rig.pass(51_000);
     assert_eq!(rig.player.state().current.unwrap().index, 1);
-    // One listen, of all that was heard, by the length the library had.
+    // One listen, of all that was heard. What makes it a play goes by the length
+    // the library had.
     let staged = rig.staged();
     let ended = staged[0].ended.as_ref().unwrap();
     assert_eq!(ended.end_reason.as_str(), "finished");
     assert_eq!(staged[0].started.track_duration_ms, 240_000);
     assert_eq!(staged[0].heard.played_ms, 349_000);
+    assert_eq!(staged[0].heard.ranges_json, "[[0,300000]]");
+    assert_eq!(staged[0].heard.max_position_ms, 300_000);
+    assert_eq!(ended.end_position_ms, 300_000);
+}
+
+#[test]
+fn song_longer_than_the_library_has_it_comes_back_after_a_crash_where_it_was() {
+    let mut rig = Rig::new();
+    rig.fake.track(file(0), 300_000);
+    rig.play(0);
+    rig.pass(299_000);
+    assert_eq!(rig.restart(0xb1).len(), 1);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.position_ms, state.duration_ms),
+        (295_000, Some(295_000))
+    );
+    let closed = &rig.staged()[0];
+    assert_eq!(closed.heard.ranges_json, "[[0,295000]]");
+    assert_eq!(closed.ended.as_ref().unwrap().end_position_ms, 295_000);
+    rig.fake.track(file(0), 300_000);
+    rig.resume();
+    assert_eq!(rig.fake.loads().last().unwrap().1, 295_000);
+    rig.pass(6_000);
+    let staged = rig.staged();
+    let resumed = staged
+        .iter()
+        .find(|listen| listen.started.start_position_ms == 295_000)
+        .unwrap();
+    assert_eq!(resumed.heard.ranges_json, "[[295000,300000]]");
+}
+
+#[test]
+fn song_longer_than_the_library_has_it_is_sought_as_far_as_it_shows() {
+    let mut rig = Rig::new();
+    rig.fake.track(file(0), 300_000);
+    rig.play(0);
+    rig.pass(299_000);
+    rig.restart(0xb1);
+    rig.fake.track(file(0), 300_000);
+    let place = |rig: &Rig| {
+        let state = rig.player.state();
+        (state.position_ms, state.duration_ms.unwrap())
+    };
+    // Back from 4:55, before anything is loaded: the library has it end at 4:00.
+    rig.seek(285_000);
+    assert_eq!(place(&rig).0, 285_000);
+    rig.resume();
+    assert_eq!(rig.fake.loads().last().unwrap().1, 285_000);
+    // Right after, back and forward again, and never past what it shows.
+    rig.seek(270_000);
+    assert_eq!(place(&rig), (270_000, 285_000));
+    rig.seek(280_000);
+    assert_eq!(place(&rig), (280_000, 285_000));
+    rig.seek(299_000);
+    assert_eq!(place(&rig), (285_000, 285_000));
+    rig.pass(10_000);
+    assert_eq!(place(&rig), (295_000, 295_000));
 }
 
 #[test]

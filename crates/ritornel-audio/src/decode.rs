@@ -154,9 +154,9 @@ pub struct Source {
     from_start: bool,
     /// Whether a seek went to the end, or past it: nothing is left.
     at_end: bool,
-    /// Where Symphonia guesses that an MP3 ends which does not say: it takes the
-    /// first frames for the average, and what is past it is music.
-    guessed_end: Option<Timestamp>,
+    /// Whether an MP3's header was never filled in: it counts no frames, and
+    /// every one there is would be cut off as past the end.
+    unfinished: bool,
     pub info: Format,
     /// Packets that would not decode and were passed over.
     pub bad_packets: u64,
@@ -319,6 +319,7 @@ impl Opened {
             bytes: Arc::clone(&self.bytes),
             at: 0,
             len,
+            tells_len: true,
         }
     }
 }
@@ -329,6 +330,7 @@ struct Held {
     bytes: Arc<dyn ByteSource>,
     at: u64,
     len: u64,
+    tells_len: bool,
 }
 
 impl Read for Held {
@@ -368,7 +370,7 @@ impl MediaSource for Held {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        Some(self.len)
+        self.tells_len.then_some(self.len)
     }
 }
 
@@ -395,12 +397,15 @@ impl Source {
         let mut tags = from_metadata(format.as_mut());
         // As the scan reads them: a tag after the last frame of an MP3 or
         // a FLAC is hidden, or its frame scanner would play it as audio.
-        if matches!(
-            format.format_info().short_name,
-            "mp1" | "mp2" | "mp3" | "flac"
-        ) && opened.audio_end < opened.len
-        {
-            format = probe(Box::new(opened.reader(opened.audio_end)), &hint)?;
+        // Nor is it told how long the file is: where an MP3 does not say where
+        // it ends, it guesses from that and the first frames, and cuts off the
+        // rest as past the end.
+        let name = format.format_info().short_name;
+        let mpeg = matches!(name, "mp1" | "mp2" | "mp3");
+        if mpeg || name == "flac" && opened.audio_end < opened.len {
+            let mut audio = opened.reader(opened.audio_end);
+            audio.tells_len = !mpeg;
+            format = probe(Box::new(audio), &hint)?;
             // The tags before the audio come first. One after it, where
             // mp3gain and foobar2000 write theirs, gives what they lack.
             tags = from_metadata(format.as_mut()).or(tags);
@@ -446,14 +451,6 @@ impl Source {
                     .to_owned();
                 (Decoder::Symphonia(decoder), 0, name)
             };
-        // A header that gives the encoder's delay is one, and what it says to trim
-        // is trimmed. One that counts no frames was never filled in.
-        let guessed_end = track.num_frames.filter(|end| {
-            matches!(format.format_info().short_name, "mp1" | "mp2" | "mp3")
-                && (*end == 0
-                    || track.delay.is_none()
-                        && !counts_its_frames(&mut opened.reader(opened.audio_end)))
-        });
         let duration_ms = track
             .num_frames
             .map(|end| end.saturating_sub(from_frame).saturating_mul(1000) / u64::from(rate));
@@ -467,7 +464,7 @@ impl Source {
             from_frame,
             from_start: start_ms == 0,
             at_end: false,
-            guessed_end: guessed_end.map(|end| Timestamp::new(i64::try_from(end).unwrap_or(0))),
+            unfinished: mpeg && track.num_frames == Some(0),
             info: Format {
                 codec,
                 sample_rate_hz: rate,
@@ -556,14 +553,10 @@ impl Source {
             // nothing to read: a FLAC's reader runs out of file looking for
             // the frame there, and the others say it is out of range.
             Err(Symphonia::SeekError(SeekErrorKind::OutOfRange)) => {
-                // An MP3 is read on from where it was guessed to end.
-                let read_on = self.guessed_end.is_some_and(|ts| {
-                    let track_id = self.track_id;
-                    let to = SeekTo::Timestamp { ts, track_id };
-                    self.format.seek(SeekMode::Accurate, to).is_ok()
-                });
+                // Refused by its count alone, it is still at the start, and is
+                // read from there.
+                self.at_end = !self.unfinished;
                 self.from_frame = start_ms.saturating_mul(self.rate.into()) / 1000;
-                self.at_end = !read_on;
                 Ok(())
             }
             // Running out of file anywhere short of the end the track says
@@ -627,13 +620,8 @@ impl Source {
             return Ok(false);
         }
         loop {
-            let packet = match self.format.next_packet() {
-                Ok(Some(mut packet)) => {
-                    if self.guessed_end.is_some() {
-                        packet.trim_end = Duration::ZERO;
-                    }
-                    packet
-                }
+            let mut packet = match self.format.next_packet() {
+                Ok(Some(packet)) => packet,
                 Ok(None) => return self.over(),
                 // A file cut short ends where it is cut.
                 Err(Symphonia::IoError(error))
@@ -643,6 +631,9 @@ impl Source {
                 }
                 Err(error) => return Err(DecodeError::new("unreadable", error.to_string())),
             };
+            if self.unfinished {
+                packet.trim_end = Duration::ZERO;
+            }
             #[cfg(any(test, feature = "test-helpers"))]
             {
                 self.packets += 1;
@@ -707,26 +698,6 @@ impl Source {
         }
         Ok(false)
     }
-}
-
-/// Whether an MP3's first frame counts the others. Without that nobody knows
-/// how long it is but by reading it.
-fn counts_its_frames(file: &mut (impl Read + Seek)) -> bool {
-    let mut read = |at, bytes: &mut [u8]| {
-        file.seek(SeekFrom::Start(at)).is_ok() && file.read_exact(bytes).is_ok()
-    };
-    let (mut head, mut frame) = ([0; 10], [0; 40]);
-    let tag = match (read(0, &mut head), head) {
-        (true, [b'I', b'D', b'3', _, _, _, size @ ..]) => {
-            let digits = size.iter().map(|digit| u64::from(digit & 0x7f));
-            10 + digits.fold(0, |size, digit| (size << 7) | digit)
-        }
-        _ => 0,
-    };
-    read(tag, &mut frame)
-        && [b"Xing", b"Info", b"VBRI"]
-            .iter()
-            .any(|name| frame.windows(4).any(|word| word == *name))
 }
 
 /// The steps between the decoder and the output: the output's channels,
