@@ -126,6 +126,10 @@ fn known(report: &ImportReport) -> bool {
 
 /// Writes `value` to `path` whole or not at all: to a new file only the OS
 /// user can read, renamed over the old.
+///
+/// It is not flushed to the disk, which took longer than all the rest. Only a power loss
+/// could then leave it torn, and after one the server starts anew, which removes every
+/// staged run or fails ([`Staging::start`]).
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Error> {
     let bytes = serde_json::to_vec(value).map_err(|error| Error::Io {
         doing: "write",
@@ -139,7 +143,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Error> {
     // The file is closed before it is renamed, which Windows needs, and
     // removed if anything fails.
     let written = create_private_file(&temporary)
-        .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
+        .and_then(|mut file| file.write_all(&bytes))
         .map_err(io_error("write", &temporary))
         .and_then(|()| std::fs::rename(&temporary, path).map_err(io_error("rename", path)));
     if written.is_err() {
@@ -1089,5 +1093,30 @@ mod tests {
         let staging = Staging::start(folder.clone()).unwrap();
         assert!(staging.run(other, NOW + KEEP_MS + 1).unwrap().is_none());
         assert!(!folder.exists());
+    }
+
+    /// Nothing staged is flushed, so none of it may be believed after a power loss.
+    #[test]
+    fn torn_piece_is_never_read_as_whole_and_start_removes_it_or_fails() {
+        let scratch = Scratch::new();
+        let folder = scratch.path().join("imports");
+        let staging = Staging::start(folder.clone()).unwrap();
+        let streams = [stream("Low Tide"), stream("High Tide")];
+        staging.stage(run(), 0, 1, READER, &streams, NOW).unwrap();
+        let file = folder.join(run().to_string()).join("piece-0.json");
+        let whole = std::fs::read(&file).unwrap();
+        for end in 0..whole.len() {
+            let mut torn = whole[..end].to_vec();
+            std::fs::write(&file, &torn).unwrap();
+            assert!(staging.streams(run(), NOW).is_err(), "cut at {end}");
+            torn.resize(whole.len(), 0);
+            std::fs::write(&file, &torn).unwrap();
+            assert!(staging.streams(run(), NOW).is_err(), "zeroes from {end}");
+        }
+        Staging::start(folder.clone()).unwrap();
+        assert!(!folder.exists());
+        // What cannot be removed as a folder stands for any removal that fails.
+        std::fs::write(&folder, "").unwrap();
+        assert!(Staging::start(folder).is_err());
     }
 }
