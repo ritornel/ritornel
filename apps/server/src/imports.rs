@@ -127,9 +127,10 @@ fn known(report: &ImportReport) -> bool {
 /// Writes `value` to `path` whole or not at all: to a new file only the OS
 /// user can read, renamed over the old.
 ///
-/// It is not flushed to the disk, which took longer than all the rest. Only a power loss
-/// could then leave it torn, and after one the server starts anew, which removes every
-/// staged run or fails ([`Staging::start`]).
+/// It is not flushed to the disk, which took longer than all the rest. So a power loss can
+/// leave it torn, and so can a write that fails only after this has returned. After the
+/// first, a start removes every staged run or fails ([`Staging::start`]). As for the second,
+/// a run is read only if each piece holds as many streams as were received.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Error> {
     let bytes = serde_json::to_vec(value).map_err(|error| Error::Io {
         doing: "write",
@@ -332,7 +333,7 @@ impl Staging {
     /// Every stream of a run whose every piece is held, in the order of its
     /// pieces, with when the run was begun, which tells it from a run
     /// staged again under its ID. `None` when the run is gone or a piece is
-    /// missing.
+    /// missing or short.
     pub(crate) fn streams(
         &self,
         run: Id,
@@ -357,8 +358,10 @@ impl Staging {
         for piece in 0..meta.pieces {
             let file = self.run_dir(run).join(format!("piece-{piece}.json"));
             match read_json::<Vec<StoredStream>>(&file)? {
-                Some(held) => streams.extend(held.into_iter().map(|row| row.0)),
-                None => return Ok(None),
+                Some(held) if meta.received.get(&piece) == Some(&(held.len() as u64)) => {
+                    streams.extend(held.into_iter().map(|row| row.0));
+                }
+                _ => return Ok(None),
             }
         }
         Ok(Some((streams, meta.begun_at)))
@@ -1113,6 +1116,10 @@ mod tests {
             std::fs::write(&file, &torn).unwrap();
             assert!(staging.streams(run(), NOW).is_err(), "zeroes from {end}");
         }
+        // One that can be read, and has lost a stream.
+        std::fs::write(&file, serde_json::to_vec(&streams[..1]).unwrap()).unwrap();
+        assert!(staging.streams(run(), NOW).unwrap().is_none());
+        assert!(staging.whole(run(), NOW).unwrap().is_none());
         Staging::start(folder.clone()).unwrap();
         assert!(!folder.exists());
         // What cannot be removed as a folder stands for any removal that fails.

@@ -471,7 +471,8 @@ shipped = true
 # the network does not rest it for an hour, adds 29 (net +13 over cap).
 # Dialling a hub's known addresses beside a name lookup that failed last time, without
 # overlapping lookups or duplicate dials, adds 48.
-max_loc = 50623
+# Verifying staged import piece play counts before reading unflushed chunks adds 2.
+max_loc = 50625
 
 [crates."crates/ritornel-audio"]
 shipped = true
