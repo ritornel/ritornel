@@ -22,7 +22,10 @@ SELECT json_extract(note.value_json, '$.catalog') = json_array(meta.catalog_revi
          (SELECT coalesce(max(rev), 0) FROM release_identification),
          (SELECT count(*) FROM credit_document WHERE source = 'musicbrainz'),
          (SELECT coalesce(max(rev), 0) FROM credit_document WHERE source = 'musicbrainz'),
-         (SELECT coalesce(max(id), 0) FROM curation_decision),
+         coalesce((SELECT d.id FROM curation_decision d
+                   LEFT JOIN curation_decision w ON w.id = d.withdraws_id
+                   WHERE coalesce(w.kind, d.kind) NOT IN ('cover_choice', 'picture_choice')
+                   ORDER BY d.id DESC LIMIT 1), 0),
          (SELECT coalesce(max(rev), 0) FROM sidecar),
          meta.projected_catalog_revision) AS has_looked,
        json_extract(note.value_json, '$.program') AS program,

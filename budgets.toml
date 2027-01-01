@@ -622,7 +622,8 @@ shipped = true
 # Making a small cover from a larger copy in the cache, and not from the original
 # picture again, adds 24.
 # Counting a listening period from what was heard in it adds 7 (net +6 over cap).
-max_loc = 22175
+# Passing over the choice of a picture where joins are looked for, by one condition, adds 5.
+max_loc = 22180
 
 [crates."crates/ritornel-engine"]
 shipped = true

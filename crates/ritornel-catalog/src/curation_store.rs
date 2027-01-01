@@ -189,6 +189,14 @@ impl DecisionKind {
     }
 }
 
+/// The ID of the last decision that can change what is joined or matched, as SQL. Which
+/// picture shows cannot, so its two kinds and what withdraws them are passed over. Every
+/// other kind counts, also one that this version does not know.
+pub(crate) const LAST_IDENTITY_DECISION: &str = "coalesce((SELECT d.id FROM curation_decision d
+    LEFT JOIN curation_decision w ON w.id = d.withdraws_id
+    WHERE coalesce(w.kind, d.kind) NOT IN ('cover_choice', 'picture_choice')
+    ORDER BY d.id DESC LIMIT 1), 0)";
+
 /// Appends one immutable actor row to `curation_decision` and returns `(id, public_id)`.
 pub(crate) fn insert_decision<T: Serialize>(
     write: &Write<'_>,

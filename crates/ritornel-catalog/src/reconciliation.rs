@@ -17,7 +17,9 @@ use crate::artist_ids::{ArtistReader, RELEASE};
 use crate::credit_store::{
     Document, MatchIds, Said, Subject, document, held_parts, matches, unpacked,
 };
-use crate::curation_store::{DecisionKind, insert_row, resolved_releases_by_item};
+use crate::curation_store::{
+    DecisionKind, LAST_IDENTITY_DECISION, insert_row, resolved_releases_by_item,
+};
 use crate::identification::{Evidence, Releases, public_id};
 use crate::identification_store::{StoredDecision, decision_about};
 use crate::library_store::Write;
@@ -46,16 +48,16 @@ pub struct Note(String);
 
 pub(crate) fn evidence_mark(connection: &Connection) -> Result<EvidenceMark, Error> {
     let mark = connection
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT (SELECT count(*) FROM release_identification),
                     (SELECT coalesce(max(rev), 0) FROM release_identification),
                     (SELECT count(*) FROM credit_document WHERE source = 'musicbrainz'),
                     (SELECT coalesce(max(rev), 0) FROM credit_document
                      WHERE source = 'musicbrainz'),
-                    (SELECT coalesce(max(id), 0) FROM curation_decision),
+                    {LAST_IDENTITY_DECISION},
                     (SELECT coalesce(max(rev), 0) FROM sidecar),
                     (SELECT projected_catalog_revision FROM library_meta WHERE id = 1)",
-        )?
+        ))?
         .query_row([], |row| {
             Ok([
                 row.get(0)?,
