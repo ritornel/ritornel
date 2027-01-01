@@ -477,7 +477,8 @@ max_loc = 50623
 shipped = true
 # Preserving track zero in MP4 tags adds 7. Lock the cap to the measured size.
 # Reading ID3 chunks in the shared WAV probe adds 71.
-max_loc = 2019
+# What the length of an MP3 is by, and counting its frames without a header, add 11 (net +7 over cap).
+max_loc = 2026
 
 [crates."crates/ritornel-build"]
 shipped = true
@@ -575,7 +576,8 @@ shipped = true
 # Working out how far two plain titles are apart a word of bits at a time, for the
 # matching that every change to the library waits for, adds 29.
 # Making the scrobble matcher only for the artists that are judged adds 13 (net +1 over cap).
-max_loc = 17158
+# What the length of an MP3 is by, and whether an older one may be a guess, add 16.
+max_loc = 17174
 
 [crates."crates/ritornel-catalog"]
 shipped = true
@@ -626,7 +628,8 @@ shipped = true
 # Counting a listening period from what was heard in it adds 7 (net +6 over cap).
 # Passing over the choice of a picture where joins are looked for, by one condition, adds 5.
 # Letting go of the catalog in memory once it is unused adds 11.
-max_loc = 22191
+# Reading an MP3 again whose length may be a guess adds 7.
+max_loc = 22198
 
 [crates."crates/ritornel-engine"]
 shipped = true
@@ -657,7 +660,8 @@ shipped = true
 # the whole library, adds 51, with what is asked again of a song that would go, and of
 # one with no copy.
 # Finding a song's masters by index, right before its file goes, adds 3.
-max_loc = 14217
+# Storing the MP3 length source on audio facts adds 1.
+max_loc = 14218
 
 [crates."crates/ritornel-history"]
 shipped = true

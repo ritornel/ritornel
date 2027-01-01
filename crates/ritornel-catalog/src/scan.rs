@@ -1173,7 +1173,7 @@ impl ScanRun {
                 Some(known)
                     if !known.missing
                         && !known.io_failed
-                        && !known.check_embedded
+                        && !known.read_again
                         && unsigned(known.size) == file.size
                         && known.mtime_ms == file.mtime_ms =>
                 {

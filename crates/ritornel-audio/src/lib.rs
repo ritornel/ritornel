@@ -10,7 +10,7 @@ mod wav;
 
 pub use facts::FileFacts;
 
-use ritornel_domain::payload::{Audio, Picture, ReadError, Tag};
+use ritornel_domain::payload::{Audio, LengthBy, Picture, ReadError, Tag};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use symphonia::core::codecs::audio::well_known::{
@@ -524,6 +524,7 @@ pub fn read_packets(
     hasher.update(config);
 
     let (mut packets, mut payload_bytes, mut units) = (0_u64, 0_u64, 0_u64);
+    let (mut frames, mut frame) = (0_u64, 0);
     let mut error = None;
     loop {
         let packet = match format.next_packet() {
@@ -542,6 +543,8 @@ pub fn read_packets(
         hasher.update(&packet.data);
         packets += 1;
         payload_bytes += packet.data.len() as u64;
+        frame = packet.dur.get();
+        frames += frame;
         // The duration is that of the packets read: a header's sample
         // count can be stale.
         units += packet
@@ -553,6 +556,18 @@ pub fn read_packets(
     if packets == 0 {
         // Two different files that yield no packets would hash the same.
         return Err(error.unwrap_or_else(|| failed("no_packets", "the audio track has no packets")));
+    }
+    // The reader of an MP3 file is not told how long that is, and gives a count
+    // only where a header has one. None is no count, as of an encoder that was
+    // stopped. Another container times its packets itself.
+    let length_by = (format.format_info().short_name == "mp3").then_some(match track.num_frames {
+        Some(1..) => LengthBy::Header,
+        _ => LengthBy::Frames,
+    });
+    if length_by == Some(LengthBy::Frames) {
+        // An encoder puts 1,105 samples of silence before the song, and fills up
+        // the last frame: half of it, more or less.
+        units = frames.saturating_sub(1_105 + frame / 2).max(frame);
     }
     let duration_ms = match (track.time_base, params.sample_rate) {
         (Some(base), _) => {
@@ -579,6 +594,7 @@ pub fn read_packets(
             channels,
             bits: params.bits_per_sample,
             duration_ms: u64::try_from(duration_ms).unwrap_or(u64::MAX),
+            length_by,
             packets,
             payload_bytes,
             flac_md5,

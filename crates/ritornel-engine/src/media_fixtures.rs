@@ -21,7 +21,7 @@ fn read(name: &str) -> Payload {
 
 /// Each fixture that is audio: its codec, its duration in milliseconds and
 /// its audio hash.
-const PINNED: [(&str, &str, u64, &str); 29] = [
+const PINNED: [(&str, &str, u64, &str); 30] = [
     (
         "a.flac",
         "flac",
@@ -74,6 +74,13 @@ const PINNED: [(&str, &str, u64, &str); 29] = [
         "fades.mp3",
         "mp3",
         1500,
+        "96df20937950b647af898a8a5400bcdd9cc194b39e3994d8fb8cfbe4f8c17f38",
+    ),
+    // The frames of the one before, and so the same hash.
+    (
+        "fades.mka",
+        "mp3",
+        1584,
         "96df20937950b647af898a8a5400bcdd9cc194b39e3994d8fb8cfbe4f8c17f38",
     ),
     (

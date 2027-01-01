@@ -176,6 +176,7 @@ struct Bounded {
     file: Arc<File>,
     at: u64,
     len: u64,
+    tells_len: bool,
 }
 
 impl Bounded {
@@ -185,6 +186,7 @@ impl Bounded {
             file: Arc::clone(file),
             at: 0,
             len,
+            tells_len: true,
         }
     }
 }
@@ -226,7 +228,7 @@ impl MediaSource for Bounded {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        Some(self.len)
+        self.tells_len.then_some(self.len)
     }
 }
 
@@ -361,18 +363,21 @@ fn read_audio(
         });
 
     // The MPEG audio and FLAC readers scan for frames to the end of the
-    // file, so a tag stored after the last frame is hidden from them.
-    if matches!(
-        format.format_info().short_name,
-        "mp1" | "mp2" | "mp3" | "flac"
-    ) {
+    // file, so a tag stored after the last frame is hidden from them. The
+    // first guesses a length from the file's where no header gives one, so it
+    // is not told that.
+    let name = format.format_info().short_name;
+    let mpeg = matches!(name, "mp1" | "mp2" | "mp3");
+    if mpeg || name == "flac" {
         // Each reader keeps its own place, so this one may move the file's.
         let end = file
             .try_clone()
             .and_then(|mut file| audio_end(&mut file))
             .map_err(|error| io_failed(&error))?;
-        if end < total {
-            format = probe(Box::new(Bounded::of(&file, end)), &hint)?;
+        if mpeg || end < total {
+            let mut audio = Bounded::of(&file, end);
+            audio.tells_len = !mpeg;
+            format = probe(Box::new(audio), &hint)?;
         }
     }
 
