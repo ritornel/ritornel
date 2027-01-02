@@ -170,9 +170,9 @@ async fn assert_order(method: &str, params: Value, passes: bool) {
     }
 }
 
-/// The commands for a player, and whether one to a satellite's own passes reads. It
-/// may only if nothing that it does, or that follows from it, asks the hub or has a
-/// song fetched.
+/// The commands for a player, and whether one passes a satellite's reads, whosever
+/// player it is. It may only if nothing that it does, or that follows from it, has a
+/// song fetched. If it may, say in `Uplink::ask_async` whether it is sent again.
 const PLAYER_COMMANDS: [(&str, bool); 9] = [
     ("playback.play", false),
     ("playback.pause", true),
@@ -199,7 +199,7 @@ async fn only_pause_stop_and_volume_pass_reads() {
     for (method, passes) in PLAYER_COMMANDS {
         assert_order(method, json!({ "commandId": "" }), passes).await;
         assert_order(method, json!({ "playerId": null }), passes).await;
-        assert_order(method, elsewhere(), false).await;
+        assert_order(method, elsewhere(), passes).await;
         assert_order(method, json!({ "added": 1 }), false).await;
     }
     for (params, passes) in [

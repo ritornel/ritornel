@@ -90,6 +90,8 @@ struct Reach {
     hub_info: Option<HubInfo>,
     /// Number of times the link recovered from an unreachable state since start.
     reconnects: u64,
+    /// How many connections the hub has answered on since start.
+    connections: u64,
     /// Round-trip time of the last `link.ping` answer, in milliseconds.
     last_rtt_ms: Option<u64>,
 }
@@ -501,6 +503,7 @@ impl Uplink {
         }
         reach.answers = Some(true);
         if let Some((via, address)) = route {
+            reach.connections += 1;
             let address_was = reach.route.replace(address.to_string());
             if address_was != reach.route {
                 self.media.empty();
@@ -796,12 +799,13 @@ impl Uplink {
         }
     }
 
+    /// `let_go` forgets a connection that failed.
     async fn call_with_retry<Get, Fut, DropFn>(
         &self,
         method: &str,
         params: Value,
         mut get: Get,
-        mut on_lost: DropFn,
+        mut let_go: DropFn,
     ) -> Result<Value, RpcError>
     where
         Get: FnMut() -> Fut,
@@ -809,23 +813,29 @@ impl Uplink {
         DropFn: FnMut(&Arc<Client>),
     {
         let mut result = None;
+        let mut answers_elsewhere = false;
         for _ in 0..2 {
             if self.stopped() {
                 return Err(self.stopping());
             }
             let client = get().await?;
+            let connections = lock(&self.reach).connections;
             let (sent, again) = self.ask_async(&client, method, params.clone()).await;
             let lost =
                 matches!(&sent, Err(error) if !matches!(error, ritornel_client::Error::Call(_)));
             result = Some(sent);
             if lost {
-                on_lost(&client);
+                let_go(&client);
             }
+            answers_elsewhere = lost && lock(&self.reach).connections > connections;
             if !(lost && again) {
                 break;
             }
         }
         match result {
+            // The hub has answered on a newer connection since this was sent, so it is not
+            // what is gone. Whether the session still has that connection says nothing.
+            Some(Err(_)) if answers_elsewhere && !self.stopped() => Err(self.unreachable()),
             Some(result) => self.answer(result),
             None => Err(self.unreachable()),
         }
@@ -834,10 +844,7 @@ impl Uplink {
     /// Removes `session`'s hub connection if it is still `client`.
     fn evict_session_client(&self, session: &Session, client: &Arc<Client>) {
         let mut sessions = lock(&self.sessions);
-        if sessions
-            .get(&session.id())
-            .is_some_and(|held| Arc::ptr_eq(held, client))
-        {
+        if (sessions.get(&session.id())).is_some_and(|held| Arc::ptr_eq(held, client)) {
             sessions.remove(&session.id());
         }
     }
@@ -864,8 +871,8 @@ impl Uplink {
                 // have opened a new one meanwhile. Mark the session cut even
                 // if the retry opens a replacement before the old relay exits,
                 // so downstream clients still receive a reconcile nudge.
-                self.evict_session_client(session, client);
                 self.cut.mark(session);
+                self.evict_session_client(session, client);
             },
         )
         .await
@@ -886,8 +893,11 @@ impl Uplink {
     /// Makes one call on a connection and waits for its answer up to
     /// [`wait_for`] (unbounded for `history.rebuild`, which relies on the
     /// uplink WebSocket heartbeat), and never past a stop's deadline. Also
-    /// says whether the call may be sent again at once on a new connection:
-    /// not after a wait that ran out, which would double it.
+    /// says whether the call may be sent again at once on a new connection.
+    /// After a wait that ran out only a pause or a stop may, as it may have gone
+    /// ahead of a read on a connection that had died. A command's ID keeps the
+    /// hub from carrying it out twice, but one that never reached it would be
+    /// carried out late: a volume, say, over a mute set there since.
     async fn ask_async(
         &self,
         client: &Client,
@@ -895,6 +905,7 @@ impl Uplink {
         params: Value,
     ) -> (Result<Value, ritornel_client::Error>, bool) {
         let wait = wait_for(method, self.call_wait);
+        let again = matches!(method, "playback.pause" | "playback.stop");
         match self.wait_async(wait, client.call_raw(method, params)).await {
             Some(answer) => (answer, true),
             None => (
@@ -904,7 +915,7 @@ impl Uplink {
                     }
                     _ => self.why_stopped().to_owned(),
                 })),
-                false,
+                again,
             ),
         }
     }
@@ -1048,9 +1059,7 @@ impl Uplink {
                 // Only the connection that was lost: another thread may
                 // have opened a new one meanwhile.
                 let mut own = lock(&self.own);
-                if own.as_ref().is_some_and(|held| Arc::ptr_eq(held, client)) {
-                    *own = None;
-                }
+                drop(own.take_if(|held| Arc::ptr_eq(held, client)));
             },
         )
         .await
@@ -1792,6 +1801,17 @@ pub(crate) mod wait_tests {
         assert_eq!(super::wait_for("history.rebuild", usual), None);
     }
 
+    /// What a hub of this build says of itself, with nothing that it can do.
+    pub(super) fn hub_info() -> super::HubInfo {
+        super::HubInfo {
+            contract_version: ritornel_contract::CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+            capabilities: Vec::new(),
+            permissions: Vec::new(),
+            image_sizes: Vec::new(),
+        }
+    }
+
     /// A link to a hub that is not there.
     pub(crate) fn uplink() -> super::Uplink {
         use ritornel_engine::{HubLink, Id, SessionToken, SystemClock};
@@ -1849,13 +1869,7 @@ pub(crate) mod wait_tests {
         let last = away.local_addr().unwrap();
         let mut uplink = uplink();
         uplink.link.routes = vec![home.local_addr().unwrap().to_string(), last.to_string()];
-        let info = super::HubInfo {
-            contract_version: ritornel_contract::CONTRACT_VERSION,
-            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
-            capabilities: Vec::new(),
-            permissions: Vec::new(),
-            image_sizes: Vec::new(),
-        };
+        let info = hub_info();
         uplink.seed_media_route_for_test(&last.to_string(), last, info.clone());
         // Once the hub is lost, there is no such address. Then presence, which
         // lived on, has its answer: the hub is still there.
@@ -1884,13 +1898,7 @@ pub(crate) mod wait_tests {
         crate::link::tests::failed_before(name).await;
         let mut uplink = uplink();
         uplink.link.routes = vec![name.to_owned(), tunnel.to_string()];
-        let info = super::HubInfo {
-            contract_version: ritornel_contract::CONTRACT_VERSION,
-            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
-            capabilities: Vec::new(),
-            permissions: Vec::new(),
-            image_sizes: Vec::new(),
-        };
+        let info = hub_info();
         uplink.seed_media_route_for_test(&tunnel.to_string(), tunnel, info);
         uplink
     }
@@ -2206,6 +2214,39 @@ mod relay_tests {
             })),
         })
         .encode()
+    }
+
+    /// A volume waits on a connection that has died. Its session may have let go of that
+    /// by the time it fails, as its relay does, or a client that leaves. Whether the hub
+    /// is gone goes by whether it has answered on another since, and not by that.
+    #[tokio::test(start_paused = true)]
+    async fn call_that_fails_holds_the_hub_lost_unless_it_answered_on_another_connection_since() {
+        let (core, _scratch) = crate::testing::core();
+        for (is_found_again, is_let_go) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let uplink = super::wait_tests::uplink();
+            uplink.answered_for_test(super::wait_tests::hub_info());
+            let session = core.open_session(SessionGrant::OWNER).unwrap();
+            let (to_hub, mut from_client) = mpsc::channel(8);
+            let (_to_client, from_hub) = mpsc::channel(8);
+            let client = Arc::new(Client::over_memory(to_hub, from_hub));
+            super::lock(&uplink.sessions).insert(session.id(), client);
+            let called = uplink.forward_async(&session, "playback.set", Some(json!({})));
+            let meanwhile = async {
+                from_client.recv().await.unwrap();
+                if is_found_again {
+                    let address = ([127, 0, 0, 1], 1).into();
+                    uplink.seed_media_route_for_test("hub", address, super::wait_tests::hub_info());
+                }
+                if is_let_go {
+                    uplink.forget(session.id());
+                }
+            };
+            let (called, ()) = tokio::join!(called, meanwhile);
+            called.unwrap_err();
+            assert_eq!(uplink.away(), !is_found_again, "let go: {is_let_go}");
+        }
     }
 
     async fn lagged_upstream() -> (
