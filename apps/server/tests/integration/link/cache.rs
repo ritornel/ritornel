@@ -444,6 +444,9 @@ async fn cache_retries_eviction_after_a_reader_releases_its_handle() {
             .share_mode(1)
             .open(&locked)
             .unwrap();
+        // While a deleted file is still open somewhere, Windows denies access to it
+        // instead of saying whether it exists. It is not gone until then.
+        let is_gone = |path: &std::path::Path| matches!(path.try_exists(), Ok(false));
         play_to_the_end(
             &mut client,
             PlaySource::Tracks {
@@ -451,13 +454,13 @@ async fn cache_retries_eviction_after_a_reader_releases_its_handle() {
             },
         )
         .await;
-        while other.try_exists().unwrap() {
+        while !is_gone(&other) {
             // sleep: wait until the completed download has triggered a trim.
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(locked.try_exists().unwrap());
         drop(reader);
-        while locked.try_exists().unwrap() {
+        while !is_gone(&locked) {
             // sleep: wait for eviction after the reader lets go.
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
