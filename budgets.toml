@@ -469,7 +469,9 @@ shipped = true
 # startup pass over unread gain that goes.
 # Telling a service that was never reached from one that failed, so that a short outage of
 # the network does not rest it for an hour, adds 29 (net +13 over cap).
-max_loc = 50575
+# Dialling a hub's known addresses beside a name lookup that failed last time, without
+# overlapping lookups or duplicate dials, adds 48.
+max_loc = 50623
 
 [crates."crates/ritornel-audio"]
 shipped = true
