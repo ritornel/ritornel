@@ -350,7 +350,7 @@ fn proposals_are_derived_deterministically_in_ram_after_cache_invalidation() {
         .map(|p| (p.proposal_id.into(), p.fingerprint))
         .collect();
     assert!(!before.is_empty());
-    rig.library.clear_evidence_cache();
+    rig.library.let_go_of_resident();
     let after: Vec<(Id, String)> = rig
         .library
         .curation_list(true)

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use ritornel_contract::Confirmation;
+use ritornel_domain::library::Kind;
 use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::proposal_tests::{GROUP, album, album_with};
@@ -2609,4 +2610,122 @@ fn locate_follows_entity_successor_to_canonical_row() {
             .index,
         expected_album
     );
+}
+
+/// A server lets go of the catalog in memory between two corrections, or it does not:
+/// every row of every table is the same, and so is what is proposed and what a merge is
+/// said to do. The order of rows is that of a hash map, which differs between any two runs.
+/// SQLite's own tables behind `search_text` are left out; its rows are compared.
+#[test]
+fn corrections_are_the_same_after_the_catalog_was_let_go() {
+    type Step = fn(&mut Rig, &mut Vec<Id>);
+    let steps: [Step; 14] = [
+        |rig, answers| *answers = confirm(rig, 1, group(rig)).unwrap(),
+        |rig, answers| undo(rig, 2, std::mem::take(answers)).unwrap(),
+        |rig, _| retitle(rig, "album", Some("Fair Weather")),
+        |rig, answers| {
+            let (main, bonus) = release_ids(rig);
+            let merged =
+                rig.library
+                    .merge(command(3), Kind::Release, vec![bonus, main], |_, id, _| {
+                        id.to_string()
+                    });
+            answers.push(merged.unwrap().written.result_json.parse().unwrap());
+        },
+        |rig, _| retitle(rig, "title", Some("Kites of Paper")),
+        |rig, _| retitle(rig, "album", None),
+        |rig, answers| undo(rig, 4, std::mem::take(answers)).unwrap(),
+        |rig, answers| {
+            let (main, bonus) = release_ids(rig);
+            let apart = rig
+                .library
+                .keep_apart(command(5), vec![main, bonus], |_, id, _| id.to_string());
+            answers.push(apart.unwrap().written.result_json.parse().unwrap());
+        },
+        // A new file, another song at a known path, and a file that is gone.
+        |rig, _| {
+            rig.put("Moss Arcade/Tin Weather/04 Far Lights.flac", "a.flac");
+            rig.scan();
+        },
+        |rig, _| {
+            rig.put(
+                "Moss Arcade/Tin Weather/04 Far Lights.flac",
+                "b.no-artist.flac",
+            );
+            rig.scan();
+        },
+        |rig, _| {
+            let path = "Moss Arcade/Tin Weather/04 Far Lights.flac";
+            std::fs::remove_file(rig.root().join(path)).unwrap();
+            rig.scan();
+        },
+        |rig, answers| undo(rig, 6, std::mem::take(answers)).unwrap(),
+        |rig, _| retitle(rig, "title", None),
+        |rig, answers| *answers = confirm(rig, 7, group(rig)).unwrap(),
+    ];
+    let (mut warm, mut cold) = (album(), album());
+    let (mut of_warm, mut of_cold) = (Vec::new(), Vec::new());
+    let rows = |rig: &Rig| {
+        let mut rows = rig.dump();
+        rows.sort_unstable();
+        rows
+    };
+    for (at, step) in steps.iter().enumerate() {
+        step(&mut warm, &mut of_warm);
+        let before = cold.dump();
+        cold.library.let_go_of_resident();
+        assert_eq!(
+            cold.dump(),
+            before,
+            "letting go wrote something, before step {at}"
+        );
+        step(&mut cold, &mut of_cold);
+        for rig in [&warm, &cold] {
+            assert!(rig.library.catch_up_catalog_unbounded().unwrap().projected);
+        }
+        assert_eq!(rows(&warm), rows(&cold), "step {at}");
+        let proposed = |rig: &Rig| format!("{:?}", rig.library.curation_list(true).unwrap());
+        assert_eq!(proposed(&warm), proposed(&cold), "step {at}");
+        cold.library.let_go_of_resident();
+        let previewed = |rig: &Rig| {
+            let shown = rig.library.preview_merge(Kind::Release, &both(rig));
+            format!("{shown:?}")
+        };
+        assert_eq!(previewed(&warm), previewed(&cold), "step {at}");
+    }
+}
+
+fn both(rig: &Rig) -> [Id; 2] {
+    release_ids(rig).into()
+}
+
+/// Sets the title of the main album or that of its first song, or takes it back.
+fn retitle(rig: &Rig, field: &str, title: Option<&str>) {
+    let request = WriteRequest {
+        method: "library.editMetadata",
+        command: None,
+        client: None,
+    };
+    let (kind, id) = match field {
+        "album" => (Kind::Release, release_ids(rig).0),
+        _ => (Kind::TrackAppearance, song_id(rig)),
+    };
+    let library = &rig.library;
+    let shown = match title {
+        Some(title) => library
+            .set_metadata_edit(request, kind, id, field, title)
+            .map(Some),
+        None => library.withdraw_metadata_edit(request, kind, id, field),
+    };
+    assert!(shown.unwrap().is_some());
+}
+
+fn song_id(rig: &Rig) -> Id {
+    let sql = "SELECT ta.public_uuid FROM track ta
+               JOIN placement a ON a.track_id = ta.id
+               JOIN source_item si ON si.id = a.source_item_id
+               WHERE si.provider_key LIKE '%/01 Paper Kites.aiff'";
+    let read =
+        |connection: &rusqlite::Connection| Ok(connection.query_row(sql, [], |row| row.get(0))?);
+    Id::from_bytes(rig.library.read(read).unwrap())
 }

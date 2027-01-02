@@ -19,6 +19,10 @@ use crate::{Error, WriteRequest, Written};
 /// Default timeout interactive writers wait for `ResolverTask` to project.
 pub(super) const INTERACTIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the resident catalog and the evidence are kept after their last use. The next
+/// correction reads them again, so it is longer than somebody who corrects pauses.
+const KEPT_UNUSED: Duration = Duration::from_secs(10 * 60);
+
 /// Maximum retries to pair a SQLite snapshot with a consistent resident catalog.
 const CONSISTENCY_ATTEMPTS: usize = 4;
 
@@ -131,7 +135,16 @@ impl ResolverShared {
         self.control.lock().map_err(|_| Error::WriterPanicked)
     }
 
+    /// Lets go of the resident catalog and the evidence, but for what is in use.
+    fn let_go(&self) {
+        // Dropped at the end, when neither lock is held.
+        let _resident = self.resident.try_lock().ok().map(|mut it| it.take());
+        let _evidence = self.evidence_cache.try_write().ok().map(|mut it| it.take());
+    }
+
     fn resident(&self) -> Result<MutexGuard<'_, Option<ResidentCatalog>>, Error> {
+        // The worker counts the time that it is unused from here.
+        self.wake_worker.notify_one();
         match self.resident.lock() {
             Ok(guard) => Ok(guard),
             Err(mut poisoned) => {
@@ -182,7 +195,7 @@ impl ResolverHandle {
         let handle = match std::thread::Builder::new()
             .name("catalog-resolver".to_owned())
             .spawn(move || {
-                if let Err(err) = resolver_worker_loop(worker_shared) {
+                if let Err(err) = resolver_worker_loop(worker_shared, KEPT_UNUSED) {
                     tracing::error!(%err, "catalog resolver worker stopped");
                 }
             }) {
@@ -371,6 +384,7 @@ impl ResolverHandle {
     }
 
     pub(crate) fn evidence(&self) -> Result<(u64, Arc<EvidenceCache>), Error> {
+        self.shared.wake_worker.notify_one();
         let (rev, key) = self.shared.store.read(evidence_key)?;
         let prev = self
             .shared
@@ -426,10 +440,9 @@ impl crate::Catalog {
         self.resolver.evidence()
     }
 
-    pub fn clear_evidence_cache(&self) {
-        if let Ok(mut guard) = self.resolver.shared.evidence_cache.write() {
-            *guard = None;
-        }
+    /// As the worker does once the catalog and the evidence are unused.
+    pub fn let_go_of_resident(&self) {
+        self.resolver.shared.let_go();
     }
 
     pub fn fail_next_catalog_projections(&self, count: usize) {
@@ -506,7 +519,7 @@ struct CycleJob {
     explicit: bool,
 }
 
-fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
+fn resolver_worker_loop(shared: Arc<ResolverShared>, kept: Duration) -> Result<(), Error> {
     let _alive = WorkerAliveGuard(Arc::clone(&shared));
     let policy = Policy::current();
     loop {
@@ -528,10 +541,16 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                     ctrl.force_pass = false;
                     break (None, ctrl.requested_catalog_rev);
                 }
-                ctrl = shared
+                let (held, waited) = shared
                     .wake_worker
-                    .wait(ctrl)
+                    .wait_timeout(ctrl, kept)
                     .map_err(|_| Error::WriterPanicked)?;
+                ctrl = held;
+                if waited.timed_out() {
+                    drop(ctrl);
+                    shared.let_go();
+                    ctrl = shared.ctrl()?;
+                }
             }
         };
 
@@ -792,6 +811,91 @@ mod tests {
             read_discogs: |_| None,
         };
         ResolverHandle::start(Arc::new(store), artists)
+    }
+
+    /// What the worker holds, once no worker runs that could let go of it.
+    fn held_alone() -> ResolverHandle {
+        let resolver = resolver();
+        resolver.shutdown();
+        {
+            let mut ctrl = resolver.shared.ctrl().unwrap();
+            (ctrl.shutdown, ctrl.worker_alive) = (false, true);
+        }
+        resolver
+    }
+
+    #[test]
+    fn worker_lets_go_of_what_is_unused() {
+        let resolver = held_alone();
+        let shared = &resolver.shared;
+        resolver.evidence().unwrap();
+        resolver.with_resident(|_| Ok(())).unwrap();
+        let is_held = || {
+            let evidence = shared.evidence_cache.read().unwrap().is_some();
+            (shared.resident.lock().unwrap().is_some(), evidence)
+        };
+        assert_eq!(is_held(), (true, true));
+        let (was_let_go, answered) = std::thread::scope(|scope| {
+            scope.spawn(|| resolver_worker_loop(Arc::clone(shared), Duration::ZERO));
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while is_held() != (false, false) && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let was_let_go = is_held() == (false, false);
+            // What comes just as it lets go is answered all the same.
+            let wait = Some(Duration::from_secs(60));
+            let answered = (0..50).all(|_| {
+                let asked = resolver.request_and_wait(0, true, wait, None);
+                asked.is_ok_and(|it| it.projected)
+                    && resolver.with_resident(|_| Ok(())).is_ok()
+                    && resolver.evidence().is_ok()
+            });
+            // Before anything is asserted, as the worker would never end.
+            resolver.shutdown();
+            (was_let_go, answered)
+        });
+        assert!(was_let_go && answered, "{was_let_go} {answered}");
+    }
+
+    #[test]
+    fn what_is_in_use_is_kept() {
+        let resolver = held_alone();
+        let (_, evidence) = resolver.evidence().unwrap();
+        let used = resolver.with_resident(|_| {
+            resolver.shared.let_go();
+            Ok(())
+        });
+        used.unwrap();
+        assert!(resolver.shared.resident.lock().unwrap().is_some());
+        // Who reads the evidence has it to the end, and the next reads it again.
+        let (_, again) = resolver.evidence().unwrap();
+        assert!(!Arc::ptr_eq(&evidence, &again) && evidence.key == again.key);
+    }
+
+    /// Each use ends the worker's wait, which begins again with all of its time.
+    #[test]
+    fn use_starts_the_time_again() {
+        let resolver = held_alone();
+        let shared = &resolver.shared;
+        let catalog = || resolver.with_resident(|_| Ok(())).unwrap();
+        let evidence = || drop(resolver.evidence().unwrap());
+        evidence();
+        for used in [&catalog as &(dyn Fn() + Sync), &evidence] {
+            let is_over = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let ctrl = shared.ctrl().unwrap();
+                scope.spawn(|| {
+                    while !is_over.load(Ordering::Relaxed) {
+                        used();
+                    }
+                });
+                let limit = Duration::from_secs(60);
+                let (ctrl, waited) = shared.wake_worker.wait_timeout(ctrl, limit).unwrap();
+                drop(ctrl);
+                is_over.store(true, Ordering::Relaxed);
+                assert!(!waited.timed_out(), "a use never ended the wait");
+            });
+        }
     }
 
     fn poison_resident(resolver: &ResolverHandle) {

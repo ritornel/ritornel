@@ -625,7 +625,8 @@ shipped = true
 # picture again, adds 24.
 # Counting a listening period from what was heard in it adds 7 (net +6 over cap).
 # Passing over the choice of a picture where joins are looked for, by one condition, adds 5.
-max_loc = 22180
+# Letting go of the catalog in memory once it is unused adds 11.
+max_loc = 22191
 
 [crates."crates/ritornel-engine"]
 shipped = true
