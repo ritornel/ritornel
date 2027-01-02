@@ -472,7 +472,8 @@ shipped = true
 # Dialling a hub's known addresses beside a name lookup that failed last time, without
 # overlapping lookups or duplicate dials, adds 48.
 # Verifying staged import piece play counts before reading unflushed chunks adds 2.
-max_loc = 50625
+# Skipping device sync replanning when only name, icon, or reminder changes adds 7.
+max_loc = 50632
 
 [crates."crates/ritornel-audio"]
 shipped = true

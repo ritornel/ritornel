@@ -1650,7 +1650,16 @@ impl Core {
             drop(state);
             self.look_at_devices();
         }
-        if !comes_again && changes.setup != Some(DeviceSetup::Ignored) {
+        // These are shown, and no plan reads them. Whatever else changes makes the
+        // plan again, as does a field that is not named here.
+        let may_plan = !comes_again && changes.setup != Some(DeviceSetup::Ignored);
+        let plan_changes = TargetChanges {
+            name: None,
+            icon_key: None,
+            remind_after_days: None,
+            ..changes
+        };
+        if may_plan && plan_changes != TargetChanges::default() {
             self.replan_device(at, &device);
         }
         self.changed_device(at, command.id, Some(written.revision), target.id)
