@@ -2533,8 +2533,10 @@ impl Wall {
                         wall.top = 0.;
                     }
                     // No row moved: pages out of sight keep theirs until they are near.
+                    // Not songs, which show how often each was played.
                     let same = !std::mem::take(&mut wall.new_session)
                         && refreshing
+                        && wall.kind != WallKind::Songs
                         && !live
                         && wall.rules == rules
                         && page.catalog_revision == wall.revision
@@ -4555,7 +4557,8 @@ mod tests {
     struct Fake {
         /// While set, pages of rows are answered here and sent when let go.
         held: Arc<Mutex<Option<Vec<Held>>>>,
-        /// Albums are titled `<index> of <library revision>`.
+        /// Albums are titled `<index> of <library revision>`, and songs were played as
+        /// often as that revision says.
         stamped: Arc<std::sync::atomic::AtomicBool>,
         images: Vec<Id>,
         opens: Arc<Mutex<HashMap<String, usize>>>,
@@ -4726,6 +4729,8 @@ mod tests {
             let answer = match method {
                 "tracks.list" => {
                     let rev = self.catalog_revision.load(Ordering::SeqCst).max(1);
+                    let library = self.library_revision.load(Ordering::SeqCst).max(rev);
+                    let stamped = self.stamped.load(Ordering::SeqCst);
                     let items = (offset..(offset + limit).min(ROWS))
                         .map(|n| {
                             let id = Id::from_bytes(u128::from(n + 1).to_be_bytes());
@@ -4740,7 +4745,7 @@ mod tests {
                                 track: None,
                                 year: None,
                                 duration_ms: Some(124000),
-                                play_count: n,
+                                play_count: if stamped { library } else { n },
                                 last_played_at_ms: None,
                                 added_at_ms: None,
                                 copies: vec![],
@@ -4754,7 +4759,7 @@ mod tests {
                         total: ROWS,
                         offset,
                         catalog_revision: rev,
-                        library_revision: self.library_revision.load(Ordering::SeqCst).max(rev),
+                        library_revision: library,
                         sections: None,
                     })
                 }
@@ -5665,19 +5670,23 @@ mod tests {
         all_read_at(14, &wall, &fake, cx);
     }
 
-    /// A list of more pages than are kept, read elsewhere than where it is now.
+    /// A list of more pages than are kept, read elsewhere than where it is now. Those
+    /// drawn longest ago go.
     #[gpui::test]
     fn a_refresh_keeps_no_more_pages_than_a_read(cx: &mut gpui::TestAppContext) {
         let (wall, link, fake, cx) = stamped_wall(Rules::default(), cx);
+        let most = KEEP_PAGES + 2;
         // No other read comes in and puts a page out.
         *lock(&fake.held) = Some(Vec::new());
         wall.update(cx, |wall, _| {
+            // The later in the list, the longer ago, and all before the next frame.
+            wall.frame += most as u64;
             let far = |number| {
                 let rows = Vec::new();
-                let (used, old) = (0, false);
+                let (used, old) = ((most - number) as u64, false);
                 (number, Page::Ready { rows, used, old })
             };
-            wall.pages = (1..=KEEP_PAGES).map(far).collect();
+            wall.pages = (1..=most).map(far).collect();
         });
         pictures_come(&fake, &link, cx);
         let is_refresh = |(params, ..): &Held| params.get("includeSections").is_some();
@@ -5688,7 +5697,9 @@ mod tests {
             wall.library_revision == 11
         });
         wall.update(cx, |wall, _| {
-            assert!(matches!(wall.pages.get(&0), Some(Page::Ready { .. })));
+            let mut kept: Vec<usize> = wall.pages.keys().copied().collect();
+            kept.sort_unstable();
+            assert!(kept.into_iter().eq(0..KEEP_PAGES));
             assert_eq!(read(wall), KEEP_PAGES);
         });
     }
@@ -6527,6 +6538,65 @@ mod tests {
             w.library_revision == 2 && w.replacing.is_none()
         });
         wall.read_with(cx, |w, _| assert_eq!(w.revision, 1));
+    }
+
+    /// Each row of songs says how often it was played, in whatever order they are.
+    #[gpui::test]
+    fn songs_out_of_sight_are_read_again_when_one_was_played(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
+        let fake = Fake::default();
+        fake.stamped.store(true, Ordering::SeqCst);
+        fake.library_revision.store(10, Ordering::SeqCst);
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |wall, cx| wall.collection(WallKind::Songs, cx));
+        let jump = |index, cx: &mut gpui::VisualTestContext| {
+            wall.update(cx, |wall, cx| {
+                wall.jump(index);
+                cx.notify();
+            });
+        };
+        let plays = |index, cx: &mut gpui::VisualTestContext| {
+            wall.update(cx, |wall, _| match wall.entry(index)? {
+                Row::Song(song) => Some(song.play_count),
+                Row::Tile(_) => None,
+            })
+        };
+        until(&wall, &fake, cx, |wall| {
+            wall.kind == WallKind::Songs && read(wall) > 0
+        });
+        assert!(wall.read_with(cx, |wall, _| wall.order.key != SortKey::Plays));
+        jump(550, cx);
+        draw(&wall, &fake, 5, cx);
+        assert_eq!(plays(550, cx), Some(10));
+        jump(0, cx);
+        draw(&wall, &fake, 5, cx);
+
+        fake.library_revision.store(11, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                catalog_revision: 1,
+                library_revision: 11,
+                changed: vec![LibraryChange::Stats],
+            })));
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |wall| {
+            wall.library_revision == 11 && wall.replacing.is_none()
+        });
+
+        // Until the page is there again, no row says what it said before.
+        *lock(&fake.held) = Some(Vec::new());
+        jump(550, cx);
+        wait_for(&wall, cx, "asked for the page on screen", |_| {
+            fake.held().contains(&500)
+        });
+        assert_eq!(plays(550, cx), None);
+        while !fake.held().is_empty() {
+            fake.let_go(0);
+        }
+        *lock(&fake.held) = None;
+        draw(&wall, &fake, 5, cx);
+        assert_eq!(plays(550, cx), Some(11));
     }
 
     #[gpui::test]
