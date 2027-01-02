@@ -4703,6 +4703,7 @@ dependencies = [
  "toml_datetime",
  "toml_parser",
  "typenum",
+ "windows-sys 0.101.0",
  "windows-sys 0.61.2",
  "winnow",
  "zeroize",
