@@ -117,6 +117,14 @@ for half in g1 g2; do
     $FF -i "$tmp/$half.wav" -c:a libvorbis -q:a 0 "${PLAIN[@]}" "$half.ogg"
 done
 
+# Noise and then a quiet tone, at a variable bitrate: its first frames are far
+# larger than the rest. Without its first frame, which counts the others, its
+# length is guessed from those, and too short.
+$FF -f lavfi -i "aevalsrc='if(lt(t,0.7),0.5*(random(0)*2-1),0.1*sin(2*PI*440*t))':s=16000:d=1.5" \
+    -ac 1 -c:a pcm_s16le "$tmp/fades.wav"
+$FF -i "$tmp/fades.wav" -c:a libmp3lame -q:a 0 -id3v2_version 0 fades.mp3
+$FF -i "$tmp/fades.wav" -c:a libmp3lame -q:a 0 -id3v2_version 0 -write_xing 0 "$tmp/fades.bare.mp3"
+
 # ReplayGain tags on the tone of a.wav, whose peak is 1/8: the track gain
 # halves it, and the album gain would clip it but for the peak.
 RG=(
@@ -143,5 +151,7 @@ $FF -i "$tmp/g.wav" -c:a pcm_s16le -f s16le ../decoded/g.s16le
 for half in g1 g2; do
     $FF -i "$half.mp3" -map 0:a -c:a pcm_f32le -f f32le "../decoded/$half.mp3.f32le"
 done
+# All of the frames, delay and padding too: nothing says what to trim.
+$FF -i "$tmp/fades.bare.mp3" -map 0:a -c:a pcm_s16le -f s16le ../decoded/fades.bare.mp3.s16le
 
 ls -l | awk 'NR > 1 { total += $5 } END { print NR - 1 " files, " total " bytes" }'

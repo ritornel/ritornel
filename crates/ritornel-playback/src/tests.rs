@@ -3331,6 +3331,131 @@ fn repeat_one_plays_the_entry_again_as_a_new_listen_and_next_still_moves_on() {
     assert_eq!(rig.player.state().current.unwrap().index, 3);
 }
 
+/// The library has the first song as 240 s, from a guess, and it is 300 s.
+#[test]
+fn song_longer_than_the_library_has_it_shows_its_length_so_far() {
+    let mut rig = Rig::new();
+    rig.fake.track(file(0), 300_000);
+    rig.play(0);
+    let shown = |rig: &Rig| {
+        let state = rig.player.state();
+        (state.position_ms, state.duration_ms.unwrap())
+    };
+    rig.pass(239_000);
+    assert_eq!(shown(&rig), (239_000, 240_000));
+    rig.pass(1_000);
+    assert_eq!(shown(&rig), (240_000, 240_000));
+    for second in 241..300 {
+        let revision = rig.player.state().revision;
+        rig.pass(1_000);
+        assert_eq!(shown(&rig), (second * 1_000, second * 1_000));
+        // Whoever follows the player is told, or its clock would stop.
+        assert!(rig.player.state().revision > revision);
+    }
+    // Sought back in, it keeps the length that is known by now.
+    rig.seek(250_000);
+    assert_eq!(shown(&rig), (250_000, 299_000));
+    rig.pass(51_000);
+    assert_eq!(rig.player.state().current.unwrap().index, 1);
+    // One listen, of all that was heard. What makes it a play goes by the length
+    // the library had.
+    let staged = rig.staged();
+    let ended = staged[0].ended.as_ref().unwrap();
+    assert_eq!(ended.end_reason.as_str(), "finished");
+    assert_eq!(staged[0].started.track_duration_ms, 240_000);
+    assert_eq!(staged[0].heard.played_ms, 349_000);
+    assert_eq!(staged[0].heard.ranges_json, "[[0,300000]]");
+    assert_eq!(staged[0].heard.max_position_ms, 300_000);
+    assert_eq!(ended.end_position_ms, 300_000);
+}
+
+/// Each pause is between two seconds, past the length so far, and long enough for the
+/// output to be closed. The song goes on where its listen does.
+#[test]
+fn song_longer_than_the_library_has_it_goes_on_after_its_output_was_closed() {
+    let mut rig = Rig::new();
+    rig.fake.track(file(0), 300_000);
+    rig.play(0);
+    rig.pass(241_000);
+    for paused_at in [241_300, 242_600, 243_900] {
+        rig.fake.advance(300);
+        rig.between_ticks(300);
+        rig.pause();
+        assert_eq!(rig.player.state().position_ms, paused_at);
+        let closes = rig.fake.closes();
+        rig.wait(super::CLOSE_OUTPUT_AFTER_MS);
+        assert_eq!(rig.fake.closes(), closes + 1);
+        rig.resume();
+        assert_eq!(rig.fake.loads().last().unwrap().1, paused_at as u64);
+        rig.pass(1_000);
+    }
+    // To its end, 55,100 ms on, and into the next.
+    rig.pass(56_000);
+    assert_eq!(rig.player.state().current.unwrap().index, 1);
+    let staged = rig.staged();
+    let first = &staged[0];
+    assert_eq!(first.started.track_duration_ms, 240_000);
+    assert_eq!(first.heard.ranges_json, "[[0,300000]]");
+    assert_eq!(first.heard.played_ms, 300_000);
+    assert_eq!(first.heard.max_position_ms, 300_000);
+    assert_eq!(first.ended.as_ref().unwrap().end_position_ms, 300_000);
+}
+
+#[test]
+fn song_longer_than_the_library_has_it_comes_back_after_a_crash_where_it_was() {
+    let mut rig = Rig::new();
+    rig.fake.track(file(0), 300_000);
+    rig.play(0);
+    rig.pass(299_000);
+    assert_eq!(rig.restart(0xb1).len(), 1);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.position_ms, state.duration_ms),
+        (295_000, Some(295_000))
+    );
+    let closed = &rig.staged()[0];
+    assert_eq!(closed.heard.ranges_json, "[[0,295000]]");
+    assert_eq!(closed.ended.as_ref().unwrap().end_position_ms, 295_000);
+    rig.fake.track(file(0), 300_000);
+    rig.resume();
+    assert_eq!(rig.fake.loads().last().unwrap().1, 295_000);
+    rig.pass(6_000);
+    let staged = rig.staged();
+    let resumed = staged
+        .iter()
+        .find(|listen| listen.started.start_position_ms == 295_000)
+        .unwrap();
+    assert_eq!(resumed.heard.ranges_json, "[[295000,300000]]");
+}
+
+#[test]
+fn song_longer_than_the_library_has_it_is_sought_as_far_as_it_shows() {
+    let mut rig = Rig::new();
+    rig.fake.track(file(0), 300_000);
+    rig.play(0);
+    rig.pass(299_000);
+    rig.restart(0xb1);
+    rig.fake.track(file(0), 300_000);
+    let place = |rig: &Rig| {
+        let state = rig.player.state();
+        (state.position_ms, state.duration_ms.unwrap())
+    };
+    // Back from 4:55, before anything is loaded: the library has it end at 4:00.
+    rig.seek(285_000);
+    assert_eq!(place(&rig).0, 285_000);
+    rig.resume();
+    assert_eq!(rig.fake.loads().last().unwrap().1, 285_000);
+    // Right after, back and forward again, and never past what it shows.
+    rig.seek(270_000);
+    assert_eq!(place(&rig), (270_000, 285_000));
+    rig.seek(280_000);
+    assert_eq!(place(&rig), (280_000, 285_000));
+    rig.seek(299_000);
+    assert_eq!(place(&rig), (285_000, 285_000));
+    rig.pass(10_000);
+    assert_eq!(place(&rig), (295_000, 295_000));
+}
+
 #[test]
 fn repeat_all_starts_again_at_the_end_and_with_shuffle_in_a_new_order() {
     let mut rig = Rig::new();

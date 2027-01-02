@@ -19,7 +19,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Tr
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
-use symphonia::core::units::{Time, TimeBase, Timestamp};
+use symphonia::core::units::{Duration, Time, TimeBase, Timestamp};
 
 use crate::audio_end;
 use crate::facts::FileFacts;
@@ -154,6 +154,9 @@ pub struct Source {
     from_start: bool,
     /// Whether a seek went to the end, or past it: nothing is left.
     at_end: bool,
+    /// Whether an MP3's header was never filled in: it counts no frames, and
+    /// every one there is would be cut off as past the end.
+    unfinished: bool,
     pub info: Format,
     /// Packets that would not decode and were passed over.
     pub bad_packets: u64,
@@ -316,6 +319,7 @@ impl Opened {
             bytes: Arc::clone(&self.bytes),
             at: 0,
             len,
+            tells_len: true,
         }
     }
 }
@@ -326,6 +330,7 @@ struct Held {
     bytes: Arc<dyn ByteSource>,
     at: u64,
     len: u64,
+    tells_len: bool,
 }
 
 impl Read for Held {
@@ -365,7 +370,7 @@ impl MediaSource for Held {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        Some(self.len)
+        self.tells_len.then_some(self.len)
     }
 }
 
@@ -392,12 +397,15 @@ impl Source {
         let mut tags = from_metadata(format.as_mut());
         // As the scan reads them: a tag after the last frame of an MP3 or
         // a FLAC is hidden, or its frame scanner would play it as audio.
-        if matches!(
-            format.format_info().short_name,
-            "mp1" | "mp2" | "mp3" | "flac"
-        ) && opened.audio_end < opened.len
-        {
-            format = probe(Box::new(opened.reader(opened.audio_end)), &hint)?;
+        // Nor is it told how long the file is: where an MP3 does not say where
+        // it ends, it guesses from that and the first frames, and cuts off the
+        // rest as past the end.
+        let name = format.format_info().short_name;
+        let mpeg = matches!(name, "mp1" | "mp2" | "mp3");
+        if mpeg || name == "flac" && opened.audio_end < opened.len {
+            let mut audio = opened.reader(opened.audio_end);
+            audio.tells_len = !mpeg;
+            format = probe(Box::new(audio), &hint)?;
             // The tags before the audio come first. One after it, where
             // mp3gain and foobar2000 write theirs, gives what they lack.
             tags = from_metadata(format.as_mut()).or(tags);
@@ -456,6 +464,7 @@ impl Source {
             from_frame,
             from_start: start_ms == 0,
             at_end: false,
+            unfinished: mpeg && track.num_frames == Some(0),
             info: Format {
                 codec,
                 sample_rate_hz: rate,
@@ -544,7 +553,10 @@ impl Source {
             // nothing to read: a FLAC's reader runs out of file looking for
             // the frame there, and the others say it is out of range.
             Err(Symphonia::SeekError(SeekErrorKind::OutOfRange)) => {
-                self.at_end = true;
+                // Refused by its count alone, it is still at the start, and is
+                // read from there.
+                self.at_end = !self.unfinished;
+                self.from_frame = start_ms.saturating_mul(self.rate.into()) / 1000;
                 Ok(())
             }
             // Running out of file anywhere short of the end the track says
@@ -608,7 +620,7 @@ impl Source {
             return Ok(false);
         }
         loop {
-            let packet = match self.format.next_packet() {
+            let mut packet = match self.format.next_packet() {
                 Ok(Some(packet)) => packet,
                 Ok(None) => return self.over(),
                 // A file cut short ends where it is cut.
@@ -619,6 +631,9 @@ impl Source {
                 }
                 Err(error) => return Err(DecodeError::new("unreadable", error.to_string())),
             };
+            if self.unfinished {
+                packet.trim_end = Duration::ZERO;
+            }
             #[cfg(any(test, feature = "test-helpers"))]
             {
                 self.packets += 1;

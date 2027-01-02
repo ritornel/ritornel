@@ -47,7 +47,7 @@ use ritornel_domain::history::{ContextKind, CopyKind, EndReason, StartReason};
 
 use crate::arriving::Arriving;
 use crate::catalog::{Catalog, Copy, TrackDisplay};
-use crate::listen::{Recorder, Span};
+use crate::listen::{Recorder, Span, place};
 use crate::move_store::forget_player_takes;
 use crate::queue::{Queue, Random, Repeat};
 use crate::renderer::{
@@ -989,11 +989,10 @@ impl Player {
             None if self.progress.span == loaded.span => self.progress.played,
             None => Played::default(),
         };
-        let heard = played.saturating_sub(loaded.from_count).to_ms();
-        loaded
-            .from_ms
-            .saturating_add(heard)
-            .min(loaded.copy.duration_ms.max(loaded.from_ms))
+        let heard = played.saturating_sub(loaded.from_count);
+        // By the length the listen has, and not the one so far: both are at one place,
+        // so a track opened again goes on where its listen does.
+        place(loaded.from_ms, heard, loaded.copy.listen.track_duration_ms)
     }
 
     /// The player this is: its queue, its session and its listens are kept
@@ -1116,6 +1115,16 @@ impl Player {
         }
     }
 
+    /// How long the current entry is, or as far as it has come where the library
+    /// has it shorter.
+    fn length(&self) -> Option<i64> {
+        let known = match self.phase.track_copy() {
+            Some(copy) => Some(copy.duration_ms),
+            None => self.display.as_ref().and_then(|track| track.duration_ms),
+        };
+        known.map(|length| length.max(self.position()))
+    }
+
     /// The state, whole.
     pub fn state(&self) -> PlayerState {
         let copy = self.phase.track_copy();
@@ -1137,10 +1146,7 @@ impl Player {
             },
             current,
             position_ms: self.position(),
-            duration_ms: match copy {
-                Some(copy) => Some(copy.duration_ms),
-                None => self.display.as_ref().and_then(|track| track.duration_ms),
-            },
+            duration_ms: self.length(),
             queue_revision: self.queue_revision,
             queue_length: self.queue.len(),
             shuffle: self.queue.shuffled(),
@@ -2456,15 +2462,9 @@ impl Player {
         {
             self.close_output();
         }
+        let end = self.length().unwrap_or(i64::MAX).max(0);
+        let target = position_ms.clamp(0, end);
         let Some(loaded) = self.phase.loaded().cloned() else {
-            // Nothing is open to say how long it is, but the held copy or library may know.
-            let end = self
-                .phase
-                .track_copy()
-                .map(|copy| copy.duration_ms)
-                .or_else(|| self.display.as_ref().and_then(|track| track.duration_ms))
-                .unwrap_or(i64::MAX);
-            let target = position_ms.clamp(0, end.max(0));
             self.phase.set_unloaded_position(target);
             self.fetch_from_here(target);
             // A listen held while its track is opened afresh moves too.
@@ -2472,7 +2472,6 @@ impl Player {
             self.sync(server);
             return Ok(());
         };
-        let target = position_ms.clamp(0, loaded.copy.duration_ms);
         // Should the listen have ended by the time it begins, it opens
         // one of its own.
         let mut listen = Started {
@@ -2498,6 +2497,7 @@ impl Player {
             a.loaded.span = span;
             a.loaded.from_ms = target;
             a.loaded.copy.listen = listen;
+            a.loaded.copy.duration_ms = end;
             a.loaded.ended = None;
             // The renderer let a track queued after this one go: it is
             // prepared again at once.
@@ -2764,6 +2764,15 @@ impl Player {
             && let Some(entry) = self.entry().map(|entry| entry.entry_id)
         {
             let position_ms = self.position();
+            // A client shows no position past the length it was told: of a track
+            // that is longer it is told the length so far.
+            if let Some(active) = self.phase.active_mut()
+                && position_ms > active.loaded.copy.duration_ms
+            {
+                active.loaded.copy.duration_ms = position_ms;
+                self.changed();
+                return Ok(self.take_events());
+            }
             let playing = self.progress_playing();
             // Do not snap a client's carried playhead backward when a
             // coarse-clocked renderer simply has not polled its next step yet.

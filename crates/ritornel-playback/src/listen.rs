@@ -110,6 +110,18 @@ pub(crate) struct Span {
     pub(crate) end: Option<EndReason>,
 }
 
+/// How far past its length a track plays before that is taken to be wrong, and
+/// not the rounding of its last frames.
+const OUTLASTS_MS: i64 = 500;
+
+/// Where a track of `length` is after `played` from `from`. The library can have
+/// an MP3 that does not say how long it is as shorter than it is.
+pub(crate) fn place(from: i64, played: Played, length: i64) -> i64 {
+    let at = from.saturating_add(played.to_ms());
+    let rounded = from <= length && at <= length.saturating_add(OUTLASTS_MS);
+    if rounded { at.min(length) } else { at }
+}
+
 /// A listen: open from its first frame heard until its track ends or the
 /// player leaves it, and then closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,8 +168,7 @@ impl Listen {
 
     /// Where the track is after `played` more of the range being heard.
     fn reached(&self, played: Played) -> i64 {
-        let end = self.started.track_duration_ms.max(self.range_from);
-        self.range_from.saturating_add(played.to_ms()).min(end)
+        place(self.range_from, played, self.started.track_duration_ms)
     }
 
     /// The range being heard ends, `played` into it.
@@ -635,6 +646,15 @@ mod tests {
             shuffle: false,
             library: None,
         }
+    }
+
+    #[test]
+    fn a_track_outlasts_its_length_by_more_than_rounding() {
+        let at = |from, ms| place(from, Played::Millis(ms), 240_000);
+        assert_eq!(at(239_000, 1_500), 240_000);
+        assert_eq!(at(239_000, 1_501), 240_501);
+        // From just past the end, where it came back, it goes on.
+        assert_eq!(at(240_300, 100), 240_400);
     }
 
     #[test]
