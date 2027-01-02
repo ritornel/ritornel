@@ -494,7 +494,8 @@ pub(crate) const COPIES_SQL: &str = "WITH wanted(id) AS (
     SELECT si.id, si.public_uuid, sr.revision_number, aa.id, aa.public_uuid, aa.lossless,
            aa.sample_rate_hz, aa.bit_depth, aa.bitrate_kbps, aa.duration_ms,
            si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
-           si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec
+           si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec,
+           sr.payload_zstd
     FROM placement a
     JOIN source_item si ON si.id = a.source_item_id
     JOIN source_item_revision sr ON sr.id = si.current_revision_id
@@ -510,6 +511,15 @@ pub(crate) const COPIES_SQL: &str = "WITH wanted(id) AS (
         SELECT id FROM wanted UNION ALL
         SELECT o.entity_id FROM wanted w
         JOIN entity_successor o ON o.successor_id = w.id)";
+
+/// How long a file is, by what the scan stored of it. Files with the same audio
+/// share an `audio_asset`, and the headers of two MP3s can say different lengths.
+/// It plays without this as well, by the length they share.
+fn length_of(payload: &[u8]) -> Option<i64> {
+    let payload = ritornel_store::cold::decode(payload).ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    payload.pointer("/audio/duration_ms")?.as_i64()
+}
 
 /// The copies of an appearance on `server`, best first, each with the
 /// [`Candidate`] metrics it was ranked by.
@@ -538,7 +548,10 @@ pub fn ranked_copies(
                     source_item: Id::from_bytes(row.get(1)?),
                     revision_number: row.get(2)?,
                     asset: Id::from_bytes(row.get(4)?),
-                    duration_ms: row.get(9)?,
+                    duration_ms: match length_of(&row.get::<_, Vec<u8>>(17)?) {
+                        Some(ms) => ms,
+                        None => row.get(9)?,
+                    },
                     location: Location::Root {
                         root: row.get(11)?,
                         rel_path: row.get(12)?,

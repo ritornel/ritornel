@@ -929,6 +929,7 @@ mod tests {
                 channels: Some(2),
                 bits: Some(16),
                 duration_ms: 201_000,
+                length_by: None,
                 packets: 1,
                 payload_bytes: 1,
                 flac_md5: None,

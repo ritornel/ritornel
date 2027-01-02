@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use ritornel_domain::payload::{FolderImage, Payload, Picture};
+use ritornel_domain::payload::{Audio, FolderImage, Payload, Picture};
 use ritornel_store::WriteScope;
 use rusqlite::OptionalExtension;
 
@@ -78,8 +78,9 @@ pub(crate) struct Known {
     /// it is read again, whatever its size and time. A scan before
     /// [`UNAVAILABLE`](crate::media::UNAVAILABLE) recorded such reads.
     pub(crate) io_failed: bool,
-    /// A previous scan could have taken an embedded picture's size on trust.
-    pub(crate) check_embedded: bool,
+    /// An earlier scan could have taken an embedded picture's size on trust, or
+    /// a guess for the length of an MP3: it is read once more.
+    pub(crate) read_again: bool,
     /// Names of folder images whose dimensions still need checking.
     pub(crate) unchecked_folder: Vec<String>,
     /// Its folder's images as last recorded.
@@ -524,10 +525,14 @@ impl Catalog {
                     v: u32,
                     pictures: Vec<Picture>,
                     folder_images: Vec<FolderImage>,
+                    container: Option<String>,
+                    audio: Option<Audio>,
                 }
                 let images = row.get::<_, Option<Vec<u8>>>(8)?
                     .and_then(|bytes| serde_json::from_slice::<Images>(&bytes).ok())
                     .unwrap_or_default();
+                let doubt = images.container.as_deref() == Some("mp3")
+                    && images.audio.is_some_and(|audio| audio.may_be_longer());
                 // A stored colour proves that the bytes have decoded before.
                 let unchecked = |pic: &Picture| images.v < 2 && !colored.contains_key(&pic.hash);
                 let unchecked_folder = images.folder_images.iter()
@@ -547,7 +552,7 @@ impl Catalog {
                             .map(|hashes| hashes.split(',').map(str::to_owned).collect())
                             .unwrap_or_default(),
                         io_failed: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
-                        check_embedded: images.pictures.iter().any(unchecked),
+                        read_again: doubt || images.pictures.iter().any(unchecked),
                         unchecked_folder,
                         folder_images: images.folder_images,
                     },

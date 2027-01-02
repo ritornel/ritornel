@@ -1031,6 +1031,7 @@ impl Rows {
                 channels: Some(2),
                 bits: track.format.bit_depth,
                 duration_ms,
+                length_by: None,
                 packets: 1,
                 payload_bytes: u64::try_from(size).unwrap_or(0),
                 flac_md5: None,

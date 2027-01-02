@@ -62,6 +62,10 @@ pub struct Audio {
     pub bits: Option<u32>,
     /// The duration of the packets read, in milliseconds.
     pub duration_ms: u64,
+    /// For an MP3 file, what says its duration. A scan before this was recorded
+    /// could have taken a guess for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_by: Option<LengthBy>,
     /// How many packets were read.
     pub packets: u64,
     /// How many bytes those packets held.
@@ -74,10 +78,31 @@ pub struct Audio {
     pub opus_output_gain_q8: Option<i16>,
 }
 
+/// What says how long an MP3 is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LengthBy {
+    /// Its header, which counts the frames of the song.
+    Header,
+    /// The frames that are there, as no header counts them.
+    Frames,
+}
+
 impl Audio {
     /// Whether the codec loses nothing.
     pub fn lossless(&self) -> bool {
         lossless(&self.codec)
+    }
+
+    /// Whether the `duration_ms` of an MP3 file may be a guess: nothing says what
+    /// it is by, and the frames are more than a second longer.
+    pub fn may_be_longer(&self) -> bool {
+        self.length_by.is_none()
+            && self.sample_rate.map(u64::from).is_some_and(|rate| {
+                let frame = if rate < 32_000 { 576 } else { 1_152 };
+                let frames = self.packets.saturating_mul(frame * 1_000);
+                frames > self.duration_ms.saturating_add(1_000).saturating_mul(rate)
+            })
     }
 }
 
@@ -156,6 +181,36 @@ pub struct ReadError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mp3_may_be_longer_only_where_nothing_says_what_its_length_is_by() {
+        let audio = |duration_ms, length_by| Audio {
+            hash_scheme: 1,
+            hash: String::new(),
+            codec: "mp3".to_owned(),
+            sample_rate: Some(44_100),
+            channels: Some(2),
+            bits: None,
+            duration_ms,
+            length_by,
+            packets: 1_150, // 30,040 ms
+            payload_bytes: 0,
+            flac_md5: None,
+            opus_output_gain_q8: None,
+        };
+        assert!(audio(20_767, None).may_be_longer());
+        assert!(audio(29_039, None).may_be_longer());
+        assert!(!audio(29_041, None).may_be_longer());
+        assert!(!audio(40_829, None).may_be_longer());
+        for by in [LengthBy::Header, LengthBy::Frames] {
+            assert!(!audio(20_767, Some(by)).may_be_longer());
+        }
+        // As it is stored: what has no such word is read as not knowing.
+        let old = serde_json::to_string(&audio(20_767, None)).unwrap();
+        assert!(!old.contains("length_by"));
+        let new = serde_json::to_string(&audio(1, Some(LengthBy::Header))).unwrap();
+        assert!(new.contains(r#""length_by":"header""#), "{new}");
+    }
 
     #[test]
     fn linear_pcm_loses_nothing_and_companded_pcm_does() {

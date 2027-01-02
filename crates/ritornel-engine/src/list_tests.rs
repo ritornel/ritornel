@@ -3431,6 +3431,7 @@ fn build_seed_payload(
             channels: Some(2),
             bits: Some(16),
             duration_ms: 180_000,
+            length_by: None,
             packets: 1,
             payload_bytes: 1024,
             flac_md5: None,

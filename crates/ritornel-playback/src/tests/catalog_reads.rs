@@ -249,6 +249,11 @@ fn copies_of_merged_tracks_rank_together() {
         assert_eq!(copies(&library, track, server), [52, 51, 53, 56, 50]);
     }
     assert_eq!(copies(&library, 24, server), [57]);
+    // What the scan stored of them cannot be read: the audio's own length does.
+    let (_, copy) = ranked_copies(&library, public(24), server)
+        .unwrap()
+        .remove(0);
+    assert_eq!(copy.duration_ms(), 1_000);
     assert_eq!(copies(&library, 25, server), [0_i64; 0]);
     assert_eq!(copies(&library, 20, id(0x99)), [58]);
 }

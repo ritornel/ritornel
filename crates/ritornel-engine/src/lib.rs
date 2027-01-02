@@ -79,6 +79,8 @@ pub mod match_candidates;
 #[cfg(test)]
 mod media_fixtures;
 #[cfg(test)]
+mod mp3_length_tests;
+#[cfg(test)]
 mod platform;
 #[cfg(test)]
 mod proposal_tests;
