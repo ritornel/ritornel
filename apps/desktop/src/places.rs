@@ -2046,6 +2046,40 @@ pub(crate) mod tests {
         assert!(rig.player.read_with(cx, |player, _| player.playing()));
     }
 
+    /// Another volume is heard of first, and the event of the pause is lost.
+    #[gpui::test]
+    fn pause_is_shown_though_a_newer_state_came_before_its_answer(cx: &mut TestAppContext) {
+        let rig = rig(cx, None);
+        let answers = Answers::default();
+        let (net, _asked) = hub(places(), Arc::clone(&answers));
+        let client = Arc::clone(&net.client);
+        connect(&rig, net, cx);
+        until(cx, "read the places and the player", |cx| listed(&rig, cx));
+        flush(&client, cx);
+        let at = |revision, status| PlaybackState {
+            revision,
+            status,
+            ..state(0.7)
+        };
+        let paused = at(10, PlaybackStatus::Paused);
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(("playback.get".to_owned(), Ok(json!(paused))));
+        rig.player.update(cx, |player, cx| player.toggle(cx));
+        rig.link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state: at(9, PlaybackStatus::Playing),
+                },
+            ))));
+        });
+        until(cx, "read the pause", |cx| {
+            rig.player.read_with(cx, |player, _| !player.playing())
+        });
+    }
+
     /// The events of the pause and of what came after it are lost.
     #[gpui::test]
     fn player_resumed_elsewhere_is_shown_after_a_pause(cx: &mut TestAppContext) {

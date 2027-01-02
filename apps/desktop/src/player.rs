@@ -968,17 +968,21 @@ impl Player {
                 return;
             }
             this.update(cx, |player, cx| {
+                // A place left meanwhile, or a session ended, says nothing.
+                if player.generation != sent.0 {
+                    return;
+                }
                 let position_ms = player.position();
-                let is_shown = (player.generation, revision(player)) == sent;
+                let is_shown = revision(player) == sent.1;
                 if let Some(state) = player.state.as_mut().filter(|_| is_shown) {
                     state.status = PlaybackStatus::Paused;
                     player.tick.position_ms = position_ms;
                     player.tick.playing = false;
                     player.end_wait();
                     player.carry();
-                    player.read(cx);
                     cx.notify();
                 }
+                player.read(cx);
             })
             .ok();
         })
