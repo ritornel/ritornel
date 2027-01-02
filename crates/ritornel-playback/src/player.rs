@@ -990,7 +990,9 @@ impl Player {
             None => Played::default(),
         };
         let heard = played.saturating_sub(loaded.from_count);
-        place(loaded.from_ms, heard, loaded.copy.duration_ms)
+        // By the length the listen has, and not the one so far: both are at one place,
+        // so a track opened again goes on where its listen does.
+        place(loaded.from_ms, heard, loaded.copy.listen.track_duration_ms)
     }
 
     /// The player this is: its queue, its session and its listens are kept

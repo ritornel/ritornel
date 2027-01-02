@@ -3369,6 +3369,38 @@ fn song_longer_than_the_library_has_it_shows_its_length_so_far() {
     assert_eq!(ended.end_position_ms, 300_000);
 }
 
+/// Each pause is between two seconds, past the length so far, and long enough for the
+/// output to be closed. The song goes on where its listen does.
+#[test]
+fn song_longer_than_the_library_has_it_goes_on_after_its_output_was_closed() {
+    let mut rig = Rig::new();
+    rig.fake.track(file(0), 300_000);
+    rig.play(0);
+    rig.pass(241_000);
+    for paused_at in [241_300, 242_600, 243_900] {
+        rig.fake.advance(300);
+        rig.between_ticks(300);
+        rig.pause();
+        assert_eq!(rig.player.state().position_ms, paused_at);
+        let closes = rig.fake.closes();
+        rig.wait(super::CLOSE_OUTPUT_AFTER_MS);
+        assert_eq!(rig.fake.closes(), closes + 1);
+        rig.resume();
+        assert_eq!(rig.fake.loads().last().unwrap().1, paused_at as u64);
+        rig.pass(1_000);
+    }
+    // To its end, 55,100 ms on, and into the next.
+    rig.pass(56_000);
+    assert_eq!(rig.player.state().current.unwrap().index, 1);
+    let staged = rig.staged();
+    let first = &staged[0];
+    assert_eq!(first.started.track_duration_ms, 240_000);
+    assert_eq!(first.heard.ranges_json, "[[0,300000]]");
+    assert_eq!(first.heard.played_ms, 300_000);
+    assert_eq!(first.heard.max_position_ms, 300_000);
+    assert_eq!(first.ended.as_ref().unwrap().end_position_ms, 300_000);
+}
+
 #[test]
 fn song_longer_than_the_library_has_it_comes_back_after_a_crash_where_it_was() {
     let mut rig = Rig::new();
