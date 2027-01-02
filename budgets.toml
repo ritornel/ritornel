@@ -248,7 +248,8 @@
 # in playback.
 # Reading the library once for its overview, not for each count, adds 20 in the
 # catalog.
-max_shipped_loc = 266658
+# Keeping off-screen album and artist wall pages across artwork refreshes adds 34 in desktop (net +33 over cap).
+max_shipped_loc = 266691
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
