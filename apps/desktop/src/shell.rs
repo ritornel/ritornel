@@ -501,11 +501,19 @@ impl AppState {
 
 /// Main window root view. Keeps [`Shell`] behind a cached view boundary while
 /// rendering [`ScrubBar`] as a sibling at `PlayerBar`'s flex-laid-out slot so
-/// the 4 Hz playback ticker re-renders only `ScrubBar`.
+/// the playback ticker re-renders only `ScrubBar`.
+///
+/// GPUI leaves what a cached view draws again out of the frame's accessibility
+/// tree, so once a program has read the window `Shell` is rendered with every
+/// frame. On macOS and Windows GPUI is not told when the reading ends, so that
+/// lasts until the window closes.
 pub(crate) struct MainWindow {
     pub(crate) shell: Entity<Shell>,
     pub(crate) scrub: Entity<ScrubBar>,
     slot: ScrubSlot,
+    /// Stands in for `Window::is_a11y_active`, which GPUI's test window never is.
+    #[cfg(test)]
+    reader: bool,
 }
 
 impl MainWindow {
@@ -523,7 +531,13 @@ impl MainWindow {
             main.shell.update(cx, |shell, cx| shell.close_window(cx));
         })
         .detach();
-        Self { shell, scrub, slot }
+        Self {
+            shell,
+            scrub,
+            slot,
+            #[cfg(test)]
+            reader: false,
+        }
     }
 }
 
@@ -536,6 +550,15 @@ impl Render for MainWindow {
         let shell = self.shell.read(cx);
         let focus = shell.focus.clone();
         let chooser = shell.artwork.read(cx).chooser();
+        let reader = window.is_a11y_active();
+        #[cfg(test)]
+        let reader = reader || self.reader;
+        self.scrub.update(cx, |scrub, _| scrub.whole_page = reader);
+        let page = if reader {
+            self.shell.clone().into_element()
+        } else {
+            self.shell.clone().cached(full)
+        };
         let main = div()
             .id("shell")
             .track_focus(&focus)
@@ -567,7 +590,7 @@ impl Render for MainWindow {
             // Keep this bubble-only so Lean back's keystroke interceptor stops
             // stray keys before any descendant capture/bubble handler runs.
             .on_key_down(window.listener_for(&self.shell, Shell::window_key))
-            .child(self.shell.clone().cached(full))
+            .child(page)
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
             .children(crate::sandbox::line(cx));
         // A sibling of the shortcut scope so the modal owns the keys.
@@ -3641,7 +3664,7 @@ mod scrub_isolation_tests {
     }
 
     struct Mounted {
-        _root: Entity<MainWindow>,
+        root: Entity<MainWindow>,
         link: Entity<Link>,
         shell: Entity<Shell>,
         bar: Entity<PlayerBar>,
@@ -3661,7 +3684,7 @@ mod scrub_isolation_tests {
         let bar = shell.read_with(cx, |shell, _| shell.bar.clone());
         (
             Mounted {
-                _root: root,
+                root,
                 link,
                 shell,
                 bar,
@@ -3988,6 +4011,159 @@ mod scrub_isolation_tests {
         assert!(
             (85_000..=95_000).contains(&pos),
             "releasing at 75% of 120s should seek near 90s, got {pos} ms"
+        );
+    }
+
+    /// GPUI's tree holds only what is rendered in a frame, so for a reader to
+    /// keep the page it is rendered in each, whatever asked for the frame.
+    ///
+    /// `MainWindow::reader` goes round the activation, so this stays green
+    /// without the call to `is_a11y_active`. GPUI 0.3.16 has
+    /// `simulate_accessibility_activation`: once the pin is there, use it in
+    /// place of the field, and look for the page in `debug_a11y_tree_json`.
+    #[gpui::test]
+    fn partial_draws_render_the_page_for_a_screen_reader(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                root,
+                link,
+                shell,
+                bar,
+                scrub,
+            },
+            cx,
+        ) = mount_main(cx);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state: playback_state(1, "playing", Id::from_bytes([16; 16]), 10_000),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+        let artwork = shell.read_with(cx, |shell, _| shell.artwork.clone());
+        let renders = |cx: &mut gpui::VisualTestContext| {
+            (
+                shell.read_with(cx, |shell, _| shell.renders),
+                bar.read_with(cx, |bar, _| bar.renders),
+                scrub.read_with(cx, |scrub, _| scrub.renders),
+            )
+        };
+        for reader in [false, true, false] {
+            root.update(cx, |root, cx| {
+                root.reader = reader;
+                cx.notify();
+            });
+            // The first cached draw after a reader has gone renders the page.
+            cx.run_until_parked();
+
+            let before = renders(cx);
+            cx.executor().advance_clock(Duration::from_millis(1_010));
+            cx.run_until_parked();
+            let ticked = renders(cx);
+            assert!(ticked.2 > before.2, "the seek bar ticks");
+            let drawn = ticked.2 - before.2;
+            let expected = if reader { drawn } else { 0 };
+            assert_eq!(
+                (ticked.0 - before.0, ticked.1 - before.1),
+                (expected, expected),
+                "page and player bar at {drawn} ticks, reader {reader}"
+            );
+
+            artwork.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            let covered = renders(cx);
+            let expected = usize::from(reader);
+            assert_eq!(
+                (covered.0 - ticked.0, covered.1 - ticked.1),
+                (expected, expected),
+                "page and player bar when the cover chooser changes, reader {reader}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn clock_alone_asks_for_frames_that_render_the_page(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                root, link, scrub, ..
+            },
+            cx,
+        ) = mount_main(cx);
+        // The middle of a track, where half its fill steps, and an unknown length.
+        for (revision, duration_ms) in [(1, Some(240_000)), (2, None)] {
+            // Paused, the position holds still while the test looks.
+            let mut state = playback_state(revision, "paused", Id::from_bytes([17; 16]), 119_505);
+            state.duration_ms = duration_ms;
+            link.update(cx, |_, cx| {
+                cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                    PlaybackEvent {
+                        player_id: None,
+                        state,
+                    },
+                ))));
+            });
+            for reader in [false, true, false] {
+                root.update(cx, |root, cx| {
+                    root.reader = reader;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let wait = scrub.read_with(cx, |scrub, cx| scrub.next_tick(cx));
+                assert_eq!(
+                    wait == Duration::from_secs(1),
+                    reader,
+                    "{wait:?} with length {duration_ms:?}, reader {reader}"
+                );
+            }
+        }
+    }
+
+    /// Servers say 0 for a length that they do not know.
+    #[gpui::test]
+    fn clock_goes_on_by_the_second_where_the_length_is_zero(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                root,
+                link,
+                shell,
+                scrub,
+                ..
+            },
+            cx,
+        ) = mount_main(cx);
+        let mut state = playback_state(1, "playing", Id::from_bytes([18; 16]), 119_505);
+        state.duration_ms = Some(0);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state,
+                },
+            ))));
+        });
+        root.update(cx, |root, cx| {
+            root.reader = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let player = shell.read_with(cx, |shell, _| shell.player.clone());
+        let position = |cx: &mut gpui::VisualTestContext| {
+            player.read_with(cx, |player, _| {
+                assert!(player.advancing());
+                player.position()
+            })
+        };
+        // The position goes on in real time while the test looks.
+        let from = position(cx);
+        let wait = scrub.read_with(cx, |scrub, cx| scrub.next_tick(cx));
+        let to = position(cx);
+        assert!(from >= 119_505, "{from}");
+        let wait = wait.as_millis() as u64;
+        assert!(
+            (from..=to).any(|at| (at + wait) % 1_000 == 505),
+            "{wait} ms from {from} to {to} is not the clock's next second"
         );
     }
 

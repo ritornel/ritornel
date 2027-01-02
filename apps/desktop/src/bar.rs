@@ -45,8 +45,14 @@ const SCRUB_SLACK_MS: u64 = 5;
 
 /// Delay until the next visible change of the seek bar (clock second or
 /// snapped fill pixel), never faster than `SCRUB_TICK` for pixel steps and
-/// coalescing pixel steps within `SCRUB_TICK` of the next clock tick.
-fn next_scrub_delay(position_ms: u64, duration_ms: u64, track_px: Option<f32>) -> Duration {
+/// coalescing pixel steps within `SCRUB_TICK` of the next clock tick. With
+/// `clock_alone` the fill is not asked, whatever is known of it.
+fn next_scrub_delay(
+    position_ms: u64,
+    duration_ms: u64,
+    track_px: Option<f32>,
+    clock_alone: bool,
+) -> Duration {
     if duration_ms > 0 && position_ms >= duration_ms {
         return Duration::from_secs(1);
     }
@@ -58,6 +64,7 @@ fn next_scrub_delay(position_ms: u64, duration_ms: u64, track_px: Option<f32>) -
         next_clock.saturating_sub(position_ms).max(1)
     };
     let wait_ms = match track_px.filter(|&px| px >= 1. && duration_ms > 0) {
+        _ if clock_alone => clock_wait,
         None => clock_wait.min(tick_ms),
         Some(px) => {
             let px = f64::from(px);
@@ -200,6 +207,8 @@ pub(crate) struct ScrubBar {
     seek_bounds: SeekBounds,
     /// Last rendered `(entry, clock_seconds, fill_px)` to skip no-op progress ticks.
     last_visual: Option<(Option<Id>, u64, i32)>,
+    /// Whether a frame renders the whole page and not this row alone.
+    pub(crate) whole_page: bool,
     /// Wakes on the next clock second or fill-pixel boundary while playing.
     ticker: Option<Task<()>>,
     _subs: [Subscription; 3],
@@ -230,6 +239,7 @@ impl ScrubBar {
             held: None,
             seek_bounds: Rc::default(),
             last_visual: None,
+            whole_page: false,
             ticker: None,
             #[cfg(test)]
             renders: 0,
@@ -238,10 +248,31 @@ impl ScrubBar {
         bar
     }
 
+    /// How many pixels the fill has to step through, where a step may ask for
+    /// a frame: not where each would render the whole page.
     fn track_px(&self) -> Option<f32> {
+        if self.whole_page {
+            return None;
+        }
         let (bounds, scale) = self.seek_bounds.get()?;
         let width = f32::from(bounds.size.width) * scale;
         (width >= 1.).then_some(width)
+    }
+
+    /// How long until something in the row changes that asks for a frame.
+    pub(crate) fn next_tick(&self, cx: &gpui::App) -> Duration {
+        let player = self.player.read(cx);
+        let duration = player
+            .state
+            .as_ref()
+            .and_then(|s| s.duration_ms)
+            .unwrap_or(0);
+        next_scrub_delay(
+            player.position(),
+            duration,
+            self.track_px(),
+            self.whole_page,
+        )
     }
 
     fn sync(&mut self, progress_only: bool, cx: &mut Context<Self>) {
@@ -265,15 +296,7 @@ impl ScrubBar {
         };
         self.ticker = Some(cx.spawn(async move |this, cx| {
             loop {
-                let Ok(delay) = this.read_with(cx, |bar, cx| {
-                    let player = bar.player.read(cx);
-                    let duration = player
-                        .state
-                        .as_ref()
-                        .and_then(|s| s.duration_ms)
-                        .unwrap_or(0);
-                    next_scrub_delay(player.position(), duration, bar.track_px())
-                }) else {
+                let Ok(delay) = this.read_with(cx, Self::next_tick) else {
                     break;
                 };
                 cx.background_executor().timer(delay).await;
@@ -1591,7 +1614,7 @@ mod tests {
             let mut last_clock = clock(0);
             let mut transitions = 0_usize;
             while pos < window_ms {
-                let wait = next_scrub_delay(pos, duration_ms, Some(track_px));
+                let wait = next_scrub_delay(pos, duration_ms, Some(track_px), false);
                 let next_pos = pos + wait.as_millis() as u64;
                 if next_pos > window_ms {
                     break;
@@ -1627,16 +1650,27 @@ mod tests {
         assert!(ticks_long <= 85, "30m 2x ticks in 60s: {ticks_long}");
         assert_eq!(secs_long, 60);
 
+        // The clock alone asks once a second all along a track, its middle too,
+        // and where its length is unknown.
+        for duration_ms in [240_000, 0] {
+            for pos in (505..239_000).step_by(1_000) {
+                let wait = next_scrub_delay(pos, duration_ms, Some(728.), true);
+                assert_eq!(wait, Duration::from_secs(1), "{pos} of {duration_ms}");
+            }
+        }
+
         // Short track never wakes faster than SCRUB_TICK for pixel steps.
-        assert!(next_scrub_delay(0, 20_000, Some(728.)) >= SCRUB_TICK);
+        assert!(next_scrub_delay(0, 20_000, Some(728.), false) >= SCRUB_TICK);
 
         // Clamped at a duration ending just before a 500 ms clock edge never spins.
         assert_eq!(
-            next_scrub_delay(10_499, 10_499, Some(728.)),
+            next_scrub_delay(10_499, 10_499, Some(728.), false),
             Duration::from_secs(1)
         );
 
         // Before layout (`track_px = None`), falls back cleanly.
-        assert!(next_scrub_delay(0, 240_000, None) <= SCRUB_TICK + Duration::from_millis(10));
+        assert!(
+            next_scrub_delay(0, 240_000, None, false) <= SCRUB_TICK + Duration::from_millis(10)
+        );
     }
 }
