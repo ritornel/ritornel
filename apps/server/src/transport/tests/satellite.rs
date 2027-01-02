@@ -117,7 +117,7 @@ async fn controls_pass_reads_the_hub_never_answers() {
     desk.send(&[
         ("history.songs", json!({})),
         ("history.span", json!({})),
-        ("focus", json!({})),
+        ("events.subscribe", json!({})),
         ("queue.window", json!({})),
         ("playback.get", elsewhere()),
         ("playback.pause", json!({})),
@@ -216,9 +216,7 @@ async fn only_pause_stop_and_volume_pass_reads() {
 async fn every_other_call_waits_for_reads() {
     for (method, params) in [
         ("library.setRating", json!({})),
-        ("events.subscribe", json!({})),
-        ("server.hello", json!({})),
-        ("playback.setMediaTarget", json!({})),
+        ("media.token", json!({})),
         ("no.such", json!({})),
     ] {
         assert_order(method, params, false).await;
@@ -279,6 +277,55 @@ async fn commands_sent_before_the_client_leaves_are_carried_out() {
     desk.pump.await.unwrap();
 }
 
+/// A client asks for its media token, and leaves before that is made.
+#[tokio::test]
+async fn media_token_ends_with_a_session_whose_client_left_before_it_was_made() {
+    let (core, _scratch) = crate::testing::core();
+    core.link_for_test();
+    let core = Arc::new(core);
+    let session = core.open_session(SessionGrant::OWNER).unwrap();
+    session.greet();
+    let (to_server, incoming) = mpsc::channel(1);
+    let (outgoing, _from_server) = mpsc::channel(1);
+    to_server.send(req(1, "media.token")).await.unwrap();
+    drop(to_server);
+    let (make, may_be_made) = oneshot::channel::<()>();
+    let may_be_made = Arc::new(std::sync::Mutex::new(Some(may_be_made)));
+    let (made, mut token) = mpsc::unbounded_channel();
+    let transport = tokio::spawn({
+        let (core, session) = (Arc::clone(&core), Arc::clone(&session));
+        let mut wire = ChannelWire { incoming, outgoing };
+        async move {
+            let slow_calls = Arc::clone(core.slow_calls());
+            exchange_async(&core, &session, &mut wire, 2, slow_calls, {
+                move |core, session, request| {
+                    let may_be_made = may_be_made.lock().unwrap().take().unwrap();
+                    let made = made.clone();
+                    async move {
+                        may_be_made.await.unwrap();
+                        let reply = Core::dispatch_request_async(core, session, request).await;
+                        let _ = made.send(reply.clone());
+                        reply
+                    }
+                }
+            })
+            .await;
+            core.close_session(&session);
+        }
+    });
+    // Whatever can end without the token has ended.
+    for _ in 0..500 {
+        tokio::task::yield_now().await;
+    }
+    make.send(()).unwrap();
+    let Some(Frame::Response(reply)) = token.recv().await else {
+        panic!("expected a response");
+    };
+    transport.await.unwrap();
+    let token = reply.outcome.unwrap()["token"].as_str().unwrap().to_owned();
+    assert!(!core.media_accepts(&token));
+}
+
 #[tokio::test]
 async fn reads_follow_the_method_table() {
     let (core, _scratch) = crate::testing::core();
@@ -290,8 +337,8 @@ async fn reads_follow_the_method_table() {
     core.link_for_test();
     assert!(!core.reads_beside("no.such"));
     for row in ritornel_contract::METHODS {
-        let is_query = row.kind == MethodKind::Query;
-        let is_read = (is_query && !is_slow_call(row.name)) || row.name == "focus";
+        let is_ordered = row.kind == MethodKind::Command || row.name == "media.token";
+        let is_read = !is_ordered && !is_slow_call(row.name);
         assert_eq!(core.reads_beside(row.name), is_read, "{}", row.name);
     }
 }
