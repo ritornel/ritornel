@@ -8,10 +8,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, mpsc};
 use std::time::Duration;
 
 use ritornel_domain::Policy;
+use ritornel_domain::library::{Library, Resolution};
 
 use super::evidence::{EvidenceCache, build_evidence_cache, evidence_key};
 use super::plan::Plan;
-use super::resident::{Check, ResidentCatalog};
+use super::resident::{Check, ResidentCatalog, Shown};
 use super::{CATALOG_PROJECT_METHOD, ProjectionWait, Resolved, unsigned, versions, watermarks};
 use crate::artist_ids::ArtistReader;
 use crate::{Error, WriteRequest, Written};
@@ -57,9 +58,31 @@ struct ExplicitJob {
     reply: mpsc::SyncSender<Result<Option<(Written, Resolved)>, Error>>,
 }
 
+/// The library as an answer would leave it, and what that resolves to. It is worked out
+/// before the answer is written, and the projection of the answer takes it over if the
+/// library is then just this one. Resolving reads nothing else, so it would find the same.
+pub(crate) struct Foreseen {
+    library: Library,
+    resolution: Resolution,
+    pub(crate) changes_shown: bool,
+}
+
+impl Foreseen {
+    pub(crate) fn of(library: Library, resolution: Resolution, shown: &Shown) -> Self {
+        let plan = Plan::new(resolution, &library, shown, Policy::current().version);
+        Self {
+            changes_shown: plan.changes_shown(),
+            resolution: plan.resolution,
+            library,
+        }
+    }
+}
+
 #[cfg(feature = "test-helpers")]
 #[derive(Default)]
 struct TestHooks {
+    /// How many projections took over what was foreseen.
+    taken_over: usize,
     fail_next_projections: usize,
     before_projection: Option<fn()>,
     pause_gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
@@ -85,6 +108,7 @@ struct Control {
     paused_for_failure: bool,
     last_resolved: Resolved,
     progress: Option<ProgressSink>,
+    foreseen: Option<Foreseen>,
     #[cfg(feature = "test-helpers")]
     test_hooks: TestHooks,
 }
@@ -225,6 +249,14 @@ impl ResolverHandle {
         {
             let _ = handle.join();
         }
+    }
+
+    /// Leaves this for the next projection, or takes back what none has used.
+    pub(crate) fn set_foreseen(&self, foreseen: Option<Foreseen>) {
+        let ctrl = self.shared.ctrl();
+        let unused = ctrl.map(|mut ctrl| std::mem::replace(&mut ctrl.foreseen, foreseen));
+        // It is large, so it is freed without the lock.
+        drop(unused);
     }
 
     /// Has the catalog read whole from SQLite when it is next needed, for a
@@ -473,6 +505,14 @@ impl crate::Catalog {
             ctrl.test_hooks.post_sync_gate = Some((entered_tx, release_rx));
         }
         (entered_rx, release_tx)
+    }
+
+    /// How many projections took over what an answer had resolved.
+    pub fn projections_taken_over(&self) -> usize {
+        self.resolver
+            .shared
+            .ctrl()
+            .map_or(0, |c| c.test_hooks.taken_over)
     }
 
     pub fn resident_rehydrate_count(&self) -> usize {
@@ -738,7 +778,22 @@ fn run_projection_cycle(
             return Ok(None);
         }
 
-        let resolution = ritornel_domain::resolve_unless(&state.library, policy, &check)?;
+        let foreseen = shared.ctrl()?.foreseen.take();
+        let foreseen = foreseen.filter(|of| of.library == state.library);
+        let resolution = match foreseen {
+            Some(of) => {
+                #[cfg(feature = "test-helpers")]
+                {
+                    shared.ctrl()?.test_hooks.taken_over += 1;
+                }
+                debug_assert!(
+                    of.resolution == ritornel_domain::resolve(&state.library, policy),
+                    "an answer foresaw what its projection does not find"
+                );
+                of.resolution
+            }
+            None => ritornel_domain::resolve_unless(&state.library, policy, &check)?,
+        };
         let plan = Plan::build(
             resolution,
             &state.library,

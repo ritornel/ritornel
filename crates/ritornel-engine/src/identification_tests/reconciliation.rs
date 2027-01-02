@@ -1874,3 +1874,215 @@ mod merges {
         assert!(merge().is_err());
     }
 }
+
+/// What an answer resolved before it was written is what its projection would find, and is
+/// taken over by that.
+mod foreseen {
+    use super::*;
+    use crate::identification::{Match, candidate};
+    use ritornel_domain::identify::Fit;
+    use ritornel_store::{InvalidationSet, WriteScope};
+
+    fn merge(rig: &Rig, [one, other]: [Id; 2]) -> crate::ProjectedWrite {
+        let both = vec![one, other];
+        rig.library
+            .merge(request(), Kind::Release, both, answered)
+            .unwrap()
+    }
+
+    fn two(rig: &mut Rig) -> [Id; 2] {
+        rip(rig, "One", "Tin Weather", &FIRST, 10);
+        rip(rig, "Other", "Night Side", &SECOND, 20);
+        rig.scan();
+        let albums = albums(rig);
+        ["Tin Weather", "Night Side"].map(|title| albums[title].release_id.into())
+    }
+
+    #[test]
+    fn answers_are_resolved_once() {
+        let mut rig = Rig::new();
+        let both = two(&mut rig);
+        let taken = || rig.library.projections_taken_over();
+        let merged = merge(&rig, both);
+        assert_eq!(
+            (merged.projected, taken(), titles(&rig).len()),
+            (true, 1, 1)
+        );
+        undo(&rig, &merged.written.result_json);
+        assert_eq!((taken(), titles(&rig).len()), (2, 2));
+        let apart = rig.library.keep_apart(request(), both.to_vec(), answered);
+        assert_eq!((apart.unwrap().projected, taken()), (true, 3));
+    }
+
+    /// Another correction that is stored while a merge waits for its projection.
+    #[test]
+    fn answer_is_resolved_again_where_the_library_changed_since() {
+        let mut rig = Rig::new();
+        let both = two(&mut rig);
+        let (entered, release) = rig.library.install_catalog_pause_gate();
+        std::thread::scope(|scope| {
+            let merged = scope.spawn(|| merge(&rig, both));
+            entered.recv().unwrap();
+            let scoped = request().scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+            let corrected = rig.library.write(scoped, |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
+                       (public_uuid, kind, decision_origin, record, decided_at_ms, rev)
+                     SELECT randomblob(16), 'metadata_edit', 'rule',
+                            json_object('entityKind', 'release', 'entityId', max(id),
+                                        'field', 'album', 'value', 'Low Sun'), 1, ?1
+                     FROM release",
+                    [write.rev()],
+                )?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            });
+            corrected.unwrap();
+            release.send(()).unwrap();
+            assert!(merged.join().unwrap().projected);
+        });
+        assert_eq!(rig.library.projections_taken_over(), 0);
+        assert_eq!(titles(&rig), ["Low Sun"]);
+    }
+
+    /// Nothing of it is kept for a projection that comes later.
+    #[test]
+    fn what_no_projection_used_is_let_go() {
+        let mut rig = Rig::new();
+        let both = two(&mut rig);
+        rig.library.fail_next_catalog_projections(1);
+        assert!(!merge(&rig, both).projected);
+        assert!(rig.library.catch_up_catalog().unwrap().projected);
+        assert_eq!(rig.library.projections_taken_over(), 0);
+        assert_eq!(titles(&rig).len(), 1);
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 >> 11).unwrap() % n
+        }
+
+        fn of<T: Clone>(&mut self, all: &[T]) -> T {
+            all[self.below(all.len())].clone()
+        }
+    }
+
+    const EDITIONS: [(&str, &str); 4] = [("f1", "g1"), ("f2", "g1"), ("s1", "g2"), ("s2", "g1")];
+
+    /// Stores that a release was found to be this edition.
+    fn match_to(rig: &Rig, (release, evidence): &(Id, Evidence), (edition, album): (&str, &str)) {
+        let of = ReleaseCredits {
+            edition: ExternalId::new(MUSICBRAINZ, edition),
+            album: Some(ExternalId::new("musicbrainz:release-group", album)),
+            ..tagged(&FIRST).1.releases.remove(0)
+        };
+        let found = Match {
+            found: candidate(&of, None),
+            fit: Fit::Exact,
+            complete: true,
+            reason: None,
+        };
+        let versions = Versions {
+            policy: attaching("").recorded_version(),
+            reader: READER.to_owned(),
+        };
+        let identified = Identified {
+            step: Some("disc_id"),
+            decision: Decision::Attach(found),
+        };
+        let stored = identified.into_stored(evidence, versions).unwrap();
+        let mark = rig.library.identifiable().unwrap().unwrap().mark;
+        let decisions = BTreeMap::from([(*release, stored)]);
+        rig.library.store_decisions(mark, decisions.into()).unwrap();
+    }
+
+    /// A random series, and how many of its projections took over what was foreseen.
+    fn series(seed: u64) -> usize {
+        let mut rig = Rig::new();
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let names = ["Moss Trio", "The Moss Trio", "Moss Trio, The", "Orla Finch"];
+        let mut added = 0;
+        let mut add = |rig: &mut Rig, random: &mut Random| {
+            added += 1;
+            let songs = random.of(&[FIRST, SECOND]);
+            let name = random.of(&names);
+            let album = random.of(&["Tin Weather", "Night Side", "Tin Weather (Bonus Disc)"]);
+            let folder = format!("{}/{added}", random.of(&["P", "Q"]));
+            let tags = [("TALB", album), ("TPE1", name), ("TPE2", name)];
+            files(rig, &folder, &songs, added * 10, &tags);
+            write(rig, &format!("{folder}/rip.log"), log(&songs, 0).as_bytes());
+        };
+        for _ in 0..5 {
+            add(&mut rig, &mut random);
+        }
+        rig.scan();
+        let mut answers: Vec<String> = Vec::new();
+        for _ in 0..16 {
+            let releases = rig.library.identifiable().unwrap().unwrap().releases;
+            let [one, other] = [(); 2].map(|()| random.below(releases.len()));
+            let both = vec![releases[one].0, releases[other].0];
+            // Many are refused, as where the two are one.
+            let answer = match random.below(10) {
+                0 | 1 => Some(rig.library.merge(request(), Kind::Release, both, answered)),
+                2 => Some(rig.library.keep_apart(request(), both, answered)),
+                3 => {
+                    let artists = rig.library.list_artists(&ListParams::default());
+                    let artists = artists.unwrap().items;
+                    let both = [(); 2].map(|()| random.of(&artists).artist_id.into());
+                    Some(
+                        rig.library
+                            .merge(request(), Kind::Artist, both.to_vec(), answered),
+                    )
+                }
+                4 | 5 if !answers.is_empty() => {
+                    let answer = answers.swap_remove(random.below(answers.len()));
+                    undo(&rig, &answer);
+                    None
+                }
+                6 => {
+                    add(&mut rig, &mut random);
+                    rig.scan();
+                    None
+                }
+                7 => {
+                    let title = random.of(&["Low Sun", "Night Side"]);
+                    let (library, one) = (&rig.library, releases[one].0);
+                    let edited =
+                        library.set_metadata_edit(request(), Kind::Release, one, "album", title);
+                    assert!(edited.unwrap().projected);
+                    None
+                }
+                _ => {
+                    let edition = random.of(&EDITIONS);
+                    match_to(&rig, &releases[one], edition);
+                    describe(
+                        &rig,
+                        edition.0,
+                        by_artist("The Moss Trio", TRIO),
+                        &[&FIRST],
+                        false,
+                    );
+                    None
+                }
+            };
+            if let Some(Ok(given)) = answer {
+                assert!(given.projected, "seed {seed}");
+                answers.push(given.written.result_json);
+            }
+        }
+        rig.library.projections_taken_over()
+    }
+
+    /// A debug build resolves again where a projection takes anything over. Where that finds
+    /// something else, the projection fails.
+    #[test]
+    fn projections_find_what_was_foreseen() {
+        let taken: usize = (1..=8).map(series).sum();
+        assert!(taken > 20, "only {taken} projections took anything over");
+    }
+}

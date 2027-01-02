@@ -44,8 +44,8 @@ pub(crate) use resident::{
     ResidentCatalog, Shown, load_files, load_in, reset_answers_for_undo, without_sets_of,
 };
 pub use resident::{claims_for_revision, facts_upsert};
-pub(crate) use worker::ResolverHandle;
 use worker::{ExplicitMode, INTERACTIVE_WAIT_TIMEOUT};
+pub(crate) use worker::{Foreseen, ResolverHandle};
 
 /// Method name recorded in `library_revision` for background catalog projection commits.
 pub const CATALOG_PROJECT_METHOD: &str = "catalog.project";

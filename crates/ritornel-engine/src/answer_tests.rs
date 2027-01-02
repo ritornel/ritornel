@@ -70,6 +70,7 @@ fn confirm(rig: &Rig, byte: u8, confirmations: Vec<Confirmation>) -> Result<Vec<
                 .collect();
             serde_json::json!({ "answers": ids, "moved": moved }).to_string()
         })?;
+    assert!(written.projected);
     let result: serde_json::Value = serde_json::from_str(&written.written.result_json).unwrap();
     Ok(result["answers"]
         .as_array()
@@ -80,9 +81,11 @@ fn confirm(rig: &Rig, byte: u8, confirmations: Vec<Confirmation>) -> Result<Vec<
 }
 
 fn undo(rig: &Rig, byte: u8, answers: Vec<Id>) -> Result<(), Error> {
-    rig.library
-        .undo(command(byte), answers, |_, _, _| String::new())
-        .map(|_| ())
+    let undone = rig
+        .library
+        .undo(command(byte), answers, |_, _, _| String::new())?;
+    assert!(undone.projected);
+    Ok(())
 }
 
 /// What a file and anything it leads to shows, with public IDs: every live
@@ -156,6 +159,7 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
 
     let answers = confirm(&rig, 1, group(&rig)).unwrap();
     assert_eq!(answers.len(), 2);
+    assert_eq!(rig.library.projections_taken_over(), 1);
     // One durable curation_decision revision + one async catalog projection revision.
     assert_eq!(rig.revision(), revision + 2, "decision + projection");
     assert_eq!(

@@ -363,7 +363,7 @@ pub struct Successor {
 }
 
 /// The catalog snapshot and everything else the resolver reads.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Library {
     /// Every source item, in first-seen order.
     pub items: Vec<Item>,

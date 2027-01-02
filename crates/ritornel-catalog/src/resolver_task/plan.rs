@@ -119,7 +119,7 @@ fn credit_search_artists(resolution: &Resolution) -> Vec<String> {
 /// Diff between a [`Resolution`] and [`Shown`].
 #[derive(Debug)]
 pub(crate) struct Plan {
-    resolution: Resolution,
+    pub(super) resolution: Resolution,
     item_retired: Vec<bool>,
     existing_appearances: HashMap<TrackKey, (RecordingKey, Option<ReleaseKey>)>,
     existing_release_groups: HashMap<ReleaseKey, ReleaseGroupKey>,
