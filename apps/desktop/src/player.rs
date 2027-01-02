@@ -71,9 +71,12 @@ struct Tick {
 }
 
 /// Where a track is `elapsed` after a tick put it at `position_ms`, not past its end.
+/// A length of 0 is not known.
 pub(crate) fn carried(position_ms: u64, elapsed: Duration, duration_ms: Option<u64>) -> u64 {
     let at = position_ms.saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
-    duration_ms.map_or(at, |end| at.min(end))
+    duration_ms
+        .filter(|&end| end > 0)
+        .map_or(at, |end| at.min(end))
 }
 
 /// How long a player may wait for its audio before the bar shows it: a song
@@ -2210,6 +2213,7 @@ mod tests {
         assert_eq!(carried(5_000, second, Some(200_000)), 6_000);
         assert_eq!(carried(199_500, second, Some(200_000)), 200_000);
         assert_eq!(carried(5_000, second, None), 6_000);
+        assert_eq!(carried(5_000, second, Some(0)), 6_000);
     }
 
     #[test]

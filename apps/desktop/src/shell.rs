@@ -501,7 +501,7 @@ impl AppState {
 
 /// Main window root view. Keeps [`Shell`] behind a cached view boundary while
 /// rendering [`ScrubBar`] as a sibling at `PlayerBar`'s flex-laid-out slot so
-/// the 4 Hz playback ticker re-renders only `ScrubBar`.
+/// the playback ticker re-renders only `ScrubBar`.
 ///
 /// GPUI leaves what a cached view draws again out of the frame's accessibility
 /// tree, so once a program has read the window `Shell` is rendered with every
@@ -4118,6 +4118,53 @@ mod scrub_isolation_tests {
                 );
             }
         }
+    }
+
+    /// Servers say 0 for a length that they do not know.
+    #[gpui::test]
+    fn clock_goes_on_by_the_second_where_the_length_is_zero(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                root,
+                link,
+                shell,
+                scrub,
+                ..
+            },
+            cx,
+        ) = mount_main(cx);
+        let mut state = playback_state(1, "playing", Id::from_bytes([18; 16]), 119_505);
+        state.duration_ms = Some(0);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state,
+                },
+            ))));
+        });
+        root.update(cx, |root, cx| {
+            root.reader = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let player = shell.read_with(cx, |shell, _| shell.player.clone());
+        let position = |cx: &mut gpui::VisualTestContext| {
+            player.read_with(cx, |player, _| {
+                assert!(player.advancing());
+                player.position()
+            })
+        };
+        // The position goes on in real time while the test looks.
+        let from = position(cx);
+        let wait = scrub.read_with(cx, |scrub, cx| scrub.next_tick(cx));
+        let to = position(cx);
+        assert!(from >= 119_505, "{from}");
+        let wait = wait.as_millis() as u64;
+        assert!(
+            (from..=to).any(|at| (at + wait) % 1_000 == 505),
+            "{wait} ms from {from} to {to} is not the clock's next second"
+        );
     }
 
     #[gpui::test]
