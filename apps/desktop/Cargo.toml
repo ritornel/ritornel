@@ -37,7 +37,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.13", default-fe
 # HTTP from the server on the same runtime.
 tokio = { version = "=1.54.2", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 hyper = { version = "=1.13.1", features = ["client", "http1"] }
-hyper-util = { version = "=0.1.22", features = ["tokio"] }
+hyper-util = { version = "=0.1.23", features = ["tokio"] }
 http-body-util = "=0.1.5"
 futures = "=0.3.34"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
